@@ -1,0 +1,14 @@
+{
+  "dataset": "Phelps dry-air electron transport and attachment rows bracketing 64 Td",
+  "density_ratio": 0.25,
+  "gas": "dry air",
+  "license_or_terms": "LXCat note; cite source URL and original Phelps/JILA table",
+  "method": "two-term Boltzmann BACKPRO table",
+  "retrieved_utc_date": "2026-06-20",
+  "source_id": "phelps_dry_air_transport",
+  "source_kind": "independent_swarm_table",
+  "source_reference": "A. V. Phelps dry-air AIR-ELECTRON TRANSPORT AND REACTION COEFFICIENTS table, corrected 1998-05-07",
+  "source_url": "https://nl.lxcat.net/notes/index.php?download=phelps6",
+  "temperature_K": 293.15,
+  "limitations": "Drift velocity, mean energy, and the Phelps two-body attachment coefficient nua2/n are ingested. Attachment frequencies are computed by multiplying nua2/n by the modeled neutral density. The Phelps 80 km rate columns are not ingested directly."
+}

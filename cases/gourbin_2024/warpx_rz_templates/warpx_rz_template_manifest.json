@@ -1,0 +1,123 @@
+{
+  "description": "WarpX RZ paper-setup templates for Gourbin 2024 independent assessment.",
+  "generated_by": "scripts/generate_gourbin_warpx_rz_templates.py",
+  "case_matrix_path": "cases\\gourbin_2024\\case_matrix.json",
+  "seed_manifest_path": "cases\\gourbin_2024\\seed_schedules\\seed_schedule_manifest.json",
+  "template_scope": "setup_certification_only_not_final_runs",
+  "case_count": 9,
+  "certification_expectation": {
+    "geometry_and_source_setup_ok": true,
+    "self_quenching_assessment_ready": false,
+    "full_electron_photon_assessment_ready": false
+  },
+  "cases": [
+    {
+      "case_id": "rate_2.94e13",
+      "injection_rate_per_s": 29400000000000.0,
+      "input_path": "cases\\gourbin_2024\\warpx_rz_templates\\rate_2.94e13\\inputs",
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e13_seed_schedule.csv",
+      "geometry_dims": "RZ",
+      "domain_radius_m": 1200.0,
+      "domain_height_m": 3000.0,
+      "acceleration_z_max_m": 400.0,
+      "electric_field_v_per_m": 400000.0,
+      "template_scope": "geometry_source_setup_not_validated_final_run"
+    },
+    {
+      "case_id": "rate_2.94e14",
+      "injection_rate_per_s": 294000000000000.0,
+      "input_path": "cases\\gourbin_2024\\warpx_rz_templates\\rate_2.94e14\\inputs",
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e14_seed_schedule.csv",
+      "geometry_dims": "RZ",
+      "domain_radius_m": 1200.0,
+      "domain_height_m": 3000.0,
+      "acceleration_z_max_m": 400.0,
+      "electric_field_v_per_m": 400000.0,
+      "template_scope": "geometry_source_setup_not_validated_final_run"
+    },
+    {
+      "case_id": "rate_2.94e15",
+      "injection_rate_per_s": 2940000000000000.0,
+      "input_path": "cases\\gourbin_2024\\warpx_rz_templates\\rate_2.94e15\\inputs",
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e15_seed_schedule.csv",
+      "geometry_dims": "RZ",
+      "domain_radius_m": 1200.0,
+      "domain_height_m": 3000.0,
+      "acceleration_z_max_m": 400.0,
+      "electric_field_v_per_m": 400000.0,
+      "template_scope": "geometry_source_setup_not_validated_final_run"
+    },
+    {
+      "case_id": "rate_2.94e16",
+      "injection_rate_per_s": 2.94e+16,
+      "input_path": "cases\\gourbin_2024\\warpx_rz_templates\\rate_2.94e16\\inputs",
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e16_seed_schedule.csv",
+      "geometry_dims": "RZ",
+      "domain_radius_m": 1200.0,
+      "domain_height_m": 3000.0,
+      "acceleration_z_max_m": 400.0,
+      "electric_field_v_per_m": 400000.0,
+      "template_scope": "geometry_source_setup_not_validated_final_run"
+    },
+    {
+      "case_id": "rate_2.94e17",
+      "injection_rate_per_s": 2.94e+17,
+      "input_path": "cases\\gourbin_2024\\warpx_rz_templates\\rate_2.94e17\\inputs",
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e17_seed_schedule.csv",
+      "geometry_dims": "RZ",
+      "domain_radius_m": 1200.0,
+      "domain_height_m": 3000.0,
+      "acceleration_z_max_m": 400.0,
+      "electric_field_v_per_m": 400000.0,
+      "template_scope": "geometry_source_setup_not_validated_final_run"
+    },
+    {
+      "case_id": "rate_2.94e18",
+      "injection_rate_per_s": 2.94e+18,
+      "input_path": "cases\\gourbin_2024\\warpx_rz_templates\\rate_2.94e18\\inputs",
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e18_seed_schedule.csv",
+      "geometry_dims": "RZ",
+      "domain_radius_m": 1200.0,
+      "domain_height_m": 3000.0,
+      "acceleration_z_max_m": 400.0,
+      "electric_field_v_per_m": 400000.0,
+      "template_scope": "geometry_source_setup_not_validated_final_run"
+    },
+    {
+      "case_id": "rate_2.94e19",
+      "injection_rate_per_s": 2.94e+19,
+      "input_path": "cases\\gourbin_2024\\warpx_rz_templates\\rate_2.94e19\\inputs",
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e19_seed_schedule.csv",
+      "geometry_dims": "RZ",
+      "domain_radius_m": 1200.0,
+      "domain_height_m": 3000.0,
+      "acceleration_z_max_m": 400.0,
+      "electric_field_v_per_m": 400000.0,
+      "template_scope": "geometry_source_setup_not_validated_final_run"
+    },
+    {
+      "case_id": "rate_2.94e20",
+      "injection_rate_per_s": 2.94e+20,
+      "input_path": "cases\\gourbin_2024\\warpx_rz_templates\\rate_2.94e20\\inputs",
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e20_seed_schedule.csv",
+      "geometry_dims": "RZ",
+      "domain_radius_m": 1200.0,
+      "domain_height_m": 3000.0,
+      "acceleration_z_max_m": 400.0,
+      "electric_field_v_per_m": 400000.0,
+      "template_scope": "geometry_source_setup_not_validated_final_run"
+    },
+    {
+      "case_id": "rate_2.94e21",
+      "injection_rate_per_s": 2.94e+21,
+      "input_path": "cases\\gourbin_2024\\warpx_rz_templates\\rate_2.94e21\\inputs",
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e21_seed_schedule.csv",
+      "geometry_dims": "RZ",
+      "domain_radius_m": 1200.0,
+      "domain_height_m": 3000.0,
+      "acceleration_z_max_m": 400.0,
+      "electric_field_v_per_m": 400000.0,
+      "template_scope": "geometry_source_setup_not_validated_final_run"
+    }
+  ]
+}

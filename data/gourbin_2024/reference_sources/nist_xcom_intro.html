@@ -1,0 +1,130 @@
+<HTML><HEAD>
+<TITLE>NIST XCOM: Photon Cross Sections Database - Introduction</TITLE>
+<!-- Google Analtyics 4 -->
+<script async src="https://www.googletagmanager.com/gtag/js?id=G-9SLN1VEEJ2"></script>
+<script>
+  window.dataLayer = window.dataLayer || [];
+  function gtag(){dataLayer.push(arguments);}
+  gtag('js', new Date());
+  gtag('config', 'G-9SLN1VEEJ2');
+</script>
+<!-- End of Google Analytics 4 -->
+<SCRIPT async type="text/javascript" id="_fed_an_ua_tag" src="https://dap.digitalgov.gov/Universal-Federated-Analytics-Min.js?agency=DOC&subagency=NIST&pua=UA-37115410-46&yt=false&exts=ppsx,pps,f90,sch,rtf,wrl,txz,m1v,xlsm,msi,xsd,f,tif,eps,mpg,xml,pl,xlt,c"></script>
+<script src="/js/clickjack.js"></script>
+
+</HEAD>
+
+<BODY bgcolor="#FFFFFF" Text="#000000">
+
+<DIV ALIGN="center">
+<table width="100%" cellspacing="0" cellpadding="0" border="0">
+<tr>
+<td align="left"><img src="/Images/But/nist-pl-black.gif" width="136" 
+height="68" usemap="#NIST-PL" alt="NIST Physical Measurement Laboratory" border="0"></td>
+<td align="center"><A href="XCOM.html"><img src="XCOM-sm.jpg" BORDER="0" 
+ALT="XCOM Photon Cross Sections Database" WIDTH="300" HEIGHT="94"></A></td>
+<td align="right"><img src="/Images/space.gif" width="136" height="68" alt=""></td>
+</tr></table><br clear="all">
+<map name="NIST-PL">
+    <area shape="rect" coords="0,0,1,1" href="#start" alt="[skip navigation]">
+    <area shape="rect" coords="1,1,135,48" href="http://www.nist.gov" alt="National Institute of Standards and Technology">
+    <area shape="rect" coords="1,50,135,67" href="/" alt="NIST Physical Measurement Laboratory">
+</map>
+<A name="start"><!-- filler --></A>
+</DIV>
+
+<H3>1. Introduction</H3>
+
+Data on the scattering and absorption of photons (x-rays, gamma rays, 
+bremsstrahlung) are required for many scientific, engineering and medical 
+applications. The number of materials for which photon cross sections are 
+needed is large and ever increasing. Available tables 
+[<A href="ref.html">1-11</A>] usually include cross sections for many (but 
+not all) elements. Some tables [<A href="ref.html">1,2,6,11</A>] also 
+contain data for a limited number of compounds and mixtures. In practice it 
+is not possible to meet all cross-section requirements adequately by means 
+of printed tables. Moreover, the cross sections are often needed at photon 
+energies other than those included in the tables. 
+
+<P>
+Photon cross sections for compounds can of course be obtained rather 
+accurately (except at energies close to absorption edges) as weighted sums 
+of the cross sections for the atomic constituents. However, the required 
+numerical work is tedious, and the task is further complicated by the fact 
+that photoabsorption cross sections and total attenuation coefficients are 
+discontinuous at absorption edges. The presence of these discontinuities 
+makes it desirable that cross section tables for compounds include photon 
+energies immediately above and below all the absorption edges for all the 
+atomic constituents, and this requires much additional interpolation. 
+
+<P> 
+A convenient alternative approach is to generate the cross sections and 
+attenuation coefficients for compounds and mixtures as needed. This paper 
+describes a web program called XCOM which carries out this task quickly 
+for any element, compound or mixture, at energies between 1&nbsp;keV and 
+100&nbsp;GeV. 
+
+<P> 
+The XCOM program can generate cross sections on a standard energy grid 
+(spaced approximately logarithmically), or on a grid selected by the user, 
+or for a mix of both grids. Cross sections at energies immediately above and 
+below all absorption edges are automatically included. XCOM provides two 
+forms of output: (a)&nbsp;tables which correspond closely in format to existing 
+tables in the literature; (b)&nbsp;graphical display of the tabular data. 
+
+<P> 
+The program provides total cross sections and attenuation coefficients 
+as well as partial cross sections for the following processes: incoherent 
+scattering, coherent scattering, photoelectric absorption, and pair 
+production in the field of the atomic nucleus and in the field of the atomic 
+electrons. For compounds, the quantities tabulated are partial and total 
+mass interaction coefficients, which are equal to the product of the 
+corresponding cross sections times the number of target molecules per unit 
+mass of the material. The reciprocals of these interaction coefficients are 
+the mean free paths between scatterings, between photo-electric absorption 
+events, or between pair production events. The sum of the interaction 
+coefficients for the individual processes is equal to the total attenuation 
+coefficient. Total attenuation coefficients without the contribution from 
+coherent scattering are also given, because they are often used in gamma-ray 
+transport calculations. 
+
+<P> 
+The interaction coefficients and total attenuation coefficients for 
+compounds or mixtures are obtained as sums of the corresponding quantities 
+for the atomic constituents. The weighting factors, that is, the fractions 
+by weight of the constituents, are calculated by XCOM from the chemical 
+formula entered by the user. For mixtures, however, the user must supply the 
+fractions by weight of the various components. 
+
+<P> 
+Some limitations should be noted. The cross sections for elements in 
+the XCOM database pertain to isolated neutral atoms, and do not take into 
+account molecular and solid-state effects which modify the cross sections, 
+especially in the vicinity of absorption edges. Relatively small cross 
+sections, such as those for Delbruck scattering, two-photon Compton 
+scattering or photo-meson production, are not included. Also omitted is the 
+nuclear photoeffect which, in the giant-dipole resonance region from 5&nbsp;MeV 
+to 30&nbsp;MeV, can contribute a few percent to the total attenuation 
+coefficient. Finally, XCOM does not calculate energy absorption coefficients
+that represent the conversion of photon energy to kinetic energy of secondary 
+Compton-, photo-, and pair-electrons.
+
+<P>
+<DIV ALIGN="center">
+<FONT size="-1" face="Arial, Helvetica, sans-serif">
+<B>Introduction &nbsp; | &nbsp; 
+<A href="chap2.html">Database for Elements</A> &nbsp; | &nbsp; 
+<A href="chap3.html">Interpolation and Combination</A> &nbsp; | &nbsp; 
+<A href="chap4.html">Using the Program</A> &nbsp; | &nbsp; 
+<A href="ref.html">References</A></B>
+</FONT></DIV>
+
+<P>
+<img src="/Images/redline.jpg" WIDTH="730" HEIGHT="3" ALT="">
+<BR clear="all">
+<A href="XCOM.html"><img src="XCOMsm.jpg" WIDTH="130" HEIGHT="50" BORDER="0"
+ALT="XCOM Photon Cross Sections Database homepage"></A>
+
+<script defer src="https://static.cloudflareinsights.com/beacon.min.js/v833ccba57c9e4d2798f2e76cebdd09a11778172276447" integrity="sha512-57MDmcccJXYtNnH+ZiBwzC4jb2rvgVCEokYN+L/nLlmO8rfYT/gIpW2A569iJ/3b+0UEasghjuZH/ma3wIs/EQ==" data-cf-beacon='{"version":"2024.11.0","token":"9ef5b487afff42a68917b2d63593a474","server_timing":{"name":{"cfCacheStatus":true,"cfEdge":true,"cfExtPri":true,"cfL4":true,"cfOrigin":true,"cfSpeedBrain":true},"location_startswith":null}}' crossorigin="anonymous"></script>
+<script>(function(){function c(){var b=a.contentDocument||a.contentWindow.document;if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a0e7261239b139a9',t:'MTc4MTkyMDQ5OQ=='};var a=document.createElement('script');a.src='/cdn-cgi/challenge-platform/scripts/jsd/main.js';document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></BODY>
+</HTML>

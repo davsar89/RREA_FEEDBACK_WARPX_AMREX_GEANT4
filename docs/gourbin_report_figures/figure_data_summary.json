@@ -1,0 +1,173 @@
+{
+  "classification_counts": {
+    "no_self_field_collapse_at_1e17": 5,
+    "threshold_not_reached": 4
+  },
+  "figures": {
+    "figure1_density_map_comparison.png": {
+      "comparison_type": "paper_density_target_with_v3_final_density_scale",
+      "highest_rate_case": "rate_2.94e21",
+      "highest_rate_max_ne_low_m3": 945316683119956.2,
+      "paper_source": "Figure1_image_000.npz"
+    },
+    "figure2_density_profiles_comparison.png": {
+      "comparison_type": "paper_profiles_with_v3_final_density_scale",
+      "paper_profiles": 9,
+      "v3_final_highest_max_ne_low_m3": 945316683119956.2
+    },
+    "figure3_time_series_comparison.png": {
+      "comparison_type": "paper_time_series_with_v3_final_endpoints",
+      "paper_electron_curves": 9,
+      "paper_photon_curves": 9,
+      "v3_final_highest_electrons": 1.0740235836652687e+21,
+      "v3_final_highest_photons": 756600180000000.0
+    },
+    "figure4_final_counts_comparison.png": {
+      "comparison_type": "paper_direct_with_v3_final_counts",
+      "v3_final_highest_injected_electrons": 4909800000000000.0,
+      "v3_final_highest_n_inst_e_real": 1.0740235836652687e+21,
+      "v3_final_highest_photon_weight": 756600180000000.0
+    },
+    "figure5_corrected_local_quench_threshold.png": {
+      "comparison_type": "accepted_v3_final_threshold_metric",
+      "min_threshold_or_final_selected_local_field_fraction": 0.9978560444349134,
+      "threshold_crossing_case_count": 5
+    },
+    "figure6_current_code_flow.png": {
+      "comparison_type": "accepted_v3_final_code_flow_diagram"
+    }
+  },
+  "final_executable_sha256": "9a78d136805d58b3a5e109c37c93d1b16d30eb1ff6acbbf38d330eecedf1dbde",
+  "final_job_id": "1372150",
+  "final_source_commit": "e0c76dc",
+  "paper_target_highlights": {
+    "figure2_max_density_m3": 603207195120323.1,
+    "figure3_highest_rate_final_electrons": 4.0665099833436154e+17,
+    "figure3_highest_rate_final_photons": 5.519309977392939e+17,
+    "figure4_electron_count_near_5e15_injected": 4.0665099833436154e+17,
+    "figure4_photon_count_near_5e15_injected": 5.519309977392939e+17,
+    "first_rate_exceeding_1e14_per_s": 2.94e+17
+  },
+  "selected_table_manifest_sha256": "5e4ba152b832fa6b248d7616daab397524b30b46fa4636586e70d43e4d304d21",
+  "sources": [
+    "data/gourbin_2024/figure_targets.json",
+    "data/gourbin_2024/extracted_figures/Figure1_lines.csv",
+    "data/gourbin_2024/extracted_figures/Figure2_lines.csv",
+    "data/gourbin_2024/extracted_figures/Figure3_lines.csv",
+    "data/gourbin_2024/extracted_figures/Figure4_lines.csv",
+    "docs/self_field_collapse_1e17_summary.json",
+    "docs/GOURBIN_V3_SELF_FIELD_COLLAPSE_ANALYSIS.json"
+  ],
+  "strict_final_issues": [],
+  "summary_status": "passed",
+  "v3_final_rows": [
+    {
+      "N_inst_e_real": 10738033170333.045,
+      "case_id": "rate_2.94e13",
+      "classification": "threshold_not_reached",
+      "evaluation_N_inst_e_real": 10738033170333.045,
+      "evaluation_selected_local_field_fraction": 0.9978723836758209,
+      "max_ne_low": 9442548.95949562,
+      "photon_created_weight": 7541452.799999988,
+      "rate_per_s": 29400000000000.0,
+      "selected_local_field_fraction": 0.9978723836758209,
+      "threshold_crossed": false
+    },
+    {
+      "N_inst_e_real": 107380331703330.8,
+      "case_id": "rate_2.94e14",
+      "classification": "threshold_not_reached",
+      "evaluation_N_inst_e_real": 107380331703330.8,
+      "evaluation_selected_local_field_fraction": 0.9978723836758209,
+      "max_ne_low": 94425489.5949562,
+      "photon_created_weight": 75414528.00000001,
+      "rate_per_s": 294000000000000.0,
+      "selected_local_field_fraction": 0.9978723836758209,
+      "threshold_crossed": false
+    },
+    {
+      "N_inst_e_real": 1073803317033305.2,
+      "case_id": "rate_2.94e15",
+      "classification": "threshold_not_reached",
+      "evaluation_N_inst_e_real": 1073803317033305.2,
+      "evaluation_selected_local_field_fraction": 0.9978723836758209,
+      "max_ne_low": 944254895.9495629,
+      "photon_created_weight": 754145280.0,
+      "rate_per_s": 2940000000000000.0,
+      "selected_local_field_fraction": 0.9978723836758209,
+      "threshold_crossed": false
+    },
+    {
+      "N_inst_e_real": 1.0738033170333022e+16,
+      "case_id": "rate_2.94e16",
+      "classification": "threshold_not_reached",
+      "evaluation_N_inst_e_real": 1.0738033170333022e+16,
+      "evaluation_selected_local_field_fraction": 0.9978723836758209,
+      "max_ne_low": 9442548959.495626,
+      "photon_created_weight": 7541452800.0,
+      "rate_per_s": 2.94e+16,
+      "selected_local_field_fraction": 0.9978723836758209,
+      "threshold_crossed": false
+    },
+    {
+      "N_inst_e_real": 1.0738033166702294e+17,
+      "case_id": "rate_2.94e17",
+      "classification": "no_self_field_collapse_at_1e17",
+      "evaluation_N_inst_e_real": 1.0738033166702294e+17,
+      "evaluation_selected_local_field_fraction": 0.9978722885378951,
+      "max_ne_low": 94425489558.81831,
+      "photon_created_weight": 75414528000.00002,
+      "rate_per_s": 2.94e+17,
+      "selected_local_field_fraction": 0.9978722885378951,
+      "threshold_crossed": true
+    },
+    {
+      "N_inst_e_real": 1.0738032964792379e+18,
+      "case_id": "rate_2.94e18",
+      "classification": "no_self_field_collapse_at_1e17",
+      "evaluation_N_inst_e_real": 1.0857718222043189e+17,
+      "evaluation_selected_local_field_fraction": 0.9978723836758209,
+      "max_ne_low": 944254875314.725,
+      "photon_created_weight": 754145280000.0,
+      "rate_per_s": 2.94e+18,
+      "selected_local_field_fraction": 0.9978707816177653,
+      "threshold_crossed": true
+    },
+    {
+      "N_inst_e_real": 1.073802862298568e+19,
+      "case_id": "rate_2.94e19",
+      "classification": "no_self_field_collapse_at_1e17",
+      "evaluation_N_inst_e_real": 1.0857716833649769e+18,
+      "evaluation_selected_local_field_fraction": 0.9978722406339553,
+      "max_ne_low": 9442543129091.043,
+      "photon_created_weight": 7541452800000.0,
+      "rate_per_s": 2.94e+19,
+      "selected_local_field_fraction": 0.9978555682118692,
+      "threshold_crossed": true
+    },
+    {
+      "N_inst_e_real": 1.0740096398260773e+20,
+      "case_id": "rate_2.94e20",
+      "classification": "no_self_field_collapse_at_1e17",
+      "evaluation_N_inst_e_real": 1.0857698847542993e+19,
+      "evaluation_selected_local_field_fraction": 0.997870762619541,
+      "max_ne_low": 94424889466146.9,
+      "photon_created_weight": 75561822000000.0,
+      "rate_per_s": 2.94e+20,
+      "selected_local_field_fraction": 0.9977043586833216,
+      "threshold_crossed": true
+    },
+    {
+      "N_inst_e_real": 1.0740235836652687e+21,
+      "case_id": "rate_2.94e21",
+      "classification": "no_self_field_collapse_at_1e17",
+      "evaluation_N_inst_e_real": 1.085752256746913e+20,
+      "evaluation_selected_local_field_fraction": 0.9978560444349134,
+      "max_ne_low": 945316683119956.2,
+      "photon_created_weight": 756600180000000.0,
+      "rate_per_s": 2.94e+21,
+      "selected_local_field_fraction": 0.996192849940242,
+      "threshold_crossed": true
+    }
+  ]
+}

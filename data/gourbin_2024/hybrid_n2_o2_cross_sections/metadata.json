@@ -1,0 +1,254 @@
+{
+  "generated_at_utc": "2026-06-21T14:10:59.755936+00:00",
+  "package": "hybrid_lxcat_itikawa_geant4_livermore_eedl_n2_o2",
+  "source_status": "local_downloaded_tables_ready",
+  "science_promotion_allowed": true,
+  "runtime_external_queries": false,
+  "output_dir": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections",
+  "low_energy_sources": {
+    "lxcat_files": {
+      "lxcat_itikawa_selected_cross_section.txt": {
+        "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\raw_lxcat_itikawa\\lxcat_itikawa_selected_cross_section.txt",
+        "bytes": 11453,
+        "sha256": "b7a02902195204824796329e35be2c8c125de4eb92363de1ba5b81757d1107c3"
+      },
+      "lxcat_itikawa_selected_cross_section.xml": {
+        "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\raw_lxcat_itikawa\\lxcat_itikawa_selected_cross_section.xml",
+        "bytes": 8714,
+        "sha256": "3ff3a23744dd45666f256f11d762568407cc18f314f7a0939219ca7395c1f19c"
+      },
+      "lxcat_itikawa_selected_download.zip": {
+        "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\raw_lxcat_itikawa\\lxcat_itikawa_selected_download.zip",
+        "bytes": 45399,
+        "sha256": "bcd998b01d376fce452816be12b6e5a9f1842f1bc1491dd990c338275f6998ca"
+      }
+    },
+    "nist_beb_files": {
+      "nist_beb_N2_ionization_ascii.txt": {
+        "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\raw_nist_beb\\nist_beb_N2_ionization_ascii.txt",
+        "bytes": 2042,
+        "sha256": "b7af269f3a3cf152057b19e35fcc5b0841147e4f6abf1cb2e38a797007c0e5cc",
+        "url": "https://physics.nist.gov/cgi-bin/Ionization/bebcsdwnload_ascii?N2"
+      },
+      "nist_beb_O2_ionization_ascii.txt": {
+        "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\raw_nist_beb\\nist_beb_O2_ionization_ascii.txt",
+        "bytes": 2187,
+        "sha256": "762123f44472d5687600f75670e791548a578aa140175596592f828b4d986400",
+        "url": "https://physics.nist.gov/cgi-bin/Ionization/bebcsdwnload_ascii?O2"
+      }
+    }
+  },
+  "geant4_g4emlow": {
+    "version": "8.6.1",
+    "download": {
+      "status": "exists",
+      "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\raw_geant4_g4emlow\\G4EMLOW.8.6.1.tar.gz",
+      "bytes": 340798008,
+      "sha256": "4a93588d26080ce1d336b94f76fadabe4905fb8f1cba2415795023d6cd8f4a8a",
+      "url": "https://geant4-data.web.cern.ch/datasets/G4EMLOW.8.6.1.tar.gz"
+    },
+    "extraction": {
+      "archive": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\raw_geant4_g4emlow\\G4EMLOW.8.6.1.tar.gz",
+      "files": [
+        {
+          "archive_member": "G4EMLOW8.6.1/ioni/ion-sp-7.dat",
+          "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\extracted_geant4_eedl\\ion-sp-7.dat",
+          "bytes": 5694,
+          "sha256": "ac7538cc43c3bae9f8b034e415818d5f24a75426fc6328b9c76f4a07b6c29ecf"
+        },
+        {
+          "archive_member": "G4EMLOW8.6.1/ioni/ion-sp-8.dat",
+          "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\extracted_geant4_eedl\\ion-sp-8.dat",
+          "bytes": 5714,
+          "sha256": "eda2473fa7536cea07e76f48103b341eb70ff81ddbadc7c2f8113d6ce56b9d39"
+        },
+        {
+          "archive_member": "G4EMLOW8.6.1/ioni/ion-ss-cs-7.dat",
+          "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\extracted_geant4_eedl\\ion-ss-cs-7.dat",
+          "bytes": 2967,
+          "sha256": "80076f4be34c0d7e1d3fbaf3c0c04bf641393e2504ea8677772b6e59d1eb9381"
+        },
+        {
+          "archive_member": "G4EMLOW8.6.1/ioni/ion-ss-cs-8.dat",
+          "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\extracted_geant4_eedl\\ion-ss-cs-8.dat",
+          "bytes": 2854,
+          "sha256": "cbf33b27d996ab663d8e13e9fb8d377379a000f01f86aacc29e12a56faf86ed5"
+        }
+      ]
+    },
+    "parsed": {
+      "N": {
+        "z": 7,
+        "source_member": "G4EMLOW8.6.1/ioni/ion-ss-cs-7.dat",
+        "shell_count": 4,
+        "shells_path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\parsed_atomic\\e_N_livermore_ionization_shells.csv",
+        "total_path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\parsed_atomic\\e_N_livermore_ionization_total.csv",
+        "energy_min_eV": 11.48,
+        "energy_max_eV": 100000000000.0,
+        "sigma_max_m2": 2.3036032966368642e-20,
+        "energy_unit_source": "MeV",
+        "cross_section_unit_source": "barn",
+        "energy_unit_output": "eV",
+        "cross_section_unit_output": "m2"
+      },
+      "O": {
+        "z": 8,
+        "source_member": "G4EMLOW8.6.1/ioni/ion-ss-cs-8.dat",
+        "shell_count": 4,
+        "shells_path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\parsed_atomic\\e_O_livermore_ionization_shells.csv",
+        "total_path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\parsed_atomic\\e_O_livermore_ionization_total.csv",
+        "energy_min_eV": 14.15,
+        "energy_max_eV": 100000000000.0,
+        "sigma_max_m2": 1.858498e-20,
+        "energy_unit_source": "MeV",
+        "cross_section_unit_source": "barn",
+        "energy_unit_output": "eV",
+        "cross_section_unit_output": "m2"
+      },
+      "N2_atomic_times_two": {
+        "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\parsed_molecular\\e_N2_livermore_atomicx2_ionization.csv",
+        "method": "N2 total ionization = 2 * atomic N EEDL total",
+        "energy_min_eV": 11.48,
+        "energy_max_eV": 100000000000.0,
+        "sigma_max_m2": 4.6072065932737283e-20
+      },
+      "O2_atomic_times_two": {
+        "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\parsed_molecular\\e_O2_livermore_atomicx2_ionization.csv",
+        "method": "O2 total ionization = 2 * atomic O EEDL total",
+        "energy_min_eV": 14.15,
+        "energy_max_eV": 100000000000.0,
+        "sigma_max_m2": 3.716996e-20
+      }
+    }
+  },
+  "parsed_low_energy": {
+    "lxcat": {
+      "n2_elastic_momentum_transfer": {
+        "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\parsed_lxcat_nist\\n2_elastic_momentum_transfer.csv",
+        "rows": 65,
+        "energy_min_eV": 0.0,
+        "energy_max_eV": 100.0,
+        "sigma_max_m2": 1.803e-19,
+        "comment": "Elastic Momentum Transfer (Table 4).",
+        "updated": "2012-10-17 14:25:29"
+      },
+      "n2_total_ionization": {
+        "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\parsed_lxcat_nist\\n2_total_ionization.csv",
+        "rows": 59,
+        "energy_min_eV": 15.58,
+        "energy_max_eV": 1000.0,
+        "sigma_max_m2": 2.51e-20,
+        "comment": "Total Ionization (sum of cross sections for production of N2+, N+ and N++).",
+        "updated": "2012-10-17 14:28:50"
+      },
+      "o2_elastic_momentum_transfer": {
+        "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\parsed_lxcat_nist\\o2_elastic_momentum_transfer.csv",
+        "rows": 45,
+        "energy_min_eV": 0.01,
+        "energy_max_eV": 100.0,
+        "sigma_max_m2": 6.82e-20,
+        "comment": "Momentum Transfer cross sections.",
+        "updated": "2012-10-17 14:26:25"
+      },
+      "o2_total_ionization": {
+        "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\parsed_lxcat_nist\\o2_total_ionization.csv",
+        "rows": 44,
+        "energy_min_eV": 12.06,
+        "energy_max_eV": 998.0,
+        "sigma_max_m2": 2.45e-20,
+        "comment": "total ionization, production of O2^+, O^+ and O^++.",
+        "updated": "2012-10-17 14:30:30"
+      }
+    },
+    "nist_beb": {
+      "N2": {
+        "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\parsed_lxcat_nist\\nist_beb_N2_total_ionization.csv",
+        "rows": 95,
+        "energy_min_eV": 15.58,
+        "energy_max_eV": 5000.0,
+        "sigma_max_m2": 2.615e-20
+      },
+      "O2": {
+        "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\parsed_lxcat_nist\\nist_beb_O2_total_ionization.csv",
+        "rows": 102,
+        "energy_min_eV": 12.07,
+        "energy_max_eV": 5000.0,
+        "sigma_max_m2": 2.6299999999999997e-20
+      }
+    }
+  },
+  "warpx_tables": {
+    "format": "two columns: energy_eV, cross_section_m2",
+    "provenance_kind": "hybrid_lxcat_itikawa_geant4_livermore_eedl",
+    "science_promotion_allowed": true,
+    "runtime_external_queries": false,
+    "energy_min_eV": 0.0,
+    "energy_max_eV": 100000000.0,
+    "energy_step_eV": 100.0,
+    "n_points": 1000001,
+    "per_table_grid": {
+      "e_N2_elastic.dat": {
+        "energy_min_eV": 0.0,
+        "energy_max_eV": 100000000.0,
+        "energy_step_eV": 100.0,
+        "n_points": 1000001
+      },
+      "e_N2_ionization.dat": {
+        "energy_min_eV": 15.58,
+        "energy_max_eV": 99999915.58,
+        "energy_step_eV": 100.0,
+        "n_points": 1000000
+      },
+      "e_O2_elastic.dat": {
+        "energy_min_eV": 0.0,
+        "energy_max_eV": 100000000.0,
+        "energy_step_eV": 100.0,
+        "n_points": 1000001
+      },
+      "e_O2_ionization.dat": {
+        "energy_min_eV": 12.07,
+        "energy_max_eV": 99999912.07,
+        "energy_step_eV": 100.0,
+        "n_points": 1000000
+      }
+    },
+    "warpx_threshold_policy": "Ionization tables start exactly at the physical ionization energy with zero cross-section at the first row. This satisfies WarpX background_mcc's requirement that sigma(ionization_energy) == 0 while preserving the hybrid curve shape above threshold.",
+    "ionization_thresholds_eV": {
+      "N2": 15.58,
+      "O2": 12.07
+    },
+    "low_energy_source": "LXCat Itikawa molecular N2/O2",
+    "high_energy_ionization_source": "Geant4 G4EMLOW Livermore/EEDL atomic N/O doubled for N2/O2",
+    "elastic_policy": "LXCat/Itikawa molecular momentum-transfer curves are used and held constant above their 100 eV tabulated maximum for WarpX MCC syntax.",
+    "ionization_policy": "LXCat/Itikawa molecular ionization is used at low energy and blended into Geant4/EEDL atomic-times-two ionization at high energy.",
+    "blend_windows_eV": {
+      "N2": [
+        700.0,
+        1000.0
+      ],
+      "O2": [
+        700.0,
+        998.0
+      ]
+    },
+    "tables": [
+      "e_N2_elastic.dat",
+      "e_N2_ionization.dat",
+      "e_O2_elastic.dat",
+      "e_O2_ionization.dat"
+    ]
+  },
+  "validation": {
+    "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\validation\\hybrid_cross_section_summary.json",
+    "status": "pass",
+    "science_promotion_allowed": true
+  },
+  "citations": [
+    "Geant4 G4EMLOW data library, G4EMLOW 8.6.1.",
+    "S.T. Perkins et al., Tables and Graphs of Electron-Interaction Cross Sections from 10 eV to 100 GeV Derived from the LLNL Evaluated Electron Data Library (EEDL), UCRL-50400 Vol. 31 (1997).",
+    "Itikawa database, www.lxcat.net, retrieved with local source package.",
+    "Y. Itikawa, Cross Sections for Electron Collisions with Nitrogen Molecules, J. Phys. Chem. Ref. Data 35, 31 (2006), doi:10.1063/1.1937426.",
+    "Y. Itikawa, Cross Sections for Electron Collisions with Oxygen Molecules, J. Phys. Chem. Ref. Data 38, 1 (2009), doi:10.1063/1.3025886.",
+    "NIST SRD 107 Electron-Impact Cross Sections for Ionization and Excitation Database, BEB tables used only for validation."
+  ]
+}

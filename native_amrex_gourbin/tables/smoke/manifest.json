@@ -1,0 +1,62 @@
+{
+  "schema_version": "1",
+  "medium": "air",
+  "density_scaling": "linear_number_density_ratio",
+  "tables": [
+    {
+      "name": "electron_loss_air",
+      "path": "electron_loss_air.csv",
+      "sha256": "a0179877b60f9ca088ce6c9c1e603cd1c012285f88216322e8315e49b0169f5e",
+      "energy_column": "energy_eV",
+      "value_column": "stopping_power_eV_per_m",
+      "units": "eV_per_m",
+      "interpolation": "loglog_linear",
+      "extrapolation": "forbidden",
+      "source": "milestone_c_deterministic_smoke_table_replace_before_final_production"
+    },
+    {
+      "name": "positron_loss_air",
+      "path": "positron_loss_air.csv",
+      "sha256": "a597d5b48e9f8dcb35bda54ecaa0e4db312233bb18e7a3e895f0f535f54b2eaa",
+      "energy_column": "energy_eV",
+      "value_column": "stopping_power_eV_per_m",
+      "units": "eV_per_m",
+      "interpolation": "loglog_linear",
+      "extrapolation": "forbidden",
+      "source": "milestone_c_deterministic_smoke_table_replace_before_final_production"
+    },
+    {
+      "name": "electron_ionization_air",
+      "path": "electron_ionization_air.csv",
+      "sha256": "47575859d67494835ac4becaf2738be5140ebc6e504e5b8394e05d4e123a1127",
+      "energy_column": "energy_eV",
+      "value_column": "mean_free_path_m",
+      "units": "m",
+      "interpolation": "loglog_linear",
+      "extrapolation": "forbidden",
+      "source": "milestone_c_deterministic_smoke_table_replace_before_final_production"
+    },
+    {
+      "name": "bremsstrahlung_air",
+      "path": "bremsstrahlung_air.csv",
+      "sha256": "0637067ff0a548e51d96034e282531facdd20117ecbd063761f786f6024142d6",
+      "energy_column": "energy_eV",
+      "value_column": "mean_free_path_m",
+      "units": "m",
+      "interpolation": "loglog_linear",
+      "extrapolation": "forbidden",
+      "source": "milestone_c_deterministic_smoke_table_replace_before_final_production"
+    },
+    {
+      "name": "photon_interactions_air",
+      "path": "photon_interactions_air.csv",
+      "sha256": "060957d99e662effc72b8a353280ed5ebded8b0351fca6e0348611529d2eb2e0",
+      "energy_column": "energy_eV",
+      "value_column": "mean_free_path_m",
+      "units": "m",
+      "interpolation": "loglog_linear",
+      "extrapolation": "forbidden",
+      "source": "milestone_c_deterministic_smoke_table_replace_before_final_production"
+    }
+  ]
+}

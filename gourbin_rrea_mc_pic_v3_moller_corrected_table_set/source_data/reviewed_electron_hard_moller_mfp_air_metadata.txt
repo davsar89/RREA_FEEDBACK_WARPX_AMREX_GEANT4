@@ -1,0 +1,9 @@
+Dry-air hard Moller / knock-on electron production tables
+rho0_kg_m3 = 1.20479
+electron_density_STP_m^-3 = 3.6218466477e+26
+mean_excitation_energy_eV = 85.7  # not used in hard Moller sigma; validates T_cut >> I
+density_ratio_written = 1
+density_scaling: mfp(density_ratio) = mfp_STP / density_ratio
+no_event_mfp_m = 1.0e99 for K <= 2*T_cut
+thresholds_eV = 1000, 10000, 100000, 1000000
+air_composition_mass_fractions = C:0.000124, N:0.755267, O:0.231781, Ar:0.012827

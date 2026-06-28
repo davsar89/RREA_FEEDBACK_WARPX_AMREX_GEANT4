@@ -1,0 +1,12 @@
+{
+  "dataset": "",
+  "density_ratio": 0.25,
+  "gas": "dry air",
+  "license_or_terms": "",
+  "method": "BOLSIG+ or published swarm table",
+  "retrieved_utc_date": "",
+  "source_id": "",
+  "source_kind": "independent_swarm_table",
+  "source_url": "",
+  "temperature_K": 293.15
+}

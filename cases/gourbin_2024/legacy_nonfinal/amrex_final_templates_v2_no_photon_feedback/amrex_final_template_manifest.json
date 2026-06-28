@@ -1,0 +1,98 @@
+{
+  "case_count": 9,
+  "cases": [
+    {
+      "case_id": "rate_2.94e13",
+      "field_solver_owner": "AMReX/WarpX",
+      "field_update_method": "implicit_conductivity_poisson",
+      "injection_rate_per_s": 29400000000000.0,
+      "input_path": "cases/gourbin_2024/amrex_final_templates/rate_2.94e13/inputs",
+      "parsed_rz_external_field_used": false,
+      "particle_external_field_used_for_acceleration": false,
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e13_seed_schedule.csv"
+    },
+    {
+      "case_id": "rate_2.94e14",
+      "field_solver_owner": "AMReX/WarpX",
+      "field_update_method": "implicit_conductivity_poisson",
+      "injection_rate_per_s": 294000000000000.0,
+      "input_path": "cases/gourbin_2024/amrex_final_templates/rate_2.94e14/inputs",
+      "parsed_rz_external_field_used": false,
+      "particle_external_field_used_for_acceleration": false,
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e14_seed_schedule.csv"
+    },
+    {
+      "case_id": "rate_2.94e15",
+      "field_solver_owner": "AMReX/WarpX",
+      "field_update_method": "implicit_conductivity_poisson",
+      "injection_rate_per_s": 2940000000000000.0,
+      "input_path": "cases/gourbin_2024/amrex_final_templates/rate_2.94e15/inputs",
+      "parsed_rz_external_field_used": false,
+      "particle_external_field_used_for_acceleration": false,
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e15_seed_schedule.csv"
+    },
+    {
+      "case_id": "rate_2.94e16",
+      "field_solver_owner": "AMReX/WarpX",
+      "field_update_method": "implicit_conductivity_poisson",
+      "injection_rate_per_s": 2.94e+16,
+      "input_path": "cases/gourbin_2024/amrex_final_templates/rate_2.94e16/inputs",
+      "parsed_rz_external_field_used": false,
+      "particle_external_field_used_for_acceleration": false,
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e16_seed_schedule.csv"
+    },
+    {
+      "case_id": "rate_2.94e17",
+      "field_solver_owner": "AMReX/WarpX",
+      "field_update_method": "implicit_conductivity_poisson",
+      "injection_rate_per_s": 2.94e+17,
+      "input_path": "cases/gourbin_2024/amrex_final_templates/rate_2.94e17/inputs",
+      "parsed_rz_external_field_used": false,
+      "particle_external_field_used_for_acceleration": false,
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e17_seed_schedule.csv"
+    },
+    {
+      "case_id": "rate_2.94e18",
+      "field_solver_owner": "AMReX/WarpX",
+      "field_update_method": "implicit_conductivity_poisson",
+      "injection_rate_per_s": 2.94e+18,
+      "input_path": "cases/gourbin_2024/amrex_final_templates/rate_2.94e18/inputs",
+      "parsed_rz_external_field_used": false,
+      "particle_external_field_used_for_acceleration": false,
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e18_seed_schedule.csv"
+    },
+    {
+      "case_id": "rate_2.94e19",
+      "field_solver_owner": "AMReX/WarpX",
+      "field_update_method": "implicit_conductivity_poisson",
+      "injection_rate_per_s": 2.94e+19,
+      "input_path": "cases/gourbin_2024/amrex_final_templates/rate_2.94e19/inputs",
+      "parsed_rz_external_field_used": false,
+      "particle_external_field_used_for_acceleration": false,
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e19_seed_schedule.csv"
+    },
+    {
+      "case_id": "rate_2.94e20",
+      "field_solver_owner": "AMReX/WarpX",
+      "field_update_method": "implicit_conductivity_poisson",
+      "injection_rate_per_s": 2.94e+20,
+      "input_path": "cases/gourbin_2024/amrex_final_templates/rate_2.94e20/inputs",
+      "parsed_rz_external_field_used": false,
+      "particle_external_field_used_for_acceleration": false,
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e20_seed_schedule.csv"
+    },
+    {
+      "case_id": "rate_2.94e21",
+      "field_solver_owner": "AMReX/WarpX",
+      "field_update_method": "implicit_conductivity_poisson",
+      "injection_rate_per_s": 2.94e+21,
+      "input_path": "cases/gourbin_2024/amrex_final_templates/rate_2.94e21/inputs",
+      "parsed_rz_external_field_used": false,
+      "particle_external_field_used_for_acceleration": false,
+      "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e21_seed_schedule.csv"
+    }
+  ],
+  "description": "Final-bound Gourbin AMReX/WarpX input template manifest.",
+  "generated_by": "scripts/generate_gourbin_amrex_final_templates.py",
+  "status": "amrex_final_templates_ready_not_run"
+}

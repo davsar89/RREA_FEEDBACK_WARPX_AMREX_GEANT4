@@ -1,0 +1,37 @@
+# Schema-4 v4 full-transport smoke template. This is intentionally not a production deck.
+geometry.dims = RZ
+warpx.do_electrostatic = labframe
+warpx.poisson_solver = multigrid
+algo.current_deposition = esirkepov
+particles.species_names = rrea_electrons rrea_photons rrea_positrons
+rrea_electrons.species_type = electron
+rrea_electrons.do_not_deposit = 0
+rrea_electrons.injection_style = none
+rrea_photons.species_type = photon
+rrea_positrons.species_type = positron
+rrea_positrons.do_not_deposit = 0
+
+gourbin.enable = 1
+gourbin.replace_warpx_poisson = 1
+gourbin.field_solver_owner = AMReX_WarpX
+gourbin.field_update_method = implicit_conductivity_poisson
+gourbin.initial_field_owner = cxx_gourbin_field_initializer
+gourbin.seed_species = rrea_electrons
+gourbin.electron_species = rrea_electrons
+gourbin.photon_species = rrea_photons
+gourbin.positron_species = rrea_positrons
+gourbin.photon_feedback = 1
+gourbin.enable_positron_transport = 1
+gourbin.transport_model = rrea_mc_pic_v4_full_transport
+gourbin.interaction_table_manifest = gourbin_rrea_mc_pic_v4_full_transport_table_set/manifest.rrea_mc_pic_v4_full_transport.json
+gourbin.interaction_table_manifest_sha256 = "0753dbff75d7a3fb9a75ab6092b0634925999849593f3778f804f458230071e0"
+gourbin.final_selected_physics_manifest = "cases/gourbin_2024/final_selected_physics_manifest.json"
+gourbin.final_selected_physics_manifest_sha256 = "694e21c59bae56223e9adfab0db2a2ff1794d65839e90f912b5fe615119121ea"
+gourbin.require_v4_final_physics = 0
+gourbin.transport_max_optical_depth_per_substep = 0.05
+gourbin.transport_max_subcycles = 8192
+gourbin.transport_table_energy_guard_fraction = 0.9
+gourbin.transport_strict_guards = 1
+gourbin.rng_seed = 12345
+gourbin.low_energy_cutoff_eV = 1000.0
+gourbin.photon_cutoff_eV = 1000.0

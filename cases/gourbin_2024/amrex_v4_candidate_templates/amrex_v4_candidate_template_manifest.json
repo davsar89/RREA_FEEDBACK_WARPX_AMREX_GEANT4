@@ -1,0 +1,21 @@
+{
+  "cases": [
+    {
+      "case_id": "v4_fail_closed_smoke",
+      "expected_behavior": "runs_schema4_transport_without_development_opt_in",
+      "input_path": "cases/gourbin_2024/amrex_v4_candidate_templates/v4_fail_closed_smoke/inputs",
+      "input_sha256": "b01572fc54f2d09c7605e02c5ca4941d344d7c51011738ab8c10ad65d77bcb8a",
+      "interaction_table_manifest": "gourbin_rrea_mc_pic_v4_full_transport_table_set/manifest.rrea_mc_pic_v4_full_transport.json",
+      "interaction_table_manifest_sha256": "0753dbff75d7a3fb9a75ab6092b0634925999849593f3778f804f458230071e0",
+      "transport_model": "rrea_mc_pic_v4_full_transport"
+    }
+  ],
+  "interaction_table_manifest": "gourbin_rrea_mc_pic_v4_full_transport_table_set/manifest.rrea_mc_pic_v4_full_transport.json",
+  "interaction_table_manifest_sha256": "0753dbff75d7a3fb9a75ab6092b0634925999849593f3778f804f458230071e0",
+  "selected_physics_manifest": "cases/gourbin_2024/final_selected_physics_manifest.json",
+  "selected_physics_manifest_sha256": "694e21c59bae56223e9adfab0db2a2ff1794d65839e90f912b5fe615119121ea",
+  "schema_version": 1,
+  "status": "prepare_only_v4_runtime_smoke",
+  "template_set": "gourbin_2024_v4_candidate_runtime",
+  "transport_model": "rrea_mc_pic_v4_full_transport"
+}

@@ -1,0 +1,29 @@
+{
+  "archive": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\raw_geant4_g4emlow\\G4EMLOW.8.6.1.tar.gz",
+  "files": [
+    {
+      "archive_member": "G4EMLOW8.6.1/ioni/ion-sp-7.dat",
+      "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\extracted_geant4_eedl\\ion-sp-7.dat",
+      "bytes": 5694,
+      "sha256": "ac7538cc43c3bae9f8b034e415818d5f24a75426fc6328b9c76f4a07b6c29ecf"
+    },
+    {
+      "archive_member": "G4EMLOW8.6.1/ioni/ion-sp-8.dat",
+      "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\extracted_geant4_eedl\\ion-sp-8.dat",
+      "bytes": 5714,
+      "sha256": "eda2473fa7536cea07e76f48103b341eb70ff81ddbadc7c2f8113d6ce56b9d39"
+    },
+    {
+      "archive_member": "G4EMLOW8.6.1/ioni/ion-ss-cs-7.dat",
+      "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\extracted_geant4_eedl\\ion-ss-cs-7.dat",
+      "bytes": 2967,
+      "sha256": "80076f4be34c0d7e1d3fbaf3c0c04bf641393e2504ea8677772b6e59d1eb9381"
+    },
+    {
+      "archive_member": "G4EMLOW8.6.1/ioni/ion-ss-cs-8.dat",
+      "path": "data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\extracted_geant4_eedl\\ion-ss-cs-8.dat",
+      "bytes": 2854,
+      "sha256": "cbf33b27d996ab663d8e13e9fb8d377379a000f01f86aacc29e12a56faf86ed5"
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+{
+  "allowed_final_claim": "No final RREA evidence claim is allowed from this selector until strict v4 validation and run evidence pass.",
+  "cluster_submission_policy": "prepare_only_until_strict_v4_validator_and_run_evidence_pass",
+  "expected_case_ids": [
+    "v4_fail_closed_smoke"
+  ],
+  "interaction_table_manifest": "gourbin_rrea_mc_pic_v4_full_transport_table_set/manifest.rrea_mc_pic_v4_full_transport.json",
+  "interaction_table_manifest_sha256": "0753dbff75d7a3fb9a75ab6092b0634925999849593f3778f804f458230071e0",
+  "photon_feedback": "enabled",
+  "positron_transport": "enabled",
+  "runtime_contract_policy": {
+    "expected_runtime_behavior": "schema4_transport_runs_without_development_opt_in",
+    "gourbin.require_v4_final_physics": false
+  },
+  "schema_version": 1,
+  "selected_for_final": false,
+  "selected_table_schema_version": 4,
+  "selector_id": "gourbin_2024_v4_candidate_full_transport_runtime",
+  "status": "v4_candidate_runtime_ready_not_final_production",
+  "table_class": "rrea_per_particle_mc_pic_v4_full_transport",
+  "template_dir": "cases/gourbin_2024/amrex_v4_candidate_templates",
+  "template_manifest": "cases/gourbin_2024/amrex_v4_candidate_templates/amrex_v4_candidate_template_manifest.json",
+  "transport_guards": {
+    "max_optical_depth_per_substep": 0.05,
+    "max_subcycles": 8192,
+    "strict_guards": true,
+    "table_energy_guard_fraction": 0.9
+  },
+  "transport_model": "rrea_mc_pic_v4_full_transport"
+}

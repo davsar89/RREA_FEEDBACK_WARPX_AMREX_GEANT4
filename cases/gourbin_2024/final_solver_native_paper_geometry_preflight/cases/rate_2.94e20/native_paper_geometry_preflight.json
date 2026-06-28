@@ -1,0 +1,46 @@
+{
+  "case_id": "rate_2.94e20",
+  "status": "native_paper_geometry_preflight_ready_not_final_run",
+  "scope": "native_paper_geometry_preflight_only_not_final_promotion",
+  "contract_path": "cases\\gourbin_2024\\final_solver_contract\\cases\\rate_2.94e20\\final_solver_contract.json",
+  "warpx_template_path": "",
+  "seed_schedule_path": "cases\\gourbin_2024\\seed_schedules\\rate_2.94e20_seed_schedule.csv",
+  "hook_order_ok": true,
+  "schedule_rows_streamed": 10000,
+  "expected_schedule_rows": 10000,
+  "represented_weight_streamed": 490980000000000.0,
+  "expected_represented_weight": 490980000000000.0,
+  "represented_weight_error": 0.0,
+  "case_id_mismatch_count": 0,
+  "max_rows_buffered_at_once": 1,
+  "step_count": 668,
+  "hook_invocation_count": 4676,
+  "weighted_diagnostic_count": 668,
+  "active_macro_particle_counts": {
+    "electron_mps": 10668,
+    "photon_mps": 668,
+    "positron_mps": 668
+  },
+  "active_macro_particle_count_note": "Scalar callback placeholder counters only; this preflight allocates no particle arrays. The seed schedule cap and one-row streaming are the RAM assertions for this artifact.",
+  "macro_particle_caps": {
+    "seed_schedule_rows_per_case": 10000,
+    "rows_buffered_at_once": 1
+  },
+  "seed_schedule_cap_ok": true,
+  "scalar_placeholder_counters_are_not_allocated_particles": true,
+  "single_real_electron_records_used": false,
+  "particle_arrays_allocated": false,
+  "final_run_validated": false,
+  "final_state": {
+    "injected_weighted_electrons": 490980000000000.0,
+    "weighted_high_energy_electrons": 490984106851702.06,
+    "weighted_photons": 82112278903.42389,
+    "weighted_positrons": 91693.328269609,
+    "low_energy_electron_density_m3": 563668.8788602316,
+    "positive_ion_density_m3": 1323018.3452390842,
+    "negative_ion_density_m3": 759349.4663788533,
+    "conductivity_s_per_m": 9.672170016214612e-15,
+    "field_fraction": 0.9999999992614647
+  },
+  "native_paper_geometry_preflight_path": "cases\\gourbin_2024\\final_solver_native_paper_geometry_preflight\\cases\\rate_2.94e20\\native_paper_geometry_preflight.json"
+}

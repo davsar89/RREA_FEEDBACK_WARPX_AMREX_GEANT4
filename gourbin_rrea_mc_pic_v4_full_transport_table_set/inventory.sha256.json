@@ -1,0 +1,316 @@
+{
+  "files": [
+    {
+      "bytes": 2963,
+      "path": "docs/FINAL_PHYSICS_STATUS.md",
+      "sha256": "fa09c0abcc6fb9f4f562a13aacead1734136a90cb41de11722397bff924afe7c"
+    },
+    {
+      "bytes": 3565,
+      "path": "docs/RUNTIME_SAMPLER_CONTRACT.md",
+      "sha256": "10083070b6c64a00f2ec5b1c852b5f5c8020b525635dc149a969b7d77cf63f61"
+    },
+    {
+      "bytes": 2202,
+      "path": "generate_run_log.v4_final_candidate.json",
+      "sha256": "0262f88fb519c6220e8e4765ebdfbec75d9de033d01be80d7fa65266c03d2a10"
+    },
+    {
+      "bytes": 27555,
+      "path": "manifest.rrea_mc_pic_v4_full_transport.json",
+      "sha256": "309dd42ae9a889672b292841754c30929c326739e5d8d86cae944a59454fa710"
+    },
+    {
+      "bytes": 14639,
+      "path": "mc_tables/brems_photon_angle_model_air.csv",
+      "sha256": "e3e72fe8a2725fbfd3333350a99c05588d89647803f7bbbe9078908fbfdff5c4"
+    },
+    {
+      "bytes": 190196,
+      "path": "mc_tables/brems_photon_energy_cdf_air.csv",
+      "sha256": "4ce62ba80658cfc34431f3b75d8cdc3d67fdbe135de535a9535f9377e1617c9f"
+    },
+    {
+      "bytes": 12861,
+      "path": "mc_tables/bremsstrahlung_mfp_air.csv",
+      "sha256": "2a37f0b96f9fd8ab30d53f1d4c4fe4b2ba7a6503a6700319931286ad8d5a209d"
+    },
+    {
+      "bytes": 21610,
+      "path": "mc_tables/compton_final_state_model_air.csv",
+      "sha256": "a9e7f617a671d484045edea3a6ed62788343329d3991bc496221defe9e6ce36e"
+    },
+    {
+      "bytes": 9690,
+      "path": "mc_tables/electron_collision_loss_air.csv",
+      "sha256": "427f72ee3f4dc422755efd087b51e612e9d999a6c7b11f7091395e50366ccb6d"
+    },
+    {
+      "bytes": 6435,
+      "path": "mc_tables/electron_hard_moller_energy_loss_air.csv",
+      "sha256": "ce621845c6761f417881744c2610caf114d2ca99988b1b08a7c649fd7b0cd950"
+    },
+    {
+      "bytes": 6420,
+      "path": "mc_tables/electron_hard_moller_mfp_air.csv",
+      "sha256": "8f6e8cc0756add5e38f7b666c8b454b829b312e36f08878ec2a9faa9cb997119"
+    },
+    {
+      "bytes": 12365,
+      "path": "mc_tables/electron_ion_pair_mfp_air.csv",
+      "sha256": "ca95cae1759281813d4f79eed0a4a15901804bb34b2b55c7891592fba6cc90cd"
+    },
+    {
+      "bytes": 84245,
+      "path": "mc_tables/electron_moller_secondary_cdf_air.csv",
+      "sha256": "18a96d04e682901787d689e2068d0e1010fa63a507aefcae1ed5a7a808f8106c"
+    },
+    {
+      "bytes": 21360,
+      "path": "mc_tables/electron_multiple_scattering_model_air.csv",
+      "sha256": "775b6b13c9f05087738de67513ed1b58cfeece43a90f0559f32499a33ceb80f7"
+    },
+    {
+      "bytes": 9691,
+      "path": "mc_tables/electron_radiative_loss_air.csv",
+      "sha256": "32254086e40210488347cc87d002cd7047ade7137e5d0ab98b5187ec55cfd86b"
+    },
+    {
+      "bytes": 16303,
+      "path": "mc_tables/electron_total_effective_drag_air.csv",
+      "sha256": "5dfeb3fbdbe86f645a2b018eca5f65417e498f557a52144a69589d64669b9a49"
+    },
+    {
+      "bytes": 21341,
+      "path": "mc_tables/electron_transport_mfp_air.csv",
+      "sha256": "49ff7cf2f16633e6bef801865609a570792d099182825c45a1b282e00a4852da"
+    },
+    {
+      "bytes": 12333,
+      "path": "mc_tables/electron_wentzel_large_angle_mfp_air.csv",
+      "sha256": "dfede1890b8ff91fe6f1c4b716c25d06e717be74966d315f6503457d545293f7"
+    },
+    {
+      "bytes": 24237,
+      "path": "mc_tables/pair_final_state_model_air.csv",
+      "sha256": "342bf57c36fe62bd0f73fb4d28bd248e333613ff26715a45b8cacc8f980405a8"
+    },
+    {
+      "bytes": 17469,
+      "path": "mc_tables/photoelectric_secondary_model_air.csv",
+      "sha256": "7c9973fe07c9bfc5207dba9c2d1c6ebfc9ba0544ce107df218fb93303e1466c9"
+    },
+    {
+      "bytes": 168376,
+      "path": "mc_tables/photoelectric_subshell_cdf_air.csv",
+      "sha256": "c9392ecaf7f2c555d50a673dc4448aa780ef696a7128f6a8483c36128975ceb5"
+    },
+    {
+      "bytes": 14499,
+      "path": "mc_tables/photon_channel_probabilities_air.csv",
+      "sha256": "37839d11b331b4cc55ab642a676f6228e3a77874bded37a9ac79d78089d6269b"
+    },
+    {
+      "bytes": 19245,
+      "path": "mc_tables/photon_interaction_mfp_air.csv",
+      "sha256": "54153237c533da68518a4525d0eefe5d21c2b01f62bb242681bfff2769867c81"
+    },
+    {
+      "bytes": 22124,
+      "path": "mc_tables/positron_annihilation_mfp_air.csv",
+      "sha256": "4511a43ebdd74df133eee4f76b32e23f488b282009c22a23aefe43d4516a8fb9"
+    },
+    {
+      "bytes": 8886,
+      "path": "mc_tables/positron_bremsstrahlung_mfp_air.csv",
+      "sha256": "4aec3ce8f871264942f708d8f8b1c1ebbfc7c016e7a8ea975cee4b894ce73491"
+    },
+    {
+      "bytes": 15288,
+      "path": "mc_tables/positron_collision_loss_air.csv",
+      "sha256": "892b2b238ab2e13ab898de742d22313b35c5446af71a7e0cfa8f0977b22f2ecb"
+    },
+    {
+      "bytes": 17429,
+      "path": "mc_tables/positron_effective_drag_air.csv",
+      "sha256": "e63ba44b675daa8d439e71d328bbd6468fb526815a8880e2c1089d5780ae03bc"
+    },
+    {
+      "bytes": 10789,
+      "path": "mc_tables/positron_hard_bhabha_energy_loss_air.csv",
+      "sha256": "dad10d8bb686157a6cf4d01cd36721babe55981110a96477bdf5ed790cac6578"
+    },
+    {
+      "bytes": 15022,
+      "path": "mc_tables/positron_hard_bhabha_mfp_air.csv",
+      "sha256": "90edd8a5ac67dcad0060f8800e6a7a6048581b52c8e22cf17bc927aad19e228a"
+    },
+    {
+      "bytes": 163691,
+      "path": "mc_tables/positron_hard_bhabha_secondary_cdf_air.csv",
+      "sha256": "5606350cb733627533f25b8e65a07ecb8759ce1196096527da2ca29698a99e15"
+    },
+    {
+      "bytes": 21360,
+      "path": "mc_tables/positron_multiple_scattering_model_air.csv",
+      "sha256": "775b6b13c9f05087738de67513ed1b58cfeece43a90f0559f32499a33ceb80f7"
+    },
+    {
+      "bytes": 12327,
+      "path": "mc_tables/positron_radiative_loss_air.csv",
+      "sha256": "31e9180ae1731f42064fec57f8163c96b4a28a543d55387751cbbe2770a83f43"
+    },
+    {
+      "bytes": 17429,
+      "path": "mc_tables/positron_total_effective_drag_air.csv",
+      "sha256": "e63ba44b675daa8d439e71d328bbd6468fb526815a8880e2c1089d5780ae03bc"
+    },
+    {
+      "bytes": 21341,
+      "path": "mc_tables/positron_transport_mfp_air.csv",
+      "sha256": "49ff7cf2f16633e6bef801865609a570792d099182825c45a1b282e00a4852da"
+    },
+    {
+      "bytes": 12333,
+      "path": "mc_tables/positron_wentzel_large_angle_mfp_air.csv",
+      "sha256": "dfede1890b8ff91fe6f1c4b716c25d06e717be74966d315f6503457d545293f7"
+    },
+    {
+      "bytes": 2425,
+      "path": "mc_tables/process_status.csv",
+      "sha256": "7226316ed04f02b2dea8ddb6a5d2a12277ae377c181256ba6471ccf3f88869a2"
+    },
+    {
+      "bytes": 1867,
+      "path": "README.md",
+      "sha256": "dbbc062ecae7ded7abc0f7119e2ae019b9a80dec90f09f06b30c100d9b6e0651"
+    },
+    {
+      "bytes": 36168,
+      "path": "scripts/__pycache__/generate_v4_final_candidate_tables.cpython-310.pyc",
+      "sha256": "425ad76b03a52444ffd7b010d748b534daaf56f6df9d470d0cf5169974702eee"
+    },
+    {
+      "bytes": 14777,
+      "path": "scripts/__pycache__/runtime_reference_samplers.cpython-310.pyc",
+      "sha256": "a9c5421695f6c30f19bd7efdb9ce565661faf5195eec1d2fe07908eb5395727c"
+    },
+    {
+      "bytes": 14732,
+      "path": "scripts/__pycache__/validate_gourbin_v4_full_transport_tables.cpython-310.pyc",
+      "sha256": "483f23cf7096476011e06289125ae16459c3b5d9d72724a6060c7482d7d60fca"
+    },
+    {
+      "bytes": 10140,
+      "path": "scripts/__pycache__/validate_v4_final_candidate_tables.cpython-310.pyc",
+      "sha256": "a0a76a45e68f53fc41cc73c225d781babda8ceca23d00b45ecf5f7a2aff05ff4"
+    },
+    {
+      "bytes": 25575,
+      "path": "scripts/build_gourbin_v4_full_transport_tables.py",
+      "sha256": "9b62456048250228c5f7f24adaaadda6089a819efaa5dccad10cf02d925695fb"
+    },
+    {
+      "bytes": 53359,
+      "path": "scripts/generate_v4_final_candidate_tables.py",
+      "sha256": "195fa3afab08385d0db4cf643cb3feaeec12f43565a5f67f721003c271fb72f4"
+    },
+    {
+      "bytes": 17273,
+      "path": "scripts/runtime_reference_samplers.py",
+      "sha256": "56733d7fed652e9633d938384eaf47879d7c59ea5c52eff977ed39e06abb4e4b"
+    },
+    {
+      "bytes": 15901,
+      "path": "scripts/validate_gourbin_v4_full_transport_tables.py",
+      "sha256": "d3333d4bb8a2ec8aec3a1c8d6ec524b722a860156cb3e9453e88fd8dad70077c"
+    },
+    {
+      "bytes": 10828,
+      "path": "scripts/validate_v4_final_candidate_tables.py",
+      "sha256": "675a3b68ab159888433e1273724255ed44eb5a9b4ead2d5ed8c6a7fee57d0156"
+    },
+    {
+      "bytes": 3121,
+      "path": "source_data/electron_hard_moller_energy_loss_on_estar_grid_air.csv",
+      "sha256": "95fdd50c5febea3a18ddaa5c14e09214ab7f9cc11c00cf676e1e9db4837e7b8f"
+    },
+    {
+      "bytes": 3854,
+      "path": "source_data/nist_estar_air.csv",
+      "sha256": "2af529594396e69d029500b58104f73b5d965a8046a35e481a19a3df505f58a6"
+    },
+    {
+      "bytes": 80,
+      "path": "source_data/nist_estar_air_composition.csv",
+      "sha256": "c91dcc93e4719249ef78b3fb698517e988eb68746e99bbaee5d76a1331497efe"
+    },
+    {
+      "bytes": 576,
+      "path": "source_data/nist_estar_air_metadata.json",
+      "sha256": "42efcda5a667dd9683a594953b9447fb18cee3e32a62d1b329cca7d614d46811"
+    },
+    {
+      "bytes": 5483,
+      "path": "source_data/nist_xcom_air.csv",
+      "sha256": "837a0d5ce74387a86aa91bd9b6ba77874d4cb6bb06f2e1b1a8dc81aaf2f3a331"
+    },
+    {
+      "bytes": 366,
+      "path": "source_data/nist_xcom_air_metadata.json",
+      "sha256": "228c6a4f6b07f27c9cf8f9bb9f39d87ee05ae6e0eeec0155ad3bb7df213c1a26"
+    },
+    {
+      "bytes": 1051,
+      "path": "source_data/photoelectric_subshell_air_metadata.json",
+      "sha256": "37a8efd9814234915826570bb0d923f9bd7ac644ab6e5c4f7d2899fcfe8de578"
+    },
+    {
+      "bytes": 1201,
+      "path": "source_data/photoelectric_subshell_air_source.csv",
+      "sha256": "956d4bc2c0ca59664599fddd737e2686dcfb39368e44ed80a5ca85f78eac6778"
+    },
+    {
+      "bytes": 1519,
+      "path": "source_data/positron_transport_source_metadata.json",
+      "sha256": "e20bf1b8a444893a4be8ff1711e5f81b6cc89f88165e3480a0b44415e2bcd29a"
+    },
+    {
+      "bytes": 474676,
+      "path": "source_data/seltzer_berger_bremx_air_components.csv",
+      "sha256": "39eb6d6a36ce08cd75efc9ce322e1fa5d5626a104cf576d23956f27fc2a0ebf1"
+    },
+    {
+      "bytes": 2139,
+      "path": "source_data/seltzer_berger_bremx_air_metadata.json",
+      "sha256": "82c429b24c0fedd3a4e2a6af1dd20cdf62cf51a625ebd4d1d9ca9fce205e9bac"
+    },
+    {
+      "bytes": 204241,
+      "path": "source_data/seltzer_berger_bremx_air_mixture.csv",
+      "sha256": "b8cf5f5810a9396f7c968f1ba0e749856a1ac46f16b6b811466bbd20659b85d5"
+    },
+    {
+      "bytes": 4032,
+      "path": "source_data/seltzer_berger_bremx_air_reference.json",
+      "sha256": "a799a6f96151e2c1d5636a8da673ebdb1179479ee92b856eabafae7918a861bb"
+    },
+    {
+      "bytes": 2457,
+      "path": "validate_run_log.v4_final_candidate.json",
+      "sha256": "2fd7b6ab136816365c605ac24125f9c6c129a3946657ba0c205015629bdaa616"
+    },
+    {
+      "bytes": 694,
+      "path": "validation/validation_report.rrea_mc_pic_v4_full_transport.json",
+      "sha256": "b0ccdc52b5920f12fe42e135a5974a25f3757b12440373be404c008f077f0841"
+    },
+    {
+      "bytes": 3831,
+      "path": "validation/validation_report.v4_strict_final_candidate.json",
+      "sha256": "fb69b0f8bb3d592f0c8eda869778e71f2dc35e9de86ca511a0af7bd81ffb7eb7"
+    }
+  ],
+  "generated_by": "metadata refresh after v4 scale80 runtime cleanup",
+  "schema_version": 1
+}

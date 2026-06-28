@@ -1,0 +1,312 @@
+{
+  "density_scaling": "linear_number_density_ratio",
+  "energy_range_eV": {
+    "electron_max": 10000000000.0,
+    "electron_min": 1000.0,
+    "photon_max": 100000000000.0,
+    "photon_min": 1000.0,
+    "positron_max": 10000000000.0,
+    "positron_min": 1000.0
+  },
+  "extrapolation": "forbidden",
+  "photon_feedback": "enabled",
+  "positron_transport": "enabled",
+  "review_status": "passed",
+  "schema_version": 3,
+  "source_data": [
+    {
+      "path": "source_data/estar_dry_air_curated.csv",
+      "sha256": "1f4fdfad533e67c84a52815c1f6f138d2e5fc64f9dc0d26b3b790b19f36090e0"
+    },
+    {
+      "path": "source_data/xcom_dry_air_curated.csv",
+      "sha256": "f785ee20ff15586bd6c816fb8bf2c5be054d57a77b18e02a2c69bc9809f227fc"
+    },
+    {
+      "path": "source_data/grrr_reference_constants.json",
+      "sha256": "244ec2e3511ae10f99eef68dc0bab5928393afeb53645486bda6f1ff5df3940d"
+    },
+    {
+      "path": "source_data/grrr_moller_reference.csv",
+      "sha256": "0905f02b068767d64720f1e158107649e86712c0dc8075b77587d90505fdd5b7"
+    },
+    {
+      "path": "source_data/grrr_coulomb_reference.csv",
+      "sha256": "0a6477a58752afc3ef8d16d22dcfa3f0829cf5a8f0ea2480a1ff7971e1290d88"
+    },
+    {
+      "path": "source_data/grrr_brems_drag_reference.csv",
+      "sha256": "cf77590d83cdd046ff6cd1c70b7c4fed44567f13913ec11d3325919caa3a0ecb"
+    },
+    {
+      "path": "source_data/source_policy.json",
+      "sha256": "9766358a4c5e4fbd9372a89f6d1a09e922461d42cf2e7dffc7f4357096788555"
+    }
+  ],
+  "table_class": "rrea_per_particle_mc_pic_photon_feedback",
+  "tables": [
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "linear",
+      "name": "brems_photon_angle_cdf_air",
+      "path": "mc_tables/brems_photon_angle_cdf_air.csv",
+      "primary_value_column": "cos_theta",
+      "sha256": "1c4b8517393af6388f2264679256cc116d7ac1459fd3dfc48d91f9d953a9b199",
+      "source_status": "reviewed_for_final_candidate",
+      "table_kind": "conditional_cdf",
+      "units": "1",
+      "value_column": "cos_theta"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "brems_photon_energy_cdf_air",
+      "path": "mc_tables/brems_photon_energy_cdf_air.csv",
+      "primary_value_column": "photon_energy_eV",
+      "sha256": "8cbdd49b3f897b093609319d6fa25596f9952f0e671a20a1a7aed5724a2bbafa",
+      "source_status": "reviewed_for_final_candidate",
+      "table_kind": "conditional_cdf",
+      "units": "eV",
+      "value_column": "photon_energy_eV"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "bremsstrahlung_mfp_air",
+      "path": "mc_tables/bremsstrahlung_mfp_air.csv",
+      "primary_value_column": "brems_mfp_m",
+      "sha256": "de72e463a369a4adc16fe8ffd727251fbba11557f7e04b280a9e3393ab69d4f7",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "m",
+      "value_column": "brems_mfp_m"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "compton_recoil_energy_cdf_air",
+      "path": "mc_tables/compton_recoil_energy_cdf_air.csv",
+      "primary_value_column": "electron_energy_eV",
+      "sha256": "c46ed91b0a129c06301fccf1b7a5f3ef2866b9a1a713a4ba34ea618997524fbe",
+      "source_status": "reviewed_for_final_candidate",
+      "table_kind": "conditional_cdf",
+      "units": "eV",
+      "value_column": "electron_energy_eV"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "linear",
+      "name": "compton_scatter_angle_cdf_air",
+      "path": "mc_tables/compton_scatter_angle_cdf_air.csv",
+      "primary_value_column": "cos_theta",
+      "sha256": "3205dac69305b9812b2360911b1d708785f952bda25ad55a4fc46306e0157cde",
+      "source_status": "reviewed_for_final_candidate",
+      "table_kind": "conditional_cdf",
+      "units": "1",
+      "value_column": "cos_theta"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_collision_loss_air",
+      "path": "mc_tables/electron_collision_loss_air.csv",
+      "primary_value_column": "collision_loss_eV_per_m",
+      "sha256": "95148836f376b0725f063d8ee0de839fb0da612160e1966131d2ad37dd907b15",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "eV/m",
+      "value_column": "collision_loss_eV_per_m"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_effective_drag_air",
+      "path": "mc_tables/electron_total_effective_drag_air.csv",
+      "primary_value_column": "effective_drag_eV_per_m",
+      "sha256": "ee337a07fd0d911e81a517a40f873382c9f38ea9d1d7c991a8e4cc829c87e5f5",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "eV/m",
+      "value_column": "effective_drag_eV_per_m"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_elastic_transport_mfp_air",
+      "path": "mc_tables/electron_elastic_transport_mfp_air.csv",
+      "primary_value_column": "elastic_transport_mfp_m",
+      "sha256": "fb69b267cc2ccb278b4a5e4b029ea84bbf76e21331d167f19a1fa8f24fd370b9",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "m",
+      "value_column": "elastic_transport_mfp_m"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_hard_moller_mfp_air",
+      "path": "mc_tables/electron_hard_moller_mfp_air.csv",
+      "primary_value_column": "hard_moller_mfp_m",
+      "sha256": "7f8ab95a7a5a6261071360d69eceaf68c6cfb9f40ff35492cdbb369ab8301da7",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "m",
+      "value_column": "hard_moller_mfp_m"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_ion_pair_mfp_air",
+      "path": "mc_tables/electron_ion_pair_mfp_air.csv",
+      "primary_value_column": "ion_pair_mfp_m",
+      "sha256": "f960a68da7c9d993e7d5c57f80459baa69da5e811f4f0f186a99bdc713694866",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "m",
+      "value_column": "ion_pair_mfp_m"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_moller_secondary_cdf_air",
+      "path": "mc_tables/electron_moller_secondary_cdf_air.csv",
+      "primary_value_column": "secondary_energy_eV",
+      "sha256": "90add5d2b02e39742e9a8cef4b9b1e066b653aaa23d9ea403ae1051b63b9eb24",
+      "source_status": "reviewed_for_final_candidate",
+      "table_kind": "conditional_cdf",
+      "units": "eV",
+      "value_column": "secondary_energy_eV"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_multiple_scattering_air",
+      "path": "mc_tables/electron_multiple_scattering_air.csv",
+      "primary_value_column": "theta_rms_per_sqrt_m",
+      "sha256": "b6a5c473c406b4463a426df016c483b6ccba36304c903615d314ff47654dd23b",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "rad/sqrt(m)",
+      "value_column": "theta_rms_per_sqrt_m"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_radiative_loss_air",
+      "path": "mc_tables/electron_radiative_loss_air.csv",
+      "primary_value_column": "radiative_loss_eV_per_m",
+      "sha256": "9da15c0ef1ec8b233ae5c4877cc4537e7c08f4bcac4401b54058daa62692b89b",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "eV/m",
+      "value_column": "radiative_loss_eV_per_m"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_runaway_threshold_air",
+      "path": "mc_tables/electron_runaway_threshold_air.csv",
+      "primary_value_column": "threshold_field_V_m",
+      "sha256": "071c99a739c7944934c96e35f848341b8a6c4d87a01a1c54e92d50b13b90e78d",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "V/m",
+      "value_column": "threshold_field_V_m",
+      "x_column": "density_ratio"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "linear",
+      "name": "pair_angle_cdf_air",
+      "path": "mc_tables/pair_angle_cdf_air.csv",
+      "primary_value_column": "cos_theta",
+      "sha256": "7ca1295a00d3891d5901297c56b973e1719e7b419b75538fc22db83e24178176",
+      "source_status": "reviewed_for_final_candidate",
+      "table_kind": "conditional_cdf",
+      "units": "1",
+      "value_column": "cos_theta"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "linear",
+      "name": "pair_energy_share_cdf_air",
+      "path": "mc_tables/pair_energy_share_cdf_air.csv",
+      "primary_value_column": "electron_share",
+      "sha256": "e5be1a21ddb2226f42b246967dff200d6ef1e89565175ded9afc92c23bda5de1",
+      "source_status": "reviewed_for_final_candidate",
+      "table_kind": "conditional_cdf",
+      "units": "1",
+      "value_column": "electron_share"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "photoelectric_electron_energy_air",
+      "path": "mc_tables/photoelectric_electron_energy_air.csv",
+      "primary_value_column": "electron_energy_eV",
+      "sha256": "9e3fbc0ba165817e7b00b25e324b8127765bbd3086174363d25ad8cb0222c95f",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "eV",
+      "value_column": "electron_energy_eV"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "photon_channel_probabilities_air",
+      "path": "mc_tables/photon_channel_probabilities_air.csv",
+      "primary_value_column": "p_compton",
+      "sha256": "1df46e8bd26e985a8faf0b4a580ffed5cc3bc7da9a056b75bd00ddc9ea3b44b6",
+      "source_status": "reviewed_for_final_candidate",
+      "table_kind": "channel_probabilities",
+      "units": "1",
+      "value_column": "p_compton"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "photon_interaction_mfp_air",
+      "path": "mc_tables/photon_interaction_mfp_air.csv",
+      "primary_value_column": "photon_mfp_m",
+      "sha256": "48e77566f249d734d884e468d8431c950fc44897818e2bc98b03453ee81fdb72",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "m",
+      "value_column": "photon_mfp_m"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_collision_loss_air",
+      "path": "mc_tables/positron_collision_loss_air.csv",
+      "primary_value_column": "collision_loss_eV_per_m",
+      "sha256": "990bbffc7eb40bf0c6d7ea8003dd63a7cebbea5495b86cc55edfd1fe34d9db9f",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "eV/m",
+      "value_column": "collision_loss_eV_per_m"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_effective_drag_air",
+      "path": "mc_tables/positron_effective_drag_air.csv",
+      "primary_value_column": "effective_drag_eV_per_m",
+      "sha256": "eb21d3bcb3e030e34bc678ee6dc7e7b26a312cca9716f93d45027e2bb48147cf",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "eV/m",
+      "value_column": "effective_drag_eV_per_m"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_elastic_transport_mfp_air",
+      "path": "mc_tables/positron_elastic_transport_mfp_air.csv",
+      "primary_value_column": "elastic_transport_mfp_m",
+      "sha256": "4c610de0c66cf8f384e8c9c1e7bf74245b1fa46c3ff105b5de074874e1ccf4c5",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "m",
+      "value_column": "elastic_transport_mfp_m"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_multiple_scattering_air",
+      "path": "mc_tables/positron_multiple_scattering_air.csv",
+      "primary_value_column": "theta_rms_per_sqrt_m",
+      "sha256": "abce74f1184b1ba03bb56551ad445eae68aac3d22f6e19a8662dda63b0034ebe",
+      "source_status": "reviewed_for_final_candidate",
+      "units": "rad/sqrt(m)",
+      "value_column": "theta_rms_per_sqrt_m"
+    }
+  ],
+  "w_air_eV_per_ion_pair": 33.97
+}

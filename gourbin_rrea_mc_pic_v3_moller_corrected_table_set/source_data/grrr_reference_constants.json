@@ -1,0 +1,8 @@
+{
+  "dry_air_density_stp_kg_m3": 1.20479,
+  "electron_rest_energy_eV": 510998.95,
+  "note": "Compact deterministic reference curves for C++ transport validation. Photon feedback cross sections are supplied by curated XCOM-style extracts.",
+  "reference": "Generated GRRR-style dry-air electron-side reference constants.",
+  "schema": "gourbin_grrr_reference_v1",
+  "w_air_eV_per_ion_pair": 33.97
+}

@@ -1,0 +1,46 @@
+{
+  "doi": "10.6084/m9.figshare.24608922.v1",
+  "figshare_url": "https://api.figshare.com/v2/articles/24608922",
+  "files": [
+    {
+      "computed_md5": "783b4e314e0e18bbf9eac93f71d01dc0",
+      "download_url": "https://ndownloader.figshare.com/files/43241481",
+      "id": 43241481,
+      "known_md5_from_plan": "783b4e314e0e18bbf9eac93f71d01dc0",
+      "name": "Figure1.fig",
+      "size": 468426
+    },
+    {
+      "computed_md5": "b6d41d922da6dc240b234bfaadad5d76",
+      "download_url": "https://ndownloader.figshare.com/files/43241475",
+      "id": 43241475,
+      "known_md5_from_plan": "b6d41d922da6dc240b234bfaadad5d76",
+      "name": "Figure2.fig",
+      "size": 72073
+    },
+    {
+      "computed_md5": "c90655c1c23ca79c5315911a8eb226bf",
+      "download_url": "https://ndownloader.figshare.com/files/43241472",
+      "id": 43241472,
+      "known_md5_from_plan": "c90655c1c23ca79c5315911a8eb226bf",
+      "name": "Figure3.fig",
+      "size": 58242
+    },
+    {
+      "computed_md5": "efee166a8a4909f8a6b4d005c1cdfd65",
+      "download_url": "https://ndownloader.figshare.com/files/43241478",
+      "id": 43241478,
+      "known_md5_from_plan": "efee166a8a4909f8a6b4d005c1cdfd65",
+      "name": "Figure4.fig",
+      "size": 39957
+    }
+  ],
+  "license": {
+    "name": "CC BY 4.0",
+    "url": "https://creativecommons.org/licenses/by/4.0/",
+    "value": 1
+  },
+  "published_date": "2023-11-22T09:17:35Z",
+  "title": "Gourbin_Celestin_GRL_2023",
+  "url": "https://api.figshare.com/v2/articles/24608922"
+}

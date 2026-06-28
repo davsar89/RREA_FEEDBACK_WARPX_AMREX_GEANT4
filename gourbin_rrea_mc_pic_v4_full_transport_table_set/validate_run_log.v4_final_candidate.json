@@ -1,0 +1,31 @@
+{
+  "brems_rate_yield_max_relative_error": 5.595281925256986e-13,
+  "compton_max_kinematic_residual_eV": 4.3354928493499756e-05,
+  "issues": [],
+  "pair_reference_sampler": "passed",
+  "passed": true,
+  "photon_channel_probability_max_abs_error": 8.659739592076221e-14,
+  "process_count": 13,
+  "remaining_nonfinal_gates_are_fail_closed": true,
+  "table_hashes": {
+    "brems_photon_angle_model_air.csv": "e3e72fe8a2725fbfd3333350a99c05588d89647803f7bbbe9078908fbfdff5c4",
+    "brems_photon_energy_cdf_air.csv": "4ce62ba80658cfc34431f3b75d8cdc3d67fdbe135de535a9535f9377e1617c9f",
+    "bremsstrahlung_mfp_air.csv": "2a37f0b96f9fd8ab30d53f1d4c4fe4b2ba7a6503a6700319931286ad8d5a209d",
+    "compton_final_state_model_air.csv": "a9e7f617a671d484045edea3a6ed62788343329d3991bc496221defe9e6ce36e",
+    "electron_collision_loss_air.csv": "427f72ee3f4dc422755efd087b51e612e9d999a6c7b11f7091395e50366ccb6d",
+    "electron_hard_moller_energy_loss_air.csv": "ce621845c6761f417881744c2610caf114d2ca99988b1b08a7c649fd7b0cd950",
+    "electron_hard_moller_mfp_air.csv": "8f6e8cc0756add5e38f7b666c8b454b829b312e36f08878ec2a9faa9cb997119",
+    "electron_ion_pair_mfp_air.csv": "ca95cae1759281813d4f79eed0a4a15901804bb34b2b55c7891592fba6cc90cd",
+    "electron_moller_secondary_cdf_air.csv": "18a96d04e682901787d689e2068d0e1010fa63a507aefcae1ed5a7a808f8106c",
+    "electron_multiple_scattering_model_air.csv": "04bd9a162078d3fb51840cd49fc8057570c91344c3da60144b69192dd91769d4",
+    "electron_radiative_loss_air.csv": "32254086e40210488347cc87d002cd7047ade7137e5d0ab98b5187ec55cfd86b",
+    "electron_total_effective_drag_air.csv": "5dfeb3fbdbe86f645a2b018eca5f65417e498f557a52144a69589d64669b9a49",
+    "pair_final_state_model_air.csv": "342bf57c36fe62bd0f73fb4d28bd248e333613ff26715a45b8cacc8f980405a8",
+    "photoelectric_secondary_model_air.csv": "7c9973fe07c9bfc5207dba9c2d1c6ebfc9ba0544ce107df218fb93303e1466c9",
+    "photoelectric_subshell_cdf_air.csv": "c9392ecaf7f2c555d50a673dc4448aa780ef696a7128f6a8483c36128975ceb5",
+    "photon_channel_probabilities_air.csv": "37839d11b331b4cc55ab642a676f6228e3a77874bded37a9ac79d78089d6269b",
+    "photon_interaction_mfp_air.csv": "54153237c533da68518a4525d0eefe5d21c2b01f62bb242681bfff2769867c81",
+    "positron_annihilation_mfp_air.csv": "e7332c63c1c455132a490ce83f26c34664f7fcc892abdc9423342288ebb5c325",
+    "positron_multiple_scattering_model_air.csv": "04bd9a162078d3fb51840cd49fc8057570c91344c3da60144b69192dd91769d4"
+  }
+}

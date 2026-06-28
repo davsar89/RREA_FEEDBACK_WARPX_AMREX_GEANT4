@@ -1,0 +1,44 @@
+{
+  "files": [
+    {
+      "name": "Figure1.fig",
+      "path": "data\\gourbin_2024\\figure_files\\Figure1.fig",
+      "size_bytes": 468426,
+      "download_url": "https://ndownloader.figshare.com/files/43241481",
+      "observed_md5": "783b4e314e0e18bbf9eac93f71d01dc0",
+      "figshare_md5": "783b4e314e0e18bbf9eac93f71d01dc0",
+      "known_md5_from_plan": "783b4e314e0e18bbf9eac93f71d01dc0",
+      "md5_ok": true
+    },
+    {
+      "name": "Figure2.fig",
+      "path": "data\\gourbin_2024\\figure_files\\Figure2.fig",
+      "size_bytes": 72073,
+      "download_url": "https://ndownloader.figshare.com/files/43241475",
+      "observed_md5": "b6d41d922da6dc240b234bfaadad5d76",
+      "figshare_md5": "b6d41d922da6dc240b234bfaadad5d76",
+      "known_md5_from_plan": "b6d41d922da6dc240b234bfaadad5d76",
+      "md5_ok": true
+    },
+    {
+      "name": "Figure3.fig",
+      "path": "data\\gourbin_2024\\figure_files\\Figure3.fig",
+      "size_bytes": 58242,
+      "download_url": "https://ndownloader.figshare.com/files/43241472",
+      "observed_md5": "c90655c1c23ca79c5315911a8eb226bf",
+      "figshare_md5": "c90655c1c23ca79c5315911a8eb226bf",
+      "known_md5_from_plan": "c90655c1c23ca79c5315911a8eb226bf",
+      "md5_ok": true
+    },
+    {
+      "name": "Figure4.fig",
+      "path": "data\\gourbin_2024\\figure_files\\Figure4.fig",
+      "size_bytes": 39957,
+      "download_url": "https://ndownloader.figshare.com/files/43241478",
+      "observed_md5": "efee166a8a4909f8a6b4d005c1cdfd65",
+      "figshare_md5": "efee166a8a4909f8a6b4d005c1cdfd65",
+      "known_md5_from_plan": "efee166a8a4909f8a6b4d005c1cdfd65",
+      "md5_ok": true
+    }
+  ]
+}

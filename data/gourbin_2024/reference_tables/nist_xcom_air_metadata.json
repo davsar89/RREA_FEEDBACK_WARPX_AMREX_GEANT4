@@ -1,0 +1,14 @@
+{
+  "material": "AirDry",
+  "formula_weight_fractions": [
+    "C 0.000124",
+    "N 0.755267",
+    "O 0.231781",
+    "Ar 0.012827"
+  ],
+  "source_url": "https://physics.nist.gov/cgi-bin/Xcom/xcom3_3",
+  "rows": 82,
+  "sha256": "48bc3ba2f33f7ece1ee96274e63ab5de9e4c882a01b76c3294a7c9eb6011b3a4",
+  "energy_min_MeV": 0.001,
+  "energy_max_MeV": 100000.0
+}

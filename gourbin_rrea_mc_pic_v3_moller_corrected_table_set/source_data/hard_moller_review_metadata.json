@@ -1,0 +1,13 @@
+{
+  "density_scaling": "mfp(density_ratio)=mfp_STP/density_ratio",
+  "electron_density_STP_m3": 3.6218466476805584e+26,
+  "hard_moller_model": "integrated_free_electron_moller_delta_ray",
+  "hard_moller_secondary_threshold_eV": 100000.0,
+  "mean_excitation_energy_eV": 85.7,
+  "references": [
+    "Geant4 Physics Reference Manual: electron ionisation, Moller delta rays",
+    "EGSnrc/PIRS-701 Moller scattering",
+    "NIST STAR dry-air composition"
+  ],
+  "rho0_kg_m3": 1.20479
+}

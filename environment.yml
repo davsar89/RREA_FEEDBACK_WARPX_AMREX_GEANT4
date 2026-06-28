@@ -1,0 +1,11 @@
+name: warpx-rrea
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - warpx=26.06
+  - openpmd-viewer
+  - openpmd-api
+  - numpy<2.3
+  - scipy
+  - matplotlib

@@ -1,0 +1,5 @@
+energy_eV,stopping_power_eV_per_m
+1000,1.0e4
+100000,3.0e4
+1000000,5.0e4
+10000000,9.0e4

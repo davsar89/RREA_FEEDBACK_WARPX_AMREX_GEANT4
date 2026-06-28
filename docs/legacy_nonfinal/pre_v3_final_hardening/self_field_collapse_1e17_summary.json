@@ -1,0 +1,127 @@
+{
+  "status": "passed",
+  "n_cases": 9,
+  "classification_counts": {
+    "threshold_not_reached": 4,
+    "no_self_field_collapse_at_1e17": 5
+  },
+  "rows": [
+    {
+      "case_id": "rate_2.94e13",
+      "classification": "threshold_not_reached",
+      "threshold_crossed": false,
+      "threshold_time_s": "",
+      "threshold_step": "",
+      "N_inst_e_real": 44184865403325.19,
+      "field_fraction_mean_0_400m": 0.998718835053428,
+      "field_fraction_min_0_400m": 0.75,
+      "field_fraction_p10_0_400m": 1.0008563916589115,
+      "table_manifest_sha256": "9a4160e310dd9c542816af8ff83e49d7e8018897c7e47757df6a550f5327e61d",
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_self_field_final_1365285/rate_2.94e13/gourbin_reduced.csv"
+    },
+    {
+      "case_id": "rate_2.94e14",
+      "classification": "threshold_not_reached",
+      "threshold_crossed": false,
+      "threshold_time_s": "",
+      "threshold_step": "",
+      "N_inst_e_real": 441848654033252.94,
+      "field_fraction_mean_0_400m": 0.998718835053428,
+      "field_fraction_min_0_400m": 0.75,
+      "field_fraction_p10_0_400m": 1.0008563916589115,
+      "table_manifest_sha256": "9a4160e310dd9c542816af8ff83e49d7e8018897c7e47757df6a550f5327e61d",
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_self_field_final_1365285/rate_2.94e14/gourbin_reduced.csv"
+    },
+    {
+      "case_id": "rate_2.94e15",
+      "classification": "threshold_not_reached",
+      "threshold_crossed": false,
+      "threshold_time_s": "",
+      "threshold_step": "",
+      "N_inst_e_real": 4418486540332527.0,
+      "field_fraction_mean_0_400m": 0.998718835053428,
+      "field_fraction_min_0_400m": 0.75,
+      "field_fraction_p10_0_400m": 1.0008563916589115,
+      "table_manifest_sha256": "9a4160e310dd9c542816af8ff83e49d7e8018897c7e47757df6a550f5327e61d",
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_self_field_final_1365285/rate_2.94e15/gourbin_reduced.csv"
+    },
+    {
+      "case_id": "rate_2.94e16",
+      "classification": "threshold_not_reached",
+      "threshold_crossed": false,
+      "threshold_time_s": "",
+      "threshold_step": "",
+      "N_inst_e_real": 4.418486535494317e+16,
+      "field_fraction_mean_0_400m": 0.9987188923175768,
+      "field_fraction_min_0_400m": 0.75,
+      "field_fraction_p10_0_400m": 1.000856471262953,
+      "table_manifest_sha256": "9a4160e310dd9c542816af8ff83e49d7e8018897c7e47757df6a550f5327e61d",
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_self_field_final_1365285/rate_2.94e16/gourbin_reduced.csv"
+    },
+    {
+      "case_id": "rate_2.94e17",
+      "classification": "no_self_field_collapse_at_1e17",
+      "threshold_crossed": true,
+      "threshold_time_s": 8.499999999999944e-07,
+      "threshold_step": 340.0,
+      "N_inst_e_real": 1.049656663917473e+17,
+      "field_fraction_mean_0_400m": 0.998718835053428,
+      "field_fraction_min_0_400m": 0.75,
+      "field_fraction_p10_0_400m": 1.0008563916589115,
+      "table_manifest_sha256": "9a4160e310dd9c542816af8ff83e49d7e8018897c7e47757df6a550f5327e61d",
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_self_field_final_1365285/rate_2.94e17/gourbin_reduced.csv"
+    },
+    {
+      "case_id": "rate_2.94e18",
+      "classification": "no_self_field_collapse_at_1e17",
+      "threshold_crossed": true,
+      "threshold_time_s": 3.249999999999994e-07,
+      "threshold_step": 130.0,
+      "N_inst_e_real": 1.109830998740558e+17,
+      "field_fraction_mean_0_400m": 0.998718835053428,
+      "field_fraction_min_0_400m": 0.75,
+      "field_fraction_p10_0_400m": 1.0008563916589115,
+      "table_manifest_sha256": "9a4160e310dd9c542816af8ff83e49d7e8018897c7e47757df6a550f5327e61d",
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_self_field_final_1365285/rate_2.94e18/gourbin_reduced.csv"
+    },
+    {
+      "case_id": "rate_2.94e19",
+      "classification": "no_self_field_collapse_at_1e17",
+      "threshold_crossed": true,
+      "threshold_time_s": 1.2500000000000007e-07,
+      "threshold_step": 50.0,
+      "N_inst_e_real": 1.3363042578632195e+17,
+      "field_fraction_mean_0_400m": 0.9987188547128223,
+      "field_fraction_min_0_400m": 0.75,
+      "field_fraction_p10_0_400m": 1.0008564218152738,
+      "table_manifest_sha256": "9a4160e310dd9c542816af8ff83e49d7e8018897c7e47757df6a550f5327e61d",
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_self_field_final_1365285/rate_2.94e19/gourbin_reduced.csv"
+    },
+    {
+      "case_id": "rate_2.94e20",
+      "classification": "no_self_field_collapse_at_1e17",
+      "threshold_crossed": true,
+      "threshold_time_s": 5.000000000000002e-08,
+      "threshold_step": 20.0,
+      "N_inst_e_real": 1.9651062893114163e+17,
+      "field_fraction_mean_0_400m": 0.9987188575600667,
+      "field_fraction_min_0_400m": 0.75,
+      "field_fraction_p10_0_400m": 1.000856433270076,
+      "table_manifest_sha256": "9a4160e310dd9c542816af8ff83e49d7e8018897c7e47757df6a550f5327e61d",
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_self_field_final_1365285/rate_2.94e20/gourbin_reduced.csv"
+    },
+    {
+      "case_id": "rate_2.94e21",
+      "classification": "no_self_field_collapse_at_1e17",
+      "threshold_crossed": true,
+      "threshold_time_s": 2.4999999999999996e-08,
+      "threshold_step": 10.0,
+      "N_inst_e_real": 4.982293134439563e+17,
+      "field_fraction_mean_0_400m": 0.9987188574973977,
+      "field_fraction_min_0_400m": 0.75,
+      "field_fraction_p10_0_400m": 1.000856442591349,
+      "table_manifest_sha256": "9a4160e310dd9c542816af8ff83e49d7e8018897c7e47757df6a550f5327e61d",
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_self_field_final_1365285/rate_2.94e21/gourbin_reduced.csv"
+    }
+  ]
+}

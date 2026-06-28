@@ -1,0 +1,74 @@
+# Tiny Gourbin Milestone-C native WarpX transport smoke deck.
+# This deck uses table-backed deterministic transport scaffolding. It is not a
+# final Gourbin production deck and should be run only as a smoke/regression.
+
+authors = "Codex Gourbin Milestone C transport smoke"
+
+max_step = 1
+stop_time = 1.0e-9
+warpx.const_dt = 1.0e-9
+warpx.verbose = 1
+
+geometry.dims = RZ
+amr.max_level = 0
+amr.n_cell = 8 16
+amr.max_grid_size = 8
+amr.blocking_factor = 4
+geometry.prob_lo = 0.0 0.0
+geometry.prob_hi = 1.0 2.0
+
+boundary.field_lo = none pec
+boundary.field_hi = pec pec
+boundary.particle_lo = none absorbing
+boundary.particle_hi = absorbing absorbing
+
+warpx.do_electrostatic = labframe
+warpx.poisson_solver = multigrid
+algo.particle_pusher = higuera
+algo.particle_shape = 1
+algo.current_deposition = esirkepov
+
+particles.species_names = rrea_electrons rrea_photons rrea_positrons
+
+rrea_electrons.species_type = electron
+rrea_electrons.initialize_self_fields = 0
+rrea_electrons.do_not_deposit = 0
+rrea_electrons.injection_style = none
+rrea_electrons.source_schedule_file = "cases/gourbin_2024/amrex_smoke/gourbin_transport/one_seed_schedule.csv"
+rrea_electrons.source_schedule_case_id = "transport_smoke"
+
+rrea_photons.species_type = photon
+rrea_photons.injection_style = none
+rrea_photons.initialize_self_fields = 0
+
+rrea_positrons.species_type = positron
+rrea_positrons.injection_style = none
+rrea_positrons.initialize_self_fields = 0
+rrea_positrons.do_not_deposit = 0
+
+gourbin.case_id = "transport_smoke"
+gourbin.seed_schedule_path = "cases/gourbin_2024/amrex_smoke/gourbin_transport/one_seed_schedule.csv"
+gourbin.seed_species = rrea_electrons
+gourbin.electron_species = rrea_electrons
+gourbin.photon_species = rrea_photons
+gourbin.positron_species = rrea_positrons
+gourbin.enable = 1
+gourbin.replace_warpx_poisson = 1
+gourbin.field_update_method = implicit_conductivity_poisson
+gourbin.interaction_table_manifest = "native_amrex_gourbin/tables/smoke/manifest.json"
+gourbin.transport_model = table_driven_milestone_c
+gourbin.transport_test_mode = above_cutoff
+gourbin.transport_event_weight = 1.0e6
+gourbin.transport_primary_energy_eV = 1.0e6
+gourbin.transport_secondary_energy_eV = 2.0e3
+gourbin.transport_photon_energy_eV = 1.0e5
+gourbin.transport_density_ratio = 0.25
+gourbin.rng_seed = 20240623
+gourbin.low_energy_cutoff_eV = 1000.0
+gourbin.photon_cutoff_eV = 1000.0
+gourbin.use_weight_windows = 1
+gourbin.use_div_j_fallback = 1
+gourbin.acceleration_z_max_m = 1.0
+gourbin.acceleration_field_v_per_m = -400000.0
+gourbin.diag_interval = 1
+gourbin.output_dir = "gourbin_transport_smoke_output"

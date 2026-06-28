@@ -1,0 +1,64 @@
+{
+  "claimed_scales": {
+    "attachment_time_s": 5e-07,
+    "example_final_high_energy_electrons": 4e+17,
+    "example_injected_electrons": 5000000000000000.0,
+    "high_energy_electron_threshold_eV": 1000000.0,
+    "ionization_mean_free_path_m": 0.002,
+    "low_energy_density_saturation_m3": 1000000000000000.0,
+    "low_energy_density_visible_quench_m3": 100000000000000.0,
+    "low_energy_split_eV": 1000.0,
+    "photon_threshold_eV": 1000.0,
+    "rrea_characteristic_time_s": 5.16e-07,
+    "saturated_high_energy_count_range": [
+      1e+17,
+      1e+18
+    ]
+  },
+  "configuration": {
+    "acceleration_zone_z_max_m": 400.0,
+    "acceleration_zone_z_min_m": 0.0,
+    "altitude_m": 12000.0,
+    "density_ratio_eta_local_target": 0.25,
+    "domain_height_m": 3000.0,
+    "domain_radius_m": 1200.0,
+    "electric_field_for_eta_0p25_v_per_m": 400000.0,
+    "electric_field_formula": "E = 16 * (N/N0) kV/cm",
+    "field_above_acceleration_zone_initial_v_per_m": 0.0,
+    "final_time_s": 1.67e-06,
+    "injection_rates_per_s": [
+      29400000000000.0,
+      294000000000000.0,
+      2940000000000000.0,
+      2.94e+16,
+      2.94e+17,
+      2.94e+18,
+      2.94e+19,
+      2.94e+20,
+      2.94e+21
+    ],
+    "seed_energy_eV": 1000000.0,
+    "seed_region": "hemisphere centered at lower origin",
+    "seed_region_radius_m": 42.0
+  },
+  "macro_particle_policy": {
+    "all_counts_for_comparison_are_weighted_physical_counts": true,
+    "local_pilot_max_seed_macro_particles": 10000,
+    "low_energy_electrons_are_grid_density_not_tracked_real_particles": true,
+    "strongest_case_seed_weight_for_pilot": 491000000000.0
+  },
+  "paper": {
+    "citation": "Gourbin, P. and Celestin, S. (2024), On the Self-Quenching of Relativistic Runaway Electron Avalanches Producing Terrestrial Gamma Ray Flashes, Geophysical Research Letters, 51, e2023GL107488.",
+    "doi": "10.1029/2023GL107488"
+  },
+  "source_data": {
+    "expected_md5": {
+      "Figure1.fig": "783b4e314e0e18bbf9eac93f71d01dc0",
+      "Figure2.fig": "b6d41d922da6dc240b234bfaadad5d76",
+      "Figure3.fig": "c90655c1c23ca79c5315911a8eb226bf",
+      "Figure4.fig": "efee166a8a4909f8a6b4d005c1cdfd65"
+    },
+    "figshare_article_api": "https://api.figshare.com/v2/articles/24608922",
+    "figshare_doi": "10.6084/m9.figshare.24608922.v1"
+  }
+}

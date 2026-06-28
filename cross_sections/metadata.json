@@ -1,0 +1,37 @@
+{
+  "format": "two columns: energy_eV, cross_section_m2",
+  "energy_min_eV": 0.0,
+  "energy_max_eV": 100000000.0,
+  "energy_step_eV": 5000.0,
+  "n_points": 20001,
+  "ionization_coefficient_m2": 5e-26,
+  "altitude_1km_ionization_files": {
+    "s014": {
+      "file": "e_air_ionization_rho025_1km_s014.dat",
+      "scale": 0.14,
+      "ionization_coefficient_m2": 7e-27
+    },
+    "s025": {
+      "file": "e_air_ionization_rho025_1km_s025.dat",
+      "scale": 0.25,
+      "ionization_coefficient_m2": 1.25e-26
+    },
+    "s035": {
+      "file": "e_air_ionization_rho025_1km_s035.dat",
+      "scale": 0.35,
+      "ionization_coefficient_m2": 1.75e-26
+    },
+    "s050": {
+      "file": "e_air_ionization_rho025_1km_s050.dat",
+      "scale": 0.5,
+      "ionization_coefficient_m2": 2.5e-26
+    },
+    "s070": {
+      "file": "e_air_ionization_rho025_1km_s070.dat",
+      "scale": 0.7,
+      "ionization_coefficient_m2": 3.5e-26
+    }
+  },
+  "altitude_1km_ionization_file_alias": "e_air_ionization_rho025_1km.dat",
+  "caveat": "Crude smooth effective dry-air tables for workflow testing only; replace with LXCat/ESTAR-informed, benchmarked data for science."
+}

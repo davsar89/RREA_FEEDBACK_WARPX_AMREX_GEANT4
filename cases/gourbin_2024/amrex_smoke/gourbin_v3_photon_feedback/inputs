@@ -1,0 +1,82 @@
+# Tiny Gourbin v3 photon-feedback native WarpX transport smoke deck.
+# This deck exercises deterministic photon-feedback channel modes. It is not a
+# final Gourbin production deck.
+
+authors = "Codex Gourbin v3 photon-feedback transport smoke"
+
+max_step = 1
+stop_time = 1.0e-9
+warpx.const_dt = 1.0e-9
+warpx.verbose = 1
+
+geometry.dims = RZ
+amr.max_level = 0
+amr.n_cell = 8 16
+amr.max_grid_size = 8
+amr.blocking_factor = 4
+geometry.prob_lo = 0.0 0.0
+geometry.prob_hi = 1.0 2.0
+
+boundary.field_lo = none pec
+boundary.field_hi = pec pec
+boundary.particle_lo = none absorbing
+boundary.particle_hi = absorbing absorbing
+
+warpx.do_electrostatic = labframe
+warpx.poisson_solver = multigrid
+algo.particle_pusher = higuera
+algo.particle_shape = 1
+algo.current_deposition = esirkepov
+
+particles.species_names = rrea_electrons rrea_photons rrea_positrons
+
+rrea_electrons.species_type = electron
+rrea_electrons.initialize_self_fields = 0
+rrea_electrons.do_not_deposit = 0
+rrea_electrons.injection_style = none
+rrea_electrons.source_schedule_file = "cases/gourbin_2024/amrex_smoke/gourbin_v3_photon_feedback/one_seed_schedule.csv"
+rrea_electrons.source_schedule_case_id = "v3_photon_feedback_smoke"
+
+rrea_photons.species_type = photon
+rrea_photons.injection_style = none
+rrea_photons.initialize_self_fields = 0
+
+rrea_positrons.species_type = positron
+rrea_positrons.injection_style = none
+rrea_positrons.initialize_self_fields = 0
+rrea_positrons.do_not_deposit = 0
+
+gourbin.case_id = "v3_photon_feedback_smoke"
+gourbin.seed_schedule_path = "cases/gourbin_2024/amrex_smoke/gourbin_v3_photon_feedback/one_seed_schedule.csv"
+gourbin.seed_species = rrea_electrons
+gourbin.electron_species = rrea_electrons
+gourbin.photon_species = rrea_photons
+gourbin.positron_species = rrea_positrons
+gourbin.enable = 1
+gourbin.replace_warpx_poisson = 1
+gourbin.field_update_method = implicit_conductivity_poisson
+gourbin.interaction_table_manifest = "gourbin_rrea_mc_pic_v3_photon_feedback_table_set/manifest.rrea_mc_pic_v3_photon_feedback.json"
+gourbin.transport_model = rrea_mc_pic_v3_photon_feedback
+gourbin.photon_feedback = 1
+gourbin.enable_positron_transport = 1
+gourbin.transport_test_mode = brems_photon_creation
+gourbin.transport_event_weight = 1.0e6
+gourbin.transport_primary_energy_eV = 3.0e6
+gourbin.transport_secondary_energy_eV = 2.0e3
+gourbin.transport_photon_energy_eV = 3.0e6
+gourbin.transport_density_ratio = 0.25
+gourbin.rng_seed = 20240624
+gourbin.low_energy_cutoff_eV = 1000.0
+gourbin.photon_cutoff_eV = 1000.0
+gourbin.use_weight_windows = 1
+gourbin.enable_particle_thinning = 1
+gourbin.max_electron_macros = 100000
+gourbin.max_photon_macros = 100000
+gourbin.max_positron_macros = 100000
+gourbin.preserve_weight_budget = 1
+gourbin.preserve_energy_budget = 1
+gourbin.use_div_j_fallback = 1
+gourbin.acceleration_z_max_m = 1.0
+gourbin.acceleration_field_v_per_m = -400000.0
+gourbin.diag_interval = 1
+gourbin.output_dir = "gourbin_v3_photon_feedback_smoke_output"

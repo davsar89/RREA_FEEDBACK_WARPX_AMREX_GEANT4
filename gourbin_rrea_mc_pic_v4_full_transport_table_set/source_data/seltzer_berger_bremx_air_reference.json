@@ -1,0 +1,96 @@
+{
+  "model": "Seltzer-Berger/OpenMC BREMX dry-air differential bremsstrahlung spectrum table",
+  "status": "pass",
+  "source": {
+    "raw_url": "https://raw.githubusercontent.com/openmc-dev/openmc/develop/openmc/data/BREMX.DAT",
+    "geant4_seltzer_berger_documentation": "https://geant4.web.cern.ch/documentation/dev/prm_html/PhysicsReferenceManual/electromagnetic/electron_incident/bremsstrahlung/ebrem.html",
+    "openmc_photon_data_documentation": "https://docs.openmc.org/en/stable/_modules/openmc/data/photon.html",
+    "raw_header": "BREMSPEC-2 @D TOTAL ELECTRON-ATOM BREMSSTRAHLUNG SPECTRA, (BETA**2/Z**2)*K*(DSIGMA/DK) IN MB, FOR Z = 1 TO 100 AND FOR INCIDENT ELECTRON KINETIC ENERGIES FROM 1 KEV TO 10 GEV. S. M. SELTZER, NATIONAL BUREAU OF STANDARDS, 5 SEP 84. 57 30",
+    "raw_sha256": "a573f950eea64a092cc939a636de2db76bae912cfc3aca7ba9c7f12052285c20",
+    "raw_local_path": "data\\gourbin_2024\\reference_tables\\seltzer_berger_bremx_raw.dat"
+  },
+  "dry_air_weight_fractions": {
+    "6": 0.000124,
+    "7": 0.755267,
+    "8": 0.231781,
+    "18": 0.012827
+  },
+  "dry_air_atom_fractions": {
+    "6": 0.00015018619364410798,
+    "7": 0.784426351959626,
+    "8": 0.21075237925956009,
+    "18": 0.0046710825871698275
+  },
+  "checks": {
+    "header_mentions_seltzer": true,
+    "header_mentions_nbs": true,
+    "incident_energy_count": 57,
+    "reduced_photon_energy_count": 30,
+    "finite_kappa_count": 29,
+    "energy_min_MeV": 0.001,
+    "energy_max_MeV": 10000.0,
+    "selected_atomic_numbers": [
+      6,
+      7,
+      8,
+      18
+    ],
+    "air_atom_fraction_sum": 1.0,
+    "component_shape_min": 9.739800025429957,
+    "component_shape_nonnegative": true,
+    "sample_number_integrals_positive": true,
+    "sample_energy_integrals_positive": true,
+    "sample_soft_exceeds_hard_endpoint": true
+  },
+  "sample_summaries": [
+    {
+      "target_energy_MeV": 1.0,
+      "nearest_table_energy_MeV": 1.0,
+      "first_finite_kappa": 0.05,
+      "last_finite_kappa": 1.0,
+      "first_shape_dcs_arb": 15291.353043468223,
+      "last_shape_dcs_arb": 25.392238479108105,
+      "mean_kappa_number_weighted": 0.18879901895548304,
+      "soft_exceeds_hard_endpoint": true,
+      "number_integral_arb": 1400.3018504095392,
+      "energy_integral_arb": 264.3756155988686
+    },
+    {
+      "target_energy_MeV": 10.0,
+      "nearest_table_energy_MeV": 10.0,
+      "first_finite_kappa": 0.05,
+      "last_finite_kappa": 1.0,
+      "first_shape_dcs_arb": 16467.5155565738,
+      "last_shape_dcs_arb": 18.107819284786903,
+      "mean_kappa_number_weighted": 0.219507021664547,
+      "soft_exceeds_hard_endpoint": true,
+      "number_integral_arb": 1770.4060934057907,
+      "energy_integral_arb": 388.616568700271
+    },
+    {
+      "target_energy_MeV": 100.0,
+      "nearest_table_energy_MeV": 100.0,
+      "first_finite_kappa": 0.05,
+      "last_finite_kappa": 1.0,
+      "first_shape_dcs_arb": 16763.328424691666,
+      "last_shape_dcs_arb": 17.45567704682177,
+      "mean_kappa_number_weighted": 0.2577655332994847,
+      "soft_exceeds_hard_endpoint": true,
+      "number_integral_arb": 2074.8034591199407,
+      "energy_integral_arb": 534.8128201316672
+    },
+    {
+      "target_energy_MeV": 1000.0,
+      "nearest_table_energy_MeV": 1000.0,
+      "first_finite_kappa": 0.05,
+      "last_finite_kappa": 1.0,
+      "first_shape_dcs_arb": 16792.019101469406,
+      "last_shape_dcs_arb": 17.37881042133054,
+      "mean_kappa_number_weighted": 0.2747147239713073,
+      "soft_exceeds_hard_endpoint": true,
+      "number_integral_arb": 2173.581359215547,
+      "energy_integral_arb": 597.1148031260777
+    }
+  ],
+  "interpretation": "The local table ingests the Seltzer-Berger BREMX energy-spectrum grid used by OpenMC/G4EMLOW and compacts it for the air-relevant elements. The table supplies differential photon-energy source weights for final coupling; solver integration and nine-rate paper runs remain separate requirements."
+}

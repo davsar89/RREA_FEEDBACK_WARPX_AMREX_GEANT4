@@ -1,0 +1,320 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{graphicx}
+\usepackage{hyperref}
+\usepackage{array}
+\usepackage{longtable}
+\usepackage{float}
+\usepackage{seqsplit}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  urlcolor=blue,
+  pdftitle={Accepted V3 Photon-Feedback WarpX/AMReX RREA Comparison With Gourbin 2024},
+  pdfauthor={C++ WarpX/AMReX RREA model}
+}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.7em}
+\renewcommand{\arraystretch}{1.18}
+\newcommand{\sha}[1]{\begingroup\ttfamily\small\seqsplit{#1}\endgroup}
+
+\title{Accepted V3 Photon-Feedback WarpX/AMReX RREA Result\\and Comparison With Gourbin 2024}
+\author{Final OLIVIA v3 photon-feedback MC/PIC evidence package}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report records the accepted schema-3 v3 electron/photon/positron
+photon-feedback MC/PIC final-array result for the C++ WarpX/AMReX Gourbin 2024
+reproduction project. The accepted OLIVIA run family is Slurm array
+\path{v3_final_1372150}. The strict postrun analyzer and summarizer passed all
+nine selected cases. Five cases crossed the $10^{17}$ real-electron evaluation
+threshold and none of those five showed self-field collapse by that threshold.
+The other four lower-rate cases did not reach the threshold during the simulated
+time. Therefore the accepted v3 result is not a reproduced self-quenching
+collapse; it is an independent final-path evaluation that found no self-field
+collapse at the $10^{17}$ threshold under the selected v3 photon-feedback
+configuration.
+\end{abstract}
+
+\section{Plain-English Summary}
+
+Gourbin 2024 studies relativistic runaway electron avalanches, abbreviated
+RREAs. In an RREA, energetic electrons accelerate in a strong electric field and
+create more electrons, photons, and charged particles. Self-quenching means the
+avalanche creates enough low-energy charge carriers to reduce the local electric
+field and slow or stop its own growth.
+
+The final selected model in this project uses WarpX for the high-energy
+electrons, photons, and positrons. It uses AMReX mesh fields for low-energy
+electron and ion densities, conductivity, and field feedback. The final
+science target is the v3 photon-feedback path only. Older v2, schema-1,
+fixed-source, no-photon-feedback, local-only, and pre-hardening reports are
+nonfinal and are retained only as legacy audit material.
+
+The accepted result in one sentence is: the hardened v3 photon-feedback final
+array ran all nine Gourbin source-rate cases on OLIVIA, passed strict
+provenance and physics checks, and did not observe self-field collapse at the
+$10^{17}$ real-electron threshold.
+
+The same result as a short checklist:
+
+\begin{itemize}
+  \item final array job: \path{1372150};
+  \item source commit used on OLIVIA: \path{e0c76dc};
+  \item executable SHA256:
+  \sha{9a78d136805d58b3a5e109c37c93d1b16d30eb1ff6acbbf38d330eecedf1dbde};
+  \item selected physics manifest SHA256:
+  \sha{29cb37bc67dea05c85e1d64a5be2d5fb114a6990a015a66bbaf20307a5e2c670};
+  \item selected table manifest SHA256:
+  \sha{5e4ba152b832fa6b248d7616daab397524b30b46fa4636586e70d43e4d304d21};
+  \item template manifest SHA256:
+  \sha{f51f05b87de213d5879004205cf60384f98a3ba95931225a82313edf6a4d9264};
+  \item strict final issues: none;
+  \item final classifications: five
+  \path{no_self_field_collapse_at_1e17} cases and four
+  \path{threshold_not_reached} cases.
+\end{itemize}
+
+\section{What Changed Since The Earlier Report}
+
+An earlier local report described a corrected local cloud-current metric and a
+10 percent field-reduction crossing near $4.185 \times 10^{20}$ injected
+electrons per second. That result is now superseded for final science use. It
+was useful as a development diagnostic, but it was not the selected final
+schema-3 v3 OLIVIA evidence family.
+
+The final path is intentionally narrower and stricter:
+
+\begin{itemize}
+  \item only the selected v3 photon-feedback manifest is accepted;
+  \item final templates are regenerated from the active selector;
+  \item Slurm jobs write per-case provenance including source commit,
+  executable SHA, template SHA, table SHA, Slurm IDs, and command line;
+  \item analyzers reject stale, mixed, pilot, manual, duplicate, v2, schema-1,
+  debug, no-photon-feedback, and invalid runs;
+  \item the C++ transport path includes stochastic subcycling, optical-depth
+  guards, and table-energy guard diagnostics;
+  \item final promotion requires exactly the selected nine cases and one
+  coherent Slurm array family.
+\end{itemize}
+
+\section{Accepted Evidence}
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{0.31\linewidth}p{0.58\linewidth}}
+\hline
+Evidence item & Accepted value \\
+\hline
+Final array job ID & \path{1372150} \\
+Slurm array family & \path{v3_final_1372150} \\
+Pilot gate & \path{1372125}, passed before final-array submission \\
+Nonfinal failed attempt & \path{1372131}, failed closed because dense diagnostics hit storage quota \\
+Final output directory & \path{/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_v3_self_field_final_1372150} \\
+Analysis directory & \path{/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_v3_self_field_final_1372150/self_field_analysis} \\
+Source commit & \path{e0c76dc} \\
+Executable SHA256 & \sha{9a78d136805d58b3a5e109c37c93d1b16d30eb1ff6acbbf38d330eecedf1dbde} \\
+Selected physics manifest SHA256 & \sha{29cb37bc67dea05c85e1d64a5be2d5fb114a6990a015a66bbaf20307a5e2c670} \\
+Selected table manifest SHA256 & \sha{5e4ba152b832fa6b248d7616daab397524b30b46fa4636586e70d43e4d304d21} \\
+Template manifest SHA256 & \sha{f51f05b87de213d5879004205cf60384f98a3ba95931225a82313edf6a4d9264} \\
+Diagnostic cadence & 167 steps for reduced, mesh, and WarpX diagnostics \\
+Postrun summary status & passed \\
+Strict final issues & none \\
+\hline
+\end{longtable}
+
+\section{Nine-Case Final Outcome}
+
+The selected threshold is $10^{17}$ represented real electrons. A
+\path{threshold_not_reached} case did not produce enough represented electrons
+to evaluate the collapse criterion. A
+\path{no_self_field_collapse_at_1e17} case did cross the threshold, but the
+selected local field fraction remained close to one instead of collapsing.
+
+\small
+\begin{longtable}{>{\raggedright\arraybackslash}p{0.17\linewidth}p{0.26\linewidth}p{0.16\linewidth}p{0.13\linewidth}p{0.15\linewidth}}
+\hline
+Case & Classification & Threshold time & Real electrons & Selected field fraction \\
+\hline
+\path{rate_2.94e13} & \path{threshold_not_reached} & -- & $1.0738\times10^{13}$ & 0.9978723837 \\
+\path{rate_2.94e14} & \path{threshold_not_reached} & -- & $1.0738\times10^{14}$ & 0.9978723837 \\
+\path{rate_2.94e15} & \path{threshold_not_reached} & -- & $1.0738\times10^{15}$ & 0.9978723837 \\
+\path{rate_2.94e16} & \path{threshold_not_reached} & -- & $1.0738\times10^{16}$ & 0.9978723837 \\
+\path{rate_2.94e17} & \path{no_self_field_collapse_at_1e17} & $1.67\times10^{-6}$ s & $1.0738\times10^{17}$ & 0.9978722885 \\
+\path{rate_2.94e18} & \path{no_self_field_collapse_at_1e17} & $4.175\times10^{-7}$ s & $1.0858\times10^{17}$ & 0.9978723837 \\
+\path{rate_2.94e19} & \path{no_self_field_collapse_at_1e17} & $4.175\times10^{-7}$ s & $1.0858\times10^{18}$ & 0.9978722406 \\
+\path{rate_2.94e20} & \path{no_self_field_collapse_at_1e17} & $4.175\times10^{-7}$ s & $1.0858\times10^{19}$ & 0.9978707626 \\
+\path{rate_2.94e21} & \path{no_self_field_collapse_at_1e17} & $4.175\times10^{-7}$ s & $1.0858\times10^{20}$ & 0.9978560444 \\
+\hline
+\end{longtable}
+\normalsize
+
+The selected local field metric is
+\path{field_fraction_mean_0_400m_r42m}. A value of 1.0 means the local field
+matches the initial field magnitude. A value near 0.998 means only a small
+field reduction at the $10^{17}$ threshold. The smallest selected field
+fraction at threshold in the accepted final cases is 0.9978560444, from the
+highest-rate case.
+
+\section{What Gourbin 2024 Tested}
+
+The paper setup uses a cylindrical storm-like region at about 12 km altitude,
+with a strong acceleration field over the lower 400 m and a compact
+hemispherical source of 1 MeV seed electrons. The published work asks whether
+the avalanche can quench itself by producing enough low-energy electrons and
+ions to screen the field.
+
+For comparison, the important paper figure targets are:
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{0.18\linewidth}p{0.37\linewidth}p{0.36\linewidth}}
+\hline
+Paper figure & What Gourbin plotted & Accepted v3 comparison \\
+\hline
+Figure 1 & Low-energy electron density map in the RZ domain & Paper density target with the accepted v3 final density scale \\
+Figure 2 & Low-energy electron density profiles versus altitude for nine rates & Extracted paper profiles plus accepted v3 peak low-energy density scale \\
+Figure 3 & Electron and photon counts versus time & Extracted paper time series plus accepted v3 final electron/photon endpoints \\
+Figure 4 & Final electron and photon counts versus injected/source electrons & Extracted paper final counts plus accepted v3 final counts \\
+Extra & Field self-quenching & Accepted v3 threshold metric: no collapse at $10^{17}$ represented electrons \\
+\hline
+\end{longtable}
+
+\section{Current C++ WarpX/AMReX Code Structure}
+
+The implementation is a C++ WarpX executable with a Gourbin/AMReX overlay. The
+high-energy particles are native WarpX species. The low-energy plasma response
+is stored on AMReX mesh fields. The field is updated through the selected
+field-feedback path and guarded by final-mode validators and postrun
+provenance checks.
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{0.23\linewidth}p{0.34\linewidth}p{0.34\linewidth}}
+\hline
+Component & Main files or directory & Purpose \\
+\hline
+Low-energy fluid & \path{LowEnergyFluidState.*} & Stores low-energy electrons, positive ions, negative ions, conductivity, and Maxwell time on AMReX grids. \\
+Conductivity-Poisson solver & \path{ConductivityPoissonSolver.*} & Solves the electric potential and field response from charge and conductivity. \\
+AMReX advance layer & \path{GourbinAmrexAdvance.*} & Coordinates one mesh-fluid and field update. \\
+WarpX coupling & \path{GourbinWarpXCoupling.*} & Binds native WarpX fields and particles to the Gourbin AMReX solver. \\
+Particle/photon transport & \path{GourbinParticleInteraction.*} & Handles electron, photon, and positron interactions, including stochastic subcycling and guard diagnostics. \\
+Interaction tables & \path{GourbinInteractionTables.*} and v3 photon-feedback table data & Loads the selected electron, photon, and positron interaction data. \\
+Deterministic random numbers & \path{GourbinRng.*} & Keeps Monte Carlo sampling reproducible across runs. \\
+Final validation & \path{scripts/validate_gourbin_amrex_final_requirements.py} & Rejects stale, mixed, legacy, debug, or nonselected final-looking artifacts. \\
+\hline
+\end{longtable}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.84\linewidth]{gourbin_report_figures/figure6_current_code_flow.png}
+  \caption{Accepted v3 final-path data flow. WarpX moves high-energy electrons, photons, and positrons; C++ interaction code creates low-energy mesh sources; AMReX updates density, conductivity, and field feedback; strict postrun checks accept only the selected final evidence family.}
+\end{figure}
+
+\section{Numerical Model Requirements}
+
+The accepted model is intended to represent Gourbin's coupled high-energy
+transport, low-energy fluid, and self-consistent field-feedback structure. The
+final production requirements are:
+
+\begin{itemize}
+  \item schema-3 v3 electron/photon/positron photon-feedback interaction data;
+  \item native WarpX high-energy species for electrons, photons, and positrons;
+  \item AMReX mesh fields for low-energy electrons, ions, conductivity, and
+  field feedback;
+  \item RZ cylindrical geometry with the paper source channel and acceleration
+  region;
+  \item stochastic transport subcycling with optical-depth and table-energy
+  guards;
+  \item MPI Slurm execution through the OLIVIA final wrappers;
+  \item strict analyzer and summarizer acceptance before any science claim.
+\end{itemize}
+
+\section{Figure-By-Figure Comparison With Gourbin}
+
+\subsection{Figure 1: Density Map}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.98\linewidth]{gourbin_report_figures/figure1_density_map_comparison.png}
+  \caption{Gourbin Figure 1 shows a low-energy electron density map. The accepted v3 comparison uses the paper target and overlays the selected final highest-rate density scale from the OLIVIA final array.}
+\end{figure}
+
+\subsection{Figure 2: Density Profiles}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.98\linewidth]{gourbin_report_figures/figure2_density_profiles_comparison.png}
+  \caption{Gourbin Figure 2 plots low-energy electron density profiles versus altitude for the nine source rates. The accepted v3 panel compares the final highest-rate low-energy density scale with the extracted Gourbin profile scale.}
+\end{figure}
+
+\subsection{Figure 3: Electron And Photon Time Series}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.98\linewidth]{gourbin_report_figures/figure3_time_series_comparison.png}
+  \caption{Gourbin Figure 3 gives electron and photon counts versus time. The accepted v3 panel shows final-array electron and photon endpoints for the selected nine-case evidence family.}
+\end{figure}
+
+\subsection{Figure 4: Final Counts}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.92\linewidth]{gourbin_report_figures/figure4_final_counts_comparison.png}
+  \caption{Gourbin Figure 4 plots final electron and photon counts versus injected/source electrons. The accepted v3 markers show the completed OLIVIA final-array counts.}
+\end{figure}
+
+\subsection{Accepted Field-Collapse Metric}
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.98\linewidth]{gourbin_report_figures/figure5_corrected_local_quench_threshold.png}
+  \caption{Accepted v3 final threshold metric. The five threshold-crossing cases remain near the initial local field, so the selected final result is no self-field collapse at $10^{17}$ represented electrons.}
+\end{figure}
+
+\section{Beginner Glossary}
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{0.28\linewidth}p{0.62\linewidth}}
+\hline
+Term & Meaning \\
+\hline
+Macro-particle & One simulated particle record representing many real particles. \\
+Weighted real electron count & Sum of macro-particle weights, interpreted as represented real electrons. \\
+Low-energy mesh electron & An electron below the kinetic cutoff, stored as density on the AMReX grid instead of as a WarpX particle. \\
+Positive and negative ion fields & AMReX mesh-fluid ion densities that affect charge balance and conductivity. \\
+Photon feedback & Photons made by energetic particles later create additional charged particles. \\
+Conductivity & How easily the low-energy plasma can discharge the electric field. \\
+Poisson field solve & The field calculation that updates electric potential and electric field from charge and conductivity. \\
+Selected local field fraction & The field metric used by the accepted final analyzer, \path{field_fraction_mean_0_400m_r42m}. \\
+Fail closed & A validation style where uncertain, stale, mixed, or incomplete evidence is rejected instead of promoted. \\
+\hline
+\end{longtable}
+
+\section{Final Interpretation}
+
+\begin{longtable}{>{\raggedright\arraybackslash}p{0.25\linewidth}p{0.32\linewidth}p{0.34\linewidth}}
+\hline
+Comparison item & Gourbin 2024 target & Accepted v3 WarpX/AMReX result \\
+\hline
+Geometry & RZ/cylindrical storm-field setup & Same intended RZ geometry and source-region structure \\
+Source & 42 m hemispherical 1 MeV electron source & Same source schedule structure and active channel radius \\
+High-energy transport & Monte Carlo/PIC-style transport & Native WarpX particles with C++ Monte Carlo interactions \\
+Low-energy carriers & Fluid electrons and ions & AMReX mesh low-energy electrons, positive ions, and negative ions \\
+Field feedback & Self-consistent quenching by conductivity & Selected v3 field-feedback path with strict final provenance checks \\
+Density comparison & Figures 1 and 2 & Direct paper targets plus accepted v3 density-scale comparison \\
+Electron/photon growth & Figure 3 & Direct paper targets plus accepted v3 final-array endpoints \\
+Final counts & Figure 4 & Direct paper targets plus accepted v3 final counts \\
+Field reduction & Self-quenching result & No selected-field collapse at $10^{17}$ represented electrons \\
+\hline
+\end{longtable}
+
+The accepted v3 photon-feedback OLIVIA final array is a strict independent
+evaluation of the Gourbin 2024 self-quenching question. It does not reproduce a
+strong self-quenching collapse at the selected $10^{17}$ real-electron
+threshold. The scientifically relevant final statement is narrower and more
+defensible than the earlier development report: under the selected schema-3 v3
+electron/photon/positron photon-feedback MC/PIC configuration, all nine final
+cases passed validation, five cases reached the threshold, and none of those
+five showed self-field collapse by that threshold.
+
+\end{document}
