@@ -18,6 +18,8 @@ external/
 REMOVE_OLIVIA.md
 REMOTE_OLIVIA.md
 QR_olivia_ssh.jpg
+olivia.env
+.olivia.env
 .local_secrets/
 .gitlab_uib_token.txt
 gitlab_uib_token.txt
@@ -27,12 +29,11 @@ gitlab_uib_token.txt
 
 # Large/copyrighted local references
 *.pdf
+*.png
 EFIELD_profile/*.png
 
-# Large downloaded/generated cross-section payloads; keep builder scripts and metadata tracked.
-data/gourbin_2024/hybrid_n2_o2_cross_sections/raw_geant4_g4emlow/*.tar.gz
-data/gourbin_2024/hybrid_n2_o2_cross_sections/warpx_tables/*.dat
-cases/gourbin_2024/seed_schedules/rate_*_seed_schedule.csv
+# Large generated payloads; keep builder scripts and metadata tracked.
+cases/rrea/seed_schedules/rate_*_seed_schedule.csv
 
 # WarpX/openPMD/generated simulation outputs
 runs*/
@@ -41,9 +42,9 @@ validation/
 tmp/
 warpx_used_inputs*
 diags/
-cases/gourbin_2024/final_solver_*_smoke/
-cases/gourbin_2024/final_solver_execution_scaffold/
-cases/gourbin_2024/final_solver_provenance_rehearsal/
+cases/rrea/final_solver_*_smoke/
+cases/rrea/final_solver_execution_scaffold/
+cases/rrea/final_solver_provenance_rehearsal/
 *.bp
 *.bp4
 *.bp5
@@ -53,6 +54,14 @@ cases/gourbin_2024/final_solver_provenance_rehearsal/
 *.vti
 *.vtr
 *.pmd
+
+# Native build directories
+build_smoke/
+native_amrex_rrea/build_smoke/
+native_amrex_rrea/build/
+
+# AMReX profiler backtraces
+Backtrace.*
 
 # Logs and local scratch
 .codex_tmp/

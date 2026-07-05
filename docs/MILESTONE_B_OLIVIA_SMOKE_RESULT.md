@@ -2,14 +2,14 @@
 
 Status: complete for Milestone B coupling evidence.
 
-Reviewed source commit: `cffbde6` (`codex/gourbin-milestone-b`).
-Bundle artifact tag: `gourbin-warpx-milestone-b-2026-06-23` after the
+Reviewed source commit: `cffbde6` (`codex/rrea-milestone-b`).
+Bundle artifact tag: `rrea-warpx-milestone-b-2026-06-23` after the
 regenerated review bundle is committed.
 
 ## Scope
 
 This ledger covers the Milestone B build-smoke and hardening checks only. It is
-not a final Gourbin production run, it does not run the nine paper cases, and it
+not a final RREA production run, it does not run the nine paper cases, and it
 does not promote `amrex_final_physics_ready`.
 
 Milestone B status:
@@ -43,11 +43,11 @@ Quota snapshots used for the final passing jobs:
 - State: `COMPLETED`, elapsed `00:07:48`, batch MaxRSS `12489252K`.
 - Accounting: consumed `2.9` billing hours and `0.0` GPU hours.
 - Standard RZ smoke: passed.
-- Gourbin-enabled smoke: passed.
+- RREA-enabled smoke: passed.
 - Required log line present:
-  `Gourbin RREA coupling initialized: implicit conductivity Poisson`.
+  `RREA coupling initialized: implicit conductivity Poisson`.
 - Required log line present:
-  `Gourbin RREA replacing WarpX electrostatic Poisson`.
+  `RREA replacing WarpX electrostatic Poisson`.
 - Native seed count: `native_rrea_electrons_count=3`.
 - Final reduced row included:
   `injected_macro_count=3`, `native_seed_particle_count=3`,
@@ -69,7 +69,7 @@ Quota snapshots used for the final passing jobs:
   count, hook counters, Poisson replacement counters, and mesh-field norms in
   the reduced diagnostics.
 - First-step `div_j_pic` guard passed with `rho_pic_old_initialized=1`.
-- Adapter-layout regression passed with `gourbin.force_field_adapters=1` and
+- Adapter-layout regression passed with `rrea.force_field_adapters=1` and
   `poisson_replaced_count=2`.
 
 Superseded debugging jobs before the passing run exposed harness issues and were
@@ -82,7 +82,7 @@ not promoted: `1339841`, `1339889`, `1340018`, `1340039`, and `1340063`.
 - Build-smoke Slurm stdout: `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/warpx_amrex_build_1340080.out`
 - Build-smoke Slurm stderr: `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/warpx_amrex_build_1340080.err`
 - Smoke output directory: `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/olivia_amrex_build_smoke_1340080`
-- Hardening Slurm stdout: `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/gourbin_b_hardening_1340150.out`
-- Hardening Slurm stderr: `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/gourbin_b_hardening_1340150.err`
+- Hardening Slurm stdout: `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/rrea_b_hardening_1340150.out`
+- Hardening Slurm stderr: `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/rrea_b_hardening_1340150.err`
 - Hardening output directory: `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/milestone_b_hardening_1340150`
 - Hardening report JSON: `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/milestone_b_hardening_1340150/milestone_b_hardening_report.json`

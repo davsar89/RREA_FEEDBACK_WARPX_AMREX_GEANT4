@@ -1,7 +1,7 @@
 # OLIVIA Command Workflow Notes
 
 These notes capture the non-sensitive command patterns that worked from the
-Windows/WSL workspace during the 2026-06-23 WarpX/Gourbin OLIVIA smoke work.
+Windows/WSL workspace during the 2026-06-23 WarpX/RREA OLIVIA smoke work.
 They are intentionally separate from `REMOTE_OLIVIA.md` and the ignored TOTP
 guide. Do not add passwords, QR payloads, TOTP secrets, or live TOTP codes here.
 

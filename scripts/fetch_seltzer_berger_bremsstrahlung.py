@@ -21,7 +21,7 @@ from urllib.request import Request, urlopen
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_OUTPUT_DIR = ROOT / "data" / "gourbin_2024" / "reference_tables"
+DEFAULT_OUTPUT_DIR = ROOT / "data" / "rrea" / "reference_tables"
 DEFAULT_BREMX_URL = (
     "https://raw.githubusercontent.com/openmc-dev/openmc/develop/openmc/data/BREMX.DAT"
 )
@@ -32,7 +32,7 @@ GEANT4_SB_DOC_URL = (
 OPENMC_PHOTON_DOC_URL = (
     "https://docs.openmc.org/en/stable/_modules/openmc/data/photon.html"
 )
-USER_AGENT = "WarpX-Gourbin-2024-seltzer-berger/1.0"
+USER_AGENT = "WarpX-RREA-seltzer-berger/1.0"
 ELECTRON_REST_ENERGY_MEV = 0.510_998_950_00
 
 DRY_AIR_WEIGHT_FRACTIONS = {
@@ -367,7 +367,7 @@ def update_reference_manifest(
             if row.get("table_id") != table_output.table_id:
                 rows.append(row)
     manifest = {
-        "description": "Numeric dry-air reference tables for Gourbin 2024 validation.",
+        "description": "Numeric dry-air reference tables for RREA validation.",
         "status": "parsed_numeric_tables",
         "table_count": len(rows),
         "parsed_count": sum(1 for row in rows if row.get("status") == "parsed"),

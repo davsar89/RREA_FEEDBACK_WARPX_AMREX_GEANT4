@@ -1,0 +1,10 @@
+case_id,injection_rate_per_s,input_path,seed_schedule_path,geometry_dims,domain_radius_m,domain_height_m,acceleration_z_max_m,electric_field_v_per_m,template_scope
+rate_2.94e13,29400000000000.0,cases\rrea\warpx_rz_templates\rate_2.94e13\inputs,cases\rrea\seed_schedules\rate_2.94e13_seed_schedule.csv,RZ,1200.0,3000.0,400.0,400000.0,geometry_source_setup_not_validated_final_run
+rate_2.94e14,294000000000000.0,cases\rrea\warpx_rz_templates\rate_2.94e14\inputs,cases\rrea\seed_schedules\rate_2.94e14_seed_schedule.csv,RZ,1200.0,3000.0,400.0,400000.0,geometry_source_setup_not_validated_final_run
+rate_2.94e15,2940000000000000.0,cases\rrea\warpx_rz_templates\rate_2.94e15\inputs,cases\rrea\seed_schedules\rate_2.94e15_seed_schedule.csv,RZ,1200.0,3000.0,400.0,400000.0,geometry_source_setup_not_validated_final_run
+rate_2.94e16,2.94e+16,cases\rrea\warpx_rz_templates\rate_2.94e16\inputs,cases\rrea\seed_schedules\rate_2.94e16_seed_schedule.csv,RZ,1200.0,3000.0,400.0,400000.0,geometry_source_setup_not_validated_final_run
+rate_2.94e17,2.94e+17,cases\rrea\warpx_rz_templates\rate_2.94e17\inputs,cases\rrea\seed_schedules\rate_2.94e17_seed_schedule.csv,RZ,1200.0,3000.0,400.0,400000.0,geometry_source_setup_not_validated_final_run
+rate_2.94e18,2.94e+18,cases\rrea\warpx_rz_templates\rate_2.94e18\inputs,cases\rrea\seed_schedules\rate_2.94e18_seed_schedule.csv,RZ,1200.0,3000.0,400.0,400000.0,geometry_source_setup_not_validated_final_run
+rate_2.94e19,2.94e+19,cases\rrea\warpx_rz_templates\rate_2.94e19\inputs,cases\rrea\seed_schedules\rate_2.94e19_seed_schedule.csv,RZ,1200.0,3000.0,400.0,400000.0,geometry_source_setup_not_validated_final_run
+rate_2.94e20,2.94e+20,cases\rrea\warpx_rz_templates\rate_2.94e20\inputs,cases\rrea\seed_schedules\rate_2.94e20_seed_schedule.csv,RZ,1200.0,3000.0,400.0,400000.0,geometry_source_setup_not_validated_final_run
+rate_2.94e21,2.94e+21,cases\rrea\warpx_rz_templates\rate_2.94e21\inputs,cases\rrea\seed_schedules\rate_2.94e21_seed_schedule.csv,RZ,1200.0,3000.0,400.0,400000.0,geometry_source_setup_not_validated_final_run

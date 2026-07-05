@@ -6,14 +6,14 @@ Final status: blocked pending production-table review, two-rate pilot, and final
 
 This ledger records the Slurm-only OLIVIA validation of the Milestone C
 transport scaffold. It is not a two-rate pilot, not a nine-case paper run, and
-not final Gourbin production.
+not final RREA production.
 
 ## Source And Quota
 
 - OLIVIA-tested source commit: `870feca`.
 - Evidence artifact status: committed as the Milestone C OLIVIA smoke evidence
   artifact; exact artifact commit is identified by the
-  `gourbin-warpx-milestone-c-olivia-smoke-2026-06-23` Git tag rather than
+  `rrea-warpx-milestone-c-olivia-smoke-2026-06-23` Git tag rather than
   embedded self-referentially in this file.
 - Remote source marker:
   `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/repo_amrex_latest/CODEX_SOURCE_COMMIT`
@@ -34,8 +34,8 @@ not final Gourbin production.
   `12523776K`.
 - Installed executable:
   `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/opt_26_06/warpx-26.06-rz-mpi/bin/warpx.rz`.
-- Required Gourbin-enabled smoke line present:
-  `Gourbin smoke checks passed`.
+- Required RREA-enabled smoke line present:
+  `RREA smoke checks passed`.
 - Build log:
   `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/warpx_amrex_build_1355837.out`.
 
@@ -53,7 +53,7 @@ Passing debug jobs after the diagnostics fix:
 - Four-rank replacement debug: job `1355893`, `COMPLETED`,
   elapsed `00:00:04`, exit code `0:0`.
 - Four-rank debug reduced CSV:
-  `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_mpi_replacement_debug_1355893/gourbin_reduced.csv`.
+  `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/rrea_mpi_replacement_debug_1355893/rrea_reduced.csv`.
 
 Superseded isolation jobs:
 
@@ -76,9 +76,9 @@ Superseded isolation jobs:
 - Summary JSON:
   `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/milestone_c_transport_smoke_1355898/milestone_c_transport_smoke_summary.json`.
 - Slurm stdout:
-  `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/gourbin_c_transport_1355898.out`.
+  `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/rrea_c_transport_1355898.out`.
 - Slurm stderr:
-  `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/gourbin_c_transport_1355898.err`.
+  `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/rrea_c_transport_1355898.err`.
 
 Official summary checks:
 
@@ -95,7 +95,7 @@ Official summary checks:
 
 ## Final Gate
 
-Milestone C transport smoke is passed, but final Gourbin production remains
+Milestone C transport smoke is passed, but final RREA production remains
 blocked. Do not run the two-rate pilot, nine paper cases, or final Slurm array
 from this evidence alone.
 

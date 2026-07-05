@@ -1,0 +1,73 @@
+{
+  "campaign": "geant4_positron_brems_spectrum_2026_07",
+  "description": "Geant4 10.7.4 G4EmStandardPhysics_option4 eBremSB per-energy photon-energy spectra for e- and e+ in dry air; per-energy kappa=k/E histograms for the positron/electron shape ratio (Part B of the GS + positron-brems upgrade).",
+  "energy_ladder_MeV": [
+    0.05,
+    0.1,
+    0.2,
+    0.5,
+    1.0,
+    2.0,
+    5.0,
+    10.0,
+    20.0,
+    50.0,
+    100.0
+  ],
+  "geant4_version": "10.7.4",
+  "generator": "tools/geant4_reference_dump/g4_brems_spectrum_dump.cc + postprocess_brems_spectrum.py",
+  "kappa_max": 1.0,
+  "kappa_min": 0.01,
+  "material": "G4_AIR (dense proxy 1 g/cm3, density-independent brems shape)",
+  "n_bins": 64,
+  "physics_list": "G4EmStandardPhysics_option4",
+  "species": {
+    "electron": {
+      "kappa_range": [
+        0.01,
+        1.0
+      ],
+      "n_bins": 64,
+      "sha256": "c075c9162980cf52c474ec799bacbd97eaf86f36490a66f8eed119dfa06816ba",
+      "species": "electron",
+      "used_emissions_per_MeV": {
+        "0.05": 16809,
+        "0.1": 26610,
+        "0.2": 33276,
+        "0.5": 36749,
+        "1.0": 52191,
+        "10.0": 129990,
+        "100.0": 0,
+        "2.0": 68751,
+        "20.0": 152365,
+        "5.0": 101262,
+        "50.0": 148610
+      },
+      "window_fraction": 0.5
+    },
+    "positron": {
+      "kappa_range": [
+        0.01,
+        1.0
+      ],
+      "n_bins": 64,
+      "sha256": "b6279b65b0539ea74ad5d9add00d20d33abf90e89683ef6cfd4478b1926b79eb",
+      "species": "positron",
+      "used_emissions_per_MeV": {
+        "0.05": 6890,
+        "0.1": 11878,
+        "0.2": 15171,
+        "0.5": 17663,
+        "1.0": 25674,
+        "10.0": 65880,
+        "100.0": 104475,
+        "2.0": 33995,
+        "20.0": 76675,
+        "5.0": 51156,
+        "50.0": 97624
+      },
+      "window_fraction": 0.5
+    }
+  },
+  "window_fraction": 0.5
+}

@@ -1,0 +1,26 @@
+{
+  "description": "Required outputs for each final RREA paper scan case.",
+  "required_outputs": [
+    "time_series.csv",
+    "density_profile.csv",
+    "field_profile.csv",
+    "summary.json",
+    "weighted_high_energy_electrons_ge_1MeV_vs_time",
+    "weighted_photons_ge_1keV_vs_time",
+    "macro_particle_counts_vs_time",
+    "low_energy_density_lt_1keV",
+    "field_collapse_metrics",
+    "injected_physical_count_vs_time"
+  ],
+  "thresholds": {
+    "electron_count_threshold_eV": 1000000.0,
+    "photon_count_threshold_eV": 1000.0,
+    "low_energy_density_cutoff_eV": 1000.0
+  },
+  "diagnostic_units": {
+    "weighted_counts": "real particles represented by macro-particle weights",
+    "macro_counts": "tracked computational macro-particles",
+    "density": "m^-3",
+    "field_fraction": "E/E0"
+  }
+}

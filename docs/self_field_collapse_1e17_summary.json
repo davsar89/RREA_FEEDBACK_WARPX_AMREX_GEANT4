@@ -6,7 +6,7 @@
     "no_self_field_collapse_at_1e17": 5
   },
   "strict_final_issues": [],
-  "selected_physics_manifest": "cases/gourbin_2024/final_selected_physics_manifest.json",
+  "selected_physics_manifest": "cases/rrea/final_selected_physics_manifest.json",
   "selected_table_manifest_sha256": "5e4ba152b832fa6b248d7616daab397524b30b46fa4636586e70d43e4d304d21",
   "rows": [
     {
@@ -22,7 +22,7 @@
       "field_fraction_min_0_400m": 0.75,
       "field_fraction_p10_0_400m": 1.0008563916589115,
       "table_manifest_sha256": "5e4ba152b832fa6b248d7616daab397524b30b46fa4636586e70d43e4d304d21",
-      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_v3_self_field_final_1372150/rate_2.94e13/gourbin_reduced.csv"
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/rrea_v3_self_field_final_1372150/rate_2.94e13/rrea_reduced.csv"
     },
     {
       "case_id": "rate_2.94e14",
@@ -37,7 +37,7 @@
       "field_fraction_min_0_400m": 0.75,
       "field_fraction_p10_0_400m": 1.0008563916589115,
       "table_manifest_sha256": "5e4ba152b832fa6b248d7616daab397524b30b46fa4636586e70d43e4d304d21",
-      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_v3_self_field_final_1372150/rate_2.94e14/gourbin_reduced.csv"
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/rrea_v3_self_field_final_1372150/rate_2.94e14/rrea_reduced.csv"
     },
     {
       "case_id": "rate_2.94e15",
@@ -52,7 +52,7 @@
       "field_fraction_min_0_400m": 0.75,
       "field_fraction_p10_0_400m": 1.0008563916589115,
       "table_manifest_sha256": "5e4ba152b832fa6b248d7616daab397524b30b46fa4636586e70d43e4d304d21",
-      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_v3_self_field_final_1372150/rate_2.94e15/gourbin_reduced.csv"
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/rrea_v3_self_field_final_1372150/rate_2.94e15/rrea_reduced.csv"
     },
     {
       "case_id": "rate_2.94e16",
@@ -67,7 +67,7 @@
       "field_fraction_min_0_400m": 0.75,
       "field_fraction_p10_0_400m": 1.0008563916589115,
       "table_manifest_sha256": "5e4ba152b832fa6b248d7616daab397524b30b46fa4636586e70d43e4d304d21",
-      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_v3_self_field_final_1372150/rate_2.94e16/gourbin_reduced.csv"
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/rrea_v3_self_field_final_1372150/rate_2.94e16/rrea_reduced.csv"
     },
     {
       "case_id": "rate_2.94e17",
@@ -82,7 +82,7 @@
       "field_fraction_min_0_400m": 0.75,
       "field_fraction_p10_0_400m": 1.000856471066461,
       "table_manifest_sha256": "5e4ba152b832fa6b248d7616daab397524b30b46fa4636586e70d43e4d304d21",
-      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_v3_self_field_final_1372150/rate_2.94e17/gourbin_reduced.csv"
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/rrea_v3_self_field_final_1372150/rate_2.94e17/rrea_reduced.csv"
     },
     {
       "case_id": "rate_2.94e18",
@@ -97,7 +97,7 @@
       "field_fraction_min_0_400m": 0.75,
       "field_fraction_p10_0_400m": 1.0008563916589115,
       "table_manifest_sha256": "5e4ba152b832fa6b248d7616daab397524b30b46fa4636586e70d43e4d304d21",
-      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_v3_self_field_final_1372150/rate_2.94e18/gourbin_reduced.csv"
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/rrea_v3_self_field_final_1372150/rate_2.94e18/rrea_reduced.csv"
     },
     {
       "case_id": "rate_2.94e19",
@@ -112,7 +112,7 @@
       "field_fraction_min_0_400m": 0.75,
       "field_fraction_p10_0_400m": 1.0008564330599274,
       "table_manifest_sha256": "5e4ba152b832fa6b248d7616daab397524b30b46fa4636586e70d43e4d304d21",
-      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_v3_self_field_final_1372150/rate_2.94e19/gourbin_reduced.csv"
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/rrea_v3_self_field_final_1372150/rate_2.94e19/rrea_reduced.csv"
     },
     {
       "case_id": "rate_2.94e20",
@@ -127,7 +127,7 @@
       "field_fraction_min_0_400m": 0.75,
       "field_fraction_p10_0_400m": 1.0008564386735728,
       "table_manifest_sha256": "5e4ba152b832fa6b248d7616daab397524b30b46fa4636586e70d43e4d304d21",
-      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_v3_self_field_final_1372150/rate_2.94e20/gourbin_reduced.csv"
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/rrea_v3_self_field_final_1372150/rate_2.94e20/rrea_reduced.csv"
     },
     {
       "case_id": "rate_2.94e21",
@@ -142,7 +142,7 @@
       "field_fraction_min_0_400m": 0.75,
       "field_fraction_p10_0_400m": 1.000856418931699,
       "table_manifest_sha256": "5e4ba152b832fa6b248d7616daab397524b30b46fa4636586e70d43e4d304d21",
-      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gourbin_v3_self_field_final_1372150/rate_2.94e21/gourbin_reduced.csv"
+      "reduced_csv": "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/rrea_v3_self_field_final_1372150/rate_2.94e21/rrea_reduced.csv"
     }
   ]
 }

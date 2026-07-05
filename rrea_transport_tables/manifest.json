@@ -1,0 +1,691 @@
+{
+  "brems_photon_cutoff_fraction": 0.05,
+  "current_best_available_runtime_ready": true,
+  "density_scaling": {
+    "inverse_m_stp": "multiply by rho/rho0",
+    "mfp_m_stp": "divide by rho/rho0",
+    "multiple_scattering": "Goudsmit-Saunderson: n = (rho/rho0)*step_m/lambda_el_m_stp(E); few-collision Poisson single scatters below n=10, GS 2D inverse-CDF above; old elastic proxy and Wentzel tables forbidden",
+    "stopping_eV_per_m_stp": "multiply by rho/rho0; density-effect recompute required for large high-energy density excursions"
+  },
+  "electron_collision_loss_scale": 1.0,
+  "electron_collision_loss_scale_status": "physical_default_after_2026_07_transport_fixes",
+  "electron_scattering_theta_scale": 1.0,
+  "electron_scattering_theta_scale_status": "physical_default_after_2026_07_transport_fixes",
+  "hard_bhabha_mfp_scale_policy": "use_hard_moller_mfp_scale_for_calibrated_hard_delta_electron_production_consistency",
+  "hard_constraints": {
+    "do_not_use_old_proxy_cdfs": [
+      "compton_recoil_energy_cdf_air.csv",
+      "compton_scatter_angle_cdf_air.csv",
+      "pair_energy_share_cdf_air.csv",
+      "pair_angle_cdf_air.csv",
+      "photoelectric_electron_energy_air.csv",
+      "electron_elastic_transport_mfp_air.csv",
+      "positron_elastic_transport_mfp_air.csv",
+      "electron_wentzel_large_angle_mfp_air.csv",
+      "positron_wentzel_large_angle_mfp_air.csv"
+    ],
+    "old_independent_compton_pair_cdfs_forbidden_for_schema4": true,
+    "old_positron_elastic_proxy_forbidden": true,
+    "photoelectric_constant_binding_proxy_forbidden": true,
+    "photoelectric_shell_subshell_cdf_required_for_schema4": true,
+    "photon_energy_rate_yield_consistency_required": true,
+    "xcom_edge_aware_interpolation_required": true
+  },
+  "hard_moller_loss_supplied": true,
+  "hard_moller_mfp_scale": 1.0,
+  "hard_moller_mfp_scale_status": "physical_default_after_2026_07_transport_fixes",
+  "hard_moller_model": "integrated_free_electron_moller_delta_ray",
+  "hard_moller_secondary_threshold_eV": 100000.0,
+  "name": "rrea_mc_pic_full_transport",
+  "photon_channel_policy": "charged_feedback_excludes_rayleigh_by_default; p_rayleigh_if_full_photon_transport is not included in charged-feedback sampling",
+  "photon_feedback": "enabled",
+  "physics_validation_status": "passed_final_candidate",
+  "positron_transport": "enabled",
+  "process_status": {
+    "brems_angle": {
+      "artifact": "brems_photon_angle_model_air.csv; scripts/runtime_reference_samplers.py",
+      "minimum_runtime_requirement": "runtime_Tsai_Geant4_style_angle_sampler_with_isotropic_phi",
+      "process": "brems_angle",
+      "status": "runtime_sampler_final_ready"
+    },
+    "brems_rate_energy_cdf": {
+      "artifact": "bremsstrahlung_mfp_air.csv; brems_photon_energy_cdf_air.csv",
+      "minimum_runtime_requirement": "sample_CDF_from_same_cutoff_and_subtract_sampled_photon_energy",
+      "process": "brems_rate_energy_cdf",
+      "status": "source_anchored_final_candidate"
+    },
+    "compton_final_state": {
+      "artifact": "compton_final_state_model_air.csv; scripts/runtime_reference_samplers.py",
+      "minimum_runtime_requirement": "schema4_free_electron_Klein_Nishina_single_draw_couples_energy_angle_and_momentum",
+      "process": "compton_final_state",
+      "status": "runtime_sampler_final_ready"
+    },
+    "elastic_multiple_scattering": {
+      "artifact": "electron_gs_angle_cdf_air.csv; positron_gs_angle_cdf_air.csv; electron_elastic_mfp_air.csv; positron_elastic_mfp_air.csv (schema5 runtime); electron_multiple_scattering_model_air.csv; positron_multiple_scattering_model_air.csv (schema<=4 audit anchor)",
+      "minimum_runtime_requirement": "Goudsmit_Saunderson_hybrid_few_collision_poisson_plus_gs_inverse_cdf",
+      "process": "elastic_multiple_scattering",
+      "status": "goudsmit_saunderson_screened_rutherford_schema5_final_candidate"
+    },
+    "electron_collision_loss": {
+      "artifact": "electron_collision_loss_air.csv",
+      "minimum_runtime_requirement": "linear_density_scaling_or_density_effect_recompute",
+      "process": "electron_collision_loss",
+      "status": "source_anchored_final_candidate"
+    },
+    "electron_effective_drag": {
+      "artifact": "electron_total_effective_drag_air.csv",
+      "minimum_runtime_requirement": "subtract_explicit_hard_moller_loss; hard_moller_loss_supplied_true; keep_discrete_brems_out_of_continuous_drag",
+      "process": "electron_effective_drag",
+      "status": "source_anchored_final_candidate_with_corrected_hard_moller_subtraction"
+    },
+    "electron_ion_pair_mfp": {
+      "artifact": "electron_ion_pair_mfp_air.csv",
+      "minimum_runtime_requirement": "uses_same_restricted_collision_basis_as_drag",
+      "process": "electron_ion_pair_mfp",
+      "status": "source_anchored_final_candidate_with_restricted_collision_basis"
+    },
+    "electron_radiative_loss": {
+      "artifact": "electron_radiative_loss_air.csv",
+      "minimum_runtime_requirement": "do_not_double_count_discrete_brems",
+      "process": "electron_radiative_loss",
+      "status": "source_anchored_final_candidate"
+    },
+    "pair_final_state": {
+      "artifact": "pair_final_state_model_air.csv",
+      "minimum_runtime_requirement": "implemented_runtime_cascade_sampler_with_energy_momentum_conservation_nuclear_recoil_local_deposit_triplet_recoil_ion_bookkeeping",
+      "process": "pair_final_state",
+      "status": "pair_correlated_kinematic_runtime_final_candidate"
+    },
+    "photoelectric_secondaries": {
+      "artifact": "photoelectric_subshell_cdf_air.csv; source_data/photoelectric_subshell_air_source.csv",
+      "minimum_runtime_requirement": "select_element_shell_subshell; subtract_binding_energy; deposit_relaxation_energy_locally",
+      "process": "photoelectric_secondaries",
+      "status": "photoelectric_shell_subshell_final_candidate"
+    },
+    "photon_rates_channels": {
+      "artifact": "photon_interaction_mfp_air.csv; photon_channel_probabilities_air.csv",
+      "minimum_runtime_requirement": "derive_channels_from_component_inverse_lengths",
+      "process": "photon_rates_channels",
+      "status": "source_anchored_final_candidate"
+    },
+    "positron_annihilation": {
+      "artifact": "positron_annihilation_mfp_air.csv; scripts/runtime_reference_samplers.py",
+      "minimum_runtime_requirement": "in_flight_rate_and_at_rest_two_gamma_sampler",
+      "process": "positron_annihilation",
+      "status": "final_candidate_rate_plus_runtime_sampler"
+    },
+    "positron_collision_drag": {
+      "artifact": "positron_collision_loss_air.csv; positron_effective_drag_air.csv; positron_hard_bhabha_mfp_air.csv; positron_hard_bhabha_energy_loss_air.csv; positron_hard_bhabha_secondary_cdf_air.csv",
+      "minimum_runtime_requirement": "Bethe_Bhabha_restricted_drag_plus_explicit_hard_Bhabha_electron_secondaries_and_opposite_charge_field_work",
+      "process": "positron_collision_drag",
+      "status": "validated_final_runtime_model"
+    }
+  },
+  "reference_density_g_cm3": 0.00120479,
+  "reference_density_kg_m3": 1.20479,
+  "review_status": "current_best_available_all_processes_enabled",
+  "runtime_contracts": {
+    "brems_angle_sampler": "runtime_angle_sampler_implemented; old brems angle CDF forbidden",
+    "coupled_compton_sampler": "free_electron_klein_nishina_implemented_or_bound_electron_equivalent_required",
+    "debug_channel_scaling_forbidden_in_final_templates": true,
+    "elastic_model": "goudsmit_saunderson_hybrid",
+    "gs_few_collision_threshold_n": 10.0,
+    "gs_isotropic_above_n": 100000.0,
+    "loader_may_load_for_validation": true,
+    "multiple_scattering": "Goudsmit-Saunderson screened-Rutherford hybrid (schema 5): few-collision Poisson single scatters below n=10, GS 2D (energy x path) inverse-CDF angle above; transport MFP = 1/G_1; Wentzel large-angle tables retired/forbidden",
+    "pair_sampler": "runtime_correlated_bethe_heitler_tsai_pair_sampler_integrated; thresholds_and_triplet_recoil_bookkeeping_enforced",
+    "photoelectric_sampler": "photoelectric_subshell_cdf_air_loaded; select_element_shell_subshell; subtract_binding_energy; deposit_relaxation_energy_locally",
+    "positron_annihilation": "rate_table_present; runtime in-flight/at-rest annihilation implemented",
+    "positron_brems_angle_policy": "shared_tsai",
+    "positron_brems_spectrum_policy": "electron_SB_DCS_times_geant4_e+_e-_MC_shape_ratio; rate on geant4 R(E) path",
+    "positron_gs_policy": "shared_screened_rutherford_no_mott_split",
+    "positron_transport": "Bethe-Bhabha restricted collision, hard Bhabha explicit secondaries, discrete e+ brems, in-flight/at-rest two-gamma annihilation integrated",
+    "runtime_contracts_enabled_by_default": true,
+    "schema4_best_available_runtime_default": true
+  },
+  "runtime_model_tables": [
+    {
+      "name": "brems_photon_angle_model_air",
+      "path": "mc_tables/brems_photon_angle_model_air.csv",
+      "runtime_role": "geant4_tsai_brems_angle_contract",
+      "sha256": "57edda73ada5997c12871a18775f2ef94f312b166e4166233348f783c79d137a",
+      "source_status": "runtime_sampler_final_ready"
+    },
+    {
+      "name": "compton_final_state_model_air",
+      "path": "mc_tables/compton_final_state_model_air.csv",
+      "runtime_role": "free_electron_kn_coupled_sampler_contract",
+      "sha256": "4d51acab8af14707e29a0ff1230d952301e3a5ec443053f272d95a184c23fedf",
+      "source_status": "runtime_sampler_final_ready"
+    },
+    {
+      "name": "pair_final_state_model_air",
+      "path": "mc_tables/pair_final_state_model_air.csv",
+      "runtime_role": "runtime_correlated_pair_final_state_contract",
+      "sha256": "342bf57c36fe62bd0f73fb4d28bd248e333613ff26715a45b8cacc8f980405a8",
+      "source_status": "runtime_sampler_final_ready"
+    },
+    {
+      "name": "photoelectric_secondary_model_air",
+      "path": "mc_tables/photoelectric_secondary_model_air.csv",
+      "runtime_role": "legacy_contract_documentation_only_photoelectric_subshell_cdf_is_runtime_source",
+      "sha256": "dc0e3aa34f011caf70482f43a3c8c73205893c3b61ee3a9a464cea4dc494c16c",
+      "source_status": "superseded_by_photoelectric_subshell_cdf_air"
+    }
+  ],
+  "schema_version": 5,
+  "source_data": [
+    {
+      "path": "source_data/electron_hard_moller_energy_loss_on_estar_grid_air.csv",
+      "sha256": "95fdd50c5febea3a18ddaa5c14e09214ab7f9cc11c00cf676e1e9db4837e7b8f"
+    },
+    {
+      "path": "source_data/g4_brems_spectrum_air_electron.csv",
+      "sha256": "c075c9162980cf52c474ec799bacbd97eaf86f36490a66f8eed119dfa06816ba"
+    },
+    {
+      "path": "source_data/g4_brems_spectrum_air_metadata.json",
+      "sha256": "709e1d4be5085ca26c9d836f9b07027003843329133be7d083f38b09a85f2216"
+    },
+    {
+      "path": "source_data/g4_brems_spectrum_air_positron.csv",
+      "sha256": "b6279b65b0539ea74ad5d9add00d20d33abf90e89683ef6cfd4478b1926b79eb"
+    },
+    {
+      "path": "source_data/geant4_pair_finalstate_air.csv",
+      "sha256": "c67e1a1a1c0b5e145ada905f49dbbdf78df785d4aa7f93dcf1077c2a9b2a091f"
+    },
+    {
+      "path": "source_data/geant4_pair_finalstate_air_metadata.json",
+      "sha256": "d3a613d42219e63e605b36fb38ee3aec4423de1a7638153f97ee69ddfb977a94"
+    },
+    {
+      "path": "source_data/geant4_photon_xsec_air.csv",
+      "sha256": "72893aed139863909d83fce0125cc7129d30e0f0d125ad970d22d8d6b3161776"
+    },
+    {
+      "path": "source_data/geant4_photon_xsec_air_metadata.json",
+      "sha256": "3b4ec056b0af2aa13f84374b5e68aa5b0d60e60fb40eb9763ba451f9cd34b215"
+    },
+    {
+      "path": "source_data/geant4_photon_xsec_air_midpoints.csv",
+      "sha256": "539fd7784f38df4f902b17274b0497c2704eabdfa54274703edb84e4ca854aad"
+    },
+    {
+      "path": "source_data/geant4_photon_xsec_air_midpoints_metadata.json",
+      "sha256": "cf531c70050a60a538c1ef36be1be15523d157e2bc1e4bfa392dcbad77429fac"
+    },
+    {
+      "path": "source_data/geant4_positron_brems_suppression_air.csv",
+      "sha256": "42a14dfe55176a503d9206a10fd012806478b751f44da18471e65010f0ce63f5"
+    },
+    {
+      "path": "source_data/geant4_positron_brems_suppression_air_metadata.json",
+      "sha256": "98a68caa25ba61d3fbb68fe4cd57620e958dbb5114e19533358653be470addcd"
+    },
+    {
+      "path": "source_data/nist_estar_air.csv",
+      "sha256": "cb54084e4eb2a9aa7528509e2358286e9b5e433f5843cb16ee14ea271894934e"
+    },
+    {
+      "path": "source_data/nist_estar_air_composition.csv",
+      "sha256": "57f8e84c9587d813728ef3f616ad007fa65f51868c637f2e71ee4e4f22da08ce"
+    },
+    {
+      "path": "source_data/nist_estar_air_metadata.json",
+      "sha256": "bcb9ee4a79d3913d61f15731de30a43ad4093b62cda2c5f6cee67bb8b4587b2b"
+    },
+    {
+      "path": "source_data/nist_xcom_air.csv",
+      "sha256": "02a20198a2f145fddf8612420c8256a9d8882ae4d6064bb4f4090ac2150c510f"
+    },
+    {
+      "path": "source_data/nist_xcom_air_metadata.json",
+      "sha256": "02cbe3896704767d3db95a9b154c92cb2280dd92b04fb412ad7678c0e169179c"
+    },
+    {
+      "path": "source_data/photoelectric_subshell_air_metadata.json",
+      "sha256": "b7dd15ec871b53fe2906f34fbec9816c6912dbe4c2019c693560d30eb240425c"
+    },
+    {
+      "path": "source_data/photoelectric_subshell_air_source.csv",
+      "sha256": "abacea01bde86cf7f68b85b164136690f2ac6b8f2a146f722575c05578159818"
+    },
+    {
+      "path": "source_data/positron_transport_source_metadata.json",
+      "sha256": "e20bf1b8a444893a4be8ff1711e5f81b6cc89f88165e3480a0b44415e2bcd29a"
+    },
+    {
+      "path": "source_data/seltzer_berger_bremx_air_components.csv",
+      "sha256": "9a72c4530170d2bd7d9f7527820720fa7eb0683f2f62758e9f5ae16d4632d918"
+    },
+    {
+      "path": "source_data/seltzer_berger_bremx_air_metadata.json",
+      "sha256": "8c2fbdf5316146bcfd7795fe5eb0a60d9b56928cea4d2006ccdfa9a8e0e1622b"
+    },
+    {
+      "path": "source_data/seltzer_berger_bremx_air_mixture.csv",
+      "sha256": "57a49601e29463b7d437cc9108be2546771ca8b3e3eb3e80f945ddd41de5dd87"
+    },
+    {
+      "path": "source_data/seltzer_berger_bremx_air_reference.json",
+      "sha256": "cbf6f61f23fc3f619861014f3ffd02639db5547dd9d2099ecc5e1ab9bb5b0ec0"
+    }
+  ],
+  "status": "current_best_available_v5_gs_transport",
+  "table_class": "rrea_per_particle_mc_pic_full_transport",
+  "table_variant": "gs_elastic_positron_brems_spectrum_schema5_over_moller_corrected_source_anchored_2026_07",
+  "tables": [
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_collision_loss_air",
+      "path": "mc_tables/electron_collision_loss_air.csv",
+      "primary_value_column": "collision_loss_eV_per_m_stp",
+      "runtime_role": "continuous_collision_source_anchor",
+      "sha256": "fb4d25c68ed2768b4504e9a8519c444438558c5cf870bbfef6f44a4baad0d379",
+      "source_status": "source_anchored_final_candidate",
+      "units": "eV/m",
+      "value_column": "collision_loss_eV_per_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_radiative_loss_air",
+      "path": "mc_tables/electron_radiative_loss_air.csv",
+      "primary_value_column": "radiative_loss_total_eV_per_m_stp",
+      "runtime_role": "radiative_stopping_anchor_do_not_double_count_discrete_brems",
+      "sha256": "fa252ec3de2c6b15b9ccebf98f73ac1c2f485350fe51503eab3c745b0b679564",
+      "source_status": "source_anchored_final_candidate",
+      "units": "eV/m",
+      "value_column": "radiative_loss_total_eV_per_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_soft_radiative_drag_air",
+      "path": "mc_tables/electron_soft_radiative_drag_air.csv",
+      "primary_value_column": "soft_radiative_drag_eV_per_m_stp",
+      "runtime_role": "continuous_sub_cutoff_radiative_drag_no_ion_pairs",
+      "sha256": "fc852178ef44202bf9281d76bfb8d08add55fae91921a0e6b9ea6a73f391e2b7",
+      "source_status": "soft_radiative_2026_07_scattering_fix",
+      "units": "eV/m",
+      "value_column": "soft_radiative_drag_eV_per_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_effective_drag_air",
+      "path": "mc_tables/electron_total_effective_drag_air.csv",
+      "primary_value_column": "collision_loss_restricted_eV_per_m_stp",
+      "runtime_role": "restricted_continuous_collision_drag",
+      "sha256": "0cff9197aafb5a3708341468d9a74850a6905533ab3f4d0363a841ba8a322926",
+      "source_status": "source_anchored_final_candidate",
+      "units": "eV/m",
+      "value_column": "collision_loss_restricted_eV_per_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_ion_pair_mfp_air",
+      "path": "mc_tables/electron_ion_pair_mfp_air.csv",
+      "primary_value_column": "ion_pair_mfp_m_stp",
+      "runtime_role": "restricted_collision_ion_pair_spacing",
+      "sha256": "fdf0f959c8ddd95f03fb26a819f2af3698d1ae26c4e75129ba6762d6631ff50a",
+      "source_status": "source_anchored_final_candidate",
+      "units": "m",
+      "value_column": "ion_pair_mfp_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_hard_moller_mfp_air",
+      "path": "mc_tables/electron_hard_moller_mfp_air.csv",
+      "primary_value_column": "hard_moller_mfp_m",
+      "runtime_role": "explicit_hard_moller_event_mfp",
+      "sha256": "8f6e8cc0756add5e38f7b666c8b454b829b312e36f08878ec2a9faa9cb997119",
+      "source_status": "corrected_moller_validated",
+      "units": "m",
+      "value_column": "hard_moller_mfp_m"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_hard_moller_energy_loss_air",
+      "path": "mc_tables/electron_hard_moller_energy_loss_air.csv",
+      "primary_value_column": "hard_moller_energy_loss_eV_per_m",
+      "runtime_role": "explicit_hard_moller_expected_loss",
+      "sha256": "ce621845c6761f417881744c2610caf114d2ca99988b1b08a7c649fd7b0cd950",
+      "source_status": "corrected_moller_validated",
+      "units": "eV/m",
+      "value_column": "hard_moller_energy_loss_eV_per_m"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_moller_secondary_cdf_air",
+      "path": "mc_tables/electron_moller_secondary_cdf_air.csv",
+      "primary_value_column": "secondary_energy_eV",
+      "runtime_role": "explicit_hard_moller_secondary_energy_cdf",
+      "sha256": "b4df6598bb1db253d5a145f6abf9e55ff0cb665e440184c612c13b9350ef6f8a",
+      "source_status": "corrected_moller_validated",
+      "table_kind": "conditional_cdf",
+      "units": "eV",
+      "value_column": "secondary_energy_eV"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_transport_mfp_air",
+      "path": "mc_tables/electron_transport_mfp_air.csv",
+      "primary_value_column": "transport_mfp_m_stp",
+      "runtime_role": "electron_gs_first_transport_mfp_audit_anchor",
+      "sha256": "18ce8f19be747d774cdfc43db6359957e2375c6ddc962ee35d7eecefb8187f2c",
+      "source_status": "goudsmit_saunderson_inverse_G1_2026_07",
+      "units": "m",
+      "value_column": "transport_mfp_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_elastic_mfp_air",
+      "path": "mc_tables/electron_elastic_mfp_air.csv",
+      "primary_value_column": "elastic_mfp_m_stp",
+      "runtime_role": "electron_gs_elastic_mfp_and_screening_eta",
+      "sha256": "a86bfca181f4d7775ac7fe1cb6f2a14ed39841f9a352b8eea3bfc330cbb7200c",
+      "source_status": "goudsmit_saunderson_screened_rutherford_2026_07",
+      "units": "m",
+      "value_column": "elastic_mfp_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_gs_angle_cdf_air",
+      "path": "mc_tables/electron_gs_angle_cdf_air.csv",
+      "primary_value_column": "one_minus_cos_theta",
+      "runtime_role": "electron_gs_multiple_scattering_angle_2d_inverse_cdf",
+      "sha256": "b0b672d1f2b9743f4e295f98a366f84e426a564828a4f446bb34c16040d3611a",
+      "source_status": "goudsmit_saunderson_screened_rutherford_2026_07",
+      "table_kind": "gs_angle_cdf_2d",
+      "units": "1",
+      "value_column": "one_minus_cos_theta",
+      "x_column": "path_over_elastic_mfp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "electron_multiple_scattering_air",
+      "path": "mc_tables/electron_multiple_scattering_model_air.csv",
+      "primary_value_column": "theta0_per_sqrt_m_no_log",
+      "runtime_role": "schema_le4_multiple_scattering_audit_anchor",
+      "sha256": "d1c5b5eb904789aaf437d894b7f1a0373098be28731bd155748e564ab178ffc4",
+      "source_status": "highland_audit_anchor_only",
+      "units": "rad/sqrt(m)",
+      "value_column": "theta0_per_sqrt_m_no_log"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "bremsstrahlung_mfp_air",
+      "path": "mc_tables/bremsstrahlung_mfp_air.csv",
+      "primary_value_column": "brems_mfp_m_stp",
+      "runtime_role": "seltzer_berger_discrete_brems_event_mfp",
+      "sha256": "e68f1aba614db8083a50c456f57ab46b48afc041eb6524966b8e076cd9ba5f03",
+      "source_status": "source_anchored_final_candidate",
+      "units": "m",
+      "value_column": "brems_mfp_m_stp",
+      "x_column": "primary_energy_eV"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "brems_photon_energy_cdf_air",
+      "path": "mc_tables/brems_photon_energy_cdf_air.csv",
+      "primary_value_column": "photon_energy_eV",
+      "runtime_role": "seltzer_berger_discrete_brems_photon_energy_inverse_cdf",
+      "sha256": "752d6e22b13af1c8d07a3ee988f62a16abd6ca29079e4642aaab9bbaf6f068a2",
+      "source_status": "source_anchored_final_candidate",
+      "table_kind": "conditional_cdf",
+      "units": "eV",
+      "value_column": "photon_energy_eV"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "photon_interaction_mfp_air",
+      "path": "mc_tables/photon_interaction_mfp_air.csv",
+      "primary_value_column": "charged_feedback_mfp_m_stp",
+      "runtime_role": "geant4_charged_feedback_photon_mfp",
+      "sha256": "e6fe9d4ad732be0934d1e5655916fe377be07acc91fcfe11e7c4846c3afcd848",
+      "source_status": "geant4_anchored_photon_2026_07",
+      "units": "m",
+      "value_column": "charged_feedback_mfp_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "photon_channel_probabilities_air",
+      "path": "mc_tables/photon_channel_probabilities_air.csv",
+      "primary_value_column": "p_compton_charged_feedback",
+      "runtime_role": "geant4_charged_feedback_channel_probabilities",
+      "sha256": "a448437d623f28a8a6d5d40ad9500c217ed9b6527ad744308e063701b4aafc48",
+      "source_status": "geant4_anchored_photon_2026_07",
+      "table_kind": "channel_probabilities",
+      "units": "1",
+      "value_column": "p_compton_charged_feedback"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "photoelectric_subshell_cdf_air",
+      "path": "mc_tables/photoelectric_subshell_cdf_air.csv",
+      "primary_value_column": "binding_energy_eV",
+      "runtime_role": "photoelectric_element_shell_binding_inverse_cdf",
+      "sha256": "be9eb32f4f9fb1c20f92fcb9c4b255fce57b7324db609ba61e93efcea2998b04",
+      "source_status": "photoelectric_shell_subshell_final_candidate",
+      "table_kind": "photoelectric_subshell_cdf",
+      "units": "conditional_probability",
+      "value_column": "binding_energy_eV"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "pair_energy_share_cdf_geant4_air",
+      "path": "mc_tables/pair_energy_share_cdf_geant4_air.csv",
+      "primary_value_column": "electron_energy_fraction",
+      "runtime_role": "geant4_bethe_heitler_pair_electron_energy_fraction_cdf",
+      "sha256": "3b1ca78a65ad6ba8b7a48466f131228c5a529660596e51cc5800b2330cb42c0d",
+      "source_status": "geant4_anchored_photon_2026_07",
+      "table_kind": "conditional_cdf",
+      "units": "1",
+      "value_column": "electron_energy_fraction"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_collision_loss_air",
+      "path": "mc_tables/positron_collision_loss_air.csv",
+      "primary_value_column": "positron_collision_loss_eV_per_m_stp",
+      "runtime_role": "positron_collision_stopping_anchor",
+      "sha256": "892b2b238ab2e13ab898de742d22313b35c5446af71a7e0cfa8f0977b22f2ecb",
+      "source_status": "positron_bethe_bhabha_restricted_transport_final_candidate",
+      "units": "eV/m",
+      "value_column": "positron_collision_loss_eV_per_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_radiative_loss_air",
+      "path": "mc_tables/positron_radiative_loss_air.csv",
+      "primary_value_column": "positron_radiative_loss_total_eV_per_m_stp",
+      "runtime_role": "positron_radiative_stopping_anchor_do_not_double_count_discrete_brems",
+      "sha256": "31e9180ae1731f42064fec57f8163c96b4a28a543d55387751cbbe2770a83f43",
+      "source_status": "source_anchored_brems_equivalence_final_candidate",
+      "units": "eV/m",
+      "value_column": "positron_radiative_loss_total_eV_per_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_effective_drag_air",
+      "path": "mc_tables/positron_effective_drag_air.csv",
+      "primary_value_column": "positron_effective_drag_eV_per_m_stp",
+      "runtime_role": "restricted_continuous_positron_drag",
+      "sha256": "def61a2d5c8b9951009e5dc205920a0d997760f9c784a88f0ba3ab43c0ede659",
+      "source_status": "positron_bethe_bhabha_restricted_transport_final_candidate",
+      "units": "eV/m",
+      "value_column": "positron_effective_drag_eV_per_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_total_effective_drag_air",
+      "path": "mc_tables/positron_total_effective_drag_air.csv",
+      "primary_value_column": "positron_effective_drag_eV_per_m_stp",
+      "runtime_role": "positron_drag_audit_with_bhabha_subtraction",
+      "sha256": "def61a2d5c8b9951009e5dc205920a0d997760f9c784a88f0ba3ab43c0ede659",
+      "source_status": "positron_bethe_bhabha_restricted_transport_final_candidate",
+      "units": "eV/m",
+      "value_column": "positron_effective_drag_eV_per_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_hard_bhabha_mfp_air",
+      "path": "mc_tables/positron_hard_bhabha_mfp_air.csv",
+      "primary_value_column": "bhabha_hard_mfp_m_stp",
+      "runtime_role": "explicit_hard_bhabha_secondary_event_mfp",
+      "sha256": "20d8b47e638e361440da8d2ef3868a44949a41ecf03ee4f159acdc3c6d946b3a",
+      "source_status": "full_bhabha_dcs_tmax_K_2026_07_scattering_fix",
+      "units": "m",
+      "value_column": "bhabha_hard_mfp_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_hard_bhabha_energy_loss_air",
+      "path": "mc_tables/positron_hard_bhabha_energy_loss_air.csv",
+      "primary_value_column": "hard_bhabha_energy_loss_eV_per_m_stp",
+      "runtime_role": "explicit_hard_bhabha_energy_loss_subtracted_from_positron_drag",
+      "sha256": "40dcb8f15721d1ce482a5aefc4b0089b0d45b6f695481c2f93c22a7c7dbda423",
+      "source_status": "full_bhabha_dcs_tmax_K_2026_07_scattering_fix",
+      "units": "eV/m",
+      "value_column": "hard_bhabha_energy_loss_eV_per_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_hard_bhabha_secondary_cdf_air",
+      "path": "mc_tables/positron_hard_bhabha_secondary_cdf_air.csv",
+      "primary_value_column": "secondary_energy_eV",
+      "runtime_role": "explicit_hard_bhabha_secondary_energy_cdf",
+      "sha256": "660dada0ae6131b460c34b4d5feff31aaefa89e790c92bcd9be52f7e1b1b07c1",
+      "source_status": "full_bhabha_dcs_tmax_K_2026_07_scattering_fix",
+      "table_kind": "conditional_cdf",
+      "units": "eV",
+      "value_column": "secondary_energy_eV"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_bremsstrahlung_mfp_air",
+      "path": "mc_tables/positron_bremsstrahlung_mfp_air.csv",
+      "primary_value_column": "positron_brems_mfp_m_stp",
+      "runtime_role": "source_anchored_discrete_positron_brems_mfp",
+      "sha256": "b3138a0310e599602d0d145b792aad517ab42bf58a07b48c2333d16d9806027c",
+      "source_status": "geant4_anchored_positron_suppression_2026_07",
+      "units": "m",
+      "value_column": "positron_brems_mfp_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_brems_photon_energy_cdf_air",
+      "path": "mc_tables/positron_brems_photon_energy_cdf_air.csv",
+      "primary_value_column": "photon_energy_eV",
+      "runtime_role": "positron_specific_discrete_brems_photon_energy_inverse_cdf",
+      "sha256": "e85191b285b36e44fee9e173cd32340ac00c429e4f6b1b30a8f9ac368a0e0d57",
+      "source_status": "geant4_positron_brems_spectrum_2026_07",
+      "table_kind": "conditional_cdf",
+      "units": "eV",
+      "value_column": "photon_energy_eV"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_soft_radiative_drag_air",
+      "path": "mc_tables/positron_soft_radiative_drag_air.csv",
+      "primary_value_column": "soft_radiative_drag_eV_per_m_stp",
+      "runtime_role": "continuous_sub_cutoff_positron_radiative_drag_no_ion_pairs",
+      "sha256": "104183c2194e3af497cc45e8499e6f1669fb1ab198798f60891344172a8608d7",
+      "source_status": "soft_radiative_2026_07_scattering_fix",
+      "units": "eV/m",
+      "value_column": "soft_radiative_drag_eV_per_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_annihilation_mfp_air",
+      "path": "mc_tables/positron_annihilation_mfp_air.csv",
+      "primary_value_column": "annihilation_mfp_m_stp",
+      "runtime_role": "positron_in_flight_annihilation_event_mfp",
+      "sha256": "3118e8c22b62e87df48b3c7b42d18be0b6456d84319407353c029afd09bbcc5e",
+      "source_status": "final_candidate_rate_plus_runtime_sampler",
+      "units": "m",
+      "value_column": "annihilation_mfp_m_stp",
+      "x_column": "kinetic_energy_eV"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_transport_mfp_air",
+      "path": "mc_tables/positron_transport_mfp_air.csv",
+      "primary_value_column": "transport_mfp_m_stp",
+      "runtime_role": "positron_gs_first_transport_mfp_audit_anchor",
+      "sha256": "18ce8f19be747d774cdfc43db6359957e2375c6ddc962ee35d7eecefb8187f2c",
+      "source_status": "goudsmit_saunderson_inverse_G1_2026_07",
+      "units": "m",
+      "value_column": "transport_mfp_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_elastic_mfp_air",
+      "path": "mc_tables/positron_elastic_mfp_air.csv",
+      "primary_value_column": "elastic_mfp_m_stp",
+      "runtime_role": "positron_gs_elastic_mfp_and_screening_eta",
+      "sha256": "a86bfca181f4d7775ac7fe1cb6f2a14ed39841f9a352b8eea3bfc330cbb7200c",
+      "source_status": "goudsmit_saunderson_screened_rutherford_2026_07",
+      "units": "m",
+      "value_column": "elastic_mfp_m_stp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_gs_angle_cdf_air",
+      "path": "mc_tables/positron_gs_angle_cdf_air.csv",
+      "primary_value_column": "one_minus_cos_theta",
+      "runtime_role": "positron_gs_multiple_scattering_angle_2d_inverse_cdf",
+      "sha256": "b0b672d1f2b9743f4e295f98a366f84e426a564828a4f446bb34c16040d3611a",
+      "source_status": "goudsmit_saunderson_screened_rutherford_2026_07",
+      "table_kind": "gs_angle_cdf_2d",
+      "units": "1",
+      "value_column": "one_minus_cos_theta",
+      "x_column": "path_over_elastic_mfp"
+    },
+    {
+      "extrapolation": "forbidden",
+      "interpolation": "loglog_linear",
+      "name": "positron_multiple_scattering_air",
+      "path": "mc_tables/positron_multiple_scattering_model_air.csv",
+      "primary_value_column": "theta0_per_sqrt_m_no_log",
+      "runtime_role": "schema_le4_positron_multiple_scattering_audit_anchor",
+      "sha256": "d1c5b5eb904789aaf437d894b7f1a0373098be28731bd155748e564ab178ffc4",
+      "source_status": "highland_audit_anchor_only",
+      "units": "rad/sqrt(m)",
+      "value_column": "theta0_per_sqrt_m_no_log"
+    }
+  ],
+  "transport_model": "rrea_mc_pic_full_transport",
+  "w_air_eV_per_ion_pair": 33.97
+}

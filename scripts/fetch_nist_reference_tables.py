@@ -22,8 +22,8 @@ from urllib.request import Request, urlopen
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_OUTPUT_DIR = ROOT / "data" / "gourbin_2024" / "reference_tables"
-USER_AGENT = "WarpX-Gourbin-2024-reference-tables/1.0"
+DEFAULT_OUTPUT_DIR = ROOT / "data" / "rrea" / "reference_tables"
+USER_AGENT = "WarpX-RREA-reference-tables/1.0"
 
 ESTAR_TABLE_URL = "https://physics.nist.gov/cgi-bin/Star/e_table-t.pl"
 ESTAR_COMPOSITION_URL = "https://physics.nist.gov/cgi-bin/Star/compos.pl?text104"
@@ -369,7 +369,7 @@ def write_manifest(args: argparse.Namespace, outputs: list[TableOutput]) -> None
                     }
                 )
     manifest = {
-        "description": "Numeric dry-air reference tables for Gourbin 2024 validation.",
+        "description": "Numeric dry-air reference tables for RREA validation.",
         "status": "parsed_numeric_tables",
         "table_count": len(rows),
         "parsed_count": sum(1 for row in rows if row["status"] == "parsed"),

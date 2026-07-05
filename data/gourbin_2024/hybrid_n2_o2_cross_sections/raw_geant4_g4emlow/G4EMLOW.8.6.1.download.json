@@ -1,8 +1,0 @@
-{
-  "status": "downloaded",
-  "url": "https://geant4-data.web.cern.ch/datasets/G4EMLOW.8.6.1.tar.gz",
-  "path": "F:\\WarpX\\data\\gourbin_2024\\hybrid_n2_o2_cross_sections\\raw_geant4_g4emlow\\G4EMLOW.8.6.1.tar.gz",
-  "bytes": 340798008,
-  "expected_bytes": 340798008,
-  "sha256": "4a93588d26080ce1d336b94f76fadabe4905fb8f1cba2415795023d6cd8f4a8a"
-}

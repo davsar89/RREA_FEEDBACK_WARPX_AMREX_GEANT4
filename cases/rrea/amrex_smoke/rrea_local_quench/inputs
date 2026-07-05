@@ -1,0 +1,85 @@
+# Tiny RREA local field-quench validation deck.
+# Debug-only: prescribes a uniform low-energy channel to validate Maxwell-time
+# field relaxation. It is not a final RREA production deck.
+
+authors = "Codex RREA local field quench validation"
+
+max_step = 20
+stop_time = 5.0e-8
+warpx.const_dt = 2.5e-9
+warpx.verbose = 1
+
+geometry.dims = RZ
+amr.max_level = 0
+amr.n_cell = 16 32
+amr.max_grid_size = 16
+amr.blocking_factor = 4
+geometry.prob_lo = 0.0 0.0
+geometry.prob_hi = 128.0 400.0
+
+boundary.field_lo = none pec
+boundary.field_hi = pec pec
+boundary.particle_lo = none absorbing
+boundary.particle_hi = absorbing absorbing
+
+warpx.do_electrostatic = labframe
+warpx.poisson_solver = multigrid
+algo.particle_pusher = higuera
+algo.particle_shape = 1
+algo.current_deposition = esirkepov
+
+particles.species_names = rrea_electrons rrea_photons rrea_positrons
+
+rrea_electrons.species_type = electron
+rrea_electrons.initialize_self_fields = 0
+rrea_electrons.do_not_deposit = 0
+rrea_electrons.injection_style = none
+rrea_electrons.source_schedule_file = "cases/rrea/amrex_smoke/rrea_local_quench/empty_seed_schedule.csv"
+rrea_electrons.source_schedule_case_id = "local_quench_uniform"
+
+rrea_photons.species_type = photon
+rrea_photons.injection_style = none
+rrea_photons.initialize_self_fields = 0
+
+rrea_positrons.species_type = positron
+rrea_positrons.injection_style = none
+rrea_positrons.initialize_self_fields = 0
+rrea_positrons.do_not_deposit = 0
+
+rrea.case_id = "local_quench_uniform"
+rrea.seed_schedule_path = "cases/rrea/amrex_smoke/rrea_local_quench/empty_seed_schedule.csv"
+rrea.seed_species = rrea_electrons
+rrea.electron_species = rrea_electrons
+rrea.photon_species = rrea_photons
+rrea.positron_species = rrea_positrons
+rrea.enable = 1
+rrea.replace_warpx_poisson = 1
+rrea.field_update_method = implicit_conductivity_poisson
+rrea.interaction_table_manifest = "rrea_transport_tables/manifest.json"
+rrea.transport_model = rrea_mc_pic_full_transport
+rrea.photon_feedback = 1
+rrea.enable_positron_transport = 1
+rrea.debug_disable_transport = 1
+rrea.transport_density_ratio = 0.25
+rrea.rng_seed = 20240624
+rrea.low_energy_cutoff_eV = 1000.0
+rrea.photon_cutoff_eV = 1000.0
+rrea.use_div_j_fallback = 1
+rrea.acceleration_z_max_m = 400.0
+rrea.acceleration_field_v_per_m = -400000.0
+rrea.fluid_attachment_frequency_s = 0.0
+rrea.recombination_coefficient_m3_per_s = 0.0
+rrea.electron_mobility_m2_per_vs = 0.1
+rrea.positive_ion_mobility_m2_per_vs = 0.0
+rrea.negative_ion_mobility_m2_per_vs = 0.0
+rrea.cloud_current_closure = 1
+rrea.cloud_current_radius_m = 42.0
+rrea.cloud_current_z_min_m = 0.0
+rrea.cloud_current_z_max_m = 400.0
+rrea.cloud_charging_current_density_A_m2 = 0.0
+rrea.debug_uniform_ne_low_m3 = 1.0e13
+rrea.debug_uniform_ne_radius_m = 42.0
+rrea.debug_uniform_ne_z_min_m = 0.0
+rrea.debug_uniform_ne_z_max_m = 400.0
+rrea.diag_interval = 1
+rrea.output_dir = "rrea_local_quench_output"

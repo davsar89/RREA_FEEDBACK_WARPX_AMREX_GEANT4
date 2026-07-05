@@ -1,0 +1,12 @@
+{
+  "campaign": "2026-07 Geant4 photon migration (docs/PHOTON_GEANT4_MIGRATION_PLAN.md), Tier 2 finding B",
+  "description": "Bethe-Heitler 5D electron/positron pair final-state samples in dry air (G4_AIR). One row per pair-production event: incident photon energy, electron kinetic energy, positron kinetic energy, and their cos(theta) relative to the incident photon. Source for the runtime pair_energy_share_cdf_geant4_air conditional CDF (electron total-energy fraction) sampled by SamplePairFinalState.",
+  "energy_grid": "1.5, 2, 3, 5, 10, 30, 100 MeV incident photons (energies above the 1.022 MeV pair threshold with meaningful statistics)",
+  "events_per_energy": 300000,
+  "subsampling": "the 300k-event dumps were deterministically strided down to <=6000 samples per energy (near-threshold energies kept in full) so the SHA-pinned source stays lightweight; a 65-point quantile CDF is stable at this count",
+  "generated_date": "2026-07-03",
+  "generator": "tools/geant4_reference_dump/g4_photon_finalstate.cc (GEANT4 10.7.4 patch 04, G4EmStandardPhysics_option4, G4GammaConversion -> G4BetheHeitler5DModel, dense-air proxy for interaction efficiency; final-state distributions are density-independent below the LPM onset)",
+  "material": "G4_AIR (identical composition/I-value to this table set)",
+  "rows": 31125,
+  "sha256": "c67e1a1a1c0b5e145ada905f49dbbdf78df785d4aa7f93dcf1077c2a9b2a091f"
+}

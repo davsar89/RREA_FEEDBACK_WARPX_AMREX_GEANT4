@@ -443,7 +443,7 @@ def analyze(args: argparse.Namespace) -> None:
         ],
     )
     write_csv(
-        out / "gourbin_comparison_observables.csv",
+        out / "rrea_comparison_observables.csv",
         [
             {
                 "iteration": row["iteration"],
@@ -561,9 +561,9 @@ def analyze(args: argparse.Namespace) -> None:
                 if deck_summary["prescribed_field_transport_only"]
                 else "field-coupled avalanche and field-feedback diagnostics"
             ),
-            "same_physical_setup_as_gourbin_2024": "not_determined_by_analyzer",
+            "same_physical_setup_as_rrea": "not_determined_by_analyzer",
             "same_setup_notes": [
-                "This analyzer reports Gourbin-like observables for the supplied WarpX deck.",
+                "This analyzer reports RREA-like observables for the supplied WarpX deck.",
                 "Whether the deck itself matches the paper setup is recorded in warpx_deck_capability_summary.json.",
                 "A separate case manifest should certify altitude, geometry, field region, source, and macro-particle weights.",
             ],
@@ -598,7 +598,7 @@ def analyze(args: argparse.Namespace) -> None:
                 ),
             },
         }
-        (out / "gourbin_independent_observables.json").write_text(
+        (out / "rrea_independent_observables.json").write_text(
             json.dumps(comparison_summary, indent=2) + "\n", encoding="utf-8"
         )
 

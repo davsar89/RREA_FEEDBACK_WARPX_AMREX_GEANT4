@@ -1,0 +1,34 @@
+# Schema-4 v4 full-transport smoke template using the current best available model.
+geometry.dims = RZ
+warpx.do_electrostatic = labframe
+warpx.poisson_solver = multigrid
+algo.current_deposition = esirkepov
+particles.species_names = rrea_electrons rrea_photons rrea_positrons
+rrea_electrons.species_type = electron
+rrea_electrons.do_not_deposit = 0
+rrea_electrons.injection_style = none
+rrea_photons.species_type = photon
+rrea_positrons.species_type = positron
+rrea_positrons.do_not_deposit = 0
+
+rrea.enable = 1
+rrea.replace_warpx_poisson = 1
+rrea.field_solver_owner = AMReX_WarpX
+rrea.field_update_method = implicit_conductivity_poisson
+rrea.initial_field_owner = cxx_rrea_field_initializer
+rrea.seed_species = rrea_electrons
+rrea.electron_species = rrea_electrons
+rrea.photon_species = rrea_photons
+rrea.positron_species = rrea_positrons
+rrea.photon_feedback = 1
+rrea.enable_positron_transport = 1
+rrea.transport_model = rrea_mc_pic_full_transport
+rrea.interaction_table_manifest = rrea_transport_tables/manifest.json
+rrea.interaction_table_manifest_sha256 = "d172f3ed3764699acb9800b95595bcd7ce07f49a7da1c8410c6629c44002fa36"
+rrea.transport_max_optical_depth_per_substep = 0.05
+rrea.transport_max_subcycles = 8192
+rrea.transport_table_energy_guard_fraction = 0.9
+rrea.transport_strict_guards = 1
+rrea.rng_seed = 12345
+rrea.low_energy_cutoff_eV = 1000.0
+rrea.photon_cutoff_eV = 1000.0

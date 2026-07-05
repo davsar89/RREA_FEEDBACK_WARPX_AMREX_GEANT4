@@ -1,150 +1,154 @@
-# Investigating RREA Self-Quenching With a C++ WarpX/AMReX PIC Model
+# RREA Self-Quenching With C++ WarpX/AMReX
 
-This repository investigates relativistic runaway electron avalanche (RREA)
-self-quenching with a C++ WarpX/AMReX particle-in-cell model. The scientific
-question is:
+This repository investigates relativistic runaway electron avalanches (RREAs)
+with a source-built C++ WarpX/AMReX PIC model. The main scientific question is:
 
-> Can an RREA create enough low-energy electrons and ions to reduce the local
-> electric field and slow or quench its own multiplication?
+> Do avalanche-produced low-energy electrons and ions make enough conductivity
+> to reduce the local thundercloud electric field and slow or quench the
+> avalanche?
 
-The main comparison target is Gourbin et al. 2024, *On the Self-Quenching of
-Relativistic Runaway Electron Avalanches Producing...* The model is designed to
-compare against the paper figure by figure: density maps, density profiles,
-electron/photon growth, final particle counts, and local field reduction.
+The comparison target is the reference paper (2024), *On the Self-Quenching of
+Relativistic Runaway Electron Avalanches Producing...* The current active path
+is the full-transport profiled-atmosphere model.
 
-Start with the human-readable final report:
+## Current Project State
+
+Current active interaction tables (the single supported physics):
 
 ```text
-docs/GOURBIN_2024_FINAL_WARPX_PIC_IMPLEMENTATION_REPORT.pdf
+rrea_transport_tables/manifest.json
 ```
 
-## Final Result
-
-The final result uses a corrected local field metric named
-`cloud_abs_e_fraction`. It measures the electric-field magnitude inside the
-active source channel divided by the initial field magnitude.
-
-The active channel is:
+The current model enables electron, photon, and positron transport by
+default. As of the 2026-07 transport fixes, all three runtime transport scales
+are at their physical defaults:
 
 ```text
-r <= 42 m
-0 <= z <= 400 m
+hard_moller_mfp_scale = 1.0
+electron_collision_loss_scale = 1.0
+electron_scattering_theta_scale = 1.0
 ```
 
-The first measured 10 percent local field reduction occurs at approximately:
+The former calibrated values (80.0 / 0.15 / 0.5) were compensation for four
+transport defects (double-counted field work, a memoryless conductivity field
+update, a slab-instead-of-cylindrical Poisson solve, and a mis-normalized
+Wentzel large-angle tail) and are now rejected by the table loader. With the
+defects fixed and no tuning, the constant-field avalanche multiplication
+matches the Coleman-Dwyer analytic estimate within 9% across E0 = 100-150
+kV/m at 0.25 STP. See `docs/PHYSICS_FIX_2026_07.md` for the defect evidence,
+fixes, and validation suite.
+
+The 2026-07 scattering review then validated every discrete electron/positron
+channel (Moller, Bhabha, bremsstrahlung, elastic/Highland, annihilation)
+against GEANT4 10.7.4 and analytic references, fixing seven further defects
+(full Bhabha DCS with T_max = K, brems rate discretization and Tsai angular
+sampler, missing soft radiative drag, Heitler annihilation spectrum, Highland
+log argument, Moller CDF resolution) and adding a permanent local
+GEANT4-anchored validation harness. See `docs/SCATTERING_REVIEW_2026_07.md`.
+
+## What The Code Does
+
+In beginner terms, the simulation has two coupled parts:
+
+1. WarpX moves energetic electrons, photons, and positrons through the electric
+   field.
+2. RREA/AMReX mesh fields store the low-energy electrons, positive ions,
+   negative ions, conductivity, charge, and field response created by the
+   avalanche.
+
+The main data flow is:
 
 ```text
-effective injection rate: 4.1850482327308416e20 s^-1
-crossing time:            1.65 us
-weighted electron count:  2.0669374445266633e20
-field fraction:           0.8996331350
-```
-
-At that crossing, almost all represented electrons are low-energy mesh
-electrons stored on the AMReX grid. Positive and negative ions are also present
-as AMReX mesh-fluid species. That is why the conductivity feedback is central:
-the avalanche is no longer only a high-energy particle population, but also a
-low-energy conducting plasma on the mesh.
-
-## What Gourbin 2024 Tested
-
-Gourbin 2024 studies whether RREAs can self-quench in a storm-like cylindrical
-geometry. The relevant setup includes:
-
-- RZ/cylindrical geometry at about 12 km altitude;
-- a compact 42 m hemispherical 1 MeV electron source;
-- an acceleration region over `0 <= z <= 400 m`;
-- high-energy electron and photon transport;
-- low-energy electron and ion carriers;
-- self-consistent electric-field feedback from the low-energy conductivity.
-
-This repository builds a comparable C++ WarpX/AMReX model and compares its
-output with the Gourbin paper figures. The comparison should be read
-figure-by-figure, not as a single full-domain average field number.
-
-## How The Model Works
-
-The data flow is:
-
-```text
-WarpX native electrons / photons / positrons
-        -> C++ Monte Carlo interactions
+native WarpX electrons / photons / positrons
+        -> C++ Monte Carlo transport
         -> AMReX low-energy electron and ion source fields
-        -> low-energy fluid densities
+        -> low-energy mesh-fluid densities
         -> conductivity sigma
         -> implicit conductivity-Poisson field update
-        -> corrected local cloud-current closure
+        -> optional smooth cloud-current closure
         -> updated field for the next WarpX particle push
 ```
 
-In beginner terms:
+The current long-time profiled-video path also supports native AMReX ion drift.
+That means a single WarpX/AMReX run can keep evolving positive and negative ion
+mesh fields out to late times, instead of relying on a separate Python
+post-avalanche continuation.
 
-- **WarpX** moves the energetic particles through the electric field.
-- **C++ Monte Carlo transport** decides when energetic particles create
-  secondaries, photons, or low-energy carrier sources.
-- **AMReX mesh fields** store low-energy electrons, positive ions, negative
-  ions, conductivity, charge, and field quantities.
-- **Conductivity feedback** lets low-energy plasma reduce the electric field.
-- **The local cloud-current metric** measures the field reduction in the active
-  RREA source channel instead of diluting it over a much larger domain.
+## Profiled-Atmosphere Runs
 
-## Current C++ Code Structure
-
-The main C++ implementation lives under:
+The current profiled-atmosphere setup maps the simulation vertical coordinate to
+altitude:
 
 ```text
-native_amrex_gourbin/
+altitude_m = 9000 + z_m
 ```
 
-Important components:
-
-- `LowEnergyFluidState.*`: stores low-energy electrons, positive ions, negative
-  ions, conductivity, and Maxwell relaxation time on AMReX grids.
-- `ConductivityPoissonSolver.*`: solves the electric potential and field
-  response from charge and conductivity.
-- `GourbinAmrexAdvance.*`: coordinates one low-energy-fluid and field update.
-- `GourbinWarpXCoupling.*`: binds native WarpX fields and particles to the
-  Gourbin AMReX solver.
-- `GourbinParticleInteraction.*`: handles electron, photon, and positron
-  interactions.
-- `GourbinInteractionTables.*`: loads electron, photon, and positron interaction
-  table data.
-- `GourbinRng.*`: provides deterministic Monte Carlo random numbers for
-  reproducible sampling.
-
-The photon-feedback interaction table set is:
+The profiled runs use:
 
 ```text
-gourbin_rrea_mc_pic_v3_photon_feedback_table_set/
+altitude domain: 9 km to 16 km MSL
+electric field: scaled altitude profile from EFIELD_profile/
+density: altitude-dependent density ratio from the profile data
+injection: upward 1 MeV electron seeds near the lower edge of the above-threshold region
+```
+
+The most recent local work is a no-cloud-closure profiled run at `E0 = 90 kV/m`
+with `10,000` seed macro-electrons and `1e14` represented real electrons. It is
+being used as a local stress/visualization run, not as a final RREA claim.
+Current compact previews and light-curve plots are generated from reduced
+video diagnostics, not full raw `rrea_diag` mesh dumps.
+
+For a current snapshot of the live/local profiled run and cleanup status, see:
+
+```text
+docs/CURRENT_PROFILED_RUN_STATUS.md
+```
+
+For reproducible commands and rerun notes, see:
+
+```text
+docs/RREA_RERUN_GUIDE.md
 ```
 
 ## Repository Layout
 
 ```text
-native_amrex_gourbin/                         C++ WarpX/AMReX coupling and solver code
-gourbin_rrea_mc_pic_v3_photon_feedback_table_set/  photon-feedback interaction tables
-cases/gourbin_2024/                           Gourbin-style input decks and case setup
-cluster/olivia/                               Slurm launchers for meaningful builds/runs
-scripts/                                      validation, plotting, table, and analysis tools
-docs/                                         final report and supporting documentation
-data/gourbin_2024/                            extracted Gourbin figure targets
+native_amrex_rrea/     C++ WarpX/AMReX coupling and solver code
+rrea_transport_tables/ current full-transport interaction tables (the single supported physics)
+cases/rrea/            input deck templates (rate scan, smoke, candidate)
+EFIELD_profile/        altitude-dependent electric-field/density profile inputs
+cluster/olivia/        Slurm launchers for OLIVIA runs
+scripts/               validation, plotting, table, run, and video tools
+docs/                  active docs, run guides, and reports
+runs_rrea/             local run outputs (generated, untracked)
 ```
 
-The final report source and figures are:
+## Important Code Pieces
 
 ```text
-docs/GOURBIN_2024_FINAL_WARPX_PIC_IMPLEMENTATION_REPORT.tex
-docs/GOURBIN_2024_FINAL_WARPX_PIC_IMPLEMENTATION_REPORT.pdf
-docs/gourbin_report_figures/
+LowEnergyFluidState.*          AMReX mesh low-energy electrons, ions, sigma, tau_M, native ion drift
+ConductivityPoissonSolver.*    implicit conductivity-Poisson field solve
+RreaAmrexAdvance.*          one coupled mesh-fluid/field update
+RreaWarpXCoupling.*         binding between WarpX fields/particles and RREA AMReX state
+RreaParticleInteraction.*   electron/photon/positron Monte Carlo transport
+RreaInteractionTables.*     interaction-table loading and interpolation
+RreaRng.*                   deterministic counter-style random sampling
 ```
 
-## Build And Run At A Glance
+## Running And Validation
 
-Use the local machine for reading, plotting, static checks, and tiny smoke
-tests. Meaningful WarpX/AMReX builds and RREA sweeps should run on the OLIVIA
-cluster through Slurm.
+Local runs are preferred unless OLIVIA is explicitly requested or the local
+machine is uncomfortable. Use local runs for static checks, short diagnostics,
+plotting, and compact videos. Use OLIVIA/Slurm for heavy production-scale
+builds or simulations.
 
-Before running on OLIVIA, read:
+Useful local checks:
+
+```powershell
+python scripts\validate_rrea_full_transport_tables.py
+```
+
+For OLIVIA, read these first:
 
 ```text
 AGENTS.md
@@ -153,35 +157,26 @@ docs/OLIVIA_SSH_TOTP_GUIDE.md
 docs/OLIVIA_CONNECTION_AND_2FA.md
 ```
 
-Operational rules for OLIVIA:
+Key OLIVIA rules:
 
 - copy committed source with `git archive HEAD`;
-- run `cost` before submitting meaningful jobs;
-- use Slurm commands such as `sbatch`, `squeue`, and `sacct`;
-- do not run expensive WarpX simulations directly on the login node.
+- run `cost` before meaningful jobs;
+- run `dusage` before build/run jobs that can write many files;
+- submit simulations through Slurm only;
+- preserve compact outputs and logs, not huge per-step mesh directories.
 
-## Validation Expectations
+## Active Vs Historical Docs
 
-A result should not be treated as a final Gourbin-style self-quenching
-comparison unless all of these are true:
+The active documentation index is:
 
-- high-energy electrons, photons, and positrons are native WarpX species;
-- low-energy electrons and ions are AMReX mesh fields;
-- field feedback is solved self-consistently, not imposed as a fixed
-  particle-only external field;
-- conductivity is computed from the low-energy mesh species;
-- diagnostics report local field fraction, conductivity, low-energy carrier
-  populations, weighted high-energy particle counts, photon/positron counters,
-  and Gourbin-style comparison plots.
+```text
+docs/README.md
+```
 
-## What Is Not The Main Result
-
-Non-final exploratory material and retired planning notes may remain in the
-repository for auditability. They are not the model described by this README.
-The main path is the C++ WarpX/AMReX self-consistent RREA model and its
-comparison with Gourbin 2024.
+Historical result and milestone reports are kept for audit only; they are not the
+current model.
 
 ## Reference
 
-Gourbin et al. 2024, *On the Self-Quenching of Relativistic Runaway Electron
+the reference paper 2024, *On the Self-Quenching of Relativistic Runaway Electron
 Avalanches Producing...*, Geophysical Research Letters.

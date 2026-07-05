@@ -1,0 +1,222 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.4cm]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{siunitx}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+\lstset{basicstyle=\ttfamily\small, breaklines=true, columns=fullflexible,
+  frame=single, framerule=0.3pt, backgroundcolor=\color{black!4}}
+
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{OLIVIA Single-Node MPI/Thread Scaling of the RREA WarpX/AMReX Model}
+\author{RREA WarpX/AMReX project}
+\date{2026-07-04}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We measure, on a single OLIVIA node (up to 128 CPU cores), how the current
+RREA WarpX/AMReX full-transport model scales (i) with pure OpenMP threads
+(one MPI rank, 4--32 threads) and (ii) across the in-node MPI-rank
+$\times$ OpenMP-thread layout matrix. Pure OpenMP does \emph{not} scale:
+the best thread count (10) gains only 9\% over 4 threads, and 32 threads
+is 26\% \emph{slower}, because the RREA particle-interaction engine
+contains no OpenMP parallelism and runs single-threaded within each rank.
+MPI ranks parallelize the interaction loop by domain and reach a broad
+performance plateau for $\geq 16$ ranks; the recommended production layout
+is \textbf{32 MPI ranks $\times$ 1 thread} with
+\code{amr.max\_grid\_size=64} (32 cores), which sits within 2\% of the
+best measured configuration at a quarter of the full-node core count.
+\end{abstract}
+
+\section{Setup}
+
+\begin{itemize}
+  \item \textbf{Build:} \code{warpx-26.06-rz-mpi} from main commit
+    \code{0f7c6f9} (renamed \code{rrea} engine, interaction-table manifest
+    SHA \code{d172f3ed\ldots}), built on OLIVIA by Slurm job 1481069.
+  \item \textbf{Problem:} the production video configuration on the
+    current (2026-07 photon-fix) physics --- profiled atmosphere,
+    $E_{0,\mathrm{peak}} = \SI{90}{kV/m}$, $240\times1000$ RZ cells
+    ($r$ 0--600\,m $\times$ $z$ 7000\,m), $\Delta t = \SI{2.5}{ns}$,
+    $10^4$ seed macroparticles ($10^{14}$ real electrons), native ion
+    drift, cloud closure off.
+  \item \textbf{Probe:} \code{stop\_time} $= \SI{10}{\micro s}$ (4000
+    steps), covering avalanche growth, the load peak at
+    ${\approx}\SI{4.5}{\micro s}$, and the post-quench tail (quenched by
+    ${\approx}\SI{7}{\micro s}$).
+  \item \textbf{Launcher:}
+    \code{cluster/olivia/slurm\_rrea\_profiled\_video\_capture\_v4.sbatch}
+    with environment overrides; one node per job.
+    \code{OMP\_NUM\_THREADS} is exported at submission and verified per
+    job from the AMReX startup line
+    (\code{OMP initialized with $N$ OMP threads}); the MPI rank count is
+    verified from \code{MPI initialized with $R$ MPI processes}.
+  \item \textbf{Metric:} mean WarpX ``This step'' wall time over three
+    windows --- growth (steps 1--500), peak load (1600--2000), quenched
+    tail (3500--4000) --- and the sum over all 4000 steps. Timing source:
+    each run's \code{capture/stdout.txt}.
+  \item \code{amr.max\_grid\_size} (mgs) per rank count: ${\leq}8$ ranks
+    $\rightarrow$ default 128; 16--32 ranks $\rightarrow$ 64; ${\geq}64$
+    ranks $\rightarrow$ 32.
+\end{itemize}
+
+\section{Pure OpenMP threads (jobs 1481074--1481081)}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lccccc}
+\toprule
+Layout & Cores & s/step growth & s/step peak & $\Sigma$ step time & vs $1\times4$ \\
+\midrule
+$1\times4$   & 4  & 0.0910 & 0.1115 & 382.8\,s & 1.00$\times$ \\
+$1\times8$   & 8  & 0.0844 & 0.1080 & 360.4\,s & 1.06$\times$ \\
+$1\times10$  & 10 & 0.0860 & 0.1046 & 351.8\,s & \textbf{1.09}$\times$ \\
+$1\times14$  & 14 & 0.0981 & 0.1219 & 413.4\,s & 0.93$\times$ \\
+$1\times16$  & 16 & 0.0926 & 0.1086 & 381.7\,s & 1.00$\times$ \\
+$1\times20$  & 20 & 0.0894 & 0.1135 & 380.2\,s & 1.01$\times$ \\
+$1\times26$  & 26 & 0.0984 & 0.1199 & 405.5\,s & 0.94$\times$ \\
+$1\times32$  & 32 & 0.1106 & 0.1376 & 482.2\,s & 0.79$\times$ \\
+\midrule
+$16\times2$ (ref) & 32 & 0.0269 & 0.0416 & 110.3\,s & 3.47$\times$ \\
+\bottomrule
+\end{tabular}
+\caption{Pure OpenMP scaling (1 MPI rank $\times$ $N$ threads), Slurm jobs
+1481074--1481081, plus the $16\times2$ in-node MPI reference (1481082).}
+\end{table}
+
+\subsection*{Why OpenMP does not scale (root cause, verified in source)}
+
+\textbf{The RREA interaction engine is single-threaded within each MPI
+rank.} \code{native\_amrex\_rrea/warpx\_overlay/Source/Rrea/}
+\code{RreaParticleInteraction.cpp} and everything under
+\code{native\_amrex\_rrea/src/} contain \emph{no} \code{\#pragma omp} and
+\emph{no} \code{amrex::ParallelFor}: the per-particle Monte-Carlo physics
+loop (M{\o}ller, bremsstrahlung, photon and positron transport), which
+dominates the step during the avalanche, executes on one thread per rank
+regardless of \code{OMP\_NUM\_THREADS}. OpenMP threads only accelerate the
+stock WarpX shares of the step (particle pusher, current deposition, MLMG
+smoother loops), a minor fraction of the total here. MPI ranks, by
+contrast, split the particle population by domain, so the interaction loop
+itself is parallelized --- which is why rank decomposition scales and
+threads do not. Above ${\sim}10$ threads, thread-team overhead on the
+small 240k-cell mesh loops outweighs their gain, so wide-thread runs get
+\emph{slower}. Making OpenMP useful would require threading the
+interaction loop itself (Section~\ref{sec:guidance}, item 4).
+
+\section{In-node layout matrix (jobs 1481103--1481115)}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{llcccc}
+\toprule
+Group & Layout & mgs & s/step peak & $\Sigma$ step time \\
+\midrule
+64 cores  & $64\times1$  & 32  & 0.0405 & 101.7\,s \\
+          & $\mathbf{32\times2}$ & 64 & 0.0371 & \textbf{93.3\,s} \\
+          & $16\times4$  & 64  & 0.0377 & 97.5\,s \\
+          & $8\times8$   & 128 & 0.0525 & 145.7\,s \\
+          & $4\times16$  & 128 & 0.0829 & 247.6\,s \\
+          & $2\times32$  & 128 & 0.0936 & 296.9\,s \\
+\midrule
+128 cores & $128\times1$ & 32  & 0.0372 & 104.6\,s \\
+          & $64\times2$  & 32  & 0.0358 & 90.2\,s \\
+          & $32\times4$  & 64  & 0.0356 & 91.2\,s \\
+          & $16\times8$  & 64  & 0.0371 & 96.6\,s \\
+\midrule
+Low end   & $8\times2$ (16c)  & 128 & 0.0455 & 125.4\,s \\
+          & $\mathbf{16\times1}$ (16c) & 64 & 0.0383 & \textbf{97.4\,s} \\
+          & $\mathbf{32\times1}$ (32c) & 64 & 0.0374 & \textbf{91.7\,s} \\
+\bottomrule
+\end{tabular}
+\caption{In-node rank $\times$ thread matrix, Slurm jobs 1481103--1481115.}
+\end{table}
+
+Reading the matrix:
+\begin{itemize}
+  \item \textbf{A broad plateau:} everything with ${\geq}16$ ranks lands
+    at 90--105\,s; the span from 16 cores ($16\times1$, 97.4\,s) to 128
+    cores ($64\times2$, 90.2\,s) is only 8\%. The problem is too small to
+    feed more than ${\sim}32$ ranks (240k cells, ${\sim}10^4$
+    macroparticles).
+  \item \textbf{Threads per rank change nothing} on the plateau
+    ($16\times1 \approx 16\times4 \approx 16\times8$;
+    $32\times1 \approx 32\times2 \approx 32\times4$) --- consistent with
+    the single-threaded interaction loop. Rank-starved wide-thread layouts
+    ($8\times8$, $4\times16$, $2\times32$) degrade sharply toward the
+    pure-OMP limit.
+  \item \textbf{Run-to-run variance caveat:} the $16\times2$ reference
+    measured 110.3\,s on 2026-07-04 morning where the afternoon 16-rank
+    runs give ${\sim}97$\,s --- expect ${\sim}10$--15\% node-to-node
+    variance. Differences inside the plateau are not meaningful; the
+    1.6--3.3$\times$ degradations of the wide-thread layouts are.
+\end{itemize}
+
+Physics cross-checks: the eight pure-OMP probes produce identical
+trajectories ($N_{\geq 1\,\mathrm{MeV}}$ = 3.668e13 / 1.1638e14 / 3.87e12
+at steps 500/1800/2800 --- one rank $\Rightarrow$ one RNG stream); the 13
+matrix runs agree within Monte-Carlo spread over rank-wise RNG streams
+($N_{\geq 1\,\mathrm{MeV}}$ at step 1800 spans 1.089--1.145e14). All 22
+jobs COMPLETED cleanly; total cost ${\approx}50$ core-hours.
+
+\section{Practical guidance}
+\label{sec:guidance}
+
+\begin{enumerate}
+  \item \textbf{Production single-node layout: 32 ranks $\times$ 1
+    thread, \code{amr.max\_grid\_size=64}, 32 cores}
+    (\code{sbatch --ntasks=32 --cpus-per-task=1} with
+    \code{PROFILED\_VIDEO\_MAX\_GRID\_SIZE=64}). It sits at the plateau
+    optimum; 64--128 cores add ${\leq}3\%$ wall time for 2--4$\times$ the
+    core-hours. $16\times1$ at just 16 cores is only ${\sim}6\%$ slower
+    --- the cheapest sensible option for parameter sweeps. In-node MPI
+    ranks are \emph{not} multi-node ``MPI splitting''; everything stays on
+    one node, and ranks are simply how the particle work is spread over
+    the cores.
+  \item \textbf{Do not run wide pure-OMP or rank-starved jobs} (${\leq}8$
+    ranks with many threads); anything past ${\sim}10$ threads per rank
+    wastes the cores entirely.
+  \item \textbf{Ensemble parallelism is the way to use a big node:} four
+    independent 32-core runs (different $E_0$/seeds) beat one 128-core run
+    by ${\sim}4\times$ throughput.
+  \item \textbf{If pure shared-memory single-process runs ever become a
+    requirement} (e.g.\ a tool that cannot use \code{srun}), the enabling
+    change is threading the RREA interaction loop (OpenMP over particle
+    chunks with per-thread RNG bookkeeping; the counter-based RNG makes
+    streams reproducible regardless of the executing thread). Until then,
+    1 rank $\times$ 8--10 threads is the ceiling.
+\end{enumerate}
+
+\section{Reproduction}
+
+\begin{lstlisting}
+# on OLIVIA, from repo_amrex_latest:
+for N in 4 8 10 14 16 20 26 32; do
+  OMP_NUM_THREADS=$N PROFILED_VIDEO_E0_KV_PER_M=90 \
+  PROFILED_VIDEO_STOP_TIME_S=1e-5 PROFILED_VIDEO_EARLY_FRAMES=8 \
+  PROFILED_VIDEO_LATE_FRAMES=8 PROFILED_VIDEO_DIAG_INTERVAL=20 \
+  sbatch --ntasks=1 --cpus-per-task=$N --time=02:00:00 --parsable \
+    cluster/olivia/slurm_rrea_profiled_video_capture_v4.sbatch
+done
+# layout matrix: same env, sbatch --ntasks=R --cpus-per-task=T
+#   (+ PROFILED_VIDEO_MAX_GRID_SIZE=64 for 16-32 ranks, =32 for >=64)
+# timings:
+grep -o 'This step = [0-9.e+-]*' \
+  runs/profiled_video_v4_<jobid>/capture/stdout.txt
+\end{lstlisting}
+
+Raw per-step timing extracts are archived on OLIVIA under
+\code{evidence/omp\_thread\_scaling\_2026\_07/} (probe run directories
+deleted per the compact-evidence policy). Companion study:
+\code{docs/OLIVIA\_CPU\_SCALING\_2026\_07.md} (2026-07-02 MPI-rank scaling
+on the pre-fix physics, knee at 32 cores). The Markdown twin of this
+document is \code{docs/OLIVIA\_MPI\_THREAD\_SCALING\_2026\_07.md}.
+
+\end{document}
