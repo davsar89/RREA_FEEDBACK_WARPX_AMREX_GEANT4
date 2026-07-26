@@ -1,8 +1,10 @@
-# Tiny RREA Milestone-B native WarpX smoke deck.
+# Tiny native WarpX/RREA coupling smoke deck.
+# Small implementation fixtures for native/WarpX correctness tests; never usable
+# for physics verdicts.
 # This deck is debug-only: fixed_ionization_source_weight must never appear in
-# final production templates.
+# production inputs.
 
-authors = "Codex RREA Milestone B smoke"
+authors = "RREA coupling smoke"
 
 max_step = 1
 stop_time = 1.0e-9
@@ -50,11 +52,13 @@ rrea.case_id = "smoke"
 rrea.seed_schedule_path = "cases/rrea/amrex_smoke/rrea_enabled/three_seed_schedule.csv"
 rrea.seed_species = rrea_electrons
 rrea.enable = 1
+rrea.transport_model = rrea_schema6_validation_debug
+rrea.particle_external_field_allowed = 0
 rrea.replace_warpx_poisson = 1
 rrea.field_update_method = implicit_conductivity_poisson
 rrea.low_energy_cutoff_eV = 1000.0
 rrea.photon_cutoff_eV = 1000.0
-rrea.use_weight_windows = 1
+rrea.population_ceiling_policy = strict_abort_v1
 rrea.use_div_j_fallback = 1
 rrea.debug_fixed_ionization_source = 1
 rrea.fixed_ionization_source_weight = 1.0e6

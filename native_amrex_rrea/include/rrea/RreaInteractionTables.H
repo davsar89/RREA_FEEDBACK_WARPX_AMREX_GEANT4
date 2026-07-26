@@ -4,10 +4,56 @@
 #include <AMReX_REAL.H>
 #include <AMReX_Vector.H>
 
+#include <array>
+#include <cstdint>
 #include <map>
 #include <string>
 
 namespace rrea {
+
+struct RreaCertifiedEnergyRange {
+    amrex::Real min_eV = 0.0;
+    amrex::Real max_eV = 0.0;
+
+    [[nodiscard]] bool Contains(amrex::Real energy_eV) const noexcept
+    {
+        return energy_eV >= min_eV && energy_eV <= max_eV;
+    }
+};
+
+// Schema-6 process authority.  Inverse lengths are returned at the requested
+// density (not at STP), in inverse metres.  Keeping the individual rates
+// avoids the interpolation inconsistency caused by separately tabulating a
+// total MFP and channel probabilities.
+struct RreaPhotonProcessInverseLengths {
+    amrex::Real compton_per_m = 0.0;
+    amrex::Real photoelectric_per_m = 0.0;
+    amrex::Real pair_nuclear_per_m = 0.0;
+    amrex::Real pair_triplet_per_m = 0.0;
+
+    [[nodiscard]] amrex::Real TotalPerM() const noexcept
+    {
+        return compton_per_m + photoelectric_per_m
+            + pair_nuclear_per_m + pair_triplet_per_m;
+    }
+};
+
+struct RreaElectronTransportCoefficients {
+    amrex::Real collision_stopping_eV_per_m = 0.0;
+    amrex::Real soft_radiative_stopping_eV_per_m = 0.0;
+    amrex::Real hard_moller_inverse_m = 0.0;
+    amrex::Real tracked_brems_inverse_m = 0.0;
+    amrex::Real elastic_transport_inverse_m = 0.0;
+};
+
+struct RreaPositronTransportCoefficients {
+    amrex::Real collision_stopping_eV_per_m = 0.0;
+    amrex::Real soft_radiative_stopping_eV_per_m = 0.0;
+    amrex::Real hard_bhabha_inverse_m = 0.0;
+    amrex::Real tracked_brems_inverse_m = 0.0;
+    amrex::Real elastic_transport_inverse_m = 0.0;
+    amrex::Real annihilation_inverse_m = 0.0;
+};
 
 struct RreaInteractionTable {
     std::string name;
@@ -35,7 +81,15 @@ struct RreaConditionalCdfGroup {
     amrex::Vector<amrex::Real> values;
 };
 
-// Schema-5 Goudsmit-Saunderson elastic tables.
+// Fail-closed validation shared by the CSV loader and the focused native
+// contract smoke.  Conditional inverse-CDF rows are runtime physics authority,
+// so malformed endpoints or sampled values must never be repaired/clamped.
+void ValidateRreaConditionalCdfGroups(
+    amrex::Vector<RreaConditionalCdfGroup> const& groups,
+    std::string const& source_label);
+void ValidateRreaPhysicalTransportScales(std::string const& manifest_text);
+
+// Goudsmit-Saunderson / Wentzel elastic-scattering tables.
 // Per-energy elastic mean free path, effective screening eta (few-collision
 // analytic single-scatter branch), and 1/G_1 transport MFP audit anchor.
 struct RreaElasticMfpTable {
@@ -46,6 +100,9 @@ struct RreaElasticMfpTable {
 };
 
 // 2D conditional inverse-CDF cos(theta)(u) over (energy, path n = s/lambda_el).
+// Schema 6 uses this common representation for separate option4 GS (low-E)
+// and WentzelVI (high-E) branches; they are never blended across the declared
+// model transition.
 // Stored value is one_minus_cos = 1 - cos, interpolated in log space over
 // (log E, log n); index = (ie*n_path + ip)*n_u + iu.
 struct RreaGsAngleTable {
@@ -53,16 +110,6 @@ struct RreaGsAngleTable {
     amrex::Vector<amrex::Real> path_n;      // sorted grid (s/lambda_el)
     amrex::Vector<amrex::Real> cdf_u;       // shared CDF nodes (strictly increasing)
     amrex::Vector<amrex::Real> one_minus_cos;  // flattened (energy, path, u)
-};
-
-struct RreaPhotonChannelProbabilities {
-    amrex::Vector<amrex::Real> energy_eV;
-    amrex::Vector<amrex::Real> p_compton;
-    amrex::Vector<amrex::Real> p_photoelectric;
-    amrex::Vector<amrex::Real> p_pair;
-    amrex::Vector<amrex::Real> p_pair_nuclear;
-    amrex::Vector<amrex::Real> p_pair_triplet;
-    bool charged_feedback_split_pair_channels = false;
 };
 
 struct RreaComptonFinalState {
@@ -98,7 +145,6 @@ struct RreaPhotoelectricFinalState {
 enum class RreaPhotonChannel {
     Compton,
     Photoelectric,
-    PairProduction,
     PairNuclear,
     PairTriplet,
 };
@@ -114,7 +160,7 @@ struct RreaPositronAnnihilationFinalState {
 
 struct RreaPairFinalState {
     bool valid = false;
-    RreaPhotonChannel channel = RreaPhotonChannel::PairProduction;
+    RreaPhotonChannel channel = RreaPhotonChannel::PairNuclear;
     amrex::Real electron_energy_eV = 0.0;
     amrex::Real positron_energy_eV = 0.0;
     amrex::Real recoil_electron_energy_eV = 0.0;
@@ -133,77 +179,119 @@ struct RreaPairFinalState {
     bool has_recoil_electron = false;
 };
 
+struct RreaPairEmpiricalParticle {
+    int pdg = 0;
+    amrex::Real kinetic_fraction = 0.0;
+    amrex::Real dir_x = 0.0;
+    amrex::Real dir_y = 0.0;
+    amrex::Real dir_z = 1.0;
+};
+
+struct RreaPairEmpiricalRecord {
+    int target_Z = 0;
+    RreaPhotonChannel channel = RreaPhotonChannel::PairNuclear;
+    amrex::Real primary_energy_eV = 0.0;
+    amrex::Real local_recoil_fraction = 0.0;
+    int lepton_count = 0;
+    RreaPairEmpiricalParticle particles[3];
+};
+
+struct RreaPairEmpiricalBlock {
+    RreaPhotonChannel channel = RreaPhotonChannel::PairNuclear;
+    amrex::Real primary_energy_eV = 0.0;
+    amrex::Vector<RreaPairEmpiricalRecord> training_records;
+};
+
+// Shared by the binary loader and native mutation tests.  Validation occurs
+// before a schema-6 table load can mutate runtime state or consume RNG draws.
+void ValidateRreaPairEmpiricalRecordContract(
+    RreaPairEmpiricalRecord const& record,
+    RreaPhotonChannel expected_channel,
+    amrex::Real expected_primary_energy_eV,
+    std::uint32_t flags,
+    std::array<std::uint32_t, 3> const& reserved_words);
+
+// Schema-6 pair samples are accompanied by an independently validated index.
+// Keep the production loader's exact schema/selector contract available to a
+// focused native mutation test so a producer/consumer schema skew cannot be
+// promoted unnoticed.
+void ValidateRreaPairEmpiricalIndexContract(
+    std::string const& index_json,
+    std::uint64_t binary_record_count,
+    std::string const& binary_sha256,
+    std::string const& payload_sha256);
+
+[[nodiscard]] bool RreaPairChannelHasPhaseSpace(
+    amrex::Real photon_energy_eV,
+    RreaPhotonChannel channel) noexcept;
+
+[[nodiscard]] RreaPairFinalState BuildRreaPairEmpiricalFinalState(
+    RreaPairEmpiricalRecord const& record,
+    amrex::Real photon_energy_eV,
+    RreaPhotonChannel channel,
+    amrex::Real draw_pair_azimuth);
+
 class RreaInteractionTables {
 public:
+    // Only the frozen production schema-6 contract is accepted.
     void Load(std::string const& manifest_path);
 
     [[nodiscard]] bool Loaded() const noexcept { return m_loaded; }
+    [[nodiscard]] int SchemaVersion() const noexcept { return m_loaded ? 6 : 0; }
+    [[nodiscard]] bool IsProductionSchema6() const noexcept { return m_loaded; }
+    void RequireProductionSchema6() const;
+    [[nodiscard]] RreaCertifiedEnergyRange ElectronCertifiedEnergyRangeEv() const noexcept
+    {
+        return m_electron_certified_range;
+    }
+    [[nodiscard]] RreaCertifiedEnergyRange PositronCertifiedEnergyRangeEv() const noexcept
+    {
+        return m_positron_certified_range;
+    }
+    [[nodiscard]] RreaCertifiedEnergyRange PhotonCertifiedEnergyRangeEv() const noexcept
+    {
+        return m_photon_certified_range;
+    }
     [[nodiscard]] std::string const& TableClass() const noexcept { return m_table_class; }
     [[nodiscard]] std::string const& TransportModel() const noexcept { return m_transport_model; }
-    [[nodiscard]] std::string const& PhysicsValidationStatus() const noexcept
-    {
-        return m_physics_validation_status;
-    }
     [[nodiscard]] amrex::Real GsFewCollisionThreshold() const noexcept { return m_gs_few_collision_threshold; }
-    [[nodiscard]] amrex::Real GsIsotropicAboveN() const noexcept { return m_gs_isotropic_above_n; }
     [[nodiscard]] bool PhotonFeedbackEnabled() const noexcept
     {
         return m_photon_feedback_enabled;
     }
-    [[nodiscard]] bool HasTable(std::string const& name) const noexcept;
-    // Energy-range accessors (photon_transport_fix_2026_07/table_range_startup_guard).
-    // Each returns false and leaves the outputs unchanged when the container is
-    // absent or empty, so a caller can skip a check for a table a given schema does
-    // not load.  Named-table grids are sorted ascending (RreaInteractionTable::
-    // Interpolate relies on it), so min/max come from front()/back().
-    [[nodiscard]] bool TableEnergyRangeEv(
-        std::string const& name, amrex::Real& min_eV, amrex::Real& max_eV) const noexcept;
     // Minimum tabulated value over the energy window [lo_eV, hi_eV]: grid points
-    // inside the window plus the interpolated values at both (clamped) window
-    // edges.  Returns false when the table is absent/empty or the window is
-    // degenerate.  Used by the startup worst-case optical-depth guard
+    // inside the window plus the interpolated values at both window edges.
+    // Returns false when the table is absent/empty, the window is degenerate,
+    // or either edge lies outside the table (no silent clipping). Used by the
+    // startup worst-case optical-depth guard
     // (photon review 2026-07).
     [[nodiscard]] bool MinTableValueInRange(
         std::string const& name,
         amrex::Real lo_eV,
         amrex::Real hi_eV,
         amrex::Real& min_value) const noexcept;
-    [[nodiscard]] bool ConditionalCdfEnergyRangeEv(
-        std::string const& name, amrex::Real& min_eV, amrex::Real& max_eV) const noexcept;
-    [[nodiscard]] bool PhotonChannelEnergyRangeEv(
-        amrex::Real& min_eV, amrex::Real& max_eV) const noexcept;
-    [[nodiscard]] bool PhotoelectricSubshellEnergyRangeEv(
-        amrex::Real& min_eV, amrex::Real& max_eV) const noexcept;
-    [[nodiscard]] std::string const& ManifestPath() const noexcept { return m_manifest_path; }
     [[nodiscard]] std::string const& ManifestSha256() const noexcept { return m_manifest_sha256; }
     [[nodiscard]] std::map<std::string, std::string> const& TableSha256s() const noexcept
     {
         return m_table_sha256s;
     }
 
-    [[nodiscard]] amrex::Real ElectronStoppingPower(
-        amrex::Real energy_eV,
-        amrex::Real density_ratio) const;
-    [[nodiscard]] amrex::Real PositronStoppingPower(
-        amrex::Real energy_eV,
-        amrex::Real density_ratio) const;
-    [[nodiscard]] amrex::Real ElectronIonizationMeanFreePath(
-        amrex::Real energy_eV,
-        amrex::Real density_ratio) const;
-    [[nodiscard]] amrex::Real BremsstrahlungMeanFreePath(
-        amrex::Real energy_eV,
-        amrex::Real density_ratio) const;
-    [[nodiscard]] amrex::Real PhotonInteractionMeanFreePath(
-        amrex::Real energy_eV,
-        amrex::Real density_ratio) const;
+    // Native probe API: uses the exact production interpolation implementation
+    // and therefore shares its strict, endpoint-inclusive range contract.
+    [[nodiscard]] amrex::Real ProbeTableValue(
+        std::string const& name, amrex::Real energy_eV) const;
+    [[nodiscard]] RreaPhotonProcessInverseLengths PhotonProcessInverseLengths(
+        amrex::Real energy_eV, amrex::Real density_ratio) const;
+    [[nodiscard]] RreaElectronTransportCoefficients ElectronTransportCoefficients(
+        amrex::Real energy_eV, amrex::Real density_ratio) const;
+    [[nodiscard]] RreaPositronTransportCoefficients PositronTransportCoefficients(
+        amrex::Real energy_eV, amrex::Real density_ratio) const;
+
     [[nodiscard]] amrex::Real WAirEvPerIonPair() const noexcept { return m_w_air_eV_per_ion_pair; }
     [[nodiscard]] amrex::Real ElectronCollisionLoss(
         amrex::Real energy_eV,
         amrex::Real density_ratio) const;
     [[nodiscard]] amrex::Real ElectronEffectiveDrag(
-        amrex::Real energy_eV,
-        amrex::Real density_ratio) const;
-    [[nodiscard]] amrex::Real ElectronIonPairMeanFreePath(
         amrex::Real energy_eV,
         amrex::Real density_ratio) const;
     [[nodiscard]] amrex::Real ElectronHardMollerMeanFreePath(
@@ -216,32 +304,32 @@ public:
     {
         return m_hard_moller_secondary_threshold_eV;
     }
-    [[nodiscard]] amrex::Real HardMollerMfpScale() const noexcept
+    [[nodiscard]] amrex::Real BremsAbsoluteCutoffEv() const noexcept
     {
-        return m_hard_moller_mfp_scale;
+        return m_brems_absolute_cutoff_eV;
     }
-    [[nodiscard]] amrex::Real ElectronCollisionLossScale() const noexcept
+    // Air density these tables were generated at.  Every density_ratio argument
+    // below means rho(z) divided by THIS, and by nothing else -- the RREA
+    // threshold and the reduced ion mobility are quoted at different densities
+    // and must not reuse the same ratio.  Load() requires the manifest to
+    // declare it.
+    [[nodiscard]] amrex::Real ReferenceDensityKgM3() const noexcept
     {
-        return m_electron_collision_loss_scale;
-    }
-    [[nodiscard]] amrex::Real ElectronScatteringThetaScale() const noexcept
-    {
-        return m_electron_scattering_theta_scale;
+        return m_reference_density_kg_m3;
     }
     [[nodiscard]] amrex::Real ElectronElasticTransportMeanFreePath(
         amrex::Real energy_eV,
         amrex::Real density_ratio) const;
-    [[nodiscard]] amrex::Real ElectronMultipleScatteringThetaRms(
-        amrex::Real energy_eV,
-        amrex::Real ds_m,
-        amrex::Real density_ratio) const;
-    // --- Schema-5 Goudsmit-Saunderson elastic (is_positron selects the table) ---
+    // --- Elastic scattering (is_positron selects the species table) ---
     [[nodiscard]] amrex::Real ElasticMeanFreePath(
         bool is_positron,
         amrex::Real energy_eV,
         amrex::Real density_ratio) const;
     [[nodiscard]] amrex::Real ScreeningEta(bool is_positron, amrex::Real energy_eV) const;
-    // GS multiple-scattering cos(theta) draw at path n = s/lambda_el (n >= n_few).
+    // Multiple-scattering cos(theta) draw at path n = s/lambda_el (n >= n_few).
+    // Production schema 6 uses option4 GS for E <= transition and its
+    // independently tabulated WentzelVI branch for
+    // E > transition. Energy queries are strict and never clamped.
     [[nodiscard]] amrex::Real SampleGsCosTheta(
         bool is_positron,
         amrex::Real energy_eV,
@@ -259,9 +347,6 @@ public:
     [[nodiscard]] amrex::Real SampleMollerSecondaryEnergy(
         amrex::Real primary_energy_eV,
         amrex::Real cdf_u) const;
-    [[nodiscard]] amrex::Real ElectronRadiativeLoss(
-        amrex::Real energy_eV,
-        amrex::Real density_ratio) const;
     [[nodiscard]] amrex::Real ElectronSoftRadiativeDrag(
         amrex::Real energy_eV,
         amrex::Real density_ratio) const;
@@ -289,14 +374,13 @@ public:
         amrex::Real cdf_u) const;
     [[nodiscard]] amrex::Real PhotoelectricElectronEnergy(amrex::Real photon_energy_eV) const;
     // Sauter-Gavrila photoelectron polar cos(theta) relative to the incident
-    // photon direction (sauter_gavrila_photoelectron_angle_2026_07).  draw_polar
-    // (PhotoelectricAngle) drives the round-0 proposal; draw_azimuth
-    // (PhotoelectricAzimuth) seeds the rejection stream and is reused at the call
-    // site for the cone azimuth.
+    // photon direction (sauter_gavrila_photoelectron_angle_2026_07).
+    // PhotoelectricAngle is inverted directly; the independent
+    // PhotoelectricAzimuth draw is consumed only by the cone rotation at the
+    // call site.
     [[nodiscard]] amrex::Real SamplePhotoelectronCosTheta(
         amrex::Real photoelectron_energy_eV,
-        amrex::Real draw_polar,
-        amrex::Real draw_azimuth) const;
+        amrex::Real draw_polar) const;
     [[nodiscard]] RreaPairFinalState SamplePairFinalState(
         amrex::Real photon_energy_eV,
         RreaPhotonChannel channel,
@@ -311,9 +395,6 @@ public:
     [[nodiscard]] amrex::Real PositronEffectiveDrag(
         amrex::Real energy_eV,
         amrex::Real density_ratio) const;
-    [[nodiscard]] amrex::Real PositronRadiativeLoss(
-        amrex::Real energy_eV,
-        amrex::Real density_ratio) const;
     [[nodiscard]] amrex::Real PositronSoftRadiativeDrag(
         amrex::Real energy_eV,
         amrex::Real density_ratio) const;
@@ -323,9 +404,11 @@ public:
     [[nodiscard]] amrex::Real PositronHardBhabhaMeanFreePath(
         amrex::Real energy_eV,
         amrex::Real density_ratio) const;
-    [[nodiscard]] amrex::Real PositronHardBhabhaEnergyLoss(
-        amrex::Real energy_eV,
-        amrex::Real density_ratio) const;
+    // NOTE: there is deliberately no PositronHardBhabhaEnergyLoss.  The mean
+    // discrete-transfer drag exists for the electron only because the
+    // local-runaway gate composes restricted + soft radiative + <T>/lambda;
+    // positrons have no such gate, and their Bhabha losses are taken
+    // discretely per sampled event in the transport loop.
     [[nodiscard]] amrex::Real SamplePositronBhabhaSecondaryEnergy(
         amrex::Real primary_energy_eV,
         amrex::Real cdf_u) const;
@@ -343,40 +426,49 @@ public:
     [[nodiscard]] amrex::Real PositronElasticTransportMeanFreePath(
         amrex::Real energy_eV,
         amrex::Real density_ratio) const;
-    [[nodiscard]] amrex::Real PositronMultipleScatteringThetaRms(
-        amrex::Real energy_eV,
-        amrex::Real ds_m,
-        amrex::Real density_ratio) const;
 
 private:
     [[nodiscard]] RreaInteractionTable const& Require(std::string const& name) const;
+    void RequireSchema6SamplerEnergy(
+        char const* sampler,
+        char const* species,
+        RreaCertifiedEnergyRange const& certified_range,
+        amrex::Real energy_eV,
+        bool allow_exact_zero = false) const;
 
     bool m_loaded = false;
     bool m_photon_feedback_enabled = false;
     bool m_positron_transport_enabled = false;
     std::string m_table_class;
     std::string m_transport_model;
-    std::string m_physics_validation_status;
-    std::string m_manifest_path;
     std::string m_manifest_sha256;
     amrex::Real m_w_air_eV_per_ion_pair = 33.97;
     amrex::Real m_hard_moller_secondary_threshold_eV = 0.0;
-    amrex::Real m_hard_moller_mfp_scale = 1.0;
-    amrex::Real m_electron_collision_loss_scale = 1.0;
-    amrex::Real m_electron_scattering_theta_scale = 1.0;
+    amrex::Real m_brems_photon_cutoff_fraction = 0.0;
+    amrex::Real m_brems_absolute_cutoff_eV = 0.0;
+    amrex::Real m_reference_density_kg_m3 = 0.0;
+    // Mean discrete delta-ray energy per hard-Moller event, on the hard-Moller
+    // rate table's own energy grid. Filled once by Load().
+    amrex::Vector<amrex::Real> m_hard_moller_mean_secondary_eV;
+    RreaCertifiedEnergyRange m_electron_certified_range;
+    RreaCertifiedEnergyRange m_positron_certified_range;
+    RreaCertifiedEnergyRange m_photon_certified_range;
     std::map<std::string, RreaInteractionTable> m_tables;
     std::map<std::string, std::string> m_table_sha256s;
     amrex::Vector<RreaMollerCdfGroup> m_moller_cdf;
     std::map<std::string, amrex::Vector<RreaConditionalCdfGroup>> m_conditional_cdfs;
-    RreaPhotonChannelProbabilities m_photon_channels;
     amrex::Vector<RreaPhotoelectricSubshellCdfGroup> m_photoelectric_subshell_cdf;
-    // Schema-5 Goudsmit-Saunderson elastic tables.
+    // Elastic parameter and conditional-angle tables for both option4 branches.
     RreaElasticMfpTable m_electron_elastic_mfp;
     RreaElasticMfpTable m_positron_elastic_mfp;
     RreaGsAngleTable m_electron_gs_angle;
     RreaGsAngleTable m_positron_gs_angle;
+    RreaGsAngleTable m_electron_wentzel_angle;
+    RreaGsAngleTable m_positron_wentzel_angle;
+    amrex::Vector<RreaPairEmpiricalBlock> m_pair_empirical_blocks;
     amrex::Real m_gs_few_collision_threshold = 10.0;
     amrex::Real m_gs_isotropic_above_n = 1.0e5;
+    amrex::Real m_gs_wentzel_transition_energy_eV = 0.0;
 };
 
 std::string RreaSha256File(std::string const& path);

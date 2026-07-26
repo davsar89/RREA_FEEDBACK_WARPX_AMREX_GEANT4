@@ -11,6 +11,9 @@
 
 #include <cmath>
 #include <iostream>
+#include <limits>
+#include <memory>
+#include <stdexcept>
 
 // cylindrical_metric_fix smoke: solve the vacuum Poisson problem for a long
 // uniformly charged cylinder (radius a) on an RZ mesh and compare the
@@ -30,13 +33,23 @@ struct TestDomain {
     amrex::DistributionMapping dm;
 };
 
-TestDomain make_domain(int nr, int nz, double r_max_m, double z_max_m, int coord)
+TestDomain make_domain(
+    int nr,
+    int nz,
+    double r_max_m,
+    double z_max_m,
+    int coord,
+    int index_offset = 0)
 {
-    amrex::IntVect lo(0);
-    amrex::IntVect hi(0);
-    hi[0] = nr - 1;
+    amrex::IntVect lo(index_offset);
+    amrex::IntVect hi(index_offset);
+    hi[0] = index_offset + nr - 1;
 #if (AMREX_SPACEDIM >= 2)
-    hi[1] = nz - 1;
+    hi[1] = index_offset + nz - 1;
+#endif
+#if (AMREX_SPACEDIM >= 3)
+    lo[2] = 0;
+    hi[2] = 0;
 #endif
     amrex::Box domain(lo, hi);
     amrex::RealBox real_box;
@@ -54,7 +67,120 @@ TestDomain make_domain(int nr, int nz, double r_max_m, double z_max_m, int coord
     return {geom, ba, dm};
 }
 
-int run_case(int coord, char const* label)
+int run_invalid_face_sigma_case(double invalid_sigma, char const* label)
+{
+    TestDomain dom = make_domain(8, 8, 8.0, 8.0, 0);
+    amrex::MultiFab rho(dom.ba, dom.dm, 1, 0);
+    amrex::MultiFab phi(dom.ba, dom.dm, 1, 1);
+    amrex::MultiFab er(dom.ba, dom.dm, 1, 0);
+    amrex::MultiFab ez(dom.ba, dom.dm, 1, 0);
+    rho.setVal(0.0);
+    phi.setVal(0.0);
+    er.setVal(0.0);
+    ez.setVal(0.0);
+    amrex::Array<std::unique_ptr<amrex::MultiFab>, AMREX_SPACEDIM> sigma_face;
+    for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
+        amrex::BoxArray face_ba = dom.ba;
+        face_ba.surroundingNodes(dir);
+        sigma_face[dir] = std::make_unique<amrex::MultiFab>(
+            face_ba, dom.dm, 1, 0);
+        sigma_face[dir]->setVal(invalid_sigma);
+    }
+
+    rrea::ConductivityPoissonState state;
+    state.geoms = {dom.geom};
+    state.box_arrays = {dom.ba};
+    state.distribution_maps = {dom.dm};
+    state.phi = {&phi};
+    state.rho_c_per_m3 = {&rho};
+    state.sigma_face_s_per_m = {amrex::GetArrOfConstPtrs(sigma_face)};
+    state.efield_x = {&er};
+    state.efield_z = {&ez};
+    rrea::ConductivityPoissonConfig config;
+    config.dt_s = 1.0e-9;
+    bool threw = false;
+    try {
+        rrea::ConductivityPoissonSolver solver;
+        solver.Solve(state, config);
+    } catch (std::runtime_error const&) {
+        threw = true;
+    }
+    if (!threw) {
+        amrex::Print() << "ConductivityPoissonSolverSmoke[" << label
+                       << "]: FAIL (invalid face sigma was silently clamped)\n";
+        return 1;
+    }
+    return 0;
+}
+
+int run_invalid_face_layout_case(bool invalid_sigma_layout, char const* label)
+{
+    TestDomain dom = make_domain(8, 8, 8.0, 8.0, 0);
+    amrex::MultiFab rho(dom.ba, dom.dm, 1, 0);
+    amrex::MultiFab sigma(dom.ba, dom.dm, 1, 1);
+    amrex::MultiFab phi(dom.ba, dom.dm, 1, 1);
+    amrex::MultiFab er(dom.ba, dom.dm, 1, 0);
+    amrex::MultiFab ez(dom.ba, dom.dm, 1, 0);
+    rho.setVal(0.0);
+    sigma.setVal(0.0);
+    phi.setVal(0.0);
+    er.setVal(0.0);
+    ez.setVal(0.0);
+
+    amrex::Array<std::unique_ptr<amrex::MultiFab>, AMREX_SPACEDIM> sigma_face;
+    amrex::Array<std::unique_ptr<amrex::MultiFab>, AMREX_SPACEDIM> efield_face;
+    for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
+        amrex::BoxArray face_ba = dom.ba;
+        face_ba.surroundingNodes(dir);
+        sigma_face[dir] = std::make_unique<amrex::MultiFab>(
+            face_ba, dom.dm, 1, 0);
+        efield_face[dir] = std::make_unique<amrex::MultiFab>(
+            face_ba, dom.dm, 1, 0);
+        sigma_face[dir]->setVal(0.0);
+        efield_face[dir]->setVal(0.0);
+    }
+    // A cell-centered array is a valid MultiFab but is not a valid face in
+    // this interface.  Fail before MLMG can consume a mismatched layout.
+    auto wrong = std::make_unique<amrex::MultiFab>(dom.ba, dom.dm, 1, 0);
+    wrong->setVal(0.0);
+    if (invalid_sigma_layout) {
+        sigma_face[0] = std::move(wrong);
+    } else {
+        efield_face[0] = std::move(wrong);
+    }
+
+    rrea::ConductivityPoissonState state;
+    state.geoms = {dom.geom};
+    state.box_arrays = {dom.ba};
+    state.distribution_maps = {dom.dm};
+    state.phi = {&phi};
+    state.rho_c_per_m3 = {&rho};
+    if (invalid_sigma_layout) {
+        state.sigma_face_s_per_m = {amrex::GetArrOfConstPtrs(sigma_face)};
+    } else {
+        state.sigma_s_per_m = {&sigma};
+        state.efield_face = {amrex::GetArrOfPtrs(efield_face)};
+    }
+    state.efield_x = {&er};
+    state.efield_z = {&ez};
+    rrea::ConductivityPoissonConfig config;
+    config.dt_s = 1.0e-9;
+    bool threw = false;
+    try {
+        rrea::ConductivityPoissonSolver solver;
+        solver.Solve(state, config);
+    } catch (std::runtime_error const&) {
+        threw = true;
+    }
+    if (!threw) {
+        amrex::Print() << "ConductivityPoissonSolverSmoke[" << label
+                       << "]: FAIL (mismatched face layout was accepted)\n";
+        return 1;
+    }
+    return 0;
+}
+
+int run_case(int coord, char const* label, int index_offset = 0)
 {
     constexpr int nr = 128;
     constexpr int nz = 1600;
@@ -63,26 +189,33 @@ int run_case(int coord, char const* label)
     constexpr double a_m = 32.0;
     constexpr double rho0 = 1.0e-9;  // C/m^3
 
-    TestDomain dom = make_domain(nr, nz, r_max, z_max, coord);
+    TestDomain dom = make_domain(nr, nz, r_max, z_max, coord, index_offset);
 
     amrex::MultiFab rho(dom.ba, dom.dm, 1, 0);
     amrex::MultiFab sigma(dom.ba, dom.dm, 1, 1);
+    amrex::MultiFab div_j(dom.ba, dom.dm, 1, 0);
     amrex::MultiFab phi(dom.ba, dom.dm, 1, 1);
     amrex::MultiFab er(dom.ba, dom.dm, 1, 0);
     amrex::MultiFab ez(dom.ba, dom.dm, 1, 0);
-    sigma.setVal(0.0);
+    // Static correction must not read conductivity or div(J), even when the
+    // common evolution-state fields contain non-finite sentinels.
+    sigma.setVal(std::numeric_limits<double>::quiet_NaN());
+    div_j.setVal(std::numeric_limits<double>::quiet_NaN());
     phi.setVal(0.0);
     er.setVal(0.0);
     ez.setVal(0.0);
 
     auto const dx = dom.geom.CellSizeArray();
     auto const plo = dom.geom.ProbLoArray();
+    auto const index_domain = dom.geom.Domain();
     for (amrex::MFIter mfi(rho, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const bx = mfi.tilebox();
         auto const arr = rho.array(mfi);
         amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
             amrex::ignore_unused(j, k);
-            double const r_center = plo[0] + (static_cast<double>(i) + 0.5) * dx[0];
+            double const r_center = plo[0]
+                + (static_cast<double>(i - index_domain.smallEnd(0)) + 0.5)
+                    * dx[0];
             arr(i, j, k) = (r_center < a_m) ? rho0 : 0.0;
         });
     }
@@ -93,20 +226,35 @@ int run_case(int coord, char const* label)
     state.distribution_maps = {dom.dm};
     state.phi = {&phi};
     state.rho_c_per_m3 = {&rho};
+    state.div_j_pic_c_per_m3_s = {&div_j};
     state.sigma_s_per_m = {&sigma};
     state.efield_x = {&er};
     state.efield_z = {&ez};
 
     rrea::ConductivityPoissonConfig config;
+    // SolveStatic must override an evolution dt and exercise the dt=0
+    // beta=eps0/Gauss-correction path.
     config.dt_s = 1.0e-9;
     config.relative_tolerance = 1.0e-11;
     config.absolute_tolerance = 0.0;
     config.max_mg_iterations = 200;
     config.verbose = 0;
 
-    rrea::ConductivityPoissonSolver::Solve(state, config);
+    rrea::ConductivityPoissonSolver solver;
+    solver.SolveStatic(state, config);
+    auto const& solve_diag = solver.LastSolveDiagnostics();
+    if (!solve_diag.static_solve || solve_diag.dt_s != 0.0
+        || !std::isfinite(solve_diag.normalized_final_residual)
+        || solve_diag.normalized_final_residual > 1.0e-8
+        || !std::isfinite(solve_diag.normalized_boundary_flux_mismatch)
+        || solve_diag.normalized_boundary_flux_mismatch > 1.0e-8
+        || std::abs(solve_diag.rhs_integral) <= 1.0e-12) {
+        amrex::Print() << "ConductivityPoissonSolverSmoke[" << label
+                       << "]: FAIL (static solve diagnostics invalid)\n";
+        return 1;
+    }
 
-    int const j_mid = nz / 2;
+    int const j_mid = index_domain.smallEnd(1) + nz / 2;
     double max_rel_error = 0.0;
     double max_abs_er = 0.0;
     for (amrex::MFIter mfi(er, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
@@ -116,12 +264,14 @@ int run_case(int coord, char const* label)
             if (j != j_mid) {
                 return;
             }
-            double const r_center = plo[0] + (static_cast<double>(i) + 0.5) * dx[0];
+            double const r_center = plo[0]
+                + (static_cast<double>(i - index_domain.smallEnd(0)) + 0.5)
+                    * dx[0];
             // Skip the axis cell (the solver defines Er = 0 there by
             // convention), the two cells around the charge edge (second-order
             // central differences smear the kink), and the outer Dirichlet
             // boundary region.
-            if (i == 0
+            if (i == index_domain.smallEnd(0)
                 || std::abs(r_center - a_m) < 2.0 * dx[0]
                 || r_center > 0.9 * r_max) {
                 return;
@@ -141,7 +291,14 @@ int run_case(int coord, char const* label)
     amrex::Print() << "ConductivityPoissonSolverSmoke[" << label << "]: "
                    << "max relative Er error = " << max_rel_error
                    << ", peak |Er| = " << max_abs_er
-                   << " (analytic peak " << analytic_peak << ")\n";
+                   << " (analytic peak " << analytic_peak << ")"
+                   << ", normalized residual = "
+                   << solve_diag.normalized_final_residual
+                   << ", boundary-flux mismatch = "
+                   << solve_diag.normalized_boundary_flux_mismatch
+                   << ", integrated rhs = " << solve_diag.rhs_integral
+                   << ", integrated boundary flux = "
+                   << solve_diag.boundary_flux_integral << "\n";
     if (max_rel_error > 0.02) {
         amrex::Print() << "ConductivityPoissonSolverSmoke[" << label
                        << "]: FAIL (cylindrical metric missing or wrong)\n";
@@ -158,8 +315,15 @@ int main(int argc, char* argv[])
     amrex::Initialize(argc, argv);
     int failures = 0;
     {
+        failures += run_invalid_face_sigma_case(-1.0, "negative_face_sigma");
+        failures += run_invalid_face_sigma_case(
+            std::numeric_limits<double>::quiet_NaN(), "nan_face_sigma");
+        failures += run_invalid_face_layout_case(
+            true, "wrong_sigma_face_layout");
+        failures += run_invalid_face_layout_case(
+            false, "wrong_efield_face_layout");
         // Cartesian geometry mirrors the WarpX-coupled path (coord_sys = 0).
-        failures += run_case(0, "cartesian_geom");
+        failures += run_case(0, "cartesian_geom_nonzero_index_domain", 7);
 #if (AMREX_SPACEDIM == 2)
         // RZ geometry mirrors the standalone driver; with the solver's manual
         // metric and setMetricTerm(false) both must agree.

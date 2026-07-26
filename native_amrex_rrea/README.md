@@ -1,51 +1,27 @@
-# RREA AMReX Field Solver Overlay
+# Native RREA Coupling
 
-This directory is the final-bound native field-solver implementation area for
-the RREA/Celestin 2024 RREA self-quenching work.
+This directory contains the AMReX field/fluid library and the WarpX 26.06 RZ
+overlay used by the production capture path.
 
-It is intentionally separate from the legacy reduced Python model.  The final
-path must be compiled into a source-built WarpX/AMReX executable and must not
-use particle-only external fields or Python-side field collapse overwrites.
+`RreaAmrexAdvance` owns the mesh update: low-energy carrier transport by
+conservative face number fluxes, the physical face current and conductivity
+built from the same upwind donors, and the semi-implicit conductivity-Poisson
+solve. `RreaWarpXCoupling` binds it to WarpX particle containers, fields,
+diagnostics, and checkpoint state, and synchronizes the solved fields back to
+WarpX.
 
-## Solver Contract
+Runtime geometry, atmosphere, field profile, source, timestep, and diagnostics
+are input-driven. What the coupling computes and why is documented in
+`docs/RREA_WARPX_AMREX_ARCHITECTURE_GUIDE.tex`; the transport and physics
+contracts it must satisfy — including that engine-physics numbers come only
+from the real capture driver — are in `AGENTS.md`.
 
-- Geometry: RZ, `0 <= r <= 1200 m`, `0 <= z <= 3000 m`.
-- Initial acceleration field: `Ez = -400000 V/m` for `0 <= z <= 400 m`, zero
-  above.
-- High-energy macro-particles are native WarpX particles with deposition
-  enabled.
-- Low-energy charged species are AMReX mesh fields:
-  `ne_low`, `n_pos`, `n_neg`, plus `rho_fluid`.
-- High-energy species in final-bound WarpX decks are native
-  `rrea_electrons`, `rrea_photons`, and `rrea_positrons`; positive and
-  negative ions are not particle species in the final template.
-- Avalanche events are split into mesh source terms:
-  `S_low_electron`, `S_positive_ion`, and `S_direct_negative_ion`.
-- Conductivity is computed as
-  `sigma = e * (mu_e * ne_low + mu_pos * n_pos + mu_neg * n_neg)`.
-- The first final-bound field update is implicit conductivity-Poisson:
-  `div[(eps0 + dt*sigma) grad(phi)] = -rho_old + dt div(J_pic)`,
-  followed by `E = -grad(phi)`.
+## Build and checks
 
-The review-facing field integration point is still
-`rrea::RreaAmrexAdvance`, but final-bound WarpX builds call it through
-`rrea::warpx::RreaWarpXCoupling::BeforeFieldSolve`. That coupling binds
-RZ `phi_fp`, `rho_fp`, `Er`, and `Ez`, accumulates high-energy ionization
-events into split mesh sources, adds `rho_fluid` to PIC charge, and replaces
-the default electrostatic Poisson solve when
-`rrea.replace_warpx_poisson = 1`.
+Use `scripts/prepare_rrea_warpx_source.py` to create a prepared source tree
+from pristine WarpX 26.06 and this overlay. Build products stay outside the
+repository.
 
-`IonizationSourceRate()` remains only as a deprecated compatibility alias for
-standalone source-driven tests. New coupled code must use
-`LowElectronSourceRate()`, `PositiveIonSourceRate()`, and
-`DirectNegativeIonSourceRate()`.
-
-## Build Integration
-
-This overlay builds as a static AMReX library.  Use
-`scripts/prepare_rrea_warpx_source.py` to copy a pristine WarpX 26.06 source
-tree, copy `warpx_overlay/Source/Rrea` into it, and apply the CMake/source
-hooks. The pristine WarpX checkout is never modified in place.
-
-The repository-level Python driver and Slurm wrapper deliberately refuse final
-execution until the pre-OLIVIA review bundle exists.
+Building the native targets with `-DRREA_AMREX_BUILD_TESTS=ON` registers every
+smoke in this directory as a `ctest` test. Building them is not running them:
+run `ctest` and require a clean pass before trusting a change.

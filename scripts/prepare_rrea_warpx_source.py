@@ -53,7 +53,6 @@ def copy_tree(src: Path, dst: Path, force: bool) -> None:
         ignore=shutil.ignore_patterns(
             ".git",
             "Docs",
-            "Examples",
             "Tools",
             "build",
             "build-*",
@@ -78,7 +77,6 @@ def patch_top_cmake(cmake_path: Path) -> None:
     overlay_block = f"""{BEGIN_MARKER}
 set(RREA_AMREX_OVERLAY "" CACHE PATH "Path to native_amrex_rrea overlay")
 if(RREA_AMREX_OVERLAY)
-    set(RREA_AMREX_BUILD_STANDALONE OFF CACHE BOOL "Build standalone RREA driver" FORCE)
     set(RREA_AMREX_INSTALL OFF CACHE BOOL "Install standalone RREA package" FORCE)
     add_subdirectory(${{RREA_AMREX_OVERLAY}} ${{CMAKE_BINARY_DIR}}/rrea_amrex_overlay)
 endif()
@@ -102,7 +100,7 @@ endif()
 
 
 def patch_space_charge_solver(path: Path) -> None:
-    include_block = f"""#ifdef WARPX_RREA
+    include_block = """#ifdef WARPX_RREA
 #include "RreaWarpXCoupling.H"
 #endif
 """
@@ -112,10 +110,21 @@ def patch_space_charge_solver(path: Path) -> None:
         '#include "WarpX.H"\n\n' + include_block,
     )
 
+    replace_once(
+        path,
+        "void WarpX::ComputeSpaceChargeField (bool const reset_fields)\n",
+        "void WarpX::ComputeSpaceChargeField (\n"
+        "    bool const reset_fields\n"
+        "#ifdef WARPX_RREA\n"
+        "    , rrea::warpx::SpaceChargeSolvePurpose const purpose\n"
+        "#endif\n"
+        ")\n",
+    )
+
     hook = f"""    {CPP_BEGIN_MARKER}
 #ifdef WARPX_RREA
     if (rrea::warpx::RreaWarpXCoupling::GetInstance().BeforeFieldSolve(
-            *this, getdt(0), getistep(0), gett_new(0))) {{
+            *this, getdt(0), getistep(0), gett_new(0), purpose)) {{
         return;
     }}
 #endif
@@ -123,13 +132,18 @@ def patch_space_charge_solver(path: Path) -> None:
 
 """
     if CPP_BEGIN_MARKER in path.read_text(encoding="utf-8"):
+        replace_once(
+            path,
+            "            *this, getdt(0), getistep(0), gett_new(0))) {\n",
+            "            *this, getdt(0), getistep(0), gett_new(0), purpose)) {\n",
+        )
         return
     needle = "    m_electrostatic_solver->ComputeSpaceChargeField(\n"
     replace_once(path, needle, hook + needle)
 
 
 def patch_evolve(path: Path) -> None:
-    include_block = f"""#ifdef WARPX_RREA
+    include_block = """#ifdef WARPX_RREA
 #include "RreaWarpXCoupling.H"
 #endif
 """
@@ -139,21 +153,132 @@ def patch_evolve(path: Path) -> None:
         '#include "WarpX.H"\n\n' + include_block,
     )
 
-    hook = f"""        {CPP_BEGIN_MARKER}
+    injection_hook = f"""        {CPP_BEGIN_MARKER}
 #ifdef WARPX_RREA
         rrea::warpx::RreaWarpXCoupling::GetInstance().InjectScheduledSeeds(
             *this, step, cur_time, dt[0]);
 #endif
         {CPP_END_MARKER}
 """
-    if CPP_BEGIN_MARKER in path.read_text(encoding="utf-8"):
-        return
-    needle = '        ExecutePythonCallback("particleinjection");\n'
-    replace_once(path, needle, needle + "\n" + hook)
+    text = path.read_text(encoding="utf-8")
+    if "InjectScheduledSeeds(" not in text:
+        needle = '        ExecutePythonCallback("particleinjection");\n'
+        replace_once(path, needle, needle + "\n" + injection_hook)
+
+    transport_hook = """#ifdef WARPX_RREA
+        rrea::warpx::RreaWarpXCoupling::GetInstance().CaptureRreaPositionsBeforePush(
+            *this, step);
+#endif
+        OneStep(cur_time, dt[0], step);
+#ifdef WARPX_RREA
+        rrea::warpx::RreaWarpXCoupling::GetInstance().AfterParticlePushBeforeBoundaries(
+            *this, step, cur_time, dt[0]);
+#endif
+"""
+    if "AfterParticlePushBeforeBoundaries(" not in path.read_text(encoding="utf-8"):
+        replace_once(
+            path,
+            "        OneStep(cur_time, dt[0], step);\n",
+            transport_hook,
+        )
+
+    replace_once(
+        path,
+        "                ComputeSpaceChargeField( reset_fields );\n",
+        "#ifdef WARPX_RREA\n"
+        "                ComputeSpaceChargeField(\n"
+        "                    reset_fields,\n"
+        "                    rrea::warpx::SpaceChargeSolvePurpose::Evolution );\n"
+        "#else\n"
+        "                ComputeSpaceChargeField( reset_fields );\n"
+        "#endif\n",
+    )
+
+    # This ordering is a physics contract, not just a convenient insertion
+    # point.  RREA must see the pushed chord while the escaping parent still
+    # exists, and generic resampling must not run before the atomic secondary
+    # groups have been committed.  Fail while preparing the source if a WarpX
+    # update moves any of these anchors around the hooks.
+    text = path.read_text(encoding="utf-8")
+    ordered_markers = (
+        "InjectScheduledSeeds(",
+        "CaptureRreaPositionsBeforePush(",
+        "        OneStep(cur_time, dt[0], step);",
+        "AfterParticlePushBeforeBoundaries(",
+        "        mypc->doResampling(",
+        "        HandleParticlesAtBoundaries(step, cur_time, num_moved);",
+        "                    rrea::warpx::SpaceChargeSolvePurpose::Evolution );",
+    )
+    positions = []
+    for marker in ordered_markers:
+        position = text.find(marker)
+        if position < 0:
+            raise SystemExit(
+                f"Could not certify RREA evolution ordering in {path}: "
+                f"missing {marker!r}"
+            )
+        positions.append(position)
+    if positions != sorted(positions) or len(set(positions)) != len(positions):
+        rendered = ", ".join(
+            f"{marker!r}@{position}"
+            for marker, position in zip(ordered_markers, positions, strict=False)
+        )
+        raise SystemExit(
+            "RREA evolution ordering contract is not satisfied in "
+            f"{path}: {rendered}"
+        )
+
+
+def patch_warpx_header(path: Path) -> None:
+    declaration = """#ifdef WARPX_RREA
+namespace rrea::warpx {
+enum class SpaceChargeSolvePurpose;
+}
+#endif
+
+"""
+    replace_once(
+        path,
+        "class WARPX_EXPORT WarpX\n",
+        declaration + "class WARPX_EXPORT WarpX\n",
+    )
+    replace_once(
+        path,
+        "    void ComputeSpaceChargeField (bool reset_fields);\n",
+        "    void ComputeSpaceChargeField (\n"
+        "        bool reset_fields\n"
+        "#ifdef WARPX_RREA\n"
+        "        , rrea::warpx::SpaceChargeSolvePurpose purpose\n"
+        "#endif\n"
+        "    );\n",
+    )
+
+
+def patch_initialization(path: Path) -> None:
+    include_block = """#ifdef WARPX_RREA
+#include "RreaWarpXCoupling.H"
+#endif
+"""
+    replace_once(
+        path,
+        '#include "WarpX.H"\n',
+        '#include "WarpX.H"\n\n' + include_block,
+    )
+    replace_once(
+        path,
+        "            ComputeSpaceChargeField(reset_fields);\n",
+        "#ifdef WARPX_RREA\n"
+        "            ComputeSpaceChargeField(\n"
+        "                reset_fields,\n"
+        "                rrea::warpx::SpaceChargeSolvePurpose::Initialization);\n"
+        "#else\n"
+        "            ComputeSpaceChargeField(reset_fields);\n"
+        "#endif\n",
+    )
 
 
 def patch_checkpoint_writer(path: Path) -> None:
-    include_block = f"""#ifdef WARPX_RREA
+    include_block = """#ifdef WARPX_RREA
 #include "RreaWarpXCoupling.H"
 #endif
 """
@@ -177,7 +302,7 @@ def patch_checkpoint_writer(path: Path) -> None:
 
 
 def patch_checkpoint_reader(path: Path) -> None:
-    include_block = f"""#ifdef WARPX_RREA
+    include_block = """#ifdef WARPX_RREA
 #include "RreaWarpXCoupling.H"
 #endif
 """
@@ -233,11 +358,29 @@ def main() -> None:
     if not (overlay_dir / "CMakeLists.txt").is_file():
         raise SystemExit(f"Not a native_amrex_rrea overlay tree: {overlay_dir}")
 
+    # --force removes output_dir recursively; never allow it to contain (or
+    # live inside) an input tree, or the pristine sources would be deleted or
+    # mutated.
+    for label, source_root in (
+        ("--warpx-source", warpx_source),
+        ("--overlay-dir", overlay_dir),
+    ):
+        if output_dir == source_root or output_dir in source_root.parents:
+            raise SystemExit(
+                f"Refusing --output-dir {output_dir}: it contains the {label} tree"
+            )
+        if source_root in output_dir.parents:
+            raise SystemExit(
+                f"Refusing --output-dir {output_dir}: it is nested inside the {label} tree"
+            )
+
     copy_tree(warpx_source, output_dir, args.force)
     copy_overlay(overlay_dir, output_dir)
     patch_top_cmake(output_dir / "CMakeLists.txt")
+    patch_warpx_header(output_dir / "Source" / "WarpX.H")
     patch_space_charge_solver(output_dir / "Source" / "FieldSolver" / "WarpXSolveFieldsES.cpp")
     patch_evolve(output_dir / "Source" / "Evolve" / "WarpXEvolve.cpp")
+    patch_initialization(output_dir / "Source" / "Initialization" / "WarpXInitData.cpp")
     patch_checkpoint_writer(
         output_dir / "Source" / "Diagnostics" / "FlushFormats" / "FlushFormatCheckpoint.cpp"
     )

@@ -1,75 +1,64 @@
-# Active Documentation Index
+# Live documentation
 
-This directory contains active run guides, current status notes, scientific
-reports, and historical evidence for the RREA/WarpX/AMReX RREA project.
+This directory keeps only documentation needed to understand, reproduce, and
+operate the current implementation. Git history is the archive for completed
+reviews, migration plans, benchmark narratives, and superseded runbooks.
 
-The current code path is the full-transport C++ WarpX/AMReX model with profiled
-altitude-dependent electric field and density.
+## Canonical documents
 
-## Start Here
+- `RREA_WARPX_AMREX_ARCHITECTURE_GUIDE.tex`: current physics/software
+  architecture, including its source-defined data-flow diagram.
+- `RREA_RERUN_GUIDE.md`: the current local validation and all-physics
+  Coleman-Dwyer campaign workflow.
+- `OLIVIA_CONNECTION_AND_2FA.md`: the single OLIVIA connection and
+  authentication procedure.
+- `OLIVIA_COMMAND_WORKFLOW_NOTES.md`: source transfer, Slurm build/run,
+  monitoring, quota, and retrieval procedures.
 
-- `../README.md`: project overview, current model, and repository layout.
-- `PHYSICS_FIX_2026_07.md`: the 2026-07 transport fixes (double-counted field
-  work, memoryless screening, slab Poisson metric, Wentzel tail, retired
-  80/0.15/0.5 scales), their evidence, and the validation suite.  All
-  pre-fix profiled results are superseded shakedowns.
-- `SCATTERING_REVIEW_2026_07.md`: the 2026-07 electron/positron scattering
-  review (Moller/Bhabha/brems/elastic/annihilation) with the permanent
-  GEANT4-anchored validation harness, the fixed defects (full Bhabha DCS with
-  T_max = K, brems discretization + Tsai angle, soft radiative drag, Heitler
-  annihilation sampler, Highland log argument, Moller CDF density), and the
-  2026-07-02 SHA repin cascade (current table-manifest SHA lives there).
-- `RREA_RERUN_GUIDE.md`: reproducible local and OLIVIA command guide.
-- `OLIVIA_CPU_SCALING_2026_07.md`: measured CPU-core scaling of the profiled
-  video run on OLIVIA (knee at 32 cores; >32 not worth it at this problem
-  size) and the production-run cost forecast.
-- `OLIVIA_MPI_THREAD_SCALING_2026_07.md`: single-node MPI-rank x OMP-thread
-  scaling matrix. OpenMP does NOT scale (the RREA interaction loop has no
-  OpenMP — single-threaded per rank); production layout is 32 ranks x 1
-  thread, mgs=64, 32 cores.
-- `GPU_OFFLOAD_EVALUATION_2026_07.md`: why local GPU (RTX 4060 Ti) offload
-  is not worth it for this code (CPU-shaped interaction engine, FP64
-  throughput, problem size, Windows toolchain).
-- `CURRENT_PROFILED_RUN_STATUS.md`: latest local profiled-run/video status and
-  cleanup notes.
-- `NON_MOLLER_IMPLEMENTATION_STATUS.md`: current transport/table
-  implementation status.
-- `RREA_RUN_MODE_SWITCHING.md`: notes for switching between constant-field
-  and profiled-atmosphere workflows.
+Generated LaTeX files and rendered PDFs are local artifacts, not additional
+sources of truth.
 
-## Current Physics Inputs
+## Deliverable output folders (fixed, no exceptions)
 
-- `../rrea_transport_tables/manifest.json`: the current full-transport
-  interaction-table manifest (the single supported physics).
-- `../EFIELD_profile/`: profiled electric-field and density inputs.
+- Every "radio" figure PNG lands in `C:\Users\david\Desktop\e125_radio` —
+  ALWAYS that folder, never a side folder, never a renamed variant. These
+  are really multi-wavelength figures (radio/EFCM panels plus the 337/777 nm
+  photometer and ER-2 irradiance panels on one timeline); "radio" is the
+  historical name and stays.
+- Every rendered video MP4 lands in `C:\Users\david\Desktop\e125_videos`.
+- Outdated products are cleaned up or overwritten in place in those folders —
+  overwriting old files is fine and preferred over letting them accumulate.
+  Mid-run (partial) products carry a `PREFINAL_t<NNN>us` marker in the
+  filename; `FINAL` is reserved for completed runs. Location never varies.
 
-## Reports And Evidence
+## External dependency: cloudscat
 
-- `RREA_FINAL_WARPX_PIC_IMPLEMENTATION_REPORT.tex`: a human-readable RREA
-  comparison report. Regenerate before treating it as a final statement for
-  the latest profiled run.
-- `RREA_PROFILED_FIELD_E0_CALIBRATION_RESULT.md`: profiled E0 calibration
-  evidence from earlier sweeps.
-- `RREA_PROFILED_FIELD_QUENCH_RESULT.md`: profiled quench-search evidence
-  from earlier runs.
-- `RREA_PROFILED_DIRECTION_AUDIT_RESULT.md`: direction and radial-motion
-  audit evidence.
-- `RREA_PROFILED_MULTIPLICATION_ANOMALY_FIX.md`: record of the profiled
-  multiplication diagnostic/fix sequence.
+The optical figures transport 337.1/777.4 nm light from the source to the
+observer through the thundercloud with **cloudscat** (ALOFT campaign Monte
+Carlo radiative transfer; Luque et al., Geosci. Model Dev. 13, 5549, 2020).
+`scripts/rrea_cloud_scattering.py` owns the upstream URL, the pinned SHA, and
+the clone/build policy (`AGENTS.md`, "Local builds and checks"): it builds the
+dependency on first use and, if the clone is missing or its SHA has moved,
+fails closed printing the exact clone and build commands to run.
 
-## Historical Evidence
+The binary is built under WSL because the upstream README warns that MinGW
+`-march=native` crashes multithreaded runs. Runs are cached by config hash under
+`tmp/cloudscat_runs/`, so a case is transported once however often the
+figures are redrawn; budget a few minutes per band for the first run.
+Verify the coupling with `python scripts/rrea_cloud_scattering.py`, whose
+closed-form check reproduces `sum(Q)/(4 pi d^2)` to machine precision.
 
-These documents are useful for audit but are not the active final model:
+## Active physics and interpretation caveats
 
-- `RREA_LOCAL_FIELD_QUENCH_VALIDATION_RESULT.md`
-- `MILESTONE_B_OLIVIA_SMOKE_RESULT.md`
-- `MILESTONE_C_LOCAL_VALIDATION_RESULT.md`
-- `MILESTONE_C_OLIVIA_VALIDATION_RESULT.md`
+The frozen transport package, the exactly-1.0 physical scales, the all-physics
+10 us Coleman-Dwyer contract and its label, the cumulative signed
+local-runaway plane-flux observable, the shared 276/284 interval, realization
+statistics, feedback contamination, the sub-5-percent bremsstrahlung drag
+undercount, the Geant4-anchored (not Geant4) status, and fail-closed
+checkpoint/configuration epochs are all specified in `AGENTS.md`. They are not
+restated here, so there is one place to change them.
 
-## Disk Hygiene
+Only caveat not covered there:
 
-Large local run directories live under `../runs_rrea/` and are not
-active documentation. Keep compact evidence such as summary JSON/CSV, command
-JSON, plots, videos, and logs. Remove raw frame binaries, generated
-line-numbered bundles, patch bundles, and full per-step mesh directories when
-they are no longer needed.
+- A curl-free radial field taper can create a large fringe field. Production
+  taper geometry must pass the driver estimate and the campaign geometry gates.

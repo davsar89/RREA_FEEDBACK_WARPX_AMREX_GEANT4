@@ -1,0 +1,1599 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}   % proper glyphs + copyable/searchable PDF text
+\usepackage{lmodern}
+\usepackage{microtype}     % better justification, fewer overfull lines
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{seqsplit}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,decorations.pathmorphing}
+\usepackage{hyperref} % last, so it patches float correctly
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue,
+  urlcolor=blue,
+  pdftitle={How the RREA Model Is Built on WarpX/AMReX: A Beginner-Friendly
+    Architecture Guide},
+  pdfauthor={RREA WarpX/AMReX project},
+  pdfsubject={Architecture of the RREA / relativistic-feedback simulation
+    model built on WarpX and AMReX},
+  pdfkeywords={RREA, relativistic feedback, TGF, WarpX, AMReX,
+    particle-in-cell, Monte Carlo transport}
+}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.7em}
+\renewcommand{\arraystretch}{1.18}
+\emergencystretch=1.5em
+% Let long code paths break at separators (used via \path{...}):
+\def\UrlBreaks{\do\/\do\_\do\-\do\.\do\=\do\:}
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\sha}[1]{\begingroup\ttfamily\small\seqsplit{#1}\endgroup}
+
+\title{How the RREA Model Is Built on WarpX/AMReX:\\
+A Beginner-Friendly Architecture Guide}
+\author{RREA WarpX/AMReX project}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This guide explains, from first principles, how the RREA (Relativistic
+Runaway Electron Avalanche) and \textbf{relativistic feedback} simulation
+model is constructed on top of two open-source frameworks: \textbf{AMReX}
+(a block-structured mesh and particle library) and \textbf{WarpX} (a
+particle-in-cell plasma code built on AMReX). The model tracks not only the
+forward electron avalanches but also the backward-propagating bremsstrahlung
+photons and pair-produced positrons that can re-seed new avalanches at the
+source region --- Dwyer's relativistic feedback mechanism, which turns
+isolated avalanches into a self-sustaining discharge and is essential for
+Terrestrial Gamma-ray Flash physics. The guide is written for a reader who
+knows basic plasma/atmospheric physics and some C++, but who has never used
+WarpX or AMReX. It describes what the frameworks provide out of the box,
+exactly where and how the RREA code attaches to them, what happens during
+one simulation time step, and why the project is organized the way it is.
+It documents the current production version only (frozen schema-6
+engine).
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+\paragraph*{How to read this guide.} If you are new to the project, read
+Sections~1--2 for the physics goal and a five-minute tour of AMReX and
+WarpX, then Sections~3--5 for how the code attaches to WarpX and what the
+input deck controls. The heart of the guide is the walkthrough of one
+simulation time step (Section~\ref{sec:step}); nearly every later section
+expands one box of its data-flow figure. The deeper dives --- the
+interaction tables (Section~\ref{sec:tables}), the avalanche-length
+benchmark (Section~\ref{sec:cdcheck}), and the fluid and field solve
+(Section~\ref{sec:field}) --- can be read independently, as can the
+diagnostics and observable-signature sections. Recurring terms are
+collected in the Glossary at the end.
+
+%=====================================================================
+\section{What the Model Simulates}
+
+A thundercloud can sustain quasi-static electric fields above the
+\emph{runaway breakeven} threshold. In such fields, an energetic electron
+(MeV scale) gains more energy from the field than it loses to air, so it
+``runs away,'' and its hard collisions knock out further energetic
+electrons: a Relativistic Runaway Electron Avalanche. The avalanche emits
+bremsstrahlung gamma rays (the mechanism behind Terrestrial Gamma-ray
+Flashes), creates positrons, and --- crucially --- also deposits an enormous
+number of \emph{low-energy} electrons and ions that make the air
+conductive. That conductivity discharges the very field driving the
+avalanche, so the system is self-limiting.
+
+On top of the single-avalanche picture sits \textbf{relativistic feedback}
+(Dwyer): some of the avalanche's bremsstrahlung photons Compton-backscatter
+or propagate upstream, and some of its pair-produced \emph{positrons} ---
+whose charge is positive --- are accelerated \emph{backward} along the
+field. When such a backward-moving photon or positron reaches the region
+where the avalanches start, it can create a fresh energetic electron there
+(by Compton scattering / photoelectric absorption, or by the positron's
+hard Bhabha collisions), seeding a brand-new avalanche. If, on average,
+each avalanche seeds at least one successor, the discharge becomes
+self-sustaining and grows explosively until the field collapses. Whether a
+thundercloud crosses that feedback threshold is one of the central physics
+questions this model exists to answer, which is why photons and positrons
+are tracked as full kinetic species rather than treated as passive losses
+(Figure~\ref{fig:feedback}).
+
+\begin{figure}[H]
+  \centering
+  \begin{tikzpicture}[x=1cm, y=1cm,
+      elec/.style={-{Stealth[length=1.8mm]}, thick, blue!55!black},
+      elecb/.style={-{Stealth[length=1.5mm]}, semithick, blue!55!black},
+      photon/.style={-{Stealth[length=2.1mm]}, thick, red!70!black,
+        decorate, decoration={snake, amplitude=0.5mm, segment length=2.6mm,
+        post length=2mm}},
+      posi/.style={-{Stealth[length=2.1mm]}, thick, dashed, violet},
+      lab/.style={font=\scriptsize, align=center}
+    ]
+    % high-field region
+    \fill[yellow!18] (0,-0.35) rectangle (12.6,5.9);
+    \draw[black!30] (0,-0.35) rectangle (12.6,5.9);
+    \node[lab, anchor=north west, text=black!60] at (0.15,5.75)
+      {high-field region: $E_0 > E_{\mathrm{th}}\,\rho$};
+
+    % E field arrow + forces
+    \draw[-{Stealth[length=2.6mm]}, very thick, black!70]
+      (1.0,4.7) -- (1.0,2.1) node[midway, left=1mm, font=\small] {$\vec E$};
+    \node[lab, text=black!60, anchor=north] at (1.4,1.75)
+      {force on $e^-$: up\\force on $e^{+}$: down};
+
+    % source region
+    \draw[densely dotted, thick, black!50] (2.3,0.62) -- (12.35,0.62);
+    \node[lab, anchor=south west, text=black!55] at (2.35,0.02)
+      {avalanche start (source) region};
+
+    % avalanche 1
+    \coordinate (s1) at (3.4,0.62);
+    \fill[blue!55!black] (s1) circle (1.7pt);
+    \node[lab, blue!55!black, anchor=west] at (3.62,1.0) {seed 1};
+    \draw[elec]  (s1) -- (3.65,2.2);
+    \draw[elec]  (3.65,2.2) -- (4.0,3.7);
+    \draw[elecb] (3.65,2.2) -- (3.1,3.7);
+    \draw[elecb] (4.0,3.7)  -- (3.7,5.1);
+    \draw[elec]  (4.0,3.7)  -- (4.55,5.1);
+    \draw[elecb] (3.1,3.7)  -- (2.7,5.1);
+    \draw[elecb] (3.1,3.7)  -- (3.4,5.1);
+    \node[lab, blue!55!black, anchor=west] at (4.7,5.4)
+      {avalanche 1: runaways multiply ($\times e$ per length $\lambda$)};
+
+    % backward photon -> seed 2
+    \draw[photon] (3.95,3.3) -- (8.0,0.72);
+    \node[lab, red!70!black, anchor=north] at (5.75,2.0)
+      {bremsstrahlung $\gamma$,\\backscattered};
+    \fill[red!70!black] (8.0,0.62) circle (1.7pt);
+    \node[lab, red!70!black, anchor=north] at (8.0,0.45)
+      {seed 2 (Compton\,/\\photoel.\,/\,pair)};
+    \draw[elec]  (8.0,0.62) -- (8.25,2.05);
+    \draw[elecb] (8.25,2.05) -- (7.9,3.3);
+    \draw[elecb] (8.25,2.05) -- (8.6,3.3);
+    \node[lab, blue!55!black, anchor=south] at (8.25,3.45) {avalanche 2};
+
+    % backward positron -> seed 3
+    \draw[posi] (4.5,4.55) .. controls (7.6,4.85) and (11.2,3.4) .. (11.2,0.75);
+    \node[lab, violet, anchor=north] at (9.62,2.1)
+      {pair-produced $e^{+}$:\\driven \emph{backward}\\by $\vec E$};
+    \fill[violet] (11.2,0.62) circle (1.7pt);
+    \node[lab, violet, anchor=north] at (11.2,0.45)
+      {seed 3\\(hard Bhabha)};
+    \draw[elec]  (11.2,0.62) -- (11.45,2.05);
+    \draw[elecb] (11.45,2.05) -- (11.1,3.3);
+    \draw[elecb] (11.45,2.05) -- (11.8,3.3);
+    \node[lab, blue!55!black, anchor=south] at (11.45,3.45) {avalanche 3};
+  \end{tikzpicture}
+  \caption{The relativistic feedback loop (Dwyer) the model is built to
+  capture. A seed electron runs away and multiplies into avalanche~1. Some
+  of its bremsstrahlung photons propagate or Compton-backscatter
+  \emph{against} the avalanche direction and liberate fresh energetic
+  electrons near the start region; its pair-produced positrons carry
+  positive charge and are therefore accelerated \emph{backward} by the same
+  field, seeding further electrons through hard Bhabha collisions. If each
+  avalanche seeds on average at least one successor, the discharge is
+  self-sustaining --- which is why photons and positrons are tracked as
+  full kinetic species and never as passive losses.}
+  \label{fig:feedback}
+\end{figure}
+
+Modeling this therefore needs three coupled ingredients:
+
+\begin{enumerate}
+  \item \textbf{High-energy particle transport} (electrons, photons,
+  positrons, $\gtrsim$~keV--MeV--GeV): individual particles pushed through
+  air with Monte Carlo collisions. Photons and positrons get the same
+  first-class treatment as electrons precisely because they carry the
+  relativistic feedback.
+  \item \textbf{A low-energy plasma fluid} (electrons below a cutoff,
+  positive and negative ions): far too numerous to track as particles;
+  represented as densities on the mesh, evolving by attachment,
+  recombination, and drift, and producing a conductivity $\sigma$.
+  \item \textbf{Self-consistent field feedback}: the electric field is the
+  imposed thundercloud profile \emph{relaxed} by the conductivity and by the
+  space charge of both populations.
+\end{enumerate}
+
+The RREA model implements (1) as a WarpX particle extension, (2) and (3) as
+a native AMReX library, and couples them inside the WarpX time step. The
+simulation geometry is cylindrical RZ (radius $r$, altitude $z$), which
+matches the natural symmetry of a vertical avalanche column.
+
+%=====================================================================
+\section{The Building Blocks: AMReX and WarpX in Five Minutes}
+
+\subsection{AMReX}
+
+\href{https://amrex-codes.github.io}{AMReX} is a C++ framework for
+block-structured mesh codes. The concepts used constantly in this project:
+
+\begin{itemize}
+  \item \textbf{Box / BoxArray}: the rectangular index space of the mesh is
+  chopped into boxes (here, at most $32^2$ or $64^2$ cells each, set by
+  \code{amr.max\_grid\_size}). Boxes are the unit of parallel distribution.
+  \item \textbf{DistributionMapping}: assigns each box to one MPI rank.
+  \item \textbf{MultiFab}: ``multiple FArrayBoxes'' (Fortran array
+  boxes) --- \emph{the}
+  AMReX data structure: one floating-point field (e.g.\ electron density)
+  stored box-by-box across all ranks, with ghost cells for stencils.
+  Every mesh quantity in the RREA model (densities, $\sigma$, $\phi$, $E_r$,
+  $E_z$, charge) is a MultiFab.
+  \item \textbf{MLMG / MLABecLaplacian}: AMReX's geometric multigrid solver
+  for equations of the form
+  $(A\,\alpha - \nabla\!\cdot\!\beta\nabla)\,\phi = \mathrm{rhs}$.
+  The RREA conductivity--Poisson solve is built on it.
+  \item \textbf{ParticleContainer}: distributed particle storage; each
+  particle carries position, momentum, a statistical \emph{weight}
+  (how many real particles one computational ``macroparticle'' represents),
+  and optional extra components.
+\end{itemize}
+
+\subsection{WarpX}
+
+\href{https://ecp-warpx.github.io}{WarpX} is an electromagnetic/electrostatic
+particle-in-cell (PIC) code built on AMReX. A PIC code advances plasma in a
+loop: deposit particle charge onto the mesh $\to$ solve for fields $\to$
+interpolate (``gather'') fields to particles $\to$ push particles. WarpX
+provides, ready-made:
+
+\begin{itemize}
+  \item the RZ cylindrical geometry and its particle pusher;
+  \item named particle species defined in a text input deck
+  (\code{particles.species\_names = ...}), each backed by a
+  ParticleContainer;
+  \item the main time loop (\code{WarpXEvolve.cpp}), field containers,
+  I/O, checkpointing scaffolding, and MPI orchestration;
+  \item an electrostatic solver, \code{ComputeSpaceChargeField}, which the
+  RREA model \emph{replaces} (Section~\ref{sec:hooks}).
+\end{itemize}
+
+The version pinned by this project is \textbf{WarpX 26.06} with AMReX built
+from source inside the WarpX build; the executable is RZ, double precision,
+MPI+OpenMP.
+
+The key idea to keep in mind: \emph{WarpX supplies particles, mesh, and the
+time loop; the RREA code supplies the physics of air and the field solver,
+and inserts itself at a few precisely chosen points of the loop.}
+
+%=====================================================================
+\section{The Big Picture: Overlay + Native Library}
+
+The RREA code deliberately does \emph{not} fork WarpX. It consists of two
+parts that stay in this repository:
+
+\begin{description}
+  \item[Native library] A standalone static library
+  (\code{rrea\_amrex\_field\_solver}; sources in
+  \path{native_amrex_rrea/src} and \path{include/rrea/}) that depends
+  only on AMReX --- not on
+  WarpX. It contains the fluid state, the conductivity--Poisson solver, the
+  field initializer and atmosphere profile, the interaction-table loader,
+  the seed schedule, and the event accumulator. Because it has no WarpX
+  dependency, all of this physics can be built and unit-tested in minutes by
+  a set of small ``smoke'' executables, without MPI or a WarpX build.
+  \item[WarpX overlay]
+  (\path{native_amrex_rrea/warpx_overlay/Source/Rrea})
+  A thin glue layer --- the C++ classes listed below plus a few small
+  header-only helpers
+  --- that knows about WarpX particle containers and the WarpX time loop,
+  links the native library, and is copied into a WarpX source tree at build
+  time.
+\end{description}
+
+\begin{center}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.45\textwidth}>{\raggedright\arraybackslash}p{0.47\textwidth}@{}}
+\toprule
+\textbf{Native library (AMReX only)} & \textbf{Overlay (WarpX-aware glue)} \\
+\midrule
+\code{ConductivityPoissonSolver} & \code{RreaWarpXCoupling} (the fa\c{c}ade) \\
+\code{LowEnergyFluidState} & \code{RreaAirInteraction} \\
+\code{RreaAmrexAdvance} & \code{RreaParticleInteraction} (MC engine) \\
+\code{RreaFieldInitializer}, \code{RreaAltitudeProfile} & \code{RreaRng}
+(counter-based RNG) \\
+\code{RreaInteractionTables} (schema-6 loader) & checkpoint rank-state
+helpers \\
+\code{RreaEventAccumulator}, \code{RreaSeedSchedule} & \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\begin{figure}[H]
+  \centering
+  \begin{tikzpicture}[
+      layer/.style={draw, rounded corners=2pt, align=center, font=\small,
+                    inner sep=4pt},
+      lab/.style={font=\scriptsize\itshape, align=center},
+      arr/.style={-{Stealth[length=2.2mm]}, semithick},
+      hook/.style={-{Stealth[length=1.8mm]}, semithick, dashed,
+                   orange!80!black}
+    ]
+    \node[layer, fill=black!8, minimum width=15.6cm, minimum height=1.0cm]
+      (amrex) at (0,0)
+      {\textbf{AMReX} --- Box/BoxArray, MultiFab, ParticleContainer,
+       MLMG multigrid, MPI distribution};
+    \node[layer, fill=blue!8, minimum width=7.8cm, minimum height=1.55cm,
+          anchor=south] (warpx) at (-3.8,0.68)
+      {\textbf{WarpX 26.06} (RZ PIC)\\
+       species, time loop, pusher, I/O, checkpoints\\
+       {\scriptsize never forked --- patched additively at build time}};
+    \node[layer, fill=green!10, minimum width=7.0cm, minimum height=1.55cm,
+          anchor=south] (native) at (4.2,0.68)
+      {\textbf{RREA native library} (AMReX only)\\
+       fluid $\cdot$ conductivity--Poisson $\cdot$ tables\\
+       $\cdot$ seeds $\cdot$ accumulators};
+    \node[layer, fill=orange!12, minimum width=7.8cm, minimum height=1.2cm,
+          anchor=south] (overlay) at (-3.8,3.0)
+      {\textbf{RREA overlay} (\code{Source/Rrea})\\
+       coupling fa\c{c}ade $\cdot$ MC engine $\cdot$ counter-based RNG};
+    \node[layer, fill=green!4, minimum width=6.2cm, minimum height=1.0cm,
+          anchor=south] (smoke) at (4.6,3.1)
+      {\textbf{16 smoke executables}\\
+       minutes-scale unit tests --- no MPI, no WarpX};
+    % marker-guarded hooks
+    \foreach \x in {-7.35,-0.3}
+      \draw[hook] (\x,3.0) -- (\x,2.23);
+    \node[lab, orange!80!black] at (-3.8,2.6)
+      {marker-guarded hooks (\code{BEGIN/END RREA HOOK})};
+    % overlay links native
+    \draw[arr] (overlay.east) -- node[lab, pos=0.5, left=2.5pt] {links}
+      (1.4,2.23);
+    % smokes exercise native
+    \draw[arr] (smoke.south) -- node[lab, right] {exercise standalone}
+      (4.6,2.23);
+  \end{tikzpicture}
+  \caption{Where each piece of code sits. WarpX and the RREA native
+  library both stand directly on AMReX; the thin overlay is the only
+  WarpX-aware code and is grafted onto a pristine WarpX tree at build time
+  through marker-guarded hooks (Section~\ref{sec:hooks}). Everything in
+  the native library is exercised standalone by the smoke executables
+  before it ever runs inside WarpX; the production executable
+  \code{warpx.rz} links all of it into one binary.}
+  \label{fig:stack}
+\end{figure}
+
+This split is the single most important architectural decision
+(Figure~\ref{fig:stack}): physics
+that can be validated standalone lives in the native library; only the
+minimum required to touch WarpX internals lives in the overlay.
+
+%=====================================================================
+\section{How the Code Attaches to WarpX}
+\label{sec:hooks}
+
+\subsection{The source-preparation step}
+
+A pristine WarpX checkout is never edited by hand. The script
+\path{scripts/prepare_rrea_warpx_source.py} builds the combined source
+tree:
+
+\begin{enumerate}
+  \item copies the pristine WarpX tree to a build location (it refuses to
+  run in-place);
+  \item copies the overlay directory in as \code{Source/Rrea};
+  \item applies a small set of \emph{marker-guarded} patches to stock WarpX
+  files. Every insertion is wrapped in
+  \code{// BEGIN RREA HOOK ... // END RREA HOOK} comments, is applied by an
+  exact-match text search (``needle''), and is idempotent --- running the
+  script twice changes nothing, and if a WarpX update moves the needle the
+  script \emph{aborts} instead of guessing.
+\end{enumerate}
+
+Stock WarpX files are only ever \emph{added to}, never rewritten. The full
+list of patched files:
+
+\begin{center}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.42\textwidth}>{\raggedright\arraybackslash}p{0.52\textwidth}@{}}
+\toprule
+\textbf{WarpX file} & \textbf{What the patch adds} \\
+\midrule
+\path{CMakeLists.txt} & \path{add_subdirectory(Source/Rrea)}; overlay
+sources join the WarpX library target with \code{WARPX\_RREA=1}. \\
+\addlinespace
+\path{Source/WarpX.H} & a \code{SpaceChargeSolvePurpose} enum and a
+\code{purpose} parameter on \code{ComputeSpaceChargeField}, so the hook can
+distinguish initialization solves from evolution solves. \\
+\addlinespace
+\path{Source/FieldSolver/WarpXSolveFieldsES.cpp} & \textbf{the field-solver
+replacement}: at the top of \code{ComputeSpaceChargeField}, call
+\path{RreaWarpXCoupling::BeforeFieldSolve(...)}; if it returns true, WarpX's
+own electrostatic solve is skipped entirely. \\
+\addlinespace
+\path{Source/Evolve/WarpXEvolve.cpp} & three calls in the step loop:
+\code{InjectScheduledSeeds} (before the push),
+\code{CaptureRreaPositionsBeforePush} (just before \code{OneStep}), and
+\code{AfterParticlePushBeforeBoundaries} (just after). \\
+\addlinespace
+\path{Source/Initialization/WarpXInitData.cpp} & tags the startup field
+solve with \code{Initialization} purpose. \\
+\addlinespace
+\path{FlushFormatCheckpoint.cpp} / \path{WarpXIO.cpp} & write/read the extra
+RREA checkpoint payload alongside WarpX's own checkpoint. \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{The ordering contract}
+
+The physics is only correct if the hooks run in a specific order inside one
+step (Figure~\ref{fig:steporder}): \emph{inject seeds $\to$ snapshot positions $\to$ WarpX pushes
+particles $\to$ RREA transport along the traveled chord $\to$ WarpX boundary
+handling $\to$ RREA field solve}. The preparation script literally asserts
+this ordering when patching \code{WarpXEvolve.cpp}: if a future WarpX
+version reorders its loop, source preparation fails loudly instead of
+silently producing wrong physics. This ``fail-closed'' habit --- abort
+rather than improvise --- recurs everywhere in the project
+(Section~\ref{sec:failclosed}).
+
+\begin{figure}[H]
+  \centering
+  \begin{tikzpicture}[
+      stepbox/.style={draw, rounded corners=2pt, align=center, font=\scriptsize,
+                   minimum height=1.55cm, text width=2.1cm, inner sep=2.5pt},
+      rr/.style={stepbox, fill=orange!12},
+      wx/.style={stepbox, fill=blue!8},
+      arr/.style={-{Stealth[length=2mm]}, semithick},
+      lab/.style={font=\scriptsize\itshape, align=center}
+    ]
+    \node[rr] (s1) at (0,0)
+      {\textbf{1}\\ inject scheduled\\ seed $e^-$};
+    \node[rr, right=0.4cm of s1] (s2)
+      {\textbf{2}\\ snapshot positions\\ (chord start)};
+    \node[wx, right=0.4cm of s2] (s3)
+      {\textbf{3}\\ WarpX push:\\ field gather\\ $+$ mover};
+    \node[rr, right=0.4cm of s3] (s4)
+      {\textbf{4}\\ MC air transport\\ along each chord};
+    \node[wx, right=0.4cm of s4] (s5)
+      {\textbf{5}\\ WarpX boundaries\\ $+$ charge deposit};
+    \node[rr, right=0.4cm of s5] (s6)
+      {\textbf{6}\\ RREA field solve\\ replaces ES solve};
+    \foreach \a/\b in {s1/s2, s2/s3, s3/s4, s4/s5, s5/s6}
+      \draw[arr] (\a) -- (\b);
+    \draw[arr] (s6.south) to[out=-90, in=-90, looseness=0.3]
+      node[lab, below=1mm, midway]
+      {next step (fixed $\Delta t$; finer time resolution only by
+       subcycling \emph{inside} a stage)} (s1.south);
+    % legend
+    \node[draw, fill=orange!12, minimum width=3.2mm, minimum height=3.2mm,
+          inner sep=0, anchor=west] (lg1) at (-1.05,1.45) {};
+    \node[lab, anchor=west] at (lg1.east) {\,RREA hook};
+    \node[draw, fill=blue!8, minimum width=3.2mm, minimum height=3.2mm,
+          inner sep=0, anchor=west] (lg2) at (1.6,1.45) {};
+    \node[lab, anchor=west] at (lg2.east) {\,stock WarpX};
+  \end{tikzpicture}
+  \caption{The per-step ordering contract. Orange stages are RREA hooks;
+  blue stages are stock WarpX. The source-preparation script asserts
+  exactly this sequence when patching \code{WarpXEvolve.cpp} and aborts if
+  a WarpX update reorders its loop. The numbers match the walkthrough in
+  Section~\ref{sec:step}.}
+  \label{fig:steporder}
+\end{figure}
+
+%=====================================================================
+\section{Species and the Input Deck}
+
+The model manages three WarpX species, declared in a completely ordinary
+WarpX input deck (template:
+\path{cases/rrea/production/inputs}):
+
+\begin{verbatim}
+particles.species_names = rrea_electrons rrea_photons rrea_positrons
+rrea_electrons.species_type = electron
+rrea_photons.species_type   = photon
+rrea_positrons.species_type = positron
+\end{verbatim}
+
+All three use \code{injection\_style = none}: WarpX never creates these
+particles itself; the RREA code owns every creation and destruction. At
+startup the coupling verifies that each named species really has the
+mass/charge it expects and that the three names are distinct --- another
+fail-closed check.
+
+Everything else the model needs arrives as \code{rrea.*} input parameters.
+The important groups:
+
+\begin{center}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.30\textwidth}>{\raggedright\arraybackslash}p{0.64\textwidth}@{}}
+\toprule
+\textbf{Group} & \textbf{Representative parameters} \\
+\midrule
+Ownership & \path{rrea.enable=1},
+\path{rrea.replace_warpx_poisson=1},
+\path{rrea.field_update_method=implicit_conductivity_poisson}. External
+particle fields are forbidden --- the field may come only from the RREA
+solver. \\
+\addlinespace
+Transport tables & \path{rrea.interaction_table_manifest} (path),
+\path{rrea.interaction_table_manifest_sha256} (64-hex digest, mandatory),
+\path{rrea.transport_model} (exact string match against the manifest),
+\path{rrea.photon_feedback=1}, \path{rrea.enable_positron_transport=1},
+optical-depth guards
+(\path{transport_max_optical_depth_per_substep=0.05},
+\path{transport_max_subcycles}, \path{transport_strict_guards=1}). \\
+\addlinespace
+Population control & \path{rrea.population_ceiling_policy=adaptive_resample_v1}
+(the default: unbiased Horvitz--Thompson roulette above
+\path{rrea.population_target_electron_macros}, splitting below; a ceiling
+roulettes instead of aborting) with \path{rrea.max_electron_macros},
+\path{max_photon_macros}, \path{max_positron_macros} as fail-closed backstops
+above the control band; \path{strict_abort_v1} remains available for explicit
+reference runs; energy cutoffs
+\path{low_energy_cutoff_eV=1000}, \path{photon_cutoff_eV=1000}. \\
+\addlinespace
+Field / Poisson & \path{rrea.acceleration_field_v_per_m},
+\path{acceleration_z_min_m/z_max_m} (imposed profile),
+\path{poisson_relative/absolute_tolerance},
+\path{poisson_max_mg_iterations}, \path{poisson_bottom_solver}. \\
+\addlinespace
+Atmosphere & \path{rrea.air_density_model} (a constant density ratio at a
+chosen altitude, or a full altitude profile), the density ratio
+$\rho/\rho_0$ itself, and the air composition
+(\path{n2_fraction}, \path{o2_fraction}). See
+Section~\ref{sec:density} for how one table set serves every altitude. \\
+\addlinespace
+Seeding & \path{rrea.seed_schedule_path} (a CSV of when/where/how many
+seed electrons appear, at what energy, weight, and direction),
+\path{rrea.rng_seed}. \\
+\addlinespace
+Diagnostics & \path{rrea.diag_interval}, \path{rrea.output_dir},
+\path{rrea.video_diag_*} (Section~\ref{sec:diag}). \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The \emph{macroparticle weight} deserves a beginner's note: one
+computational particle represents $w$ real particles ($w$ is set by the
+seed schedule; secondaries inherit the parent scale). Larger $w$ means
+fewer macros (cheaper, noisier), smaller $w$ the reverse. Because the
+strict ceilings cap the macro \emph{count}, the weight is the knob that
+must be chosen so the physical population fits under the ceilings.
+
+One more setting a newcomer should know about: the \emph{time step} is
+fixed for the whole run (\code{warpx.const\_dt}; $2.5$~ns in the production
+decks). There is no adaptive global stepping --- wherever finer time
+resolution is needed, the relevant layer subcycles internally (the Monte
+Carlo transport under its optical-depth guard, the fluid drift under its
+CFL limit), which keeps every run's step sequence deterministic and
+restart-reproducible.
+
+%=====================================================================
+\section{One Time Step, Start to Finish}
+\label{sec:step}
+
+Figure~\ref{fig:dataflow} shows the whole per-step data flow at a glance;
+the numbered walkthrough below follows the same arrows in execution order.
+
+\begin{figure}[H]
+  \centering
+  \begin{tikzpicture}[
+      box/.style={draw, rounded corners=2pt, align=center, inner sep=5pt,
+                  font=\small, minimum height=1.2cm},
+      lab/.style={font=\scriptsize\itshape, align=center},
+      arr/.style={-{Stealth[length=2.6mm]}, thick}
+    ]
+    \node[box, fill=blue!8, minimum width=6.0cm] (warpx) at (0,0)
+      {\textbf{WarpX 26.06 (RZ PIC)}\\
+       pushes $e^-$, $\gamma$, $e^+$ macroparticles\\
+       in the current $E_r$, $E_z$};
+    \node[box, fill=orange!12, minimum width=6.2cm] (mc) at (8.8,0)
+      {\textbf{RREA Monte Carlo transport}\\
+       schema-6 GEANT4-anchored tables:\\
+       M{\o}ller, brems, Compton, pair, Bhabha,\\
+       annihilation, GS elastic};
+    \node[box, fill=green!10, minimum width=6.2cm] (fluid) at (8.8,-3.7)
+      {\textbf{Low-energy fluid} (AMReX mesh)\\
+       $n_e^{\mathrm{low}}$, $n_\pm$: sources, attachment,\\
+       recombination, drift $\Rightarrow$ conductivity $\sigma$};
+    \node[box, fill=green!10, minimum width=6.0cm] (poisson) at (0,-3.7)
+      {\textbf{Conductivity--Poisson solve}\\
+       $-\nabla\!\cdot[(\varepsilon_0{+}\Delta t\,\sigma)\nabla\phi]=\rho$\\
+       $+$ static Gauss corrector};
+
+    \draw[arr] ([yshift=3mm]warpx.east) -- node[lab, above]
+      {traveled chords} ([yshift=3mm]mc.west);
+    \draw[arr] ([yshift=-4.5mm]mc.west) -- node[lab, below]
+      {new $\gamma$\,/\,$e^+$\,/\,$e^-$\\macros (feedback\\carriers)}
+      ([yshift=-4.5mm]warpx.east);
+    \draw[arr] (mc) -- node[lab, left]
+      {below-cutoff secondaries\\$\to$ charge/energy sources} (fluid);
+    \draw[arr] (fluid) -- node[lab, above]
+      {$\sigma$, $\rho_{\mathrm{fluid}}$} (poisson);
+    \draw[arr] (poisson) -- node[lab, right]
+      {updated $E_r$, $E_z$\\for the next push} (warpx);
+
+    \node[draw=red!60!black, densely dashed, thick, rounded corners=5pt,
+          inner sep=12pt, fit=(warpx)(mc)(fluid)(poisson)] (frame) {};
+    \node[font=\scriptsize, red!60!black, fill=white, inner sep=2.5pt,
+          align=center] at (frame.south)
+      {fail-closed integrity layer: SHA-256-pinned tables $\cdot$ strict
+       population ceilings $\cdot$ conservation ledgers $\cdot$
+       focused validation checks};
+  \end{tikzpicture}
+  \caption{Per-step data flow. WarpX moves the high-energy electrons,
+  photons, and positrons; the RREA Monte Carlo engine applies air physics
+  along each traveled chord, promoting above-cutoff secondaries to new
+  macroparticles --- which closes Dwyer's relativistic feedback loop ---
+  and demoting below-cutoff secondaries into the low-energy fluid; the
+  fluid's conductivity drives the implicit conductivity--Poisson field
+  update, whose field feeds the next particle push. The dashed frame is
+  the fail-closed integrity layer that gates every stage
+  (Section~\ref{sec:failclosed}); the execution order within one step is
+  the hook sequence of Figure~\ref{fig:steporder}.}
+  \label{fig:dataflow}
+\end{figure}
+
+All coupling state lives in one singleton,
+\path{rrea::warpx::RreaWarpXCoupling} (in
+\path{warpx_overlay/Source/Rrea/RreaWarpXCoupling.cpp} and its header).
+Its per-step entry points fire in this order:
+
+\begin{enumerate}
+  \item \textbf{\code{InjectScheduledSeeds}} --- reads the seed-schedule CSV
+  and creates any seed macro-electrons whose injection time falls in this
+  step, directly into the \code{rrea\_electrons} container.
+
+  \item \textbf{\code{CaptureRreaPositionsBeforePush}} --- copies every
+  managed particle's position into extra particle components. After WarpX's
+  pusher moves the particles, the pair (old position, new position) defines
+  the \emph{chord} the particle traveled.
+
+  \item \textbf{WarpX \code{OneStep}} --- the stock WarpX particle push
+  (field gather + relativistic pusher) advances positions and momenta in
+  the current electric field.
+
+  \item \textbf{\code{AfterParticlePushBeforeBoundaries}} --- the material
+  physics. For each managed particle, the Monte Carlo engine
+  (\code{RreaParticleInteraction::Apply}) walks the chord through air:
+  \begin{itemize}
+    \item continuous energy loss (collisional + radiative drag) and
+    field work are integrated along the chord;
+    \item discrete interactions compete as hazards: the traversed
+    \emph{optical depth} in each channel (hard M{\o}ller, bremsstrahlung,
+    photon Compton / photoelectric / pair production, positron Bhabha /
+    annihilation, elastic multiple scattering) is accumulated, and the
+    engine samples which event, if any, occurs and where on the chord;
+    \item sampling uses the \textbf{schema-6 tables}
+    (Section~\ref{sec:tables}) with log-log interpolation, local
+    air-density scaling (Section~\ref{sec:density}), and
+    \emph{forbidden} extrapolation;
+    \item secondaries above the 1~keV cutoffs become new macroparticles of
+    the appropriate species; charged secondaries \emph{below} the cutoff
+    are ``demoted'': their charge and energy are deposited into mesh
+    accumulators as low-energy-electron and ion sources;
+    \item every interaction closes a per-event charge and energy ledger;
+    a violation aborts;
+    \item randomness comes from a counter-based RNG keyed on the physical
+    identity of the particle, so results do not depend on MPI layout;
+    \item before any group of new particles is committed, all ranks agree
+    (collectively) whether the addition would exceed a population ceiling.
+    Under the default \code{adaptive\_resample\_v1} policy the population is
+    then rouletted down unbiasedly toward the configured target (never
+    silently capped); the strict ceilings remain fail-closed backstops, and
+    an explicit \code{strict\_abort\_v1} reference run aborts instead.
+  \end{itemize}
+
+  \item \textbf{WarpX boundary handling and charge deposition} --- stock
+  WarpX removes particles that left the domain and deposits charge.
+
+  \item \textbf{\code{BeforeFieldSolve}} --- called where WarpX would solve
+  its electrostatic field; returns \code{true}, so WarpX's solver never
+  runs. Instead:
+  \begin{itemize}
+    \item the accumulated event sources (low-energy electrons, positive and
+    direct negative ions, ionization energy) are normalized and handed to
+    the fluid;
+    \item \code{RreaAmrexAdvance::AdvanceOneStep} evolves the fluid and the
+    field (Section~\ref{sec:field});
+    \item the resulting $E_r, E_z$ are copied back into WarpX's field
+    MultiFabs (so the next step's particle push feels the updated field);
+    \item video frames and the reduced diagnostics row are written if due.
+  \end{itemize}
+\end{enumerate}
+
+%=====================================================================
+\section{The Schema-6 Interaction Tables}
+\label{sec:tables}
+
+All cross sections and final-state distributions come from pre-generated
+CSV tables anchored to \textbf{GEANT4 10.7.4 (patch-04)}
+(\path{G4EmStandardPhysics_option4}), organized under
+\path{rrea_transport_tables/}. The repository retains the table-generation
+and Geant4-reference provenance, while normal production treats the
+schema-6 bundle as frozen input.  It is referenced by input decks through
+its manifest digest and is not rebuilt or recalibrated in routine work. A
+few dozen table files cover:
+
+\begin{itemize}
+  \item \textbf{Electrons}: restricted collisional drag, radiative and
+  soft-radiative drag, hard M{\o}ller mean free path + secondary spectrum,
+  bremsstrahlung MFP + photon energy CDF + emission angles,
+  Goudsmit--Saunderson elastic multiple-scattering angle CDFs;
+  \item \textbf{Photons}: total interaction MFP, per-channel probabilities,
+  Compton final states, photoelectric subshell CDFs (with binding energies),
+  nuclear and triplet pair production with GEANT4 energy-sharing CDFs;
+  \item \textbf{Positrons}: collisional/effective drag, hard Bhabha,
+  positron-specific bremsstrahlung, in-flight and at-rest annihilation.
+\end{itemize}
+
+The photon and positron channels are what close the relativistic feedback
+loop, and the run configuration makes that explicit:
+\code{rrea.photon\_feedback=1} keeps every \emph{explicitly produced}
+bremsstrahlung photon as a tracked particle able to Compton-scatter or
+pair-produce anywhere in the domain (including \emph{behind} the avalanche
+front), and
+\code{rrea.enable\_positron\_transport=1} transports pair-produced positrons
+--- which the ambient field accelerates backward --- with their own drag,
+hard-Bhabha, bremsstrahlung, and annihilation physics. Feedback is
+therefore not a bolted-on approximation (no ``feedback factor''): it
+\emph{emerges} from the same per-particle Monte Carlo transport as the
+primary avalanche.
+
+``Every explicitly produced'' is meant literally, and the qualifier matters.
+Bremsstrahlung photons below 5 percent of the parent lepton energy are not
+created as particles at all; they are carried as continuous radiative drag on
+the parent (the frozen bundle records
+\code{brems\_photon\_cutoff\_fraction = 0.05}, and the tracked spectrum starts
+at \code{k >= max(0.05\,T, 1\,keV)}). Energy is conserved --- the sub-cutoff
+loss is booked as \code{electron\_soft\_radiative\_stopping} and is correctly
+\emph{not} converted into ion pairs --- but the photon \emph{count and
+spectrum} are not complete. For a 7.5\,MeV parent the cutoff sits at
+375\,keV, so the roughly 20--300\,keV band is substantially undercounted and
+is populated only by Compton-degraded photons. Observables above 1\,MeV are
+much less affected. Any statement about photometer counts, low-energy
+irradiance, or the backscattered feedback carriers (which pile up below
+$m_ec^2/2 = 255$\,keV) must carry this caveat.
+
+\subsection{One table set for every altitude: density scaling}
+\label{sec:density}
+
+The tables are computed once, for Geant4 \path{G4_AIR} at
+$\rho_0=1.20479~\mathrm{kg/m^3}$ (dry air, 20\,\textdegree C, 1~atm), the
+value the manifest records as \path{reference_density_kg_m3}. This is
+deliberately spelled out rather than called ``STP'': three different
+densities appear in this engine --- the table reference above, the
+$1.293~\mathrm{kg/m^3}$ at which the RREA threshold and the reduced ion
+mobilities are quoted, and whatever a given sounding happens to have at its
+own surface --- and conflating any two of them mis-anchors the runaway
+threshold. Every ratio in the code names its reference.
+But avalanches live at thundercloud altitudes where the air is
+several times thinner --- so how can one table set be correct everywhere?
+The answer is that as long as the \emph{composition} of the air is fixed
+(the N$_2$/O$_2$ fractions in the input deck), every interaction rate is
+simply proportional to how many molecules a particle passes per meter.
+The engine therefore evaluates the local density ratio
+$\rho/\rho_0$ at each particle's position and rescales on the fly: mean
+free paths stretch by $\rho_0/\rho$ (thinner air $=$ fewer collisions per
+meter), while drags and other inverse lengths shrink by the same factor.
+This rescaling is exact, not an approximation --- it is the same law
+GEANT4 itself obeys when you change the material density.
+
+Where $\rho/\rho_0$ comes from is a deck choice
+(\code{rrea.air\_density\_model}): either a single constant ratio for
+explicit diagnostic inputs, or a full altitude profile ---
+\code{RreaAltitudeProfile} in the native library interpolates a CSV of
+density versus altitude, with the mesh's $z$ coordinate mapped to
+altitude above sea level.  The canonical capture and all C\&D comparisons
+use the realistic altitude profile, never a constant-density substitute.
+The same profile machinery can shape the
+imposed background field. The low-energy fluid follows suit: its
+attachment rates and carrier mobilities are density-scaled with the same
+ratio, so the chemistry and conductivity are consistent with the
+transport.
+
+\subsection{Loading and integrity checks}
+
+The loader (\code{rrea::RreaInteractionTables}, native library) enforces a
+chain of integrity checks: the input deck must state the manifest's SHA-256;
+the file is hashed \emph{before} parsing and must match; every referenced
+table file is hashed and must match its manifest entry; the deck's
+\code{rrea.transport\_model} string must equal the manifest's model
+identifier; the engine's energy cutoffs must equal the table generation
+cutoffs. Any mismatch aborts the run. Off-table energies are an error, not
+a clamp. The production base deck (\path{cases/rrea/production/inputs}) ships
+runner-must-set placeholders for both the manifest path and its digest;
+neither can pass this check, so a run can only start once the capture driver
+supplies the installed frozen production bundle and its approved digest.
+Schema-6 contains \emph{no}
+calibrated fudge factors; the loader aborts if any physical transport scale
+is not exactly one.
+
+\subsection{Frozen GEANT4 reference and validation contract}
+\label{sec:g4dump}
+
+A natural beginner's question is why GEANT4 is not called inside WarpX.
+GEANT4 is a full transport framework with its own geometry, stepping, and
+threading model; embedding it in a PIC loop would be impractical. The project
+therefore samples a frozen, authenticated schema-6 bundle produced from a
+pinned GEANT4 reference. GEANT4 itself never executes inside WarpX.
+
+The only production data tree is
+\path{rrea_transport_tables/schema6/production/}. Its manifest,
+\path{SHA256SUMS.txt}, model identifiers, cutoffs, and provenance records
+form one immutable contract. The repository does not rebuild or calibrate
+these tables; the generator tooling lives in git history.
+Section~\ref{sec:failclosed} names the live validators that enforce the
+bundle's schema and byte integrity, and the independent physics closure.
+
+At run time \code{RreaInteractionTables} loads the frozen CSVs after the
+digest checks above. When the
+transport engine needs ``mean free path of a 3.7~MeV electron against hard
+M{\o}ller scattering,'' it interpolates the table log-log between grid
+nodes; when an interaction fires, it draws final-state properties by
+inverting the appropriate CDF. Interpolation between nodes is allowed;
+extrapolation beyond the table range is a fatal error.
+
+%=====================================================================
+\section{Checking the Physics: Avalanche Multiplication vs.\ Coleman--Dwyer}
+\label{sec:cdcheck}
+
+Unit tests prove the code does what its author intended; they cannot prove
+the intention matches nature. For RREA physics the community yardstick is
+the \emph{avalanche length} $\lambda$: the distance over which the runaway
+electron population multiplies by a factor $e$. Coleman and Dwyer distilled
+large independent Monte Carlo campaigns into one empirical formula,
+\[
+  \lambda_{\mathrm{CD}} \;=\; \frac{7300~\mathrm{kV}}{E_0 -
+  E_{\mathrm{th}}\,\rho},
+\]
+where $E_0$ is the applied field, $E_{\mathrm{th}}$ the effective runaway
+threshold, and $\rho$ the air density \emph{relative to the density at which
+$E_{\mathrm{th}}$ is quoted}. That reference is
+$1.293~\mathrm{kg/m^3}$ (dry air, 0\,\textdegree C, 1~atm), not the table
+reference of Section~\ref{sec:density} and not a sounding's own surface
+density. It is fixed independently of any simulation: Dwyer's break-even
+field, $218~\mathrm{kV/m}$, is where the field force equals the minimum total
+collision drag, and NIST ESTAR puts that minimum at
+$\approx1.66~\mathrm{MeV\,cm^2/g}$ for dry air, so the two are consistent only
+near $1.31~\mathrm{kg/m^3}$. Anchoring $E_{\mathrm{th}}$ instead at a
+sounding's own surface density raises the threshold, and that error both
+shrinks the above-threshold interval and narrows the margin inside it, so it
+suppresses the predicted multiplication.
+Two threshold conventions circulate in the literature ---
+$E_{\mathrm{th}} = 276~\mathrm{kV/m}$ and $284~\mathrm{kV/m}$ --- so this
+project benchmarks against \emph{both} and reports a descriptive
+$\pm10\,\%$ consistency band for each.  These comparison labels are not
+software pass/fail labels.
+
+The benchmark must be designed carefully to compare like with like.  Toy
+constant-field and mono-particle engine probes are forbidden.  Every engine
+comparison runs through
+\path{scripts/run_rrea_profiled_video_capture.py}, with the real altitude
+profiles and compact video diagnostics still enabled.  The dedicated source
+is a cohort of simultaneous, unit-weight electrons on a fixed source disk
+(cohort size \code{CD\_INITIAL\_SEED\_COUNT} in
+\path{scripts/rrea_cd_contract.py}, disk radius
+\code{channel\_radius\_m} in \path{config/rrea_defaults.json}).
+Their energies are deterministic stratified quantiles of the
+7.2~MeV exponential, conditioned to the frozen table range; independent
+realizations use distinct transport RNG seeds.
+
+Population peaks and time-series peak/trough ratios are not multiplication
+observables.  The engine instead accumulates cumulative upward and downward
+electron weight at physical planes, and the offline report forms the signed
+time-integrated flux
+\[
+  \Phi_{\mathrm{net}}=\Phi_{\uparrow}-\Phi_{\downarrow},
+  \qquad M=\Phi_{\mathrm{net}}(z_{\mathrm{end}})/
+              \Phi_{\mathrm{net}}(z_{\mathrm{source}}),
+\]
+so equal-state recrossings cancel.  The primary selection is
+\emph{locally runaway capable}: the gathered field magnitude exceeds the
+same energy- and density-dependent continuous drag used by transport.  This
+force-balance test is deliberately independent of crossing direction; a
+directional $-\mathbf{E}\!\cdot\!\hat{\mathbf v}$ gate would count the upward
+leg while discarding the matching downward recrossing.  The all-tracked
+channel is retained as the exact topological cancellation audit, and
+$K\geq1$~MeV preserves continuity with older diagnostics.
+
+The common physical interval starts at the injection altitude and ends at the
+first upper crossing of $|E|=284n$~kV/m.  Both denominator choices use those
+same endpoints:
+\[
+ S_T(z)=\int_{z_{\mathrm{in}}}^{z}
+       \frac{E(z')-Tn(z')}{7300~\mathrm{kV}}\,\mathrm{d}z',
+ \qquad T\in\{276,284\}.
+\]
+Profile knots and crossings are integrated exactly.  Endpoint compatibility
+and a post-equilibration spatial fit are reported separately; fields without
+2.5 conservative equilibration e-folds plus one further e-fold and at least
+five planes remain endpoint-only.
+
+The exact interval above is the analytic context used for the quoted profile
+table.  Numerically robust diagnostic planes sit half a cell inside its two
+ends.  A measured flux ratio is therefore compared with a separately named
+\code{measurement\_interval\_reference} integrated between those authenticated
+first and last plane positions.  The report keeps the exact-endpoint
+\code{analytic\_reference} visible, but never extrapolates a measured flux to
+an unobserved endpoint or lets a supplied plane list choose its own interval.
+
+The active scientific scope is \code{cd-all-physics-10us-v1}: a fixed
+13-point $E_0$ grid below 120 kV/m (E125 is outside it), run with photon
+transport and interactions, positron transport, charged secondaries, fluid
+coupling, and self-consistent fields enabled in every case, each realization
+stopping at exactly $10~\mu$s.  The planner rejects feedback suppression,
+non-unity physical or photon-channel scales, and transport-sensitivity
+controls; there is no feedback-on/off comparison.  A complete realization is
+the statistical unit, seed cohorts are never pooled across sizes, and adaptive
+resampling is disabled.  This early observation window can reduce the
+contribution from long feedback loops, but it is not a feedback switch:
+high-field excess multiplication may be genuine all-physics feedback
+contamination and is reported as deviation, not used to recalibrate transport.
+Both threshold curves, ratios $R_T=M_{\mathrm{sim}}/M_T$, percentage
+deviations, and individual descriptive classifications remain visible; results
+carry the label \code{EARLY\_TIME\_ALL\_PHYSICS\_CD\_COMPARISON\_10US} and
+machine-readable format \code{rrea\_cd\_all\_physics\_10us\_report\_v1}, and
+are never called ``pure RREA'' or ``feedback-free''.  The exact field values,
+cohort realization-ID ranges, seed counts, and eligibility gates are not
+restated here: AGENTS.md (``Coleman--Dwyer campaign'') is the policy source
+and \path{scripts/rrea_cd_contract.py} the machine-readable one.  The report
+is produced by \path{scripts/report_rrea_coleman_dwyer_production.py}.
+
+Campaign administration --- plans as hashed execution contracts,
+confirmatory-cohort handling, resource-limited exclusion of a field, and
+immutable source/build identity --- is specified in
+\path{docs/RREA_RERUN_GUIDE.md} and is not restated here.
+
+This section defines the measurement contract; no all-physics $10~\mu$s
+campaign realization or engine-derived C\&D verdict is claimed here.
+
+%=====================================================================
+\section{The Low-Energy Fluid and the Field Solve}
+\label{sec:field}
+
+\subsection{Fluid state}
+
+\code{rrea::LowEnergyFluidState} (native library) holds, per mesh cell:
+low-energy electron density $n_e^{\mathrm{low}}$, positive and negative ion
+densities $n_\pm$, their source rates (fed by the Monte Carlo demotions and
+ionization), the conductivity $\sigma$, the local Maxwell relaxation time
+$\tau_m = \varepsilon_0/\sigma$, and the fluid charge density. Its update
+each step: apply sources; apply attachment/recombination chemistry
+(rates optionally scaled with local air density); compute
+$\sigma = \sum_s q_s\, \mu_s\, n_s$ with mobilities scaled by air density;
+and drift the carriers with one full-step, $r$-weighted finite-volume update
+using the converged face currents from the implicit field solve.  The code
+aborts if the multidimensional outgoing carrier CFL exceeds the configured
+limit; it does not silently substep only the fluid after a full-step solve.
+
+\subsection{Why the field solve is different from stock WarpX}
+
+WarpX's electrostatic solver answers ``what field does this charge make?''
+The thundercloud problem needs more: an \emph{imposed} background field
+(the cloud's charging, held fixed as a boundary/reference state) that the
+plasma progressively screens. The RREA solver therefore evolves the
+potential with an implicit (backward-Euler) conductivity term:
+solving, per step,
+\[
+-\nabla\!\cdot\!\big[(\varepsilon_0 + \Delta t\,\sigma)\,\nabla\phi\big]
+ = \rho_{\mathrm{total}},
+\]
+where $\rho_{\mathrm{total}}$ combines the fixed external background
+charge, the PIC (energetic-particle) charge, and the fluid charge. The
+$\Delta t\,\sigma$ term is the screening: where the air has become
+conductive, the field relaxes on the Maxwell time no matter how large
+$\Delta t$ is relative to $\tau_m$ --- that is what ``implicit'' buys.
+The production update now constructs conductivity and each species' upwind
+number flux from the same face donors.  A bounded Picard iteration resolves
+field-dependent donor signs, returns the physical face field, and the carrier
+density update uses those exact converged face fluxes over the same full time
+step.  Charge continuity and the discrete Gauss residual are then checked
+directly. A per-step static correction is deliberately not part of this
+advance because it could hide a mismatch between the solve current and the
+density-update flux; explicit static solves remain available for
+initialization and recovery.
+
+\subsection{The MLMG details (and one RZ subtlety)}
+
+Both solves run through \path{rrea::ConductivityPoissonSolver}, a wrapper
+around AMReX's \code{MLABecLaplacian} + \code{MLMG} with the operator
+cached between steps. Boundary conditions on the potential: Dirichlet
+($\phi$ pinned) on the three outer faces ($r_{\max}$, $z_{\min}$,
+$z_{\max}$) and Neumann (zero normal derivative) on the $r=0$ axis, which
+is not a physical wall but the symmetry axis of the cylinder --- by
+symmetry no field line can cross it. The solver also insists the grid
+start exactly at $r=0$ (annular domains are rejected). The subtlety: the coupled WarpX mesh is declared
+Cartesian, so AMReX's automatic cylindrical metric is disabled
+(\code{setMetricTerm(false)}) and the $1/r\,\partial_r(r\,\cdot)$ weighting
+is built \emph{manually} into the face coefficients; the $r=0$ axis face
+coefficient is exactly zero (no flux through the axis). A practical
+consequence discovered in production: the multigrid \emph{coarse}
+hierarchy re-discretizes this manually weighted operator, and on some
+fixtures the V-cycle can diverge instead of stalling --- which is why
+run configurations may set a small absolute tolerance floor for the static
+corrector rather than relying on a purely relative one.
+
+\subsection{The imposed background and its lateral extent (radial taper)}
+\label{sec:field-taper}
+
+The imposed field enters as a background potential
+$\phi_{\mathrm{bg}}$ with a matching background charge
+$\rho_{\mathrm{ext}} = -\varepsilon_0\nabla^2\phi_{\mathrm{bg}}$ built with
+the \emph{same discrete stencil} the solver applies (including the
+half-spacing Dirichlet faces and the zero-flux axis), so that
+$L(\phi_{\mathrm{bg}}) = \rho_{\mathrm{ext}}$ holds to machine precision
+and the static solve can work on the perturbation
+$\psi = \phi - \phi_{\mathrm{bg}}$ with homogeneous boundary data
+(\path{RreaFieldInitializer}, \path{RreaAmrexAdvance::SolveStatic}).
+
+The background supports a \textbf{radial taper}
+(\code{rrea.field\_taper\_r\_start\_m} / \code{rrea.field\_taper\_r\_end\_m}):
+\[
+\phi_{\mathrm{bg}}(r,z) = \phi_{\mathrm{ref}}
+  + f(r)\,\big[\phi_z(z) - \phi_{\mathrm{ref}}\big],
+\qquad
+E_z = f(r)\,E_z^{\mathrm{prof}}(z),\quad
+E_r = -f'(r)\,\big[\phi_z(z)-\phi_{\mathrm{ref}}\big],
+\]
+with $f$ a $C^2$ quintic smoothstep ($f{=}1$ for $r \le r_{\mathrm{start}}$,
+$f{=}0$ for $r \ge r_{\mathrm{end}}$) and $\phi_{\mathrm{ref}}$ the midrange
+of $\phi_z$ over the domain (minimizing and symmetrizing the fringe $E_r$).
+Because the taper is applied at the \emph{potential} level, the background
+stays curl-free, and the implied $\rho_{\mathrm{ext}}$ is a physical charge
+configuration: the profile's charge layers laterally confined to
+$r < r_{\mathrm{end}}$ plus the annulus fringe charge --- a storm charge
+region of finite lateral extent instead of infinite slabs terminated by a
+charged wall. The wall column ($f{=}0$) is pinned at the constant
+$\phi_{\mathrm{ref}}$: a genuinely distant, field-free grounded boundary.
+In the taper annulus the ambient field can drop below the local
+density-scaled RREA threshold, allowing the avalanche front to stall
+before it reaches the wall. With the taper active the initial field is derived from
+$\phi_{\mathrm{bg}}$ by the same discrete gradient used every step (both
+$E_z$ and the fringe $E_r$), and a plasma-free static solve reproduces
+$\phi_{\mathrm{bg}}$ to solver tolerance (asserted by
+\path{RreaAmrexAdvanceSmoke}). The taper radii enter the canonical physics
+configuration (checkpoint strict-match) and the capture metadata JSON.
+
+\textbf{The fade width is not a free choice --- the circulation constraint.}
+The fringe field is not an implementation detail: for \emph{any} curl-free
+field that carries the full profile at small $r$ and vanishes at large $r$,
+$\oint \mathbf{E}\cdot d\boldsymbol{\ell} = 0$ forces the entire column
+potential across the fade annulus, so
+\[
+\max |E_r| \;\simeq\; 1.875\,\frac{(\max\phi_z - \min\phi_z)/2}{r_{\mathrm{end}} - r_{\mathrm{start}}}
+\]
+(the 1.875 is the quintic smoothstep's peak slope; changing the taper shape
+does not remove the circulation constraint). A usable fade width therefore
+satisfies
+$w \gtrsim 1.875\,\Delta\phi_z/(2\,E_{\mathrm{acceptable}})$.
+The capture driver therefore never enables the taper by default: both
+\code{--field-taper-r-start-m} and \code{--field-taper-r-end-m} must be set
+explicitly, and the driver computes the fringe estimate from the loaded
+profile and \emph{aborts} when it exceeds $0.5\,E_0$ (override:
+\code{--allow-taper-fringe}). Engine-level decks without taper keys use the
+untapered default. The loaded vertical profile is already approximately zero
+at the domain floor and exactly zero above its upper support, so it needs no
+separate vertical taper.
+
+%=====================================================================
+\section{Diagnostics, Video, and Checkpoints}
+\label{sec:diag}
+
+\begin{description}
+  \item[Reduced CSV (\code{rrea\_reduced.csv})] One row every
+  \code{rrea.diag\_interval} steps with $\sim$80 core volume-integrated
+  quantities (plus configuration-dependent extras): species populations and physical weights, fluid totals,
+  conductivity extrema, field-fraction statistics, per-channel interaction
+  counters, and the energy/charge ledger totals. This file is the run's
+  ``heartbeat'' --- population curves, lightcurves, and gate checks all read
+  it.
+  \item[Video diagnostic] When enabled, the coupling resamples selected
+  quantities onto a fixed $n_r \times n_z$ display grid at scheduled
+  simulation times. The frozen \code{rrea\_video\_frames\_binary\_v3}
+  contract stores exactly five arrays, in order: energetic-electron density
+  above the threshold, positive-ion density, $|E|$, photon density above the
+  threshold, and positron density above the threshold. Frames append to
+  \code{video\_frames.bin} with CSV/JSON sidecars; readers fail closed if the
+  format or exact five-array list is missing or changed. Rendering to MP4 is a separate offline step
+  (\path{scripts/render_rrea_profiled_video.py}); capture resolution is
+  fixed at run time, but colormaps and styling are render-time choices.
+  \item[Checkpoint v2] Alongside each WarpX checkpoint, the coupling writes
+  an \code{rrea\_checkpoint/} payload: all fluid MultiFabs, the previous
+  PIC charge state, per-rank RREA counters (including signed-plane diagnostic
+  counters and append position), and a canonical dump of the physics
+  configuration. On restart it verifies a completion
+  marker, re-hashes the mesh state, and requires the restarting run's
+  physics configuration, mesh layout, table digest, RNG scheme, MPI rank
+  count, \emph{and population ceilings} to match the checkpoint exactly.
+  A restart therefore continues the same physics --- it cannot quietly
+  become a different run. Restart legs are physically valid but are not
+  promised bit-identical to an uninterrupted trajectory because all external
+  runtime RNG state is not serialized. In practice, extending a run is one deck change:
+  point WarpX's standard \code{amr.restart} at the last checkpoint
+  directory, raise \code{stop\_time}, and resubmit with the identical
+  configuration and MPI rank count.  The all-physics C\&D campaign is a strict
+  exception: restart legs may only finish the original $10~\mu$s target and
+  may never extend its scientific observation window.
+\end{description}
+
+%=====================================================================
+\section{From Simulation to Observables: Radio and Optical Signatures}
+\label{sec:observables}
+
+The engine itself outputs populations, fields, and currents. Two offline
+post-processing pipelines turn those records into the quantities that
+ground and space instruments actually measure --- radio waveforms and
+photometer-band optical emissions --- with no engine change and no
+re-run: both read the capture outputs described above.
+
+\subsection{Radio-emission waveforms}
+\label{sec:radio}
+
+The simulation is electrostatic, so it carries no radiation fields itself
+--- but the source currents it computes are exactly what a radio receiver
+on the ground would ``hear''. The standard method (Dwyer \& Cummer,
+\emph{J.~Geophys.~Res.} 118, 3769, 2013, doi:10.1002/jgra.50188) is a
+post-hoc source-current radiation estimate: because the simulation is
+azimuthally symmetric, only the \emph{vertical current moment}
+\begin{equation}
+  M(t) \;=\; \int J_z \, dV \qquad [\mathrm{A\,m}]
+\end{equation}
+radiates (the radial current forms an axisymmetric ring whose horizontal
+dipole cancels exactly), and a compact vertical current element produces
+the far (radiation) field
+\begin{equation}
+  E_\theta(R, \theta, t) \;=\;
+  \frac{\mu_0 \sin\theta}{4\pi R}\,
+  \left.\frac{dM}{dt}\right|_{t - R/c}
+  \;\times\; 2 \ \text{(perfectly conducting ground image)} .
+\end{equation}
+The factor of two is exact for a receiver on the ground: the image dipole
+is co-directed and equidistant, so the fields add in phase (Dwyer \&
+Cummer, \S 8). Displacement current is deliberately \emph{not} added to
+$M$: charge continuity makes $\dot p = \int \vec J_{\mathrm{free}}\,dV$,
+so including $\partial D/\partial t$ would double-count.
+
+One primitive, \code{dipole\_field\_terms}, carries that radiation term
+together with the near-field pair and the radial component, so the
+near-field consumer (the EFCM panels below) and the far-field one share an
+implementation:
+\begin{align}
+  E_\theta &= \frac{\sin\theta}{4\pi\epsilon_0}
+    \left[\frac{p}{R^3} + \frac{M}{cR^2}\right]
+    + \frac{\mu_0\sin\theta}{4\pi R}\dot M , &
+  E_r &= \frac{2\cos\theta}{4\pi\epsilon_0}
+    \left[\frac{p}{R^3} + \frac{M}{cR^2}\right] ,
+\end{align}
+with $p(t) = \int M\,dt$ by trapezoid ($p(0) = 0$) and no radiation term in
+$E_r$. Consumers take the vertical component with the single line
+$E_z = E_r\cos\theta - E_\theta\sin\theta$, which degenerates to the
+textbook $(3\cos^2\theta - 1)$ near field, to $E_r$ for an observer
+directly overhead (where the radiation term is exactly zero), and to
+$-E_\theta$ for a ground receiver at $\theta = 90^\circ$. Observer
+geometry --- emission-weighted source altitude, slant range, and the polar
+angle $\mathrm{atan2}(\text{offset}, \text{observer} - \text{source})$,
+which is correct on both sides of the source --- comes from the single
+\code{observer\_geometry} helper in
+\path{scripts/compute_rrea_optical_emissions.py}, shared by the optical
+irradiance panel, the EFCM panels, and the ground receiver.
+
+$M(t)$ is recorded directly by the current reduced diagnostic. At every
+diagnostic write, the CSV carries \code{global\_jz\_kinetic\_e\_A\_m}
+(exact per-macro $\sum w\,q\,v_z$ over ALL kinetic electrons),
+\code{global\_jz\_positron\_A\_m}, \code{global\_jz\_fluid\_A\_m}
+($\int \sigma E_z\,dV$; $\sigma$ already sums the low-energy electron and
+both ion drift channels), plus \code{global\_jz\_kinetic\_e\_ge\_1MeV\_A\_m}
+for cross-checks. \path{scripts/compute_rrea_radio_waveform.py} (and the
+video renderer's waveform strip) require all four columns, reject missing
+or non-finite values, and use kinetic-electron, positron, and fluid-current
+moments as $M(t)$. The sign is physical: upward-running electrons carry
+conventional current downward, $M<0$, and the first half-cycle polarity
+matches positive-IC sferics. The script band-limits with a zero-phase
+Butterworth-magnitude FFT mask, writes a three-panel
+figure (current moment with its decomposition, $E_\theta(t)$ raw and
+band-limited, amplitude spectrum) plus a companion \code{.waveform.csv},
+and its derivative pipeline is pinned against an analytic Gaussian pulse
+by \code{test\_radiated\_field\_is\_the\_dipole\_primitive\_radiation\_term}
+in \path{scripts/test_render_rrea_profiled_video.py}.
+
+Approximations that remain even with recorded currents are
+\emph{computed per run and per geometry}, not asserted, by
+\code{source\_context}, and printed on every figure:
+\begin{itemize}
+  \item point-source retardation, smearing
+    \begin{equation}
+      t_{\mathrm{smear}} = \frac{L_z|\cos\theta|
+        \left(1 - \beta\cos\theta\right)
+        + 2 r_{\mathrm{rms}}\sin\theta}{c} ,
+      \qquad
+      f_{\mathrm{corner}} = \frac{1}{2\pi t_{\mathrm{smear}}} ,
+    \end{equation}
+    with $\beta = 0.89$ (Coleman \& Dwyer 2006). The
+    $(1 - \beta\cos\theta)$ factor is Dwyer \& Cummer's front-motion
+    compression (their eqs 18--19); \S 13.4 notes it matters at small
+    angles, which is exactly the overhead-aircraft case, where it shortens
+    the axial smearing of a several-km column by $1/(1-\beta) \approx 9$.
+    Above $f_{\mathrm{corner}}$ a point-source waveform \emph{overestimates}
+    the emission, so any band whose log-midpoint lies above it is annotated
+    as such --- for production geometry that flags the LF band, which is
+    Dwyer \& Cummer's own analysis band.
+  \item the point-dipole error $(L_z/R)^2$. This is small for a ground
+    receiver at 100\,km and of \emph{order unity} for the ER-2 standoff,
+    where a several-km source column is not small against an $\sim$8\,km
+    distance; $R^{-3}$ then varies by more than an order of magnitude
+    across the source, and it is the slow channel's electrostatic amplitude
+    that suffers most.
+  \item the smearing above is derived from the \emph{energetic-beam}
+    moments in \path{particle_moments.csv}, while $\geq 90$\,\% of $M$ is
+    fluid conduction current (Dwyer \& Cummer \S 5.1) spread over the
+    larger ionized track. It therefore bounds the true corner from
+    \emph{above}. A $\sigma E_z$-weighted $r_{\mathrm{rms}}/z_{\mathrm{rms}}$
+    pair in the reduced CSV would remove that gap and is not implemented.
+  \item absolute amplitudes scale with the run's seed normalization, not
+    with any observed TGF. Inverting their eq B2, $I_{re} = e v N_{re}$, on
+    the $\geq 1$\,MeV moment gives the runaway count the recorded current
+    implies, and $\Omega = \sqrt{2\pi}\,z_{\mathrm{rms}} N_{re}$ its total
+    path length; both are reported against the average-TGF
+    $N_{\mathrm{TGF}} = 4\times10^{17}$ and $\Omega = 2.2\times10^{20}$\,m
+    (their \S\S 10.1--10.3) so a reader cannot mistake a bright run for a
+    typical event.
+  \item idealized propagation: PEC ground image $\times 2$, no ionosphere
+    --- keep $R \lesssim 150$\,km. Retardation is not applied; every figure
+    states the $R/c$ to add, which differs per panel (tens of $\mu$s for
+    the aircraft against hundreds for a 100\,km ground receiver, so the
+    shared source-time axis is not a shared arrival-time axis).
+\end{itemize}
+
+\paragraph{Where the radio source actually sits.} The fast (VLF/LF)
+pulse is emitted by the relativistic beam itself --- the compact
+avalanche region. The slow (ELF) component comes from a different,
+larger volume: the conduction current $\sigma E_z$ flows over the whole
+ionized track left by the beam and, because field screening expels
+$E_z$ from the interior of the conducting region, the product
+$\sigma E_z$ peaks at the \emph{edges} of the screened volume, which
+migrate outward long after the energetic population decays. The
+point-dipole formula collapses all of this into one $M(t)$; the geometric
+imprint that survives is the retardation smearing above, which grows as
+the source spreads and suppresses fine high-frequency structure.
+Resolving the spatial handoff
+from beam to conduction current would require the (documented, not
+implemented) $z$-resolved $I(z,t)$ profile stream; the per-species
+$M(t)$ decomposition that IS recorded already shows the temporal
+handoff.
+
+\paragraph{The ALOFT EFCM channels.} The campaign's own radio instrument is
+the ER-2 Electric Field Change Meter, and
+\path{scripts/plot_rrea_radio_multiband.py} models it directly. ALOFT
+publishes sampling rates and decay constants --- fast 10\,MHz with a
+100\,$\mu$s decay constant, slow 1\,MHz with 150\,ms (a secondary source
+quotes 100\,ms for the slow channel) --- and describes the EFCM as
+measuring \emph{the derivative of the electric field impulse}. Each panel
+is therefore the vertical dipole field $E_z$ at the aircraft, passed
+through that channel's single-pole RC field-change response and a
+zero-phase Butterworth low-pass at the digitizer Nyquist, and then
+differentiated: $dE_z/dt$ in V/m/s on the left axis, with the
+undifferentiated field-change record in V/m on the right, because decay
+constants of 100\,$\mu$s and 150\,ms against microsecond pulses mean the
+electronics deliver $\Delta E$. Differentiation and the RC response are
+both LTI and commute, so the order is immaterial;
+\code{test\_derivative\_commutes\_with\_the\_rc\_response} asserts it. No analog transfer function is published, so the upper edges
+are Nyquist limits --- and each panel names the limit that actually governs
+it, which is usually the source smoothing or the reduced-CSV cadence rather
+than the digitizer. Directly overhead the radiation term is exactly zero,
+so the modelled fast channel shows near-field structure rather than the
+radiative component the real fast channel is built to isolate;
+\code{--efcm-offset-km} moves the aircraft off axis and restores it through
+the same $E_z$ projection.
+
+\paragraph{Analysis tools.} Three consumers of the same pipeline
+(\path{scripts/compute_rrea_radio_waveform.py} exposes
+\code{current\_moment\_series}, \code{dipole\_field\_terms},
+\code{radiated\_field}, \code{source\_context},
+\code{spectral\_energy\_density}, and \code{butterworth\_band\_mask} as
+importable functions):
+(i) the CLI itself --- three-panel figure ($M(t)$ with per-species
+  decomposition, $E_\theta(t)$ raw + band-limited, spectrum)
+plus a \code{.waveform.csv} with the component columns;
+(ii) \path{scripts/plot_rrea_radio_multiband.py} --- the
+$N_{\geq 1\,\mathrm{MeV}}$ source lightcurve, the 337.1/777.4\,nm optical
+source-rate and ER-2 irradiance panels (\S\ref{sec:optical}), the two EFCM
+channels above, and $E_\theta(t)$ in the two ground receiver bands
+(VLF 3--30\,kHz as received by WWLLN-type networks, LF 30--300\,kHz as
+analyzed by Dwyer \& Cummer), over the amplitude spectrum with band
+shading --- so pulse timing can be read across all signatures on one
+source-time axis (the radiation field's zero crossing, not its extremum,
+aligns with the lightcurve peak, since $E \propto dM/dt$). Panels
+self-annotate when the record is shorter than two periods of a band floor
+or when the band sits above the computed smearing corner. That last panel
+also carries the radiated spectral energy density
+$\Phi(f) = 2 c \epsilon_0 |E(f)|^2$ --- Dwyer \& Cummer eqs 30--32 with
+$|E| = c|B|$, using the energy-preserving window normalization rather than
+the coherent-gain one --- against their Figure 4/5 model decades scaled
+$1/R^2$ to the plotted range, because $\Phi$ and not amplitude is the
+quantity that constrains the number of avalanche pulses;
+(iii) the video renderer
+(\path{scripts/render_rrea_profiled_video.py},
+\code{radio\_waveform\_series}) --- a full-width waveform strip under
+  the four panels with a per-frame time cursor, the current-moment source
+label, and the computed point-source corner.
+
+\subsection{Optical emissions at 337.1\,nm and 777.4\,nm}
+\label{sec:optical}
+
+\path{scripts/compute_rrea_optical_emissions.py} estimates the two
+ASIM/MMIA photometer bands from the current video-v3 production capture.
+The framework is Xu, Celestin \& Pasko, JGR
+120, 1355 (2015; repo copy \path{optical_emissions_Xu.pdf}): the
+optical output of a TGF-scale avalanche is carried by the low-energy
+electron population, not the runaways.  Two source terms:
+
+\paragraph{Degradation term (dominant here).} Every ionizing cascade
+converts a fixed fraction of the deposited energy into fluorescence,
+independent of the ambient field --- this is precisely the
+air-fluorescence yield of the cosmic-ray literature.  For the 337.1\,nm
+band (N$_2$ 2P(0,0), C$^3\Pi_u \to B^3\Pi_g$) the world average is
+$7.04 \pm 0.24$ photons/MeV at 800\,hPa, 293\,K (Rosado et al.,
+arXiv:1103.2022; the AIRFLY absolute measurement is $7.9 \pm 2.0$),
+with collisional quenching $\mathrm{FY}(P,T) = Y_0/(1+P/P'(T))$,
+$P'(293\,\mathrm{K}) = 15.9$\,hPa and $P' \propto T^{0.86}$.  That
+exponent is $1/2 - \alpha$ for a collisional cross section
+$\sigma \propto T^{\alpha}$, with $\alpha_{337.1} = -0.36 \pm 0.08$
+measured by AIRFLY (Ave et al., \emph{Nucl.\ Instrum.\ Meth.\ A}
+\textbf{597}, 50, 2008, Table 1); the $\alpha = 0$ ($\sqrt{T}$)
+convention that paper refutes overestimates the yield at altitude by
+$\sim$8\,\% near 9\,km.  Water-vapour quenching is strong
+($P'_{\mathrm{H_2O}} = 1.28$\,hPa) but negligible above $\sim$5\,km and
+is not modelled.  The engine's reduced CSV records
+the cumulative ion-pair count \code{N\_cumulative\_e\_created} every
+diag interval; multiplying its rate by $W_\mathrm{air} = 33.97$\,eV
+  gives the deposition rate. The script cross-checks that driver against
+  \code{transport\_energy\_loss\_eV}, prints the implied energy per pair,
+  and warns when it falls outside 25--60\,eV/pair.
+
+\paragraph{Field-driven term (a scenario, not a bound).} Fluid electrons
+re-accelerated by the local field excite
+N$_2$(C$^3\Pi_u$) directly (threshold 11.03\,eV).  Xu et al.\ tabulate
+the \emph{total} yield per runaway electron per meter at ground
+pressure: 6.2, 10.7, 38.3 photons/m (300--430\,nm) at $E/N = 16$,
+46.5, 70\,Td.  Dividing by the field-free degradation floor
+($dE/dx \cdot \mathrm{FY} = 0.22\,\mathrm{MeV/m} \times
+15.8\,\mathrm{ph/MeV} = 3.48$\,ph/m, recomputed from the 337\,nm yield
+model rather than hard-coded) turns their table into an
+enhancement factor $f(E/N)$ that the script log-interpolates and
+applies as the upper edge of the 337\,nm band, with $E/N$ from
+the $n_e$-weighted field-fraction column
+  (\code{profile\_active\_abs\_e\_over\_e0\_peak\_ne\_low\_weighted\_r*}).
+
+  The two edges are \emph{scenarios, not bounds}, and the error runs both
+  ways.  $f$ is convex, so evaluating it at one mean $E/N$ understates the
+  mean of $f$ over a field mixture (Jensen: a 50/50 mix of 0 and 69.9\,Td
+  gives 6.0, while $f(34.95\,\mathrm{Td}) = 2.5$).  Against that, the 0\,Td
+  anchor is our normalisation convenience and not a Xu calculation: Xu's
+  lowest RREA point is 16\,Td while production $E/N$ here sits near
+  12--15\,Td, so essentially \emph{all} of the applied enhancement comes
+  from log-linear interpolation across the unconstrained 0--16\,Td segment,
+  which a steep turn-on near the 10.4\,Td runaway threshold would make an
+  overestimate.  $E/N$ also mixes an $n_e$-weighted average over the whole
+  \code{profile\_active} $z$-band with a point density at the beam mean
+  altitude.  When the screening column is absent the enhancement is not
+  applied at all ($f = 1$) rather than assuming an unscreened field.
+
+\paragraph{777.4\,nm is not a nitrogen band.} The red MMIA photometer
+line (OI $3p\,^5P \to 3s\,^5S$) comes, in a cold discharge, from
+dissociative excitation of O$_2$: $\sigma = 4.23\times10^{-18}$\,cm$^2$
+at 100\,eV (Erdman \& Zipf, JGR 92, 1987), i.e.\
+$\sim 3.5\times10^{-3}$ excitations per ion pair
+($x_{\mathrm{O}_2}\sigma_{777}/\sigma_\mathrm{ion}$, stated $\times 3$
+uncertainty from the degradation-spectrum weighting), heavily quenched
+($A = 3.69\times10^{7}$\,s$^{-1}$ against collisional quenching at
+$5.9/9.4\times10^{-10}$\,cm$^3$/s by N$_2$/O$_2$ --- O($3p\,^3P$)
+TALIF proxies, Niemi et al.\ 2005; quench factor $\sim 8\times10^{-3}$
+  at 12\,km). MMIA sees strong 777.4\,nm from hot leader channels
+  (Heumesser et
+  al., GRL 48, 2021, report blue $\sim$3$\times$ red for TGF pulses,
+  with the red understood as leader emission), and this simulation
+  contains no leader; its 777.4\,nm estimate is therefore a cold-discharge
+  floor rather than a leader-emission prediction.
+
+\paragraph{Analysis tools.} The CLI produces a three-panel figure
+(lightcurve + ionization driver, source photon rates with the
+uncertainty bands, isotropic-source irradiance projected by default to
+the \textbf{ER-2 aircraft at 20\,km MSL directly overhead} --- the
+campaign's observing platform, with $d$ taken as 20\,km minus the
+emission-weighted source altitude the capture itself reports, so it
+tracks the case rather than a fixed number;
+\code{--observer-altitude-km-msl} sets the
+altitude and \code{--distance-km} overrides with an explicit range,
+e.g.\ 400\,km for an ASIM-like comparison) plus a companion
+\code{.optical.csv} with every intermediate (pair rate, altitude,
+pressure, quench factors, $E/N$, enhancement factor, band edges).  The
+computation is importable as \code{optical\_series}, which
+\path{scripts/plot_rrea_radio_multiband.py} uses to draw the optical
+source-rate panel directly under the $N_{\geq 1\,\mathrm{MeV}}$
+lightcurve of the radio multiband figure, so the gamma, optical, and
+radio signatures of one event share a single timeline.
+
+\paragraph{Radiative transfer to the observer.} Modelled, and on by
+default. \path{scripts/rrea_cloud_scattering.py} hands the source series
+to \textbf{cloudscat} (the ALOFT campaign's Monte Carlo radiative-transfer
+code; Luque et al., \emph{Geosci.\ Model Dev.} \textbf{13}, 5549, 2020),
+kept as a pristine untracked clone in \path{external/cloudscat_cpp} pinned
+to \code{0ff2bf6}.  The coupling uses cloudscat's own
+\code{source.type: "list"}: each reduced-CSV sample becomes a sub-source
+$\{[0,0,z(t_i)],\ Q_i = r(t_i)\,\Delta t_i,\ t_i\}$, so the emission
+altitude follows the beam and no linearity or fixed-position assumption
+is needed.  cloudscat returns photons\,m$^{-2}$s$^{-1}$ \emph{per emitted
+source photon}, so the observed flux is that timeline times $\sum_i Q_i$;
+its next-event estimator already carries the direct term through
+$e^{-\tau}$, so the result \emph{replaces} $1/(4\pi d^2)$ rather than
+correcting it.  Normalisation is pinned by a closed-form self-test: with
+no droplets and Rayleigh disabled the time-integrated fluence must equal
+$\sum_i Q_i/(4\pi d^2)$, which it reproduces to machine precision.
+
+The size of the correction depends steeply on how deep the source sits below
+cloud top, which is therefore a flag (\code{--cloud-top-km}) carried on every
+figure title rather than a buried constant.  E125 emits at 12.0--12.4\,km
+across all four finals.  Against cloudscat's shipped 12\,km top the source is
+essentially \emph{outside} the cloud, the direct beam survives, and the lag is
+only $+3$ to $+7\,\mu$s with the 337\,nm FWHM going 25 to 30\,$\mu$s.  The
+default here is a \textbf{16\,km top} --- ordinary for the deep convection
+ALOFT flew over --- which buries the source $\sim$4\,km down. At a Mie mean
+free path of $\sim$16\,m that is several hundred optical depths: the direct
+beam is \emph{extinguished} rather than dimmed, the lag becomes
+$+140$ to $+156\,\mu$s, the FWHM opens from 25 to 260--375\,$\mu$s, and the
+peak irradiance drops about six-fold as the same fluence spreads over that
+window.  Neither value is ``the'' answer; the simulation contains no cloud, so
+the top is an assumption and any number taken from these curves must quote it.
+Note there is no inequality between the scattered
+and free-space fluences: scattering redirects photons that would otherwise
+have missed the observer entirely, so the cloudy value legitimately exceeds
+the bare line-of-sight one.  Because the figures share one source-time axis
+across gamma, optical and radio, much of that tail falls past the right-hand
+edge; the panel title states what fraction of the scattered fluence the
+window actually holds.  \code{--no-cloud-scattering} restores the
+free-space-only panel.
+
+\paragraph{Stated limitations.} A single mean emission
+altitude per time sample (beam mean $z$; the cascade spans
+$\sim$1--2\,km, a $\sim$15\% quench-factor spread); no hot-leader
+channel, so the 777.4\,nm trace is a floor for a real event; the
+777.4\,nm per-pair yield is a 100\,eV cross-section ratio, not a
+degradation-spectrum integral ($\times 3$ band on the figure).  Because
+the tracked bremsstrahlung spectrum starts at $k \geq \max(0.05\,T,
+1\,\mathrm{keV})$, sub-cutoff radiated energy is never re-deposited as
+ion pairs; the script prints that share alongside the ledger check, and
+it bounds how much the yields are low.  An
+  exact per-cell treatment would require local $E/N$ rate coefficients and
+  quenching over the fluid mesh; the present output deliberately remains a
+  compact reduced diagnostic.
+
+\paragraph{Not modelled: Xu's discriminating band ratio.} Xu et al.'s
+headline diagnostic is the 2PN$_2$/1NN$_2^+$ intensity ratio, which
+separates production mechanisms (their Table 2: 0.74, 1.10, 5.06 for
+RREAs at 4.3, 12.5, 18.8\,kV/cm, against 1.58 for thermal runaway at a
+leader tip and 101 for the streamer zone).  Computing it needs the
+391.4\,nm 1NN$_2^+$ band, which this pipeline does not produce.  That is
+a deliberate scope choice, not an oversight: the target instrument is
+ASIM/MMIA, whose photometers are 337\,nm, 777.4\,nm and 180--230\,nm,
+and 391.4\,nm is not among them.  A comparison against Xu's mechanism
+ratio --- or against a ground/TARANIS 391.4\,nm photometer --- would
+require adding that band first.  The 180--230\,nm LBH channel is
+likewise not modelled.
+
+%=====================================================================
+\section{Fail-Closed Operation and Focused Validation}
+\label{sec:failclosed}
+
+A theme runs through everything above: \emph{when in doubt, abort}. The
+same policy at every layer:
+
+\begin{itemize}
+  \item source preparation aborts if WarpX's loop shape changed;
+  \item startup aborts on any species, table, digest, model-string, or
+  cutoff mismatch, and on any physical transport scale $\neq 1$;
+  \item transport aborts on optical-depth guard violations and ledger
+  (charge/energy conservation) violations;
+  \item when enabled outside the C\&D campaign,
+  \code{adaptive\_resample\_v1} roulettes the population
+  down unbiasedly (Horvitz--Thompson: kill $p{=}1/2$, survivor weight
+  $\times 2$) toward \code{population\_target\_electron\_macros}, with the
+  strict macro ceilings kept as fail-closed backstops above the control
+  band --- silent capping remains unsupported, and an explicit
+  \code{strict\_abort\_v1} reference run still aborts collectively
+  \emph{before} committing a particle group;
+  \item checkpoints refuse to restore into a changed configuration;
+  \item focused runnable tests print an obvious PASS/FAIL. The live checks
+  are \path{scripts/validate_rrea_full_transport_tables.py} (schema, unity
+  scales, required tables, inventory, pinned manifest digest) and
+  \path{scripts/verify_frozen_transport_bundle.py} (the frozen package
+  against its own \path{SHA256SUMS.txt}), plus the offline Coleman--Dwyer
+  integral test (\path{scripts/test_coleman_dwyer_profile.py}).  The one
+  independent physics closure is the ESTAR stopping-power check in
+  \path{native_amrex_rrea/src/RreaScatteringSamplerSmoke.cpp}, which compares
+  against a number sourced outside the frozen bundle; a comparison that reads
+  expectation and measurement from the same shipped file proves nothing.
+  Engine-physics comparisons run the real production capture path (toy probe
+  scripts are forbidden), and the input deck must quote the manifest digest.
+\end{itemize}
+
+%=====================================================================
+\section{Repository Map}
+
+\begin{center}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.46\textwidth}>{\raggedright\arraybackslash}p{0.48\textwidth}@{}}
+\toprule
+\textbf{Path} & \textbf{Contents} \\
+\midrule
+\path{native_amrex_rrea/src}, \path{include/rrea/} & the native AMReX
+library (fluid, solver, tables, seeds, accumulators) \\
+\path{native_amrex_rrea/warpx_overlay/Source/Rrea/} & the WarpX glue
+(coupling singleton, MC transport engine, RNG) \\
+\path{scripts/prepare_rrea_warpx_source.py} & builds the combined WarpX
+source tree (copy + marker-guarded patches) \\
+\path{rrea_transport_tables/} & schema-6 GEANT4-anchored tables +
+manifest + SHA-256 inventory \\
+\path{cases/rrea/production/} & runner-owned production input deck \\
+\path{scripts/validate_rrea_full_transport_tables.py},
+\path{scripts/verify_frozen_transport_bundle.py} & the live integrity/table
+validators (Section~\ref{sec:failclosed}) \\
+\path{scripts/run_rrea_profiled_video_capture.py},
+\path{scripts/render_rrea_profiled_video.py} & science-run driver and
+offline video renderer \\
+\path{cluster/olivia/} & Slurm build/run/render scripts for the HPC system \\
+\path{docs/} & live architecture, rerun, and OLIVIA operation guides \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+Build flow in one line: \emph{pristine WarpX 26.06 $+$ overlay via
+\code{prepare\_rrea\_warpx\_source.py} $\to$ CMake (RZ, MPI, OpenMP,
+\code{-O3}) $\to$ \code{warpx.rz} executable $+$ separately built native
+smoke executables}.
+
+%=====================================================================
+\section{Glossary}
+
+\begin{description}
+  \item[Avalanche length $\lambda$] Distance over which the runaway
+  population multiplies by $e$; benchmarked against the Coleman--Dwyer
+  formula under both threshold conventions
+  (Section~\ref{sec:cdcheck}).
+  \item[Relativistic feedback] Dwyer's mechanism: backward-propagating
+  bremsstrahlung photons and pair-produced positrons from one avalanche
+  seed new avalanches at the source region; above a threshold field the
+  discharge becomes self-sustaining. Emerges naturally here from tracked
+  photon/positron transport.
+  \item[Macroparticle / weight] One computational particle standing for
+  $w$ real particles; all its interactions are sampled once and applied at
+  weight $w$.
+  \item[MultiFab] AMReX's distributed mesh field (one physical quantity on
+  all boxes of all ranks).
+  \item[PIC] Particle-in-cell: particles for the kinetic species, a mesh
+  for fields, coupled by deposit/gather.
+  \item[Optical depth] $\int n\,\sigma\,\mathrm{d}\ell$ along a path; the
+  expected number of interactions. Sampling ``the next event at optical
+  depth $-\ln u$'' is the standard MC transport trick used per channel.
+  \item[Demotion] Converting a below-cutoff charged secondary from a
+  would-be particle into fluid density sources (charge- and
+  energy-conserving).
+  \item[Density scaling] The tables are tabulated at
+  $\rho_0=1.20479~\mathrm{kg/m^3}$ (\path{G4_AIR}, 20\,\textdegree C); at run
+  time every rate is rescaled by the local $\rho/\rho_0$ (mean free paths
+  $\propto \rho_0/\rho$, drags $\propto \rho/\rho_0$), from either a constant
+  ratio or an altitude profile (Section~\ref{sec:density}). The RREA threshold
+  and the reduced ion mobilities use a \emph{different} reference,
+  $1.293~\mathrm{kg/m^3}$; the two are not interchangeable.
+  \item[Conductivity--Poisson solve] The implicit field update
+  $-\nabla\!\cdot[(\varepsilon_0+\Delta t\,\sigma)\nabla\phi]=\rho$
+  replacing WarpX's electrostatic solve.
+  \item[Static correction] An explicit $\Delta t=0$ Gauss-law solve retained
+  for initialization or recovery, not an automatic post-drift mask in the
+  production full-step advance.
+  \item[Schema-6] The current frozen generation of interaction tables:
+  GEANT4-anchored, unity-scale, and SHA-256 authenticated.
+  \item[Fail-closed] Any integrity doubt terminates the run; nothing is
+  repaired, clamped, or defaulted silently.
+  \item[Ceiling (\code{strict\_abort\_v1})] A hard cap on macroparticle
+  count per species; exceeding it is a collective abort, never a silent
+  drop.
+\end{description}
+
+\end{document}

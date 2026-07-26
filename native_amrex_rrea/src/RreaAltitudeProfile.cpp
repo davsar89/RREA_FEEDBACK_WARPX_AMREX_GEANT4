@@ -70,7 +70,8 @@ void RreaAltitudeProfile::LoadCsv(
     std::string const& altitude_column,
     std::string const& value_column,
     amrex::Real altitude_scale,
-    amrex::Real value_scale)
+    amrex::Real value_scale,
+    bool require_positive)
 {
     std::ifstream input(path);
     if (!input) {
@@ -127,6 +128,15 @@ void RreaAltitudeProfile::LoadCsv(
         if (i > 0 && altitudes[i] <= altitudes[i - 1]) {
             throw std::runtime_error(
                 "RREA altitude profile altitudes must be strictly increasing: " + path);
+        }
+        // Fail closed on nonpositive density (review fix 2026-07-21): the
+        // not-identically-zero check below uses std::abs, so an all-negative
+        // or mixed-sign column would otherwise pass and be silently masked to
+        // a positive scalar in the fluid/optical-depth consumers.
+        if (require_positive && !(values[i] > amrex::Real(0.0))) {
+            throw std::runtime_error(
+                "RREA altitude profile requires strictly positive values (column "
+                + value_column + "): " + path);
         }
         max_abs_value = std::max(max_abs_value, std::abs(values[i]));
     }

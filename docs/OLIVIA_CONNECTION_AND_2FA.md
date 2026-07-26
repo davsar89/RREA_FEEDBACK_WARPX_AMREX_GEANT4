@@ -1,460 +1,190 @@
-# Olivia Connection And 2FA Runbook
+# OLIVIA Connection and 2FA
 
-This file is for future local/Codex sessions that need to reconnect to Olivia,
-monitor jobs, or submit the Geant4 stage-2 work. It intentionally does not
-contain the Olivia password, decoded TOTP secret, or live 2FA codes.
+This is the single canonical **connection** procedure for OLIVIA (Sigma2/NRIS)
+from this WarpX/RREA workspace: host-key pinning, password + TOTP, socket
+opening, liveness, reopening, and closing. Do not duplicate these instructions
+in another guide. Everything you do **after** the socket exists
+(sync, build, submit, monitor, `cost`/`dusage`, transfers) is in
+`docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md`. The sensitive local note is
+`REMOTE_OLIVIA.md`.
 
-## Local Secret Files
+No password, TOTP seed, live six-digit code, private key, or
+credential-bearing URL belongs in this file, Git, a source archive, a terminal
+transcript, or a Slurm log.
 
-The local project directory currently contains these ignored files:
+## Authentication method at a glance
 
-- `REMOVE_OLIVIA.md`: local Olivia login notes, including a `password:` line.
-- `QR_olivia_ssh.jpg`: Google Authenticator export QR for the Olivia/NRIS TOTP.
+OLIVIA login is **account password + a TOTP 2FA code** over keyboard-interactive
+SSH. There is **no SSH private-key login**: the opener forces
+`PubkeyAuthentication=no` and
+`PreferredAuthentications=keyboard-interactive,password`, so no key pair is used,
+generated, or needed. The only "key" in the login itself is the **TOTP seed**
+inside your authenticator app.
 
-These are ignored by `.gitignore` and must not be committed, uploaded to online
-QR decoders, or included in shareable bundles.
+The TOTP can be supplied three ways; the first is the default:
 
-Windows project path:
+1. **Interactive code (default).** You type the current 6-digit code at the
+   opener's prompt. Nothing secret is stored on disk.
+2. **Base32 setup key** in the private `credentials.env` as
+   `OLIVIA_TOTP_SECRET` (automated mode).
+3. **Authenticator QR export** in the private `authenticator_qr.jpg`
+   (automated mode).
 
-```powershell
-F:\GEANT4\GTB_CORSIKA_GEANT4\two_stage_corsika_geant4_rrea
-```
+The QR image and the Base32 setup key are two encodings of the *same* seed, not
+separate methods; the setup key wins if both are present. Automated codes (2 and
+3) run only with explicit authorization via `OLIVIA_TOTP_AUTOMATED=1`, because
+holding both factors on one machine weakens 2FA separation. A human driving
+interactively uses method 1; unattended agent sessions use the automated path
+(user decision 2026-07-24). This paragraph is the single owner of that choice.
 
-WSL path for the same directory:
+Do not confuse this with the **host-key pin** (`known_hosts`, below):
+that authenticates *the server to you* and is not one of your login credentials.
 
-```bash
-/mnt/f/GEANT4/GTB_CORSIKA_GEANT4/two_stage_corsika_geant4_rrea
-```
-
-## Olivia Basics
-
-```bash
-OLIVIA_USER=dsarria
-OLIVIA_HOST=olivia.sigma2.no
-OLIVIA_LOGIN="${OLIVIA_USER}@${OLIVIA_HOST}"
-OLIVIA_PROJECT=/cluster/projects/nn9526k/two_stage_corsika_geant4_rrea_e0_100
-OLIVIA_ACCOUNT=nn9526k
-G4_SETUP=/cluster/projects/nn9526k/GEANT4/geant4/geant4_install_10.07.p04/bin/geant4.sh
-```
-
-Use `/cluster/projects/nn9526k` for project data on Olivia.
-
-## First-Time WSL Setup
-
-Install a local QR decoder inside WSL:
-
-```bash
-sudo apt update
-sudo apt install -y zbar-tools
-```
-
-Check that the QR can be decoded locally:
-
-```bash
-cd /mnt/f/GEANT4/GTB_CORSIKA_GEANT4/two_stage_corsika_geant4_rrea
-zbarimg -q --raw QR_olivia_ssh.jpg | head -c 40
-echo
-```
-
-Expected shape is usually:
+## Local paths and ignored secret files
 
 ```text
-otpauth-migration://offline?data=...
+Windows repo:  C:\Users\david\Desktop\rrea_warpx_amrex
+WSL repo:      /mnt/c/Users/david/Desktop/rrea_warpx_amrex
+SSH socket:    /tmp/codex_olivia_dsarria_mux
+login:         dsarria@olivia.sigma2.no
+private state: ~/.local/share/rrea_warpx_amrex/olivia
 ```
 
-Do not paste the full QR payload into chat or a public log.
-
-## Noninteractive SSH Helper
-
-This helper lets a future session open an SSH ControlMaster socket without
-manually typing the static password or a 6-digit TOTP. It reads the local
-ignored files and prints only the answer requested by SSH.
-
-Important: classify `one-time`, `OATH`, `OTP`, etc. before generic `password`.
-Olivia's 2FA prompt contains the phrase `One-time password`, so checking
-`password` first returns the wrong secret.
-
-From PowerShell, create the helper inside WSL:
-
-```powershell
-wsl -e bash -lc @'
-set -euo pipefail
-cat > /tmp/olivia_askpass.py <<'PY'
-#!/usr/bin/env python3
-import base64
-import hashlib
-import hmac
-import os
-import struct
-import subprocess
-import sys
-import time
-from pathlib import Path
-from urllib.parse import parse_qs, urlparse
-
-PROJECT = Path(os.environ.get(
-    "OLIVIA_LOCAL_PROJECT",
-    "/mnt/f/GEANT4/GTB_CORSIKA_GEANT4/two_stage_corsika_geant4_rrea",
-))
-PASSWORD_FILE = Path(os.environ.get("OLIVIA_PASSWORD_FILE", str(PROJECT / "REMOVE_OLIVIA.md")))
-QR_FILE = Path(os.environ.get("OLIVIA_QR_FILE", str(PROJECT / "QR_olivia_ssh.jpg")))
-LABEL_HINT = os.environ.get("OLIVIA_TOTP_LABEL_CONTAINS", "NRIS").lower()
-
-def read_password():
-    text = PASSWORD_FILE.read_text(encoding="utf-8", errors="replace")
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        normalized = line.lstrip("-* ").strip().lower()
-        if normalized.startswith("password"):
-            key, sep, value = line.partition(":")
-            if not sep:
-                key, sep, value = line.partition("=")
-            if sep and value.strip():
-                return value.strip().strip("`\"'")
-    raise SystemExit(f"No password line found in {PASSWORD_FILE}")
-
-def read_varint(buf, i):
-    result = 0
-    shift = 0
-    while True:
-        b = buf[i]
-        i += 1
-        result |= (b & 0x7F) << shift
-        if not (b & 0x80):
-            return result, i
-        shift += 7
-
-def read_fields(buf):
-    i = 0
-    fields = []
-    while i < len(buf):
-        key, i = read_varint(buf, i)
-        field_no = key >> 3
-        wire_type = key & 7
-        if wire_type == 0:
-            value, i = read_varint(buf, i)
-        elif wire_type == 1:
-            value = buf[i:i + 8]
-            i += 8
-        elif wire_type == 2:
-            length, i = read_varint(buf, i)
-            value = buf[i:i + length]
-            i += length
-        elif wire_type == 5:
-            value = buf[i:i + 4]
-            i += 4
-        else:
-            raise ValueError(f"Unsupported protobuf wire type: {wire_type}")
-        fields.append((field_no, wire_type, value))
-    return fields
-
-def parse_otp_parameters(blob):
-    item = {
-        "secret": None,
-        "name": "",
-        "issuer": "",
-        "algorithm": 1,
-        "digits": 1,
-        "type": 2,
-    }
-    for field_no, wire_type, value in read_fields(blob):
-        if field_no == 1:
-            item["secret"] = value
-        elif field_no == 2:
-            item["name"] = value.decode("utf-8", errors="replace")
-        elif field_no == 3:
-            item["issuer"] = value.decode("utf-8", errors="replace")
-        elif field_no == 4:
-            item["algorithm"] = value
-        elif field_no == 5:
-            item["digits"] = value
-        elif field_no == 6:
-            item["type"] = value
-    return item
-
-def qr_text():
-    return subprocess.check_output(
-        ["zbarimg", "-q", "--raw", str(QR_FILE)],
-        text=True,
-        stderr=subprocess.DEVNULL,
-    ).strip()
-
-def base32_secret(secret_text):
-    clean = secret_text.replace(" ", "").upper()
-    clean += "=" * (-len(clean) % 8)
-    return base64.b32decode(clean)
-
-def totp_secret_from_qr():
-    text = qr_text()
-    start = text.find("otpauth")
-    if start == -1:
-        raise SystemExit("QR decode did not contain an otpauth URL")
-    url = text[start:].split()[0]
-    parsed = urlparse(url)
-
-    if parsed.scheme == "otpauth" and parsed.netloc == "totp":
-        qs = parse_qs(parsed.query)
-        return base32_secret(qs["secret"][0]), 6, hashlib.sha1
-
-    if parsed.scheme != "otpauth-migration":
-        raise SystemExit(f"Unsupported OTP QR scheme: {parsed.scheme}")
-
-    data = parse_qs(parsed.query)["data"][0]
-    payload = base64.urlsafe_b64decode(data + "=" * (-len(data) % 4))
-    candidates = []
-    for field_no, wire_type, value in read_fields(payload):
-        if field_no == 1:
-            item = parse_otp_parameters(value)
-            if item["type"] == 2 and item["secret"]:
-                candidates.append(item)
-    if not candidates:
-        raise SystemExit("No TOTP account found in migration QR")
-
-    selected = candidates[0]
-    for item in candidates:
-        label = f"{item.get('issuer', '')} {item.get('name', '')}".lower()
-        if LABEL_HINT and LABEL_HINT in label:
-            selected = item
-            break
-
-    algos = {
-        0: hashlib.sha1,
-        1: hashlib.sha1,
-        2: hashlib.sha256,
-        3: hashlib.sha512,
-        4: hashlib.md5,
-    }
-    digit_counts = {0: 6, 1: 6, 2: 8}
-    return (
-        selected["secret"],
-        digit_counts.get(selected["digits"], 6),
-        algos.get(selected["algorithm"], hashlib.sha1),
-    )
-
-def hotp(secret, counter, digits, digest):
-    msg = struct.pack(">Q", counter)
-    hs = hmac.new(secret, msg, digest).digest()
-    offset = hs[-1] & 0x0F
-    code_int = (
-        ((hs[offset] & 0x7F) << 24)
-        | (hs[offset + 1] << 16)
-        | (hs[offset + 2] << 8)
-        | hs[offset + 3]
-    )
-    return str(code_int % (10 ** digits)).zfill(digits)
-
-def totp():
-    secret, digits, digest = totp_secret_from_qr()
-    return hotp(secret, int(time.time()) // 30, digits, digest)
-
-def main():
-    prompt = " ".join(sys.argv[1:]).lower()
-    if any(word in prompt for word in ("one-time", "oath", "otp", "totp", "verification", "authenticator", "token")):
-        print(totp())
-    elif "password" in prompt:
-        print(read_password())
-    else:
-        print("")
-
-if __name__ == "__main__":
-    main()
-PY
-chmod 700 /tmp/olivia_askpass.py
-'@
-```
-
-## Open A Reusable SSH Control Socket
-
-Use a ControlMaster socket so subsequent commands do not repeatedly consume
-new TOTP codes.
-
-```powershell
-wsl -e bash -lc @'
-set -euo pipefail
-sock=/tmp/codex_olivia_dsarria_mux
-rm -f "$sock"
-export SSH_ASKPASS=/tmp/olivia_askpass.py
-export SSH_ASKPASS_REQUIRE=force
-export DISPLAY=:0
-setsid ssh -fN -M -S "$sock" \
-  -o ControlPersist=8h \
-  -o StrictHostKeyChecking=accept-new \
-  -o PreferredAuthentications=keyboard-interactive,password \
-  -o PubkeyAuthentication=no \
-  dsarria@olivia.sigma2.no
-echo "Opened $sock"
-'@
-```
-
-If authentication fails, wait for the next 30-second TOTP window before
-retrying. Reusing a just-used TOTP code can fail.
-
-## Fast Path In Later Commands
-
-Check whether the socket is alive:
-
-```powershell
-wsl -e bash -lc 'sock=/tmp/codex_olivia_dsarria_mux; ssh -S "$sock" -o BatchMode=yes dsarria@olivia.sigma2.no "hostname; date"'
-```
-
-Run a command on Olivia:
-
-```powershell
-wsl -e bash -lc 'sock=/tmp/codex_olivia_dsarria_mux; ssh -S "$sock" -o BatchMode=yes dsarria@olivia.sigma2.no "cd /cluster/projects/nn9526k/two_stage_corsika_geant4_rrea_e0_100 && pwd && ls"'
-```
-
-Close the socket:
-
-```powershell
-wsl -e bash -lc 'sock=/tmp/codex_olivia_dsarria_mux; ssh -S "$sock" -O exit dsarria@olivia.sigma2.no >/dev/null 2>&1 || true; rm -f "$sock"'
-```
-
-The WSL warning `Failed to mount D:\, see dmesg for more details` has appeared
-during prior sessions and was harmless for the Olivia workflow.
-
-## Slurm And Cost Checks
-
-Always check allocation state before submitting expensive jobs:
-
-```powershell
-wsl -e bash -lc 'sock=/tmp/codex_olivia_dsarria_mux; ssh -S "$sock" dsarria@olivia.sigma2.no "cost"'
-```
-
-Useful queue/account commands:
-
-```bash
-squeue -u "$USER" -o '%i %T %M %D %R %j'
-sacct -j JOBID --format=JobID,JobName%30,State,Elapsed,MaxRSS,ReqMem,AllocCPUS,NNodes,ExitCode -P
-sstat -j JOBID_0.batch --format=JobID,AveRSS,MaxRSS,AveVMSize,MaxVMSize
-scancel JOBID
-```
-
-Cost output fields to watch:
-
-- `Available`: should stay comfortably positive.
-- `Pending`: huge values mean queued jobs are reserving too much future budget.
-- `Running`: current reservation pressure.
-
-For this project, prefer one expensive Geant4 shard at a time unless there is
-explicit budget/headroom to do more. The default E0=100 shard request should be
-64 GB and 24 hours; use 128 GB only as a deliberate fallback after seeing a
-shard approach the 64 GB limit.
-
-## Project-Specific Remote Commands
-
-Remote project:
-
-```bash
-cd /cluster/projects/nn9526k/two_stage_corsika_geant4_rrea_e0_100
-source /cluster/projects/nn9526k/GEANT4/geant4/geant4_install_10.07.p04/bin/geant4.sh
-```
-
-Build script:
-
-```bash
-sbatch --export=ALL,G4_SETUP=/cluster/projects/nn9526k/GEANT4/geant4/geant4_install_10.07.p04/bin/geant4.sh \
-  cluster/olivia/slurm_build_geant4.sh
-```
-
-Stage-2 E0=100 single-shard submission pattern:
-
-```bash
-sbatch \
-  --array=0-0 \
-  --time=24:00:00 \
-  --mem=64G \
-  --job-name=rrea-e100-s0-64g \
-  --output=logs/stage2_e100_s0_64g_%A_%a.out \
-  --error=logs/stage2_e100_s0_64g_%A_%a.err \
-  --export=ALL,G4_SETUP=/cluster/projects/nn9526k/GEANT4/geant4/geant4_install_10.07.p04/bin/geant4.sh \
-  cluster/olivia/slurm_stage2_e0_100_array.sh
-```
-
-If a future shard rises close to 64 GB RSS, cancel before OOM and resubmit that
-same shard with `--mem=128G`. Do not make 128 GB the routine default; it
-reserves substantially more billing hours while queued/running.
-
-That script runs shard 0 as:
-
-```bash
-build/two_stage_rrea \
-  --primary-csv output/stage2_sample_e0_100_100/sample_primaries_100_per_shower.csv \
-  --output-dir output/stage2_sample_e0_100_100/geant4_shards/shard_00000_00999 \
-  --e0-kv-m 100 \
-  --skip-primaries 0 \
-  --max-primaries 1000 \
-  --particles-per-event 1 \
-  --max-step-m 100 \
-  --seed 20260730
-```
-
-Monitor shard 0:
-
-```bash
-cd /cluster/projects/nn9526k/two_stage_corsika_geant4_rrea_e0_100
-tail -n 80 output/stage2_sample_e0_100_100/geant4_shards/shard_00000_00999/geant4.stdout.log
-tail -n 80 output/stage2_sample_e0_100_100/geant4_shards/shard_00000_00999/geant4.stderr.log
-cat output/stage2_sample_e0_100_100/geant4_shards/shard_00000_00999/rrea_summary.txt
-```
-
-Compact result files to fetch when a shard completes:
-
-- `rrea_summary.txt`
-- `rrea_by_primary.csv`
-- `rrea_by_shower.csv`
-- `rrea_aggregate_stats.csv`
-- `rrea_distribution_stats.csv`
-- `rrea_distribution_histograms.csv`
-- `rrea_energy_slice_stats.csv`
-- `rrea_threshold_profile.csv`
-
-Avoid enabling or fetching per-electron CSVs for high-E0 runs unless explicitly
-needed; the compact statistics files are designed to avoid disk blow-up.
-
-## E0=100 Run Note
-
-As of 2026-06-21, this E0=100 Olivia shard completed:
+Reusable credentials and the host-key pin should live in that WSL-native
+private state directory:
 
 ```text
-job_id=1332654
-array_task=0
-memory_request=128G
-time_limit=24:00:00
-shard=shard_00000_00999
-seed=20260730
-state=COMPLETED
-elapsed=03:41:48
-max_rss=28581064K
+credentials.env       account password; optional Base32 TOTP setup key
+authenticator_qr.jpg  alternative authenticator export QR
+known_hosts           out-of-band-verified server key
 ```
 
-Check whether this note is stale with:
+Use mode `0700` for the directory and `0600` for the files. The helpers prefer
+these paths. Existing ignored checkout files (`olivia.env`,
+`QR_olivia_ssh.jpg`, `REMOTE_OLIVIA.md`, `OLIVIA_SECRETS.enc`, and
+`.olivia_known_hosts`) remain compatibility inputs, but Windows drvfs mode bits
+are not an access-control boundary. None may be archived or committed.
+
+## Authentication components (what the scripts do)
+
+- `scripts/olivia_pin_hostkey.sh` — scans and prints candidate host keys for
+  out-of-band comparison; writes the private `known_hosts` only after you
+  accept.
+- `scripts/olivia_open_socket.sh` — opens (or reuses) the ControlMaster socket
+  with `StrictHostKeyChecking=yes` against the pin (no `accept-new`/TOFU
+  fallback), password via the askpass, and the TOTP path selected as described
+  under "Authentication method at a glance". It verifies a remote round trip
+  before declaring the socket usable.
+- `scripts/olivia_askpass.py` — `SSH_ASKPASS` helper: answers the password and
+  OATH/OTP prompts from local ignored/private files only, never from a
+  command line or transcript. The script is the authority on credential
+  precedence, and the opener on how one-shot material is handed over, scrubbed,
+  and removed after authentication.
+
+## Authentication policy
+
+1. OLIVIA access needs no per-action authorization (user decision 2026-07-24);
+   stay reasonable with the shared allocation per `AGENTS.md`. Every security
+   step below still applies in full.
+2. Verify `olivia.sigma2.no` host-key fingerprints out of band against Sigma2's
+   current official
+   [fingerprint page](https://documentation.sigma2.no/getting_started/fingerprints.html).
+   Do not rely on `ssh-keyscan` alone; stop on any mismatch.
+3. Pin only the verified key with `scripts/olivia_pin_hostkey.sh`.
+4. Require `StrictHostKeyChecking=yes`; the opener intentionally has no
+   `accept-new` fallback.
+5. Open exactly one ControlMaster socket with `scripts/olivia_open_socket.sh`.
+6. No factor — seed, setup key, QR payload, or live code — is ever printed,
+   logged, archived, or committed: interactive input stays silent and automated
+   codes are computed in memory.
+
+## Private WSL state for automated TOTP
+
+Prepare the canonical state once from WSL. Do not paste real values into a
+tracked file or a command transcript:
 
 ```bash
-squeue -j 1332654
-sacct -j 1332654 --format=JobID,JobName%30,State,Elapsed,MaxRSS,ReqMem,ExitCode -P
+install -d -m 700 ~/.local/share/rrea_warpx_amrex/olivia
+install -m 600 /path/to/local/credentials.env \
+  ~/.local/share/rrea_warpx_amrex/olivia/credentials.env
+install -m 600 /path/to/local/authenticator_qr.jpg \
+  ~/.local/share/rrea_warpx_amrex/olivia/authenticator_qr.jpg
 ```
 
-Earlier 64G attempt `1332475` was intentionally cancelled after about 2.1 h at
-approximately 26.6 GB RSS, before risking an avoidable memory-limit failure.
-Because the completed 128G run peaked around 28.6 GB RSS, future same-style
-shards should go back to 64G first to preserve quota.
+`credentials.env` has this format:
 
-## Security Checklist
-
-- Keep `REMOVE_OLIVIA.md`, `QR_olivia_ssh.jpg`, decoded migration URLs, TOTP
-  secrets, and live 6-digit codes out of git and chat logs.
-- Use local QR decoding only.
-- Remove temporary helper files when done if desired:
-
-```bash
-rm -f /tmp/olivia_askpass.py /tmp/codex_olivia_dsarria_mux
+```text
+OLIVIA_PASSWORD=<account password>
+OLIVIA_TOTP_SECRET=<optional Base32 authenticator setup key>
 ```
 
-- Before sharing a bundle, verify:
+If `OLIVIA_TOTP_SECRET` is omitted, the opener falls back to the authenticator
+export `authenticator_qr.jpg`; this machine uses the QR. The real setup key and
+QR payload never belong in documentation. QR automation requires `zbarimg`
+(package `zbar-tools`, preferred) or Python OpenCV. Check the dependency without
+decoding or printing the QR payload:
 
-```bash
-git status --short
-git check-ignore -v REMOVE_OLIVIA.md QR_olivia_ssh.jpg
+```powershell
+wsl -e zbarimg --version
+# If zbarimg is unavailable, this is the supported fallback:
+wsl -e python3 -c "import cv2"
 ```
+
+Explicit `OLIVIA_ENV_FILE`, `OLIVIA_QR_FILE`, `OLIVIA_KNOWN_HOSTS`, and
+`OLIVIA_STATE_DIR` overrides remain available.
+
+## Connect (this machine)
+
+Both helpers can run from any current directory. Invoke their absolute WSL
+paths from PowerShell (Git Bash path-mangles the WSL script path):
+
+```powershell
+# 1. Pin the host key (scan + print only; compare with the Sigma2 page, stop on mismatch)
+wsl -e bash /mnt/c/Users/david/Desktop/rrea_warpx_amrex/scripts/olivia_pin_hostkey.sh
+
+# 2a. Default: open one reusable socket and prompt for the TOTP
+wsl -e bash /mnt/c/Users/david/Desktop/rrea_warpx_amrex/scripts/olivia_open_socket.sh
+
+# 2b. Only after explicit authorization: use the ignored setup key or QR
+wsl -e env OLIVIA_TOTP_AUTOMATED=1 bash /mnt/c/Users/david/Desktop/rrea_warpx_amrex/scripts/olivia_open_socket.sh
+```
+
+Authentication runs only when the socket is actually dead (at most once per
+8 h `ControlPersist` window). Raw credential environment variables are scrubbed
+before the daemonized master starts; only the requested askpass answer reaches
+SSH. WSL clock drift breaks TOTP — if login fails, check WSL clock skew vs real UTC
+(verify with .NET `UtcNow`, not PowerShell 5.1 `Get-Date -UFormat %s`, which is
+off by the timezone offset), the `credentials.env` password, and the 30 s TOTP
+window.
+
+## Is the socket and remote session alive? / reopen
+
+Run both checks. `ProxyCommand=false` makes the second command fail instead of
+opening a fresh connection if the master disappears:
+
+```powershell
+wsl -e ssh -S /tmp/codex_olivia_dsarria_mux -O check dsarria@olivia.sigma2.no
+wsl -e ssh -S /tmp/codex_olivia_dsarria_mux -o ProxyCommand=false -o BatchMode=yes dsarria@olivia.sigma2.no hostname
+```
+
+Reopen with step 2 above (a `wsl --shutdown`, laptop suspend, or the 8 h
+`ControlPersist` expiry drops the socket; WSL `/tmp` is also wiped on
+`wsl --shutdown`, so the askpass is reinstalled by the opener).
+
+## After connection
+
+Once the verified socket exists, stop using this guide. Authorization scope,
+read-only preflight, `cost`/`dusage`, transfers, Slurm build/run, monitoring,
+and retrieval are documented only in `docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md`.
+A failed host-key check or unexpected authentication prompt remains a stop
+condition.
+
+## Close the socket (optional)
+
+```powershell
+wsl -e ssh -S /tmp/codex_olivia_dsarria_mux -O exit dsarria@olivia.sigma2.no
+```
+
+`ControlPersist` closes it after 8 h on its own; leaving it open avoids
+consuming another TOTP. The opener removes its temporary askpass material
+automatically after authentication.

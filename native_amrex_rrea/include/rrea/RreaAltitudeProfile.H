@@ -10,12 +10,17 @@ namespace rrea {
 
 class RreaAltitudeProfile {
 public:
+    // require_positive: reject any row whose scaled value is not strictly
+    // positive (review fix 2026-07-21). Used for the density profile, where a
+    // zero/negative ratio would otherwise be silently masked to a positive
+    // scalar downstream instead of aborting at ingestion.
     void LoadCsv(
         std::string const& path,
         std::string const& altitude_column,
         std::string const& value_column,
         amrex::Real altitude_scale,
-        amrex::Real value_scale);
+        amrex::Real value_scale,
+        bool require_positive = false);
 
     [[nodiscard]] bool Loaded() const noexcept;
     [[nodiscard]] amrex::Real Interpolate(amrex::Real altitude_m) const;

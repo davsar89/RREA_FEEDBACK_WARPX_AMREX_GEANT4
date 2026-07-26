@@ -1,20 +1,30 @@
 #include "RreaWarpXCoupling.H"
 
+#include "RreaCheckpointJson.H"
+#include "RreaCheckpointRankState.H"
+#include "RreaParticleInteraction.H"
 #include "RreaRng.H"
 
 #include "rrea/RreaConstants.H"
 #include "rrea/RreaDebugOptions.H"
+#include "rrea/RreaFieldGatherStencil.H"
+#include "rrea/RreaFieldHandoff.H"
 
 #include "Fields.H"
+#include "EmbeddedBoundary/Enabled.H"
 #include "Particles/MultiParticleContainer.H"
+#include "Fluids/MultiFluidContainer.H"
 #include "Particles/WarpXParticleContainer.H"
+#include "Utils/WarpXConst.H"
 #include "WarpX.H"
 
 #include <ablastr/fields/MultiFabRegister.H>
 #include <ablastr/profiler/ProfilerWrapper.H>
+#include <ablastr/utils/Communication.H>
 
 #include <AMReX_Array4.H>
 #include <AMReX_BLassert.H>
+#include <AMReX_Gpu.H>
 #include <AMReX_Loop.H>
 #include <AMReX_MFIter.H>
 #include <AMReX_ParallelDescriptor.H>
@@ -26,19 +36,56 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <locale>
+#include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
+
+namespace rrea {
+// The transport-table library owns the SHA-256 implementation.  Keep the
+// checkpoint fingerprints on that same implementation so there is only one
+// digest contract in the executable.
+std::string rrea_sha256_bytes(std::string data);
+}
 
 namespace rrea::warpx {
 
 namespace {
+
+constexpr char kProductionTransportModel[] =
+    "rrea_mc_pic_v6_geant4_10_7_4p04";
+constexpr char kValidationTransportModel[] =
+    "rrea_schema6_validation_debug";
+
+bool is_sha256_hex(std::string const& value);
+std::string lowercase_hex(std::string value);
 
 bool query_bool(amrex::ParmParse& pp, char const* name, bool value)
 {
@@ -55,6 +102,485 @@ std::string lower_copy(std::string value)
         value.begin(),
         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return value;
+}
+
+template <PhysicalSpecies ExpectedSpecies>
+void validate_managed_species_identity(
+    WarpXParticleContainer& particles,
+    std::string const& configured_name,
+    char const* role,
+    char const* expected_type,
+    amrex::Real expected_mass_kg,
+    amrex::Real expected_charge_c)
+{
+    amrex::Real const effective_mass_kg =
+        static_cast<amrex::Real>(particles.getMass());
+    amrex::Real const effective_charge_c =
+        static_cast<amrex::Real>(particles.getCharge());
+    std::string const effective_type = particles.getSpeciesTypeName();
+    if (!particles.AmIA<ExpectedSpecies>()
+        || !RreaManagedSpeciesIdentityMatches(
+            effective_type,
+            effective_mass_kg,
+            effective_charge_c,
+            expected_type,
+            expected_mass_kg,
+            expected_charge_c)) {
+        std::ostringstream message;
+        message.imbue(std::locale::classic());
+        message << std::setprecision(17)
+                << "RREA managed " << role << " species '" << configured_name
+                << "' has an uncertified physical identity: effective type="
+                << effective_type << ", mass_kg=" << effective_mass_kg
+                << ", charge_C=" << effective_charge_c
+                << "; required type=" << expected_type
+                << ", mass_kg=" << expected_mass_kg
+                << ", charge_C=" << expected_charge_c;
+        amrex::Abort(message.str());
+    }
+}
+
+void validate_rrea_managed_species(
+    WarpX& warpx,
+    std::string const& electron_name,
+    std::string const& photon_name,
+    std::string const& positron_name)
+{
+    if (!RreaManagedSpeciesNamesAreDistinct(
+            electron_name, photon_name, positron_name)) {
+        amrex::Abort(
+            "RREA electron, photon, and positron species names must be nonempty "
+            "and pairwise distinct");
+    }
+
+    auto& containers = warpx.GetPartContainer();
+    auto& electrons = containers.GetParticleContainerFromName(electron_name);
+    auto& photons = containers.GetParticleContainerFromName(photon_name);
+    auto& positrons = containers.GetParticleContainerFromName(positron_name);
+
+    // Match the precision of WarpXParticleContainer's stored effective values
+    // before promoting them to amrex::Real for the exact comparison.
+    amrex::Real const electron_mass_kg = static_cast<amrex::Real>(
+        static_cast<amrex::ParticleReal>(PhysConst::m_e));
+    amrex::Real const elementary_charge_c = static_cast<amrex::Real>(
+        static_cast<amrex::ParticleReal>(PhysConst::q_e));
+    validate_managed_species_identity<PhysicalSpecies::electron>(
+        electrons,
+        electron_name,
+        "electron",
+        "electron",
+        electron_mass_kg,
+        -elementary_charge_c);
+    validate_managed_species_identity<PhysicalSpecies::photon>(
+        photons,
+        photon_name,
+        "photon",
+        "photon",
+        amrex::Real(0.0),
+        amrex::Real(0.0));
+    validate_managed_species_identity<PhysicalSpecies::positron>(
+        positrons,
+        positron_name,
+        "positron",
+        "positron",
+        electron_mass_kg,
+        elementary_charge_c);
+}
+
+void validate_managed_species_lifecycle(
+    WarpXParticleContainer& particles,
+    std::string const& species_name,
+    bool charged)
+{
+    amrex::ParmParse pp(species_name);
+    std::string injection_style = "none";
+    pp.query("injection_style", injection_style);
+    injection_style = lower_copy(injection_style);
+    auto queried_bool = [&pp](char const* key, bool default_value = false) {
+        int value = default_value ? 1 : 0;
+        pp.query(key, value);
+        return value != 0;
+    };
+    bool const do_not_push = queried_bool("do_not_push");
+    bool const do_not_gather = queried_bool("do_not_gather");
+    bool const do_not_deposit = queried_bool("do_not_deposit");
+    bool const native_process =
+        particles.DoFieldIonization() != 0
+        || particles.DoQED() != 0
+        || queried_bool("do_classical_radiation_reaction")
+        || queried_bool("do_qed_quantum_sync")
+        || queried_bool("do_qed_breit_wheeler")
+        || queried_bool("do_qed_virtual_photons")
+        || queried_bool("initialize_self_fields");
+    if (injection_style != "none"
+        || particles.doContinuousInjection()
+        || particles.do_splitting
+        || queried_bool("do_resampling")
+        || do_not_push
+        || (charged && (do_not_deposit || do_not_gather
+                        || particles.do_not_deposit != 0))
+        || native_process) {
+        std::ostringstream message;
+        message
+            << "RREA-managed species '" << species_name
+            << "' has an uncertified native WarpX lifecycle/process setting. "
+               "Required: injection_style=none, "
+               "do_continuous_injection=0, "
+               "do_splitting=0, do_resampling=0, do_not_push=0, no native "
+               "self-field/field-ionization/QED/radiation-reaction process";
+        if (charged) {
+            message << ", and do_not_deposit=do_not_gather=0";
+        }
+        amrex::Abort(message.str());
+    }
+}
+
+bool dynamic_regrid_requested()
+{
+    amrex::ParmParse pp("amr");
+    amrex::Vector<int> intervals;
+    pp.queryarr("regrid_int", intervals);
+    return std::any_of(
+        intervals.begin(), intervals.end(), [](int value) { return value >= 0; });
+}
+
+void validate_rrea_warpx_mode_contract(
+    WarpX& warpx,
+    std::string const& electron_name,
+    std::string const& photon_name,
+    std::string const& positron_name)
+{
+    if (warpx.getdo_moving_window() != 0
+        || WarpX::gamma_boost != amrex::Real(1.0)
+        || WarpX::do_single_precision_comms
+        || WarpX::n_rz_azimuthal_modes != 1
+        || warpx.finestLevel() != 0
+        || warpx.maxLevel() != 0
+        || warpx.get_load_balance_intervals().isActivated()
+        || dynamic_regrid_requested()
+        || EB::enabled()
+        || WarpX::electromagnetic_solver_id
+            != ElectromagneticSolverAlgo::None
+        || WarpX::electrostatic_solver_id
+            != ElectrostaticSolverAlgo::LabFrame
+        || WarpX::poisson_solver_id != PoissonSolverAlgo::Multigrid
+        || warpx.evolve_scheme != EvolveScheme::Explicit) {
+        amrex::Abort(
+            "RREA schema-6 requires a fixed single-level RZ mesh with "
+            "n_rz_azimuthal_modes=1, no moving window, no boost, no embedded "
+            "boundary, no dynamic load balancing/regridding, full-precision "
+            "communications, explicit evolution, electromagnetic solver None, "
+            "and electrostatic LabFrame multigrid mode");
+    }
+
+    auto& containers = warpx.GetPartContainer();
+    validate_managed_species_lifecycle(
+        containers.GetParticleContainerFromName(electron_name),
+        electron_name,
+        true);
+    validate_managed_species_lifecycle(
+        containers.GetParticleContainerFromName(photon_name),
+        photon_name,
+        false);
+    validate_managed_species_lifecycle(
+        containers.GetParticleContainerFromName(positron_name),
+        positron_name,
+        true);
+
+    amrex::ParmParse collisions("collisions");
+    amrex::Vector<std::string> collision_names;
+    collisions.queryarr("collision_names", collision_names);
+    if (!collision_names.empty()) {
+        amrex::Abort(
+            "RREA schema-6 rejects native WarpX collisions: managed-species "
+            "participation cannot be excluded from the certified transport "
+            "and conservation ledger");
+    }
+}
+
+// esirkepov_chord_deposit_guard_2026_07: native Esirkepov current deposition
+// reconstructs the old position as x - v*dt and its shifted shape factor
+// assumes at most one cell of displacement; a relativistic RREA-managed
+// macro with c*dt above one cell writes past the fixed-size stack shape
+// arrays (found by ASan in the periodic one-wrap fixture: silent stack/heap
+// corruption whose symptoms surfaced later in unrelated allocator calls).
+// Whenever c*dt exceeds the smallest cell size, every native diagnostic
+// that could trigger a current deposit must be certified inert: checkpoint
+// format always deposits current and must be fully neutralized; other Full
+// formats must declare an explicit fields_to_plot without current
+// components (the WarpX default field set includes j).
+bool intervals_string_is_never(std::string const& intervals)
+{
+    return intervals == "0" || intervals == "0:0";
+}
+
+void validate_rrea_native_diag_current_deposit_contract(WarpX& warpx)
+{
+    amrex::Real const dt_s = warpx.getdt(0);
+    if (dt_s <= amrex::Real(0.0)) {
+        amrex::Abort(
+            "RREA schema-6 requires a positive fixed timestep before the "
+            "native-diagnostic current-deposit contract can be certified");
+    }
+    auto const& geom = warpx.Geom(0);
+    amrex::Real min_cell_m = geom.CellSize(0);
+    for (int dim = 1; dim < AMREX_SPACEDIM; ++dim) {
+        min_cell_m = std::min(min_cell_m, geom.CellSize(dim));
+    }
+    amrex::Real const light_step_m =
+        static_cast<amrex::Real>(PhysConst::c) * dt_s;
+    if (light_step_m <= min_cell_m) {
+        return;
+    }
+    amrex::ParmParse pp_diag("diagnostics");
+    amrex::Vector<std::string> diag_names;
+    pp_diag.queryarr("diags_names", diag_names);
+    for (auto const& name : diag_names) {
+        amrex::ParmParse pp(name);
+        std::string intervals;
+        pp.query("intervals", intervals);
+        int dump_last_timestep = 1;
+        pp.query("dump_last_timestep", dump_last_timestep);
+        bool const can_fire =
+            !intervals_string_is_never(intervals) || dump_last_timestep != 0;
+        if (!can_fire) {
+            continue;
+        }
+        std::string format = "plotfile";
+        pp.query("format", format);
+        bool violation = false;
+        if (lower_copy(format) == "checkpoint") {
+            violation = true;
+        } else {
+            amrex::Vector<std::string> fields;
+            bool const fields_set = pp.queryarr("fields_to_plot", fields);
+            if (!fields_set) {
+                violation = true;
+            } else {
+                for (auto const& field : fields) {
+                    std::string const lowered = lower_copy(field);
+                    if (!lowered.empty() && lowered.front() == 'j') {
+                        violation = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (violation) {
+            amrex::Abort(
+                "RREA schema-6 forbids native diagnostic '" + name
+                + "': c*dt exceeds the smallest cell size, so a flush that "
+                  "deposits Esirkepov current (checkpoint format, a default "
+                  "field set, or any j component in fields_to_plot) would "
+                  "index past the one-cell shape-factor support of an "
+                  "RREA-transported macro. Neutralize the diagnostic "
+                  "(intervals=0 and dump_last_timestep=0), remove current "
+                  "components, or reduce warpx.const_dt below "
+                  "min_cell/c.");
+        }
+    }
+}
+
+template <typename T>
+void append_initialization_audit_scalar(std::string& bytes, T const& value)
+{
+    static_assert(std::is_trivially_copyable_v<T>);
+    // Append the scalar itself, never a struct: this deliberately excludes
+    // compiler padding while retaining an exact bitwise pre/post identity.
+    bytes.append(
+        reinterpret_cast<char const*>(&value),
+        static_cast<std::size_t>(sizeof(T)));
+}
+
+void append_initialization_audit_string(
+    std::string& bytes,
+    std::string const& value)
+{
+    std::uint64_t const size = static_cast<std::uint64_t>(value.size());
+    append_initialization_audit_scalar(bytes, size);
+    bytes.append(value);
+}
+
+struct InitializationParticleRecord {
+    std::uint64_t idcpu = 0;
+    std::vector<amrex::ParticleReal> reals;
+    std::vector<int> integers;
+};
+
+struct InitializationParticleSnapshot {
+    std::string sha256;
+    std::uint64_t count = 0;
+    std::array<std::uint64_t, 3> counts_by_species{{0, 0, 0}};
+};
+
+InitializationParticleSnapshot capture_initialization_particle_snapshot(
+    WarpX& warpx,
+    std::array<std::string, 3> const& species_names)
+{
+#if !defined(WARPX_DIM_RZ)
+    amrex::ignore_unused(warpx, species_names);
+    amrex::Abort("RREA initialization state audit requires WarpX RZ");
+    return {};
+#else
+    if (amrex::ParallelDescriptor::NProcs() != 1) {
+        amrex::Abort("RREA initialization state audit requires exactly one MPI rank");
+    }
+    std::string bytes = "rrea_initialization_particle_state_v1";
+    bytes.push_back('\0');
+    std::uint32_t const particle_real_size = sizeof(amrex::ParticleReal);
+    std::uint32_t const integer_size = sizeof(int);
+    append_initialization_audit_scalar(bytes, particle_real_size);
+    append_initialization_audit_scalar(bytes, integer_size);
+
+    InitializationParticleSnapshot snapshot;
+    for (std::size_t species_index = 0; species_index < species_names.size();
+         ++species_index) {
+        std::string const& species_name = species_names[species_index];
+        auto& species =
+            warpx.GetPartContainer().GetParticleContainerFromName(species_name);
+        auto real_names = species.GetRealSoANames();
+        auto integer_names = species.GetIntSoANames();
+        std::sort(real_names.begin(), real_names.end());
+        std::sort(integer_names.begin(), integer_names.end());
+        if (std::adjacent_find(real_names.begin(), real_names.end()) != real_names.end()
+            || std::adjacent_find(integer_names.begin(), integer_names.end())
+                != integer_names.end()) {
+            amrex::Abort(
+                "RREA initialization audit found duplicate particle component names");
+        }
+
+        append_initialization_audit_string(bytes, species_name);
+        std::uint64_t const real_count =
+            static_cast<std::uint64_t>(real_names.size());
+        std::uint64_t const integer_count =
+            static_cast<std::uint64_t>(integer_names.size());
+        append_initialization_audit_scalar(bytes, real_count);
+        for (auto const& name : real_names) {
+            append_initialization_audit_string(bytes, name);
+        }
+        append_initialization_audit_scalar(bytes, integer_count);
+        for (auto const& name : integer_names) {
+            append_initialization_audit_string(bytes, name);
+        }
+
+        std::vector<InitializationParticleRecord> records;
+        for (WarpXParIter pti(species, 0); pti.isValid(); ++pti) {
+            long const np = pti.numParticles();
+            if (np < 0) {
+                amrex::Abort("RREA initialization audit found a negative particle count");
+            }
+            auto const& idcpu_device =
+                pti.GetStructOfArrays().GetIdCPUData();
+            std::vector<std::uint64_t> idcpu(static_cast<std::size_t>(np));
+            amrex::Gpu::copy(
+                amrex::Gpu::deviceToHost,
+                idcpu_device.begin(),
+                idcpu_device.begin() + np,
+                idcpu.begin());
+
+            std::vector<std::vector<amrex::ParticleReal>> real_values;
+            real_values.reserve(real_names.size());
+            for (auto const& name : real_names) {
+                auto const& source = pti.GetAttribs(name);
+                auto& destination = real_values.emplace_back(
+                    static_cast<std::size_t>(np));
+                amrex::Gpu::copy(
+                    amrex::Gpu::deviceToHost,
+                    source.begin(),
+                    source.begin() + np,
+                    destination.begin());
+            }
+            std::vector<std::vector<int>> integer_values;
+            integer_values.reserve(integer_names.size());
+            for (auto const& name : integer_names) {
+                auto const& source = pti.GetiAttribs(name);
+                auto& destination = integer_values.emplace_back(
+                    static_cast<std::size_t>(np));
+                amrex::Gpu::copy(
+                    amrex::Gpu::deviceToHost,
+                    source.begin(),
+                    source.begin() + np,
+                    destination.begin());
+            }
+
+            for (long ip = 0; ip < np; ++ip) {
+                InitializationParticleRecord record;
+                record.idcpu = idcpu[static_cast<std::size_t>(ip)];
+                record.reals.reserve(real_values.size());
+                for (auto const& component : real_values) {
+                    record.reals.push_back(component[static_cast<std::size_t>(ip)]);
+                }
+                record.integers.reserve(integer_values.size());
+                for (auto const& component : integer_values) {
+                    record.integers.push_back(component[static_cast<std::size_t>(ip)]);
+                }
+                records.push_back(std::move(record));
+            }
+        }
+        std::sort(
+            records.begin(), records.end(),
+            [](InitializationParticleRecord const& lhs,
+               InitializationParticleRecord const& rhs) {
+                return lhs.idcpu < rhs.idcpu;
+            });
+        for (std::size_t index = 1; index < records.size(); ++index) {
+            if (records[index - 1].idcpu == records[index].idcpu) {
+                amrex::Abort(
+                    "RREA initialization audit found duplicate particle idcpu values");
+            }
+        }
+        std::uint64_t const species_particle_count =
+            static_cast<std::uint64_t>(records.size());
+        append_initialization_audit_scalar(bytes, species_particle_count);
+        snapshot.counts_by_species[species_index] = species_particle_count;
+        snapshot.count += species_particle_count;
+        for (auto const& record : records) {
+            append_initialization_audit_scalar(bytes, record.idcpu);
+            for (auto const value : record.reals) {
+                append_initialization_audit_scalar(bytes, value);
+            }
+            for (auto const value : record.integers) {
+                append_initialization_audit_scalar(bytes, value);
+            }
+        }
+    }
+    snapshot.sha256 = lowercase_hex(rrea::rrea_sha256_bytes(std::move(bytes)));
+    if (!is_sha256_hex(snapshot.sha256)) {
+        amrex::Abort("RREA initialization particle-state SHA256 computation failed");
+    }
+    return snapshot;
+#endif
+}
+
+amrex::Real initialization_event_max_abs(rrea::RreaEventAccumulator const& events)
+{
+    amrex::Real maximum = amrex::Real(0.0);
+    auto include = [&](amrex::MultiFab const& field) {
+        amrex::Real const value = field.norm0(0, field.nGrow(), true);
+        if (!std::isfinite(static_cast<double>(value))) {
+            amrex::Abort("RREA initialization audit found a non-finite event field");
+        }
+        maximum = amrex::max(maximum, value);
+    };
+    for (int lev = 0; lev <= events.FinestLevel(); ++lev) {
+        include(events.LowElectronSourceRate(lev));
+        include(events.PositiveIonSourceRate(lev));
+        include(events.DirectNegativeIonSourceRate(lev));
+        include(events.IonizationEventCount(lev));
+        include(events.EnergyLossDensityEvPerM3(lev));
+    }
+    return maximum;
+}
+
+std::string initialization_audit_decimal(amrex::Real value)
+{
+    if (!std::isfinite(static_cast<double>(value))) {
+        amrex::Abort("RREA initialization audit cannot encode a non-finite value");
+    }
+    std::ostringstream output;
+    output.imbue(std::locale::classic());
+    output << std::setprecision(17) << value;
+    return output.str();
 }
 
 template <typename T>
@@ -86,7 +612,7 @@ std::string join_path(std::string const& parent, std::string const& child)
     return parent + "/" + child;
 }
 
-void create_dir_all(std::string const& dir)
+void collective_create_dir_all(std::string const& dir)
 {
     constexpr int permission_flag_rwxrxrx = 0755;
     if (amrex::ParallelDescriptor::IOProcessor()) {
@@ -97,15 +623,252 @@ void create_dir_all(std::string const& dir)
     amrex::ParallelDescriptor::Barrier();
 }
 
-amrex::Real electron_proper_velocity_from_kinetic_ev(amrex::Real kinetic_energy_eV)
+bool is_sha256_hex(std::string const& value)
 {
-    static constexpr amrex::Real electron_rest_energy_eV = 510998.95000;
-    static constexpr amrex::Real c_m_per_s = 299792458.0;
-    if (kinetic_energy_eV <= amrex::Real(0.0)) {
-        return amrex::Real(0.0);
+    return value.size() == 64U
+        && std::all_of(
+            value.begin(),
+            value.end(),
+            [](unsigned char c) { return std::isxdigit(c) != 0; });
+}
+
+std::string lowercase_hex(std::string value)
+{
+    std::transform(
+        value.begin(), value.end(), value.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value;
+}
+
+char constexpr checkpoint_complete_marker[] = "rrea_checkpoint_v2\n";
+std::uint32_t constexpr checkpoint_rank_state_binary_version = 5U;
+int constexpr checkpoint_state_version = 3;
+int constexpr checkpoint_em_pic_integrator_version = 3;
+int constexpr checkpoint_reduced_diagnostic_schema_version = 3;
+int constexpr checkpoint_rank_state_version = 6;
+char constexpr checkpoint_field_handoff_version[] =
+    "synchronized_order1_event_deposition_v2";
+char constexpr empty_seed_schedule_identity[] = "rrea_empty_seed_schedule_v1\n";
+char constexpr no_interaction_manifest_identity[] =
+    "rrea_no_interaction_table_manifest_debug_v1\n";
+
+std::string canonical_checkpoint_digest(
+    std::string const& digest,
+    char const* empty_identity,
+    char const* label)
+{
+    if (digest.empty()) {
+        return lowercase_hex(rrea::rrea_sha256_bytes(empty_identity));
     }
-    amrex::Real const gamma = amrex::Real(1.0) + kinetic_energy_eV / electron_rest_energy_eV;
-    return c_m_per_s * std::sqrt(amrex::max(gamma * gamma - amrex::Real(1.0), amrex::Real(0.0)));
+    if (!is_sha256_hex(digest)) {
+        amrex::Abort(
+            std::string("RREA checkpoint cannot encode malformed ") + label
+            + " SHA256");
+    }
+    return lowercase_hex(digest);
+}
+
+std::string checkpoint_seed_schedule_sha256(std::string const& digest)
+{
+    return canonical_checkpoint_digest(
+        digest, empty_seed_schedule_identity, "seed-schedule");
+}
+
+std::string checkpoint_interaction_manifest_sha256(std::string const& digest)
+{
+    return canonical_checkpoint_digest(
+        digest, no_interaction_manifest_identity, "interaction-table manifest");
+}
+
+std::string read_binary_file(std::string const& path)
+{
+    std::ifstream input(path, std::ios::binary);
+    if (!input) {
+        amrex::Abort("RREA checkpoint could not open required file: " + path);
+    }
+    return std::string(
+        (std::istreambuf_iterator<char>(input)),
+        std::istreambuf_iterator<char>());
+}
+
+void write_binary_file(std::string const& path, std::string const& contents)
+{
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (!output) {
+        amrex::FileOpenFailed(path);
+    }
+    output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+    output.flush();
+    if (!output) {
+        amrex::Abort("RREA checkpoint failed writing required file: " + path);
+    }
+}
+
+std::string current_executable_path()
+{
+#if defined(_WIN32)
+    std::vector<char> buffer(4096U, '\0');
+    while (buffer.size() <= 1024U * 1024U) {
+        DWORD const count = GetModuleFileNameA(
+            nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
+        if (count == 0U) {
+            amrex::Abort("RREA checkpoint could not resolve the current executable path");
+        }
+        if (count < buffer.size() - 1U) {
+            return std::string(buffer.data(), count);
+        }
+        buffer.resize(buffer.size() * 2U, '\0');
+    }
+#elif defined(__APPLE__)
+    std::uint32_t size = 0U;
+    (void)_NSGetExecutablePath(nullptr, &size);
+    std::vector<char> buffer(static_cast<std::size_t>(size) + 1U, '\0');
+    if (_NSGetExecutablePath(buffer.data(), &size) == 0) {
+        return std::filesystem::weakly_canonical(buffer.data()).string();
+    }
+#elif defined(__linux__)
+    std::vector<char> buffer(4096U, '\0');
+    while (buffer.size() <= 1024U * 1024U) {
+        ssize_t const count = ::readlink(
+            "/proc/self/exe", buffer.data(), buffer.size() - 1U);
+        if (count < 0) {
+            amrex::Abort("RREA checkpoint could not resolve /proc/self/exe");
+        }
+        if (static_cast<std::size_t>(count) < buffer.size() - 1U) {
+            return std::string(buffer.data(), static_cast<std::size_t>(count));
+        }
+        buffer.resize(buffer.size() * 2U, '\0');
+    }
+#else
+    if (char const* override_path = std::getenv("RREA_EXECUTABLE_PATH")) {
+        if (*override_path != '\0') {
+            return override_path;
+        }
+    }
+#endif
+    amrex::Abort(
+        "RREA checkpoint cannot identify the running executable; this platform "
+        "must provide RREA_EXECUTABLE_PATH");
+    return {};
+}
+
+std::string current_executable_sha256()
+{
+    static std::string const digest = []() {
+        std::string const path = current_executable_path();
+        if (!std::filesystem::is_regular_file(path)) {
+            amrex::Abort(
+                "RREA checkpoint executable fingerprint target is not a regular file: "
+                + path);
+        }
+        std::string const value = lowercase_hex(RreaSha256File(path));
+        if (!is_sha256_hex(value)) {
+            amrex::Abort("RREA checkpoint executable SHA256 computation failed");
+        }
+        return value;
+    }();
+    return digest;
+}
+
+bool is_checkpoint_level_name(std::string const& name)
+{
+    if (name.size() <= 6U || name.compare(0U, 6U, "Level_") != 0) {
+        return false;
+    }
+    return std::all_of(
+        name.begin() + 6, name.end(),
+        [](unsigned char c) { return std::isdigit(c) != 0; });
+}
+
+std::vector<std::string> checkpoint_mesh_files(std::string const& root)
+{
+    namespace fs = std::filesystem;
+    fs::path const root_path(root);
+    if (!fs::is_directory(root_path)) {
+        amrex::Abort("RREA checkpoint mesh root is not a directory: " + root);
+    }
+    auto const enumerate_once = [&root_path]() {
+        std::vector<std::string> files;
+        for (auto const& level_entry : fs::directory_iterator(root_path)) {
+            if (level_entry.is_symlink()) {
+                amrex::Abort(
+                    "RREA checkpoint mesh state may not contain symbolic links: "
+                    + level_entry.path().string());
+            }
+            if (!level_entry.is_directory()
+                || !is_checkpoint_level_name(level_entry.path().filename().string())) {
+                continue;
+            }
+            for (auto const& entry : fs::recursive_directory_iterator(level_entry.path())) {
+                if (entry.is_symlink()) {
+                    amrex::Abort(
+                        "RREA checkpoint mesh state may not contain symbolic links: "
+                        + entry.path().string());
+                }
+                if (entry.is_regular_file()) {
+                    files.push_back(
+                        fs::relative(entry.path(), root_path).generic_string());
+                }
+            }
+        }
+        std::sort(files.begin(), files.end());
+        return files;
+    };
+    // readdir_coherence_2026_07: a single read-only walk can observe duplicate
+    // directory entries while the kernel's directory cache absorbs a peer
+    // rank's just-closed writes (seen on WSL 9p mounts at 2 ranks even though
+    // every VisMF::Write completed before the walk).  Accept only a nonempty,
+    // duplicate-free enumeration confirmed byte-identical by an immediately
+    // repeated walk; an enumeration that stays duplicated, empty, or unstable
+    // remains a hard failure.
+    std::vector<std::string> files = enumerate_once();
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        bool const clean = !files.empty()
+            && std::adjacent_find(files.begin(), files.end()) == files.end();
+        std::vector<std::string> confirm = enumerate_once();
+        if (clean && confirm == files) {
+            return files;
+        }
+        files = std::move(confirm);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    if (files.empty()) {
+        amrex::Abort("RREA checkpoint contains no Level_* mesh-state files");
+    }
+    amrex::Abort(
+        "RREA checkpoint mesh-state file enumeration is not unique or not "
+        "stable: " + root);
+    return files;
+}
+
+std::string make_mesh_state_manifest(std::string const& root)
+{
+    std::ostringstream manifest;
+    manifest.imbue(std::locale::classic());
+    for (std::string const& relative : checkpoint_mesh_files(root)) {
+        std::string const digest = lowercase_hex(
+            RreaSha256File((std::filesystem::path(root) / relative).string()));
+        if (!is_sha256_hex(digest)) {
+            amrex::Abort("RREA checkpoint mesh-state SHA256 computation failed");
+        }
+        manifest << digest << "  " << relative << '\n';
+    }
+    return manifest.str();
+}
+
+std::string optional_file_sha256(std::string const& path)
+{
+    if (path.empty()) {
+        return {};
+    }
+    if (!std::filesystem::is_regular_file(path)) {
+        amrex::Abort("RREA physics input file is missing during fingerprinting: " + path);
+    }
+    std::string const digest = lowercase_hex(RreaSha256File(path));
+    if (!is_sha256_hex(digest)) {
+        amrex::Abort("RREA physics input file SHA256 computation failed: " + path);
+    }
+    return digest;
 }
 
 std::string step_dir_name(int step)
@@ -162,29 +925,13 @@ amrex::Real min_field(amrex::MultiFab const& mf)
     return mf.min(0, 0, false);
 }
 
-amrex::Real global_real_sum(amrex::Real value)
-{
-    amrex::ParallelDescriptor::ReduceRealSum(value);
-    return value;
-}
-
-amrex::Real global_real_max(amrex::Real value)
-{
-    amrex::ParallelDescriptor::ReduceRealMax(value);
-    return value;
-}
-
+// batched_reductions_2026_07: the scalar global_real_sum/global_real_max
+// helpers were removed; per-append scalar counters now go through the
+// global_vector_* array reductions below.
 amrex::Real global_real_min(amrex::Real value)
 {
     amrex::ParallelDescriptor::ReduceRealMin(value);
     return value;
-}
-
-amrex::Real nonnegative_finite(amrex::Real value) noexcept
-{
-    return std::isfinite(static_cast<double>(value))
-        ? amrex::max(value, amrex::Real(0.0))
-        : amrex::Real(0.0);
 }
 
 std::uint64_t global_count_sum(std::uint64_t value)
@@ -206,49 +953,51 @@ void global_vector_sum(std::vector<amrex::Real>& values)
     }
 }
 
-void copy_multifab_to_dense_domain(
-    amrex::MultiFab const& mf,
-    amrex::Geometry const& geom,
-    std::vector<amrex::Real>& values,
-    int i_lo,
-    int j_lo,
-    int nr,
-    int nz)
+// batched_reductions_2026_07: array-allreduce companions to global_vector_sum
+// so per-append diagnostic counters cost one collective per op type instead of
+// one collective per scalar.  Elementwise arithmetic is unchanged.
+void global_vector_long_sum(std::vector<amrex::Long>& values)
 {
-    auto const domain = geom.Domain();
-    for (amrex::MFIter mfi(mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto bx = mfi.validbox() & domain;
-        if (!bx.ok()) {
-            continue;
+    if (!values.empty()) {
+        if (values.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            amrex::Abort("RREA vector reduction exceeds AMReX int count limit");
         }
-        auto const arr = mf.const_array(mfi);
-        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-            amrex::ignore_unused(k);
-#if (AMREX_SPACEDIM < 2)
-            amrex::ignore_unused(j);
-            int const jj = 0;
-#else
-            int const jj = j;
-#endif
-            int const ir = i - i_lo;
-            int const iz = jj - j_lo;
-            if (ir < 0 || ir >= nr || iz < 0 || iz >= nz) {
-                return;
-            }
-            std::size_t const index =
-                static_cast<std::size_t>(iz) * static_cast<std::size_t>(nr)
-                + static_cast<std::size_t>(ir);
-            values[index] = arr(i, j, k);
-        });
+        amrex::ParallelDescriptor::ReduceLongSum(
+            values.data(),
+            static_cast<int>(values.size()));
     }
+}
+
+void global_vector_max(std::vector<amrex::Real>& values)
+{
+    if (!values.empty()) {
+        if (values.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+            amrex::Abort("RREA vector reduction exceeds AMReX int count limit");
+        }
+        amrex::ParallelDescriptor::ReduceRealMax(
+            values.data(),
+            static_cast<int>(values.size()));
+    }
+}
+
+auto cell_index_origin(amrex::Geometry const& geom)
+{
+    auto origin = geom.ProbLoArray();
+    auto const dx = geom.CellSizeArray();
+    auto const domain_lo = geom.Domain().smallEnd();
+    for (int direction = 0; direction < AMREX_SPACEDIM; ++direction) {
+        origin[direction] -=
+            static_cast<amrex::Real>(domain_lo[direction]) * dx[direction];
+    }
+    return origin;
 }
 
 amrex::Real cell_volume_rz(amrex::Geometry const& geom, int i, int j)
 {
     amrex::ignore_unused(j);
-    static constexpr amrex::Real pi = amrex::Real(3.141592653589793238462643383279502884);
+    static constexpr amrex::Real pi = amrex::Real(rrea::pi);
     auto const dx = geom.CellSizeArray();
-    auto const plo = geom.ProbLoArray();
+    auto const plo = cell_index_origin(geom);
     amrex::Real const r_outer =
         plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(1.0)) * dx[0];
     amrex::Real const r_inner =
@@ -289,7 +1038,7 @@ amrex::Real video_bin_volume_rz(
     amrex::Real z_min_m,
     amrex::Real z_max_m)
 {
-    static constexpr amrex::Real pi = amrex::Real(3.141592653589793238462643383279502884);
+    static constexpr amrex::Real pi = amrex::Real(rrea::pi);
     amrex::ignore_unused(nz);
     amrex::Real const dr = (r_max_m - r_min_m) / static_cast<amrex::Real>(nr);
     amrex::Real const dz = (z_max_m - z_min_m) / static_cast<amrex::Real>(nz);
@@ -304,7 +1053,7 @@ amrex::Real rz_overlap_volume(
     amrex::Real z0,
     amrex::Real z1)
 {
-    static constexpr amrex::Real pi = amrex::Real(3.141592653589793238462643383279502884);
+    static constexpr amrex::Real pi = amrex::Real(rrea::pi);
     amrex::Real const r_inner = amrex::max(amrex::Real(0.0), amrex::min(r0, r1));
     amrex::Real const r_outer = amrex::max(r0, r1);
     amrex::Real const dz = amrex::max(amrex::Real(0.0), z1 - z0);
@@ -354,19 +1103,16 @@ amrex::Real species_weight(std::string const& name)
     return species.sumParticleWeight(false);
 }
 
-amrex::Real electron_species_weight_above_energy(
-    std::string const& name,
-    amrex::Real threshold_eV)
+amrex::Real photon_species_energy(std::string const& name)
 {
     if (name.empty()) {
         return amrex::Real(0.0);
     }
-    static constexpr amrex::Real electron_rest_energy_eV = 510998.95000;
-    static constexpr amrex::Real c_m_per_s = 299792458.0;
     auto& species = WarpX::GetInstance().GetPartContainer().GetParticleContainerFromName(name);
     amrex::Real local = amrex::Real(0.0);
 #if defined(WARPX_DIM_RZ)
     for (WarpXParIter pti(species, 0); pti.isValid(); ++pti) {
+        auto& tile = pti.GetParticleTile();
         auto& attribs = pti.GetAttribs();
         auto const* const weight = attribs[PIdx::w].dataPtr();
         auto const* const ux = attribs[PIdx::ux].dataPtr();
@@ -374,6 +1120,45 @@ amrex::Real electron_species_weight_above_energy(
         auto const* const uz = attribs[PIdx::uz].dataPtr();
         long const np = pti.numParticles();
         for (long ip = 0; ip < np; ++ip) {
+            if (!tile.id(static_cast<int>(ip)).is_valid()) {
+                continue;
+            }
+            local += weight[ip]
+                * std::sqrt(ux[ip] * ux[ip] + uy[ip] * uy[ip] + uz[ip] * uz[ip]);
+        }
+    }
+#endif
+    amrex::ParallelDescriptor::ReduceRealSum(local);
+    return local;
+}
+
+amrex::Real electron_species_weight_above_energy(
+    std::string const& name,
+    amrex::Real threshold_eV)
+{
+    if (name.empty()) {
+        return amrex::Real(0.0);
+    }
+    static constexpr amrex::Real electron_rest_energy_eV = kRreaElectronRestEnergyEv;
+    static constexpr amrex::Real c_m_per_s = kRreaSpeedOfLightMPerS;
+    auto& species = WarpX::GetInstance().GetPartContainer().GetParticleContainerFromName(name);
+    amrex::Real local = amrex::Real(0.0);
+#if defined(WARPX_DIM_RZ)
+    for (WarpXParIter pti(species, 0); pti.isValid(); ++pti) {
+        auto& tile = pti.GetParticleTile();
+        auto& attribs = pti.GetAttribs();
+        auto const* const weight = attribs[PIdx::w].dataPtr();
+        auto const* const ux = attribs[PIdx::ux].dataPtr();
+        auto const* const uy = attribs[PIdx::uy].dataPtr();
+        auto const* const uz = attribs[PIdx::uz].dataPtr();
+        long const np = pti.numParticles();
+        for (long ip = 0; ip < np; ++ip) {
+            // Soft-deleted macroparticles keep their attribute slots until the
+            // next compaction, so an unguarded sum counts particles the engine
+            // has already removed and inflates this Coleman-Dwyer channel.
+            if (!tile.id(static_cast<int>(ip)).is_valid()) {
+                continue;
+            }
             amrex::Real const u2 = ux[ip] * ux[ip] + uy[ip] * uy[ip] + uz[ip] * uz[ip];
             amrex::Real const gamma =
                 std::sqrt(amrex::Real(1.0) + u2 / (c_m_per_s * c_m_per_s));
@@ -388,6 +1173,59 @@ amrex::Real electron_species_weight_above_energy(
 #endif
     amrex::ParallelDescriptor::ReduceRealSum(local);
     return local;
+}
+
+// radio_current_moment_2026_07: signed vertical current moment of one
+// kinetic species, M_z = q * sum_i w_i v_z,i [A*m] with v_z = u_z / gamma
+// (u is the stored proper velocity).  threshold_eV > 0 restricts the sum to
+// kinetic energies at or above the cutoff.  Recorded for the offline radio
+// waveform reconstruction (architecture guide, "Radio-emission waveforms");
+// diagnostics only -- never fed back into the physics.
+amrex::Real species_current_moment_z_A_m(
+    std::string const& name,
+    amrex::Real charge_C,
+    amrex::Real rest_energy_eV,
+    amrex::Real threshold_eV)
+{
+    if (name.empty()) {
+        return amrex::Real(0.0);
+    }
+    static constexpr amrex::Real c_m_per_s = kRreaSpeedOfLightMPerS;
+    auto& species = WarpX::GetInstance().GetPartContainer().GetParticleContainerFromName(name);
+    amrex::Real local = amrex::Real(0.0);
+#if defined(WARPX_DIM_RZ)
+    for (WarpXParIter pti(species, 0); pti.isValid(); ++pti) {
+        auto& tile = pti.GetParticleTile();
+        auto& attribs = pti.GetAttribs();
+        auto const* const weight = attribs[PIdx::w].dataPtr();
+        auto const* const ux = attribs[PIdx::ux].dataPtr();
+        auto const* const uy = attribs[PIdx::uy].dataPtr();
+        auto const* const uz = attribs[PIdx::uz].dataPtr();
+        long const np = pti.numParticles();
+        for (long ip = 0; ip < np; ++ip) {
+            // See electron_species_weight_above_energy: soft-deleted slots
+            // survive until compaction and would bias the radio current moment.
+            if (!tile.id(static_cast<int>(ip)).is_valid()) {
+                continue;
+            }
+            amrex::Real const u2 = ux[ip] * ux[ip] + uy[ip] * uy[ip] + uz[ip] * uz[ip];
+            amrex::Real const gamma =
+                std::sqrt(amrex::Real(1.0) + u2 / (c_m_per_s * c_m_per_s));
+            if (threshold_eV > amrex::Real(0.0)) {
+                amrex::Real const kinetic_eV =
+                    (gamma - amrex::Real(1.0)) * rest_energy_eV;
+                if (kinetic_eV < threshold_eV) {
+                    continue;
+                }
+            }
+            local += weight[ip] * uz[ip] / gamma;
+        }
+    }
+#else
+    amrex::ignore_unused(rest_energy_eV, threshold_eV);
+#endif
+    amrex::ParallelDescriptor::ReduceRealSum(local);
+    return charge_C * local;
 }
 
 struct AccelerationFieldMetrics {
@@ -416,7 +1254,7 @@ AccelerationFieldMetrics acceleration_field_metrics_rz(
     amrex::Real weighted_fraction = amrex::Real(0.0);
     amrex::Real below_half_volume = amrex::Real(0.0);
     auto const dx = geom.CellSizeArray();
-    auto const plo = geom.ProbLoArray();
+    auto const plo = cell_index_origin(geom);
     for (amrex::MFIter mfi(ez, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const bx = mfi.validbox();
         auto const arr = ez.const_array(mfi);
@@ -447,10 +1285,19 @@ AccelerationFieldMetrics acceleration_field_metrics_rz(
             }
         });
     }
-    amrex::ParallelDescriptor::ReduceRealSum(weighted_fraction);
-    amrex::ParallelDescriptor::ReduceRealSum(metrics.volume_m3);
-    amrex::ParallelDescriptor::ReduceRealSum(metrics.mean_abs_e_v_per_m);
-    amrex::ParallelDescriptor::ReduceRealSum(below_half_volume);
+    // batched_reductions_2026_07: one array allreduce for the four sums.
+    {
+        amrex::Real sums[4] = {
+            weighted_fraction,
+            metrics.volume_m3,
+            metrics.mean_abs_e_v_per_m,
+            below_half_volume};
+        amrex::ParallelDescriptor::ReduceRealSum(sums, 4);
+        weighted_fraction = sums[0];
+        metrics.volume_m3 = sums[1];
+        metrics.mean_abs_e_v_per_m = sums[2];
+        below_half_volume = sums[3];
+    }
     amrex::ParallelDescriptor::ReduceRealMin(metrics.min_fraction);
     amrex::ParallelDescriptor::ReduceRealMax(metrics.max_fraction);
     if (metrics.volume_m3 > amrex::Real(0.0)) {
@@ -492,156 +1339,10 @@ AccelerationFieldMetrics acceleration_field_metrics_rz(
                     histogram[bin] += cell_volume_rz(geom, i, j);
                 });
             }
-            for (auto& value : histogram) {
-                amrex::ParallelDescriptor::ReduceRealSum(value);
-            }
-            amrex::Real const target = amrex::Real(0.10) * metrics.volume_m3;
-            amrex::Real cumulative = amrex::Real(0.0);
-            metrics.p10_fraction = metrics.max_fraction;
-            for (int bin = 0; bin < bins; ++bin) {
-                cumulative += histogram[bin];
-                if (cumulative >= target) {
-                    metrics.p10_fraction = metrics.min_fraction
-                        + (static_cast<amrex::Real>(bin) + amrex::Real(0.5))
-                            * span / static_cast<amrex::Real>(bins);
-                    break;
-                }
-            }
-        }
-    }
-    return metrics;
-}
-
-amrex::Real initial_profile_abs_e_v_per_m(
-    rrea::FieldInitializerConfig const& config,
-    amrex::Real z_m)
-{
-    amrex::Real const e0_abs =
-        std::abs(static_cast<amrex::Real>(config.ez_acceleration_v_per_m));
-    if (e0_abs <= amrex::Real(0.0)) {
-        return amrex::Real(0.0);
-    }
-    if (!config.use_altitude_profile) {
-        return z_m <= static_cast<amrex::Real>(config.acceleration_z_max_m)
-            ? e0_abs
-            : amrex::Real(0.0);
-    }
-    if (!config.ez_altitude_profile.Loaded()) {
-        return amrex::Real(0.0);
-    }
-    amrex::Real const altitude_m = amrex::min(
-        amrex::max(
-            static_cast<amrex::Real>(config.profile_altitude_msl_at_z0_m) + z_m,
-            config.ez_altitude_profile.MinAltitudeM()),
-        config.ez_altitude_profile.MaxAltitudeM());
-    amrex::Real const max_abs_profile = config.ez_altitude_profile.MaxAbsValue();
-    if (max_abs_profile <= amrex::Real(0.0)) {
-        return amrex::Real(0.0);
-    }
-    return e0_abs
-        * std::abs(config.ez_altitude_profile.Interpolate(altitude_m))
-        / max_abs_profile;
-}
-
-AccelerationFieldMetrics acceleration_field_metrics_initial_profile_rz(
-    amrex::MultiFab const& ez,
-    amrex::Geometry const& geom,
-    rrea::FieldInitializerConfig const& config,
-    amrex::Real z_min_m,
-    amrex::Real z_max_m,
-    amrex::Real r_max_m)
-{
-    AccelerationFieldMetrics metrics;
-    amrex::Real weighted_fraction = amrex::Real(0.0);
-    amrex::Real below_half_volume = amrex::Real(0.0);
-    auto const dx = geom.CellSizeArray();
-    auto const plo = geom.ProbLoArray();
-    for (amrex::MFIter mfi(ez, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.validbox();
-        auto const arr = ez.const_array(mfi);
-        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
-            amrex::Real const z =
-                plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
-#else
-            amrex::Real const z = amrex::Real(0.0);
-#endif
-            if (z < z_min_m || z > z_max_m) {
-                return;
-            }
-            amrex::Real const r =
-                plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0];
-            if (r > r_max_m) {
-                return;
-            }
-            amrex::Real const initial_abs_e = initial_profile_abs_e_v_per_m(config, z);
-            if (initial_abs_e <= amrex::Real(0.0)) {
-                return;
-            }
-            amrex::Real const volume = cell_volume_rz(geom, i, j);
-            amrex::Real const fraction = std::abs(arr(i, j, k)) / initial_abs_e;
-            weighted_fraction += fraction * volume;
-            metrics.volume_m3 += volume;
-            metrics.mean_abs_e_v_per_m += std::abs(arr(i, j, k)) * volume;
-            metrics.min_fraction = amrex::min(metrics.min_fraction, fraction);
-            metrics.max_fraction = amrex::max(metrics.max_fraction, fraction);
-            if (fraction < amrex::Real(0.5)) {
-                below_half_volume += volume;
-            }
-        });
-    }
-    amrex::ParallelDescriptor::ReduceRealSum(weighted_fraction);
-    amrex::ParallelDescriptor::ReduceRealSum(metrics.volume_m3);
-    amrex::ParallelDescriptor::ReduceRealSum(metrics.mean_abs_e_v_per_m);
-    amrex::ParallelDescriptor::ReduceRealSum(below_half_volume);
-    amrex::ParallelDescriptor::ReduceRealMin(metrics.min_fraction);
-    amrex::ParallelDescriptor::ReduceRealMax(metrics.max_fraction);
-    if (metrics.volume_m3 > amrex::Real(0.0)) {
-        metrics.mean_fraction = weighted_fraction / metrics.volume_m3;
-        metrics.fraction_below_half = below_half_volume / metrics.volume_m3;
-        metrics.mean_abs_e_v_per_m /= metrics.volume_m3;
-    } else {
-        metrics.min_fraction = amrex::Real(0.0);
-    }
-    if (metrics.volume_m3 > amrex::Real(0.0)) {
-        if (metrics.max_fraction <= metrics.min_fraction) {
-            metrics.p10_fraction = metrics.min_fraction;
-        } else {
-            static constexpr int bins = 512;
-            amrex::Vector<amrex::Real> histogram(bins, amrex::Real(0.0));
-            amrex::Real const span = metrics.max_fraction - metrics.min_fraction;
-            for (amrex::MFIter mfi(ez, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-                auto const bx = mfi.validbox();
-                auto const arr = ez.const_array(mfi);
-                amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
-                    amrex::Real const z =
-                        plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
-#else
-                    amrex::Real const z = amrex::Real(0.0);
-#endif
-                    if (z < z_min_m || z > z_max_m) {
-                        return;
-                    }
-                    amrex::Real const r =
-                        plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0];
-                    if (r > r_max_m) {
-                        return;
-                    }
-                    amrex::Real const initial_abs_e = initial_profile_abs_e_v_per_m(config, z);
-                    if (initial_abs_e <= amrex::Real(0.0)) {
-                        return;
-                    }
-                    amrex::Real const fraction = std::abs(arr(i, j, k)) / initial_abs_e;
-                    int bin = static_cast<int>(
-                        (fraction - metrics.min_fraction) / span * static_cast<amrex::Real>(bins));
-                    bin = std::max(0, std::min(bins - 1, bin));
-                    histogram[bin] += cell_volume_rz(geom, i, j);
-                });
-            }
-            for (auto& value : histogram) {
-                amrex::ParallelDescriptor::ReduceRealSum(value);
-            }
+            // batched_reductions_2026_07: one array allreduce for the whole
+            // histogram instead of 512 sequential scalar allreduces.
+            amrex::ParallelDescriptor::ReduceRealSum(
+                histogram.data(), static_cast<int>(histogram.size()));
             amrex::Real const target = amrex::Real(0.10) * metrics.volume_m3;
             amrex::Real cumulative = amrex::Real(0.0);
             metrics.p10_fraction = metrics.max_fraction;
@@ -679,7 +1380,7 @@ WeightedFieldMetric weighted_field_fraction_rz(
     }
     amrex::Real weighted_fraction = amrex::Real(0.0);
     auto const dx = geom.CellSizeArray();
-    auto const plo = geom.ProbLoArray();
+    auto const plo = cell_index_origin(geom);
     for (amrex::MFIter mfi(ez, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const bx = mfi.validbox();
         auto const ez_arr = ez.const_array(mfi);
@@ -702,239 +1403,17 @@ WeightedFieldMetric weighted_field_fraction_rz(
             metric.weight_integral += w * volume;
         });
     }
-    amrex::ParallelDescriptor::ReduceRealSum(weighted_fraction);
-    amrex::ParallelDescriptor::ReduceRealSum(metric.weight_integral);
+    // batched_reductions_2026_07: one array allreduce for both sums.
+    {
+        amrex::Real sums[2] = {weighted_fraction, metric.weight_integral};
+        amrex::ParallelDescriptor::ReduceRealSum(sums, 2);
+        weighted_fraction = sums[0];
+        metric.weight_integral = sums[1];
+    }
     if (metric.weight_integral > amrex::Real(0.0)) {
         metric.fraction = weighted_fraction / metric.weight_integral;
     }
     return metric;
-}
-
-WeightedFieldMetric weighted_field_fraction_initial_profile_rz(
-    amrex::MultiFab const& ez,
-    amrex::MultiFab const& weight,
-    amrex::Geometry const& geom,
-    rrea::FieldInitializerConfig const& config,
-    amrex::Real z_min_m,
-    amrex::Real z_max_m,
-    amrex::Real r_max_m)
-{
-    WeightedFieldMetric metric;
-    amrex::Real weighted_fraction = amrex::Real(0.0);
-    auto const dx = geom.CellSizeArray();
-    auto const plo = geom.ProbLoArray();
-    for (amrex::MFIter mfi(ez, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.validbox();
-        auto const ez_arr = ez.const_array(mfi);
-        auto const w_arr = weight.const_array(mfi);
-        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
-            amrex::Real const z =
-                plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
-#else
-            amrex::Real const z = amrex::Real(0.0);
-#endif
-            amrex::Real const r =
-                plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0];
-            if (z < z_min_m || z > z_max_m || r > r_max_m) {
-                return;
-            }
-            amrex::Real const initial_abs_e = initial_profile_abs_e_v_per_m(config, z);
-            if (initial_abs_e <= amrex::Real(0.0)) {
-                return;
-            }
-            amrex::Real const volume = cell_volume_rz(geom, i, j);
-            amrex::Real const w = amrex::max(w_arr(i, j, k), amrex::Real(0.0));
-            weighted_fraction += w * volume * std::abs(ez_arr(i, j, k)) / initial_abs_e;
-            metric.weight_integral += w * volume;
-        });
-    }
-    amrex::ParallelDescriptor::ReduceRealSum(weighted_fraction);
-    amrex::ParallelDescriptor::ReduceRealSum(metric.weight_integral);
-    if (metric.weight_integral > amrex::Real(0.0)) {
-        metric.fraction = weighted_fraction / metric.weight_integral;
-    }
-    return metric;
-}
-
-amrex::Real top_weight_field_fraction_rz(
-    amrex::MultiFab const& ez,
-    amrex::MultiFab const& weight,
-    amrex::Geometry const& geom,
-    amrex::Real e0_abs,
-    amrex::Real z_min_m,
-    amrex::Real z_max_m,
-    amrex::Real r_max_m,
-    amrex::Real top_volume_fraction)
-{
-    if (e0_abs <= amrex::Real(0.0) || top_volume_fraction <= amrex::Real(0.0)) {
-        return std::numeric_limits<amrex::Real>::quiet_NaN();
-    }
-    amrex::Real max_weight = amrex::Real(0.0);
-    amrex::Real selected_region_volume = amrex::Real(0.0);
-    auto const dx = geom.CellSizeArray();
-    auto const plo = geom.ProbLoArray();
-    for (amrex::MFIter mfi(weight, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.validbox();
-        auto const w_arr = weight.const_array(mfi);
-        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
-            amrex::Real const z =
-                plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
-#else
-            amrex::Real const z = amrex::Real(0.0);
-#endif
-            amrex::Real const r =
-                plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0];
-            if (z < z_min_m || z > z_max_m || r > r_max_m) {
-                return;
-            }
-            selected_region_volume += cell_volume_rz(geom, i, j);
-            max_weight = amrex::max(max_weight, w_arr(i, j, k));
-        });
-    }
-    amrex::ParallelDescriptor::ReduceRealMax(max_weight);
-    amrex::ParallelDescriptor::ReduceRealSum(selected_region_volume);
-    if (max_weight <= amrex::Real(0.0) || selected_region_volume <= amrex::Real(0.0)) {
-        return std::numeric_limits<amrex::Real>::quiet_NaN();
-    }
-
-    static constexpr int bins = 512;
-    amrex::Vector<amrex::Real> volume_histogram(bins, amrex::Real(0.0));
-    for (amrex::MFIter mfi(weight, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.validbox();
-        auto const w_arr = weight.const_array(mfi);
-        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
-            amrex::Real const z =
-                plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
-#else
-            amrex::Real const z = amrex::Real(0.0);
-#endif
-            amrex::Real const r =
-                plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0];
-            if (z < z_min_m || z > z_max_m || r > r_max_m) {
-                return;
-            }
-            amrex::Real const w = amrex::max(w_arr(i, j, k), amrex::Real(0.0));
-            int bin = static_cast<int>(
-                w / max_weight * static_cast<amrex::Real>(bins - 1));
-            bin = std::max(0, std::min(bins - 1, bin));
-            volume_histogram[bin] += cell_volume_rz(geom, i, j);
-        });
-    }
-    for (auto& value : volume_histogram) {
-        amrex::ParallelDescriptor::ReduceRealSum(value);
-    }
-    amrex::Real const target_volume = top_volume_fraction * selected_region_volume;
-    amrex::Real cumulative_volume = amrex::Real(0.0);
-    int threshold_bin = bins - 1;
-    for (int bin = bins - 1; bin >= 0; --bin) {
-        cumulative_volume += volume_histogram[bin];
-        if (cumulative_volume >= target_volume) {
-            threshold_bin = bin;
-            break;
-        }
-    }
-    amrex::Real const weight_threshold =
-        max_weight * static_cast<amrex::Real>(threshold_bin) / static_cast<amrex::Real>(bins - 1);
-
-    amrex::Real weighted_fraction = amrex::Real(0.0);
-    amrex::Real selected_volume = amrex::Real(0.0);
-    for (amrex::MFIter mfi(ez, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.validbox();
-        auto const ez_arr = ez.const_array(mfi);
-        auto const w_arr = weight.const_array(mfi);
-        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
-            amrex::Real const z =
-                plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
-#else
-            amrex::Real const z = amrex::Real(0.0);
-#endif
-            amrex::Real const r =
-                plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0];
-            if (z < z_min_m || z > z_max_m || r > r_max_m
-                || w_arr(i, j, k) < weight_threshold) {
-                return;
-            }
-            amrex::Real const volume = cell_volume_rz(geom, i, j);
-            weighted_fraction += volume * std::abs(ez_arr(i, j, k)) / e0_abs;
-            selected_volume += volume;
-        });
-    }
-    amrex::ParallelDescriptor::ReduceRealSum(weighted_fraction);
-    amrex::ParallelDescriptor::ReduceRealSum(selected_volume);
-    return selected_volume > amrex::Real(0.0)
-        ? weighted_fraction / selected_volume
-        : std::numeric_limits<amrex::Real>::quiet_NaN();
-}
-
-struct TauVolumeMetrics {
-    std::array<amrex::Real, 4> volume_m3 = {
-        amrex::Real(0.0),
-        amrex::Real(0.0),
-        amrex::Real(0.0),
-        amrex::Real(0.0)};
-    std::array<amrex::Real, 4> low_electron_count = {
-        amrex::Real(0.0),
-        amrex::Real(0.0),
-        amrex::Real(0.0),
-        amrex::Real(0.0)};
-};
-
-TauVolumeMetrics tau_volume_metrics_rz(
-    amrex::MultiFab const& tau,
-    amrex::MultiFab const& ne_low,
-    amrex::Geometry const& geom,
-    amrex::Real z_min_m,
-    amrex::Real z_max_m,
-    amrex::Real r_max_m)
-{
-    static constexpr std::array<amrex::Real, 4> thresholds_s = {
-        amrex::Real(0.1e-6),
-        amrex::Real(0.5e-6),
-        amrex::Real(1.0e-6),
-        amrex::Real(2.0e-6)};
-    TauVolumeMetrics metrics;
-    auto const dx = geom.CellSizeArray();
-    auto const plo = geom.ProbLoArray();
-    for (amrex::MFIter mfi(tau, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.validbox();
-        auto const tau_arr = tau.const_array(mfi);
-        auto const ne_arr = ne_low.const_array(mfi);
-        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
-            amrex::Real const z =
-                plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
-#else
-            amrex::Real const z = amrex::Real(0.0);
-#endif
-            amrex::Real const r =
-                plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0];
-            if (z < z_min_m || z > z_max_m || r > r_max_m) {
-                return;
-            }
-            amrex::Real const value = tau_arr(i, j, k);
-            if (!std::isfinite(value)) {
-                return;
-            }
-            amrex::Real const volume = cell_volume_rz(geom, i, j);
-            for (int index = 0; index < static_cast<int>(thresholds_s.size()); ++index) {
-                if (value < thresholds_s[index]) {
-                    metrics.volume_m3[index] += volume;
-                    metrics.low_electron_count[index] += ne_arr(i, j, k) * volume;
-                }
-            }
-        });
-    }
-    for (auto& value : metrics.volume_m3) {
-        amrex::ParallelDescriptor::ReduceRealSum(value);
-    }
-    for (auto& value : metrics.low_electron_count) {
-        amrex::ParallelDescriptor::ReduceRealSum(value);
-    }
-    return metrics;
 }
 
 struct OhmicDischargeMetrics {
@@ -955,7 +1434,7 @@ OhmicDischargeMetrics ohmic_discharge_metrics_rz(
 {
     OhmicDischargeMetrics metrics;
     auto const dx = geom.CellSizeArray();
-    auto const plo = geom.ProbLoArray();
+    auto const plo = cell_index_origin(geom);
     amrex::Real z_length = amrex::max(z_max_m - z_min_m, amrex::Real(0.0));
     for (amrex::MFIter mfi(ez, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const bx = mfi.validbox();
@@ -981,9 +1460,17 @@ OhmicDischargeMetrics ohmic_discharge_metrics_rz(
             metrics.volume_m3 += volume;
         });
     }
-    amrex::ParallelDescriptor::ReduceRealSum(metrics.mean_sigma_abs_e_A_per_m2);
-    amrex::ParallelDescriptor::ReduceRealSum(metrics.mean_sigma_ez_A_per_m2);
-    amrex::ParallelDescriptor::ReduceRealSum(metrics.volume_m3);
+    // batched_reductions_2026_07: one array allreduce for the three sums.
+    {
+        amrex::Real sums[3] = {
+            metrics.mean_sigma_abs_e_A_per_m2,
+            metrics.mean_sigma_ez_A_per_m2,
+            metrics.volume_m3};
+        amrex::ParallelDescriptor::ReduceRealSum(sums, 3);
+        metrics.mean_sigma_abs_e_A_per_m2 = sums[0];
+        metrics.mean_sigma_ez_A_per_m2 = sums[1];
+        metrics.volume_m3 = sums[2];
+    }
     if (metrics.volume_m3 > amrex::Real(0.0)) {
         metrics.mean_sigma_abs_e_A_per_m2 /= metrics.volume_m3;
         metrics.mean_sigma_ez_A_per_m2 /= metrics.volume_m3;
@@ -997,284 +1484,23 @@ OhmicDischargeMetrics ohmic_discharge_metrics_rz(
     return metrics;
 }
 
-amrex::Real relative_error(amrex::Real observed, amrex::Real expected)
-{
-    amrex::Real const denom = amrex::max(std::abs(expected), amrex::Real(1.0));
-    return std::abs(observed - expected) / denom;
-}
-
-std::string json_escape(std::string const& value)
-{
-    std::string out;
-    out.reserve(value.size());
-    for (char c : value) {
-        if (c == '\\' || c == '"') {
-            out.push_back('\\');
-        }
-        out.push_back(c);
-    }
-    return out;
-}
-
-std::string json_string_value(std::string const& text, std::string const& key)
-{
-    std::string const quoted_key = "\"" + key + "\"";
-    std::size_t pos = text.find(quoted_key);
-    if (pos == std::string::npos) {
-        return {};
-    }
-    pos = text.find(':', pos + quoted_key.size());
-    if (pos == std::string::npos) {
-        return {};
-    }
-    pos = text.find('"', pos);
-    if (pos == std::string::npos) {
-        return {};
-    }
-    ++pos;
-    std::string value;
-    bool escaped = false;
-    for (; pos < text.size(); ++pos) {
-        char const c = text[pos];
-        if (escaped) {
-            value.push_back(c);
-            escaped = false;
-        } else if (c == '\\') {
-            escaped = true;
-        } else if (c == '"') {
-            break;
-        } else {
-            value.push_back(c);
-        }
-    }
-    return value;
-}
-
 // staggering_aware_handoff (EM/fluid review 2026-07): the WarpX RZ fields are
 // nodal (rho, phi) or Yee-staggered (Er, Ez) while the RREA solver works on a
 // cell-centered interpretation of the same index grid (index (i,j) treated as
 // the cell center ((i+0.5)dr, (j+0.5)dz)).  The old index-wise copy_clamped
 // therefore displaced the PIC charge by (+dr/2, +dz/2) -- radially
 // over-weighting a compact on-axis column by ~(1+dr/R)^2 -- and handed the
-// solved fields back shifted by another half cell.  These two helpers replace
-// it with second-order interpolation keyed off each native component's
+// solved fields back shifted by another half cell.  The shared handoff helper
+// replaces it with second-order interpolation keyed off each native component's
 // ixType(), so no staggering is hardcoded:
-//  - native -> cell: for every dim where the native field is NODE-centered,
-//    the cell value is the average of the two bracketing nodes (i, i+1).
 //  - cell -> native: for every dim where the native field is NODE-centered,
 //    the node value is the average of the two bracketing cells (i-1, i),
-//    clamped one-sided at physical domain edges (mirror-consistent on axis).
+//    wrapped at periodic seams and clamped one-sided only at physical edges.
 // Cross-box neighbors come from a one-ghost FillBoundary'd copy.  The two
 // MultiFabs share the underlying box layout and distribution map
 // (BuildBindings creates the adapters on rho's BoxArray), so indexing the
 // source with the destination's MFIter is valid -- the same contract the old
 // copy_clamped relied on.
-
-void interp_native_to_cell(
-    amrex::MultiFab const& native_src,
-    amrex::MultiFab& cell_dst,
-    amrex::Geometry const& geom)
-{
-    if (native_src.boxArray().size() != cell_dst.boxArray().size()
-        || native_src.DistributionMap() != cell_dst.DistributionMap()) {
-        amrex::Abort("RREA adapter interpolation requires matching grid decomposition");
-    }
-    // No ghost copy needed on the input side: a fab's node range spans one
-    // past its cell range in every nodal dim, so every bracketing node of a
-    // local cell is locally valid.
-    auto const ix = native_src.ixType();
-    bool const node_r = ix.nodeCentered(0);
-#if (AMREX_SPACEDIM >= 2)
-    bool const node_z = ix.nodeCentered(1);
-#else
-    bool const node_z = false;
-#endif
-    auto const domain = geom.Domain();
-    // Highest valid native index per dim (nodes run one past the cells).
-    int const src_hi_r = domain.bigEnd(0) + (node_r ? 1 : 0);
-#if (AMREX_SPACEDIM >= 2)
-    int const src_hi_z = domain.bigEnd(1) + (node_z ? 1 : 0);
-#else
-    int const src_hi_z = 0;
-#endif
-    for (amrex::MFIter mfi(cell_dst, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.tilebox();
-        auto const src_arr = native_src.const_array(mfi);
-        auto const dst_arr = cell_dst.array(mfi);
-        amrex::ParallelFor(
-            bx,
-            [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                amrex::Real sum = amrex::Real(0.0);
-                int count = 0;
-                for (int a = 0; a <= (node_r ? 1 : 0); ++a) {
-                    int const ii = amrex::min(i + a, src_hi_r);
-                    for (int b = 0; b <= (node_z ? 1 : 0); ++b) {
-                        int const jj = amrex::min(j + b, src_hi_z);
-                        sum += src_arr(ii, jj, k);
-                        ++count;
-                    }
-                }
-                dst_arr(i, j, k) = sum / static_cast<amrex::Real>(count);
-            });
-    }
-}
-
-void interp_cell_to_native(
-    amrex::MultiFab const& cell_src,
-    amrex::MultiFab& native_dst,
-    amrex::Geometry const& geom)
-{
-    if (cell_src.boxArray().size() != native_dst.boxArray().size()
-        || cell_src.DistributionMap() != native_dst.DistributionMap()) {
-        amrex::Abort("RREA adapter interpolation requires matching grid decomposition");
-    }
-    amrex::MultiFab src_g(cell_src.boxArray(), cell_src.DistributionMap(), 1, 1);
-    src_g.setVal(0.0);
-    amrex::MultiFab::Copy(src_g, cell_src, 0, 0, 1, 0);
-    src_g.FillBoundary(geom.periodicity());
-
-    auto const ix = native_dst.ixType();
-    bool const node_r = ix.nodeCentered(0);
-#if (AMREX_SPACEDIM >= 2)
-    bool const node_z = ix.nodeCentered(1);
-#else
-    bool const node_z = false;
-#endif
-    auto const domain = geom.Domain();
-    int const cell_lo_r = domain.smallEnd(0);
-    int const cell_hi_r = domain.bigEnd(0);
-#if (AMREX_SPACEDIM >= 2)
-    int const cell_lo_z = domain.smallEnd(1);
-    int const cell_hi_z = domain.bigEnd(1);
-#else
-    int const cell_lo_z = 0;
-    int const cell_hi_z = 0;
-#endif
-    for (amrex::MFIter mfi(native_dst, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.tilebox();
-        auto const src_arr = src_g.const_array(mfi);
-        auto const dst_arr = native_dst.array(mfi);
-        amrex::ParallelFor(
-            bx,
-            [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                amrex::Real sum = amrex::Real(0.0);
-                int count = 0;
-                for (int a = (node_r ? -1 : 0); a <= 0; ++a) {
-                    int const ii =
-                        amrex::min(amrex::max(i + a, cell_lo_r), cell_hi_r);
-                    for (int b = (node_z ? -1 : 0); b <= 0; ++b) {
-                        int const jj =
-                            amrex::min(amrex::max(j + b, cell_lo_z), cell_hi_z);
-                        sum += src_arr(ii, jj, k);
-                        ++count;
-                    }
-                }
-                dst_arr(i, j, k) = sum / static_cast<amrex::Real>(count);
-            });
-    }
-}
-
-// electron_positron_macro_cap (EM/fluid review 2026-07): payload-hash helpers
-// shared by the electron/positron macro roulettes.  Same math as the local
-// lambdas in CreateLocalPhotons (kept there untouched for bit-exactness).
-std::uint64_t roulette_bits64(amrex::Real v)
-{
-    double const d = static_cast<double>(v);
-    std::uint64_t u = 0;
-    std::memcpy(&u, &d, sizeof(u));
-    return u;
-}
-
-std::uint64_t roulette_splitmix64(std::uint64_t v)
-{
-    v += 0x9e3779b97f4a7c15ULL;
-    v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
-    return v ^ (v >> 31);
-}
-
-struct MacroRouletteLedger {
-    std::uint64_t killed_count = 0;
-    amrex::Real killed_weight = amrex::Real(0.0);
-    amrex::Real boost_weight = amrex::Real(0.0);
-};
-
-// Weight-conserving Russian roulette over a spawn batch: survivors are
-// compacted in place with weight boosted by 1/p_survive, kills are tallied.
-// Mirrors the photon roulette in CreateLocalPhotons; the survival decision is
-// deterministic per run but not invariant under per-rank spawn reordering.
-MacroRouletteLedger apply_macro_roulette(
-    amrex::Real p_survive,
-    std::uint64_t rng_seed,
-    int step,
-    RreaRngChannel channel,
-    std::vector<std::uint64_t> const& spawn_hash,
-    amrex::Vector<amrex::ParticleReal>& x,
-    amrex::Vector<amrex::ParticleReal>& y,
-    amrex::Vector<amrex::ParticleReal>& z,
-    amrex::Vector<amrex::ParticleReal>& px,
-    amrex::Vector<amrex::ParticleReal>& py,
-    amrex::Vector<amrex::ParticleReal>& pz,
-    amrex::Vector<amrex::ParticleReal>& weights)
-{
-    MacroRouletteLedger ledger;
-    amrex::Real const inv_p = amrex::Real(1.0) / p_survive;
-    std::size_t keep = 0;
-    for (std::size_t j = 0; j < spawn_hash.size(); ++j) {
-        amrex::Real const u = RreaRng::Uniform01(RreaRngKey{
-            rng_seed,
-            spawn_hash[j],
-            static_cast<std::uint64_t>(std::max(step, 0)),
-            static_cast<std::uint64_t>(j),
-            static_cast<std::uint64_t>(channel)});
-        amrex::Real const w_orig = static_cast<amrex::Real>(weights[j]);
-        if (u < p_survive) {
-            x[keep] = x[j];
-            y[keep] = y[j];
-            z[keep] = z[j];
-            px[keep] = px[j];
-            py[keep] = py[j];
-            pz[keep] = pz[j];
-            weights[keep] = static_cast<amrex::ParticleReal>(w_orig * inv_p);
-            ledger.boost_weight += w_orig * (inv_p - amrex::Real(1.0));
-            ++keep;
-        } else {
-            ledger.killed_count += 1;
-            ledger.killed_weight += w_orig;
-        }
-    }
-    x.resize(keep);
-    y.resize(keep);
-    z.resize(keep);
-    px.resize(keep);
-    py.resize(keep);
-    pz.resize(keep);
-    weights.resize(keep);
-    return ledger;
-}
-
-// Globally-consistent survival probability for a capped species: every input
-// is a global scalar (collective current count + reduced candidate count +
-// the cap), so all ranks compute the same p_survive.  p_floor keeps spawning
-// from being fully suppressed, so the population may overshoot the cap by up
-// to one batch -- same documented tradeoff as the photon roulette.
-amrex::Real macro_cap_survival_probability(
-    amrex::Long current_global,
-    amrex::Long global_spawn_count,
-    long max_macros)
-{
-    amrex::Real p_survive = amrex::Real(1.0);
-    amrex::Long const cap = static_cast<amrex::Long>(max_macros);
-    if (current_global + global_spawn_count > cap) {
-        constexpr amrex::Real p_floor = amrex::Real(0.01);
-        amrex::Real const room = static_cast<amrex::Real>(cap - current_global);
-        amrex::Real const candidates = static_cast<amrex::Real>(global_spawn_count);
-        p_survive = amrex::min(
-            amrex::Real(1.0),
-            amrex::max(room / amrex::max(candidates, amrex::Real(1.0)), p_floor));
-    }
-    return p_survive;
-}
 
 std::uint64_t fnv1a_update(std::uint64_t hash, std::uint64_t value)
 {
@@ -1350,6 +1576,234 @@ T json_number_value(std::string const& text, std::string const& key, T fallback)
     return stream ? value : fallback;
 }
 
+int append_rrea_previous_position_attributes(
+    WarpXParticleContainer& species,
+    amrex::Vector<amrex::ParticleReal> const& x,
+    amrex::Vector<amrex::ParticleReal> const& y,
+    amrex::Vector<amrex::ParticleReal> const& z,
+    amrex::Vector<amrex::ParticleReal> const& ux,
+    amrex::Vector<amrex::ParticleReal> const& uy,
+    amrex::Vector<amrex::ParticleReal> const& uz,
+    amrex::Vector<amrex::Vector<amrex::ParticleReal>>& attr_real)
+{
+#if !defined(WARPX_DIM_RZ)
+    amrex::ignore_unused(species, x, y, z, ux, uy, uz, attr_real);
+    amrex::Abort("RREA previous-position spawn initialization requires WarpX RZ");
+    return 0;
+#else
+    if (!species.HasRealComp("rrea_prev_r")
+        || !species.HasRealComp("rrea_prev_z")
+        || !species.HasRealComp("rrea_prev_theta")
+        || !species.HasRealComp("rrea_prev_ux")
+        || !species.HasRealComp("rrea_prev_uy")
+        || !species.HasRealComp("rrea_prev_uz")) {
+        amrex::Abort(
+            "RREA particle creation requires previous position/momentum runtime components");
+    }
+    int const first = PIdx::nattribs;
+    if (species.GetRealCompIndex("rrea_prev_r") != first
+        || species.GetRealCompIndex("rrea_prev_z") != first + 1
+        || species.GetRealCompIndex("rrea_prev_theta") != first + 2
+        || species.GetRealCompIndex("rrea_prev_ux") != first + 3
+        || species.GetRealCompIndex("rrea_prev_uy") != first + 4
+        || species.GetRealCompIndex("rrea_prev_uz") != first + 5) {
+        amrex::Abort(
+            "RREA previous position/momentum runtime components must be the first six "
+            "runtime real attributes so AddNParticles can initialize them atomically");
+    }
+    if (x.size() != y.size() || x.size() != z.size() || x.size() != ux.size()
+        || x.size() != uy.size() || x.size() != uz.size()) {
+        amrex::Abort("RREA previous-state spawn arrays have inconsistent sizes");
+    }
+    amrex::Vector<amrex::ParticleReal> previous_r(x.size());
+    amrex::Vector<amrex::ParticleReal> previous_z(z);
+    amrex::Vector<amrex::ParticleReal> previous_theta(x.size());
+    for (amrex::Long i = 0; i < x.size(); ++i) {
+        previous_r[i] = std::hypot(x[i], y[i]);
+        previous_theta[i] = std::atan2(y[i], x[i]);
+    }
+    attr_real.push_back(std::move(previous_r));
+    attr_real.push_back(std::move(previous_z));
+    attr_real.push_back(std::move(previous_theta));
+    attr_real.push_back(ux);
+    attr_real.push_back(uy);
+    attr_real.push_back(uz);
+    // uninitialized_runtime_attr_fix_2026_07: WarpX's
+    // DefaultInitializeRuntimeAttributes fills only QED optical depths and
+    // ParmParse user attributes; every other runtime component of an
+    // AddNParticles pinned-tile batch is raw PODVector memory.  The RREA
+    // validation/trace components (validation RNG keys, logical keys,
+    // decision fields) therefore carried recycled-heap garbage on spawned
+    // secondaries whenever they were not explicitly supplied — observed as
+    // heap-history-dependent "invalid deterministic validation RNG key"
+    // aborts.  Zero-fill every remaining registered runtime component so a
+    // created particle always carries the documented ordinary-production
+    // value (zero); callers that need a specific value overwrite their
+    // column before AddNParticles.
+    int const total_runtime_real = species.NumRealComps() - PIdx::nattribs;
+    for (int extra = 6; extra < total_runtime_real; ++extra) {
+        attr_real.push_back(amrex::Vector<amrex::ParticleReal>(
+            x.size(), amrex::ParticleReal(0.0)));
+    }
+    // One built-in attribute (weight) plus every runtime attribute.
+    return 1 + total_runtime_real;
+#endif
+}
+
+void validate_rrea_particle_boundary_contract(WarpX const& warpx)
+{
+#if !defined(WARPX_DIM_RZ)
+    amrex::ignore_unused(warpx);
+    amrex::Abort("RREA schema-6 transport boundary contract requires WarpX RZ");
+#else
+    if (warpx.finestLevel() != 0) {
+        amrex::Abort("RREA schema-6 pre-boundary transport is not certified for AMR levels > 0");
+    }
+    auto const& lo = WarpX::particle_boundary_lo;
+    auto const& hi = WarpX::particle_boundary_hi;
+    bool const axis_none = lo[0] == ParticleBoundaryType::None;
+    amrex::Real const axis_tolerance = amrex::Real(64.0)
+        * std::numeric_limits<amrex::Real>::epsilon()
+        * amrex::max(amrex::Real(1.0), std::abs(warpx.Geom(0).ProbHi(0)));
+    if (std::abs(warpx.Geom(0).ProbLo(0)) > axis_tolerance) {
+        amrex::Abort(
+            "RREA schema-6 RZ coupling requires geometry.prob_lo[0]=0 so "
+            "the low-r field boundary is the physical symmetry axis; annular "
+            "or other nonzero-ProbLo(r) domains are not certified");
+    }
+    bool const radial_certified =
+        (axis_none || lo[0] == ParticleBoundaryType::Absorbing)
+        && hi[0] == ParticleBoundaryType::Absorbing;
+    bool const z_absorbing = lo[1] == ParticleBoundaryType::Absorbing
+        && hi[1] == ParticleBoundaryType::Absorbing;
+    bool const z_periodic = lo[1] == ParticleBoundaryType::Periodic
+        && hi[1] == ParticleBoundaryType::Periodic;
+    bool const geometry_z_periodic = warpx.Geom(0).isPeriodic(1);
+    if (!radial_certified || (!z_absorbing && !z_periodic)
+        || z_periodic != geometry_z_periodic) {
+        std::ostringstream message;
+        message << "RREA schema-6 transport certifies absorbing radial boundaries "
+                   "(plus None at the r=0 axis) and either paired absorbing or paired "
+                   "periodic axial boundaries; open, reflecting, thermal, mixed, and "
+                   "other boundary modes are unsupported. "
+                   "Configured boundary enum values: rlo=" << static_cast<int>(lo[0])
+                << " rhi=" << static_cast<int>(hi[0])
+                << " zlo=" << static_cast<int>(lo[1])
+                << " zhi=" << static_cast<int>(hi[1]);
+        amrex::Abort(message.str());
+    }
+#endif
+}
+
+void validate_rrea_field_boundary_contract(WarpX const& warpx)
+{
+#if !defined(WARPX_DIM_RZ)
+    amrex::ignore_unused(warpx);
+    amrex::Abort("RREA schema-6 field-boundary contract requires WarpX RZ");
+#else
+    auto const& lo = WarpX::field_boundary_lo;
+    auto const& hi = WarpX::field_boundary_hi;
+    bool const radial_axis_pec =
+        lo[0] == FieldBoundaryType::None
+        && hi[0] == FieldBoundaryType::PEC;
+    bool const z_pec = lo[1] == FieldBoundaryType::PEC
+        && hi[1] == FieldBoundaryType::PEC;
+    bool const z_periodic = lo[1] == FieldBoundaryType::Periodic
+        && hi[1] == FieldBoundaryType::Periodic;
+    bool const geometry_z_periodic = warpx.Geom(0).isPeriodic(1);
+    bool const particle_z_periodic =
+        WarpX::particle_boundary_lo[1] == ParticleBoundaryType::Periodic
+        && WarpX::particle_boundary_hi[1] == ParticleBoundaryType::Periodic;
+    if (!radial_axis_pec || (!z_pec && !z_periodic)
+        || z_periodic != geometry_z_periodic
+        || z_periodic != particle_z_periodic) {
+        std::ostringstream message;
+        message
+            << "RREA schema-6 electrostatics supports exactly field boundaries "
+               "[rlo=None(axis), rhi=PEC] with either [zlo=PEC, zhi=PEC] "
+               "or paired axial Periodic boundaries. Field, particle, and "
+               "Geometry axial periodicity must agree; PMC, open, PML, "
+               "PEC-insulator, damped, mixed, and other field boundaries are "
+               "unsupported. Configured field enum values: rlo="
+            << static_cast<int>(lo[0])
+            << " rhi=" << static_cast<int>(hi[0])
+            << " zlo=" << static_cast<int>(lo[1])
+            << " zhi=" << static_cast<int>(hi[1]);
+        amrex::Abort(message.str());
+    }
+#endif
+}
+
+[[noreturn]] void abort_rrea_external_field(std::string const& key)
+{
+    amrex::Abort(
+        "RREA-managed species forbid native WarpX external E/B field '" + key
+        + "'. Remove the external-field setting and express electrostatic "
+          "backgrounds through rrea.initial_field_mode / the RREA field profile; "
+          "external magnetic fields are not certified. Native external fields "
+          "are not included in clipped charged field-work integration or the "
+          "enabled-carrier conductivity contract.");
+    std::abort();
+}
+
+void validate_rrea_external_field_contract(
+    std::string const& electron_species,
+    std::string const& photon_species,
+    std::string const& positron_species)
+{
+    auto reject_key = [](amrex::ParmParse const& pp, std::string const& prefix,
+                         char const* key) {
+        if (pp.contains(key)) {
+            abort_rrea_external_field(prefix + "." + key);
+        }
+    };
+    auto reject_nondefault_style = [](
+                                       amrex::ParmParse const& pp,
+                                       std::string const& prefix,
+                                       char const* key,
+                                       std::initializer_list<char const*> allowed) {
+        std::string style;
+        pp.query(key, style);
+        style = lower_copy(style);
+        bool accepted = false;
+        for (char const* value : allowed) {
+            accepted = accepted || style == value;
+        }
+        if (!accepted) {
+            abort_rrea_external_field(prefix + "." + key + "=" + style);
+        }
+    };
+
+    amrex::ParmParse const warpx_pp("warpx");
+    reject_nondefault_style(
+        warpx_pp, "warpx", "E_ext_grid_init_style", {"", "default"});
+    reject_nondefault_style(
+        warpx_pp, "warpx", "B_ext_grid_init_style", {"", "default"});
+    reject_key(warpx_pp, "warpx", "E_external_grid");
+    reject_key(warpx_pp, "warpx", "B_external_grid");
+
+    amrex::ParmParse const particles_pp("particles");
+    reject_nondefault_style(
+        particles_pp, "particles", "E_ext_particle_init_style", {"", "none"});
+    reject_nondefault_style(
+        particles_pp, "particles", "B_ext_particle_init_style", {"", "none"});
+    // WarpX currently reads these constant arrays from the global particles
+    // namespace, so reject them in addition to the per-species spellings.
+    reject_key(particles_pp, "particles", "E_external_particle");
+    reject_key(particles_pp, "particles", "B_external_particle");
+
+    for (std::string const& species : {
+             electron_species, photon_species, positron_species}) {
+        if (species.empty()) {
+            amrex::Abort(
+                "RREA external-field validation requires all managed species names");
+        }
+        amrex::ParmParse const species_pp(species);
+        reject_key(species_pp, species, "E_external_particle");
+        reject_key(species_pp, species, "B_external_particle");
+    }
+}
+
 }  // namespace
 
 RreaWarpXCoupling& RreaWarpXCoupling::GetInstance()
@@ -1373,15 +1827,41 @@ amrex::Real RreaWarpXCoupling::ProfileAltitudeMslAtZ(amrex::Real z_m) const noex
     return m_profile_altitude_msl_at_z0_m + z_m;
 }
 
+amrex::Real RreaWarpXCoupling::TransportReferenceDensityKgM3() const
+{
+    return m_interaction_tables.ReferenceDensityKgM3();
+}
+
 amrex::Real RreaWarpXCoupling::TransportDensityRatioAtZ(amrex::Real z_m) const
 {
+    // The deck's scalar is already expressed against the table density, so it
+    // needs no conversion -- and must not require one, because table-free
+    // coupling smokes run in exactly this mode.
     if (!m_transport_density_profile_enabled) {
         return m_transport_density_ratio;
     }
-    amrex::Real const altitude_m = amrex::min(
-        amrex::max(ProfileAltitudeMslAtZ(z_m), m_transport_density_profile.MinAltitudeM()),
-        m_transport_density_profile.MaxAltitudeM());
-    return m_transport_density_profile.Interpolate(altitude_m);
+    amrex::Real const reference = TransportReferenceDensityKgM3();
+    if (!(reference > amrex::Real(0.0))) {
+        amrex::Abort(
+            "rrea.air_density_model=altitude_profile supplies absolute density "
+            "and cannot be scaled without the manifest reference_density_kg_m3");
+    }
+    return m_transport_density_profile.Interpolate(ProfileAltitudeMslAtZ(z_m))
+        / reference;
+}
+
+amrex::Real RreaWarpXCoupling::MobilityDensityRatioAtZ(amrex::Real z_m) const
+{
+    // A reduced mobility is defined at Loschmidt, so re-express the transport
+    // ratio against that instead of the table density.  Without tables there is
+    // no reference to re-express against and the scalar ratio is the only
+    // density statement the deck makes; that is the table-free smoke path.
+    amrex::Real const transport_ratio = TransportDensityRatioAtZ(z_m);
+    amrex::Real const reference = TransportReferenceDensityKgM3();
+    if (!(reference > amrex::Real(0.0))) {
+        return transport_ratio;
+    }
+    return transport_ratio * reference / kReducedMobilityReferenceDensityKgM3;
 }
 
 void RreaWarpXCoupling::ReadParameters()
@@ -1392,8 +1872,31 @@ void RreaWarpXCoupling::ReadParameters()
 
     amrex::ParmParse pp("rrea");
     m_enabled = query_bool(pp, "enable", false);
+    int particle_external_field_allowed = 0;
+    bool const particle_external_field_contract_set =
+        pp.query(
+            "particle_external_field_allowed",
+            particle_external_field_allowed) > 0;
+    m_particle_external_field_allowed = particle_external_field_allowed != 0;
+    if (m_enabled
+        && (!particle_external_field_contract_set
+            || particle_external_field_allowed != 0)) {
+        amrex::Abort(
+            "RREA production inputs must explicitly set "
+            "rrea.particle_external_field_allowed=0. Native WarpX external E/B "
+            "fields cannot be enabled because they are absent from clipped charged "
+            "field-work integration and the enabled-carrier conductivity contract; "
+            "migrate electrostatic backgrounds to rrea.initial_field_mode / the "
+            "RREA field profile.");
+    }
     m_replace_warpx_poisson = query_bool(pp, "replace_warpx_poisson", false);
-    m_use_weight_windows = query_bool(pp, "use_weight_windows", true);
+    if (m_enabled && !m_replace_warpx_poisson) {
+        amrex::Abort(
+            "RREA schema-6 production coupling requires "
+            "rrea.replace_warpx_poisson=1. Disabling replacement leaves "
+            "post-push RREA fluid/event sources outside the certified "
+            "initialization/evolution contract.");
+    }
     m_use_div_j_fallback = query_bool(pp, "use_div_j_fallback", true);
     m_force_field_adapters = query_bool(pp, "force_field_adapters", false);
     m_debug_mpi_trace = query_bool(pp, "debug_mpi_trace", false);
@@ -1404,9 +1907,8 @@ void RreaWarpXCoupling::ReadParameters()
     m_debug_disable_checkpoint = query_bool(pp, "debug_disable_checkpoint", false);
     m_cloud_current_closure = query_bool(pp, "cloud_current_closure", false);
     m_positron_transport_input_enabled = query_bool(pp, "enable_positron_transport", false);
-    m_enable_particle_thinning = query_bool(pp, "enable_particle_thinning", false);
-    m_preserve_weight_budget = query_bool(pp, "preserve_weight_budget", true);
-    m_preserve_energy_budget = query_bool(pp, "preserve_energy_budget", true);
+    pp.query("population_ceiling_policy", m_population_ceiling_policy);
+    m_population_ceiling_policy = lower_copy(m_population_ceiling_policy);
     std::string photon_feedback_text = m_photon_feedback_input_enabled ? "1" : "0";
     pp.query("photon_feedback", photon_feedback_text);
     photon_feedback_text = lower_copy(photon_feedback_text);
@@ -1425,15 +1927,27 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query("electron_species", m_seed_species_name);
     pp.query("photon_species", m_photon_species_name);
     pp.query("positron_species", m_positron_species_name);
+    if (m_enabled) {
+        validate_rrea_external_field_contract(
+            m_seed_species_name,
+            m_photon_species_name,
+            m_positron_species_name);
+    }
     pp.query("interaction_table_manifest", m_interaction_table_manifest_path);
+    pp.query(
+        "interaction_table_manifest_sha256",
+        m_expected_interaction_table_manifest_sha256);
+    pp.query("transport_model", m_transport_model);
     pp.query("output_dir", m_output_dir);
+    pp.query(
+        "debug_initialization_audit_path",
+        m_debug_initialization_audit_path);
+    pp.query(
+        "debug_initialization_audit_base_input_sha256",
+        m_debug_initialization_audit_base_input_sha256);
     m_video_diag_enable = query_bool(pp, "video_diag_enable", false);
-    m_fluid_continuation_export_enable =
-        query_bool(pp, "fluid_continuation_export_enable", false);
     pp.query("video_diag_output_dir", m_video_diag_output_dir);
     pp.query("video_diag_frame_schedule_file", m_video_diag_frame_schedule_path);
-    pp.query("fluid_continuation_export_dir", m_fluid_continuation_export_dir);
-    pp.query("fluid_continuation_export_time_s", m_fluid_continuation_export_time_s);
     pp.query("video_diag_nr", m_video_diag_nr);
     pp.query("video_diag_nz", m_video_diag_nz);
     pp.query("video_diag_r_min_m", m_video_diag_r_min_m);
@@ -1441,6 +1955,32 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query("video_diag_z_min_m", m_video_diag_z_min_m);
     pp.query("video_diag_z_max_m", m_video_diag_z_max_m);
     pp.query("video_diag_energy_threshold_eV", m_video_diag_energy_threshold_eV);
+    amrex::Vector<amrex::Real> cd_plane_z_m;
+    bool const cd_planes_set = pp.queryarr("cd_plane_z_m", cd_plane_z_m);
+    amrex::Real cd_plane_output_interval_s = amrex::Real(1.0e-8);
+    bool const cd_interval_set =
+        pp.query("cd_plane_output_interval_s", cd_plane_output_interval_s) > 0;
+    bool const cd_core_radius_set =
+        pp.query("cd_plane_core_radius_m", m_cd_plane_core_radius_m) > 0;
+    if (cd_planes_set && !cd_plane_z_m.empty()) {
+        std::vector<amrex::Real> planes(
+            cd_plane_z_m.begin(), cd_plane_z_m.end());
+        if (!RreaPlaneLocationsAreStrictlyIncreasingFinite(planes)
+            || !std::isfinite(static_cast<double>(cd_plane_output_interval_s))
+            || !(cd_plane_output_interval_s > amrex::Real(0.0))
+            || !std::isfinite(static_cast<double>(m_cd_plane_core_radius_m))
+            || !(m_cd_plane_core_radius_m > amrex::Real(0.0))) {
+            amrex::Abort(
+                "rrea.cd_plane_* requires strictly increasing finite plane z, "
+                "a positive finite output interval, and a positive finite core radius");
+        }
+        m_cd_plane_flux.Configure(
+            std::move(planes), cd_plane_output_interval_s);
+    } else if (cd_planes_set || cd_interval_set || cd_core_radius_set) {
+        amrex::Abort(
+            "rrea.cd_plane_output_interval_s/core_radius_m requires a non-empty "
+            "rrea.cd_plane_z_m list");
+    }
     pp.query("ion_mobility_model", m_ion_mobility_model);
     m_ion_mobility_model = lower_copy(m_ion_mobility_model);
     if (m_ion_mobility_model.empty()) {
@@ -1459,12 +1999,6 @@ void RreaWarpXCoupling::ReadParameters()
         "negative_ion_reduced_mobility_stp_m2_per_vs",
         m_negative_ion_reduced_mobility_stp_m2_per_vs);
     pp.query("ion_mobility_density_ratio_floor", m_ion_mobility_density_ratio_floor);
-    if (m_positive_ion_reduced_mobility_stp_m2_per_vs <= amrex::Real(0.0)
-        || m_negative_ion_reduced_mobility_stp_m2_per_vs <= amrex::Real(0.0)
-        || m_ion_mobility_density_ratio_floor <= amrex::Real(0.0)) {
-        amrex::Abort(
-            "rrea ion mobility constants and density floor must be positive");
-    }
     m_advance_config.fluid.ion_mobility_model = m_ion_mobility_model;
     m_advance_config.fluid.positive_ion_reduced_mobility_stp_m2_per_vs =
         m_positive_ion_reduced_mobility_stp_m2_per_vs;
@@ -1478,25 +2012,89 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query("max_electron_macros", m_max_electron_macros);
     pp.query("max_photon_macros", m_max_photon_macros);
     pp.query("max_positron_macros", m_max_positron_macros);
-    query_real(pp, "min_secondary_weight", m_min_secondary_weight);
-    query_real(pp, "max_secondary_weight", m_max_secondary_weight);
-    // electron_positron_macro_cap (EM/fluid review 2026-07): the macro caps
-    // are implemented (photon + electron + positron roulettes), but the
-    // remaining weight-window knobs are still parsed-only.  Warn instead of
-    // silently ignoring them so a deck cannot imply behavior that does not
-    // exist.
-    for (char const* dead_knob : {
-             "use_weight_windows",
-             "enable_particle_thinning",
-             "min_secondary_weight",
-             "max_secondary_weight"}) {
-        if (pp.contains(dead_knob)) {
-            amrex::Warning(
-                std::string("rrea.") + dead_knob
-                + " is parsed but NOT implemented: no weight-window/thinning "
-                  "behavior is attached to it (the max_*_macros roulette caps "
-                  "are the only population controls).");
+    pp.query("population_target_electron_macros", m_population_target_electron_macros);
+    pp.query("population_target_photon_macros", m_population_target_photon_macros);
+    pp.query("population_target_positron_macros", m_population_target_positron_macros);
+    pp.query("population_control_interval", m_population_control_interval);
+    query_real(pp, "population_split_min_weight", m_population_split_min_weight);
+    if (m_population_ceiling_policy != "strict_abort_v1"
+        && m_population_ceiling_policy != "adaptive_resample_v1") {
+        amrex::Abort(
+            "rrea.population_ceiling_policy must be 'strict_abort_v1' or "
+            "'adaptive_resample_v1'");
+    }
+    if (m_population_ceiling_policy == "adaptive_resample_v1") {
+        // adaptive_resample_v1 (2026-07-17, HT form 2026-07-18): step-
+        // boundary unbiased resampling — plain Horvitz-Thompson roulette
+        // halving rounds (kill p=1/2, survivor weight x2) above 1.25x
+        // target, exact macro doubling below
+        // 0.5x target (never below population_split_min_weight).  The
+        // strict macro ceilings remain fail-closed backstops ABOVE the
+        // control band.  Unlike the retired 0e423db roulette this pass acts
+        // on the whole committed population at a step boundary (channel-
+        // uniform), draws from a rank-order-invariant counter RNG, and has
+        // no survival-probability floor pinning the count at a ceiling.
+        if (m_population_target_photon_macros > 0) {
+            // Fail-closed (review fix 2026-07-18): photon roulette changes
+            // the REALIZED alive photon energy (killed/boost cancel only in
+            // expectation), and the strict schema-2 photon transport ledger
+            // (1e-8 relative residual, collective Abort) carries no resample
+            // flow — thinning would abort the run at the first control step
+            // that fires.  Unsupported until the photon ledger gains
+            // explicit resample source/sink terms.  Production needs only
+            // the electron target (only electrons multiply).
+            amrex::Abort(
+                "rrea.population_target_photon_macros > 0 is unsupported: "
+                "photon resampling changes the realized alive photon energy "
+                "and the strict photon transport ledger has no resample "
+                "flow; only electron/positron targets are supported");
         }
+        if (m_population_target_electron_macros <= 0
+            && m_population_target_positron_macros <= 0) {
+            amrex::Abort(
+                "rrea.population_ceiling_policy=adaptive_resample_v1 requires "
+                "a positive electron or positron population target");
+        }
+        if (m_population_control_interval <= 0) {
+            amrex::Abort("rrea.population_control_interval must be positive");
+        }
+        if (m_population_split_min_weight < amrex::Real(0.0)) {
+            amrex::Abort(
+                "rrea.population_split_min_weight must be zero (splitting "
+                "disabled) or positive");
+        }
+        auto require_band_below_ceiling = [](long target, long ceiling,
+                                             char const* what) {
+            if (target > 0 && ceiling > 0 && 2 * target > ceiling) {
+                amrex::Abort(std::string(
+                    "adaptive_resample_v1: the strict ceiling for ")
+                    + what
+                    + " must leave headroom above the control band "
+                      "(require max >= 2*target)");
+            }
+        };
+        require_band_below_ceiling(
+            m_population_target_electron_macros, m_max_electron_macros,
+            "electrons");
+        require_band_below_ceiling(
+            m_population_target_positron_macros, m_max_positron_macros,
+            "positrons");
+    } else if (m_population_target_electron_macros > 0
+               || m_population_target_photon_macros > 0
+               || m_population_target_positron_macros > 0) {
+        amrex::Abort(
+            "rrea.population_target_*_macros requires "
+            "rrea.population_ceiling_policy=adaptive_resample_v1");
+    }
+    if (m_max_electron_macros < 0 || m_max_photon_macros < 0
+        || m_max_positron_macros < 0) {
+        amrex::Abort("RREA macro ceilings must be zero (disabled) or positive");
+    }
+    if (m_cloud_current_closure) {
+        amrex::Abort(
+            "rrea.cloud_current_closure was retired because it did not persist "
+            "a corresponding charge state; use the self-consistent PIC/fluid "
+            "current model");
     }
     if (m_debug_mpi_trace && m_debug_mpi_trace_dir.empty()) {
         m_debug_mpi_trace_dir = join_path(m_output_dir, "mpi_trace");
@@ -1526,15 +2124,6 @@ void RreaWarpXCoupling::ReadParameters()
             amrex::Abort("rrea.video_diag_energy_threshold_eV must be positive");
         }
         LoadVideoFrameSchedule();
-    }
-    if (m_fluid_continuation_export_enable) {
-        if (m_fluid_continuation_export_dir.empty()) {
-            m_fluid_continuation_export_dir =
-                join_path(m_output_dir, "fluid_continuation_handoff");
-        }
-        if (m_fluid_continuation_export_time_s < amrex::Real(0.0)) {
-            amrex::Abort("rrea.fluid_continuation_export_time_s must be non-negative");
-        }
     }
 
     if (m_seed_schedule_path.empty()) {
@@ -1594,6 +2183,41 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query(
         "electron_reduced_mobility_stp_m2_per_vs",
         m_advance_config.fluid.electron_reduced_mobility_stp_m2_per_vs);
+    auto const finite_nonnegative = [](amrex::Real value) {
+        return std::isfinite(static_cast<double>(value))
+            && value >= amrex::Real(0.0);
+    };
+    if (!finite_nonnegative(m_positive_ion_reduced_mobility_stp_m2_per_vs)
+        || !finite_nonnegative(m_negative_ion_reduced_mobility_stp_m2_per_vs)
+        || !finite_nonnegative(
+            m_advance_config.fluid.positive_ion_mobility_m2_per_vs)
+        || !finite_nonnegative(
+            m_advance_config.fluid.negative_ion_mobility_m2_per_vs)
+        || !std::isfinite(
+            static_cast<double>(m_ion_mobility_density_ratio_floor))) {
+        amrex::Abort(
+            "rrea inactive ion mobilities must be finite/non-negative");
+    }
+    if (m_advance_config.fluid.ion_drift_enable) {
+        if (m_ion_mobility_model == "reduced_stp_density_scaled") {
+            if (!(m_positive_ion_reduced_mobility_stp_m2_per_vs
+                    > amrex::Real(0.0))
+                || !(m_negative_ion_reduced_mobility_stp_m2_per_vs
+                    > amrex::Real(0.0))
+                || !(m_ion_mobility_density_ratio_floor
+                    > amrex::Real(0.0))) {
+                amrex::Abort(
+                    "rrea active density-scaled ion drift requires positive "
+                    "reduced mobilities and density-ratio floor");
+            }
+        } else if (!(m_advance_config.fluid.positive_ion_mobility_m2_per_vs
+                         > amrex::Real(0.0))
+            || !(m_advance_config.fluid.negative_ion_mobility_m2_per_vs
+                         > amrex::Real(0.0))) {
+            amrex::Abort(
+                "rrea active absolute ion drift requires positive ion mobilities");
+        }
+    }
     pp.query("ion_drift_cfl", m_advance_config.fluid.ion_drift_cfl);
     if (m_advance_config.fluid.ion_drift_cfl <= amrex::Real(0.0)
         || m_advance_config.fluid.ion_drift_cfl > amrex::Real(1.0)) {
@@ -1601,8 +2225,34 @@ void RreaWarpXCoupling::ReadParameters()
     }
     pp.query("poisson_relative_tolerance", m_advance_config.poisson.relative_tolerance);
     pp.query("poisson_absolute_tolerance", m_advance_config.poisson.absolute_tolerance);
+    pp.query(
+        "poisson_static_relative_tolerance",
+        m_advance_config.poisson.static_relative_tolerance);
+    pp.query(
+        "poisson_static_absolute_tolerance",
+        m_advance_config.poisson.static_absolute_tolerance);
     pp.query("poisson_max_iter", m_advance_config.poisson.max_mg_iterations);
     pp.query("poisson_max_mg_iterations", m_advance_config.poisson.max_mg_iterations);
+    // poisson_solver_reuse_2026_07: optional MLMG bottom-solver knobs for
+    // sensitivity studies; the defaults leave AMReX behavior untouched.
+    pp.query("poisson_verbose", m_advance_config.poisson.verbose);
+    pp.query("poisson_bottom_solver", m_advance_config.poisson.bottom_solver);
+    pp.query("poisson_max_bottom_iterations", m_advance_config.poisson.max_bottom_iterations);
+    pp.query("poisson_bottom_relative_tolerance", m_advance_config.poisson.bottom_relative_tolerance);
+    pp.query("poisson_bottom_verbose", m_advance_config.poisson.bottom_verbose);
+    // thread_transport_2026_07: OpenMP thread count for the transport particle
+    // loops only (0 = follow the global OpenMP setting).  Bitwise-identical
+    // results for any value thanks to the per-chunk side-effect replay.
+    pp.query("transport_omp_threads", m_transport_omp_threads);
+    if (m_transport_omp_threads < 0) {
+        amrex::Abort("rrea.transport_omp_threads must be >= 0");
+    }
+    // thread_transport_2026_07: same idea for the ion-drift finite-volume
+    // substep (tile-disjoint stencil writes, no reductions -> bitwise-safe).
+    pp.query("fluid_omp_threads", m_advance_config.fluid.omp_threads);
+    if (m_advance_config.fluid.omp_threads < 0) {
+        amrex::Abort("rrea.fluid_omp_threads must be >= 0");
+    }
     pp.query("initial_field_mode", m_initial_field_mode);
     m_initial_field_mode = lower_copy(m_initial_field_mode);
     if (m_initial_field_mode.empty()) {
@@ -1629,6 +2279,22 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query(
         "profile_phi_integration_step_m",
         m_advance_config.field_initializer.profile_phi_integration_step_m);
+    pp.query(
+        "field_taper_r_start_m",
+        m_advance_config.field_initializer.taper_r_start_m);
+    pp.query(
+        "field_taper_r_end_m",
+        m_advance_config.field_initializer.taper_r_end_m);
+    {
+        auto const& field = m_advance_config.field_initializer;
+        bool const taper_configured =
+            field.taper_r_start_m >= 0.0 || field.taper_r_end_m >= 0.0;
+        if (taper_configured && !field.TaperActive()) {
+            amrex::Abort(
+                "rrea.field_taper requires 0 <= field_taper_r_start_m < "
+                "field_taper_r_end_m (set both, or neither)");
+        }
+    }
     pp.query("field_profile_path", m_field_profile_path);
     std::string field_profile_altitude_column = "altitude_km_MSL";
     std::string field_profile_value_column = "minus_Ez_kV_per_m";
@@ -1655,29 +2321,6 @@ void RreaWarpXCoupling::ReadParameters()
             amrex::Real(1000.0),
             amrex::Real(1000.0));
     }
-    pp.query("cloud_current_radius_m", m_cloud_current_radius_m);
-    pp.query("cloud_current_z_min_m", m_cloud_current_z_min_m);
-    pp.query("cloud_current_z_max_m", m_cloud_current_z_max_m);
-    pp.query("cloud_current_closure_mode", m_cloud_current_closure_mode);
-    m_cloud_current_closure_mode = lower_copy(m_cloud_current_closure_mode);
-    if (m_cloud_current_closure_mode.empty() || m_cloud_current_closure_mode == "smooth") {
-        m_cloud_current_closure_mode = "smooth_weighted";
-    }
-    if (m_cloud_current_closure_mode != "smooth_weighted") {
-        amrex::Abort(
-            "rrea.cloud_current_closure_mode currently supports only 'smooth_weighted'");
-    }
-    pp.query("cloud_current_smooth_passes", m_cloud_current_smooth_passes);
-    pp.query(
-        "cloud_current_min_carrier_volume_fraction",
-        m_cloud_current_min_carrier_volume_fraction);
-    if (m_cloud_current_smooth_passes < 0) {
-        amrex::Abort("rrea.cloud_current_smooth_passes must be non-negative");
-    }
-    if (!std::isfinite(static_cast<double>(m_cloud_current_min_carrier_volume_fraction))
-        || m_cloud_current_min_carrier_volume_fraction < amrex::Real(0.0)) {
-        amrex::Abort("rrea.cloud_current_min_carrier_volume_fraction must be finite and non-negative");
-    }
     pp.query("profile_active_z_min_m", m_profile_active_z_min_m);
     pp.query("profile_active_z_max_m", m_profile_active_z_max_m);
     pp.query("profile_injection_z_min_m", m_profile_injection_z_min_m);
@@ -1701,17 +2344,6 @@ void RreaWarpXCoupling::ReadParameters()
         "profile_injection",
         m_profile_injection_z_min_m,
         m_profile_injection_z_max_m);
-    if (m_cloud_current_closure && m_cloud_current_z_max_m <= m_cloud_current_z_min_m) {
-        amrex::Abort(
-            "rrea.cloud_current_closure=1 requires cloud_current_z_max_m > cloud_current_z_min_m");
-    }
-    pp.query("cloud_charging_current_density_A_m2", m_cloud_charging_current_density_A_m2);
-    pp.query("debug_uniform_ne_low_m3", m_debug_uniform_ne_low_m3);
-    pp.query("debug_uniform_ne_radius_m", m_debug_uniform_ne_radius_m);
-    pp.query("debug_uniform_ne_z_min_m", m_debug_uniform_ne_z_min_m);
-    pp.query("debug_uniform_ne_z_max_m", m_debug_uniform_ne_z_max_m);
-    m_debug_uniform_ne_apply_once =
-        query_bool(pp, "debug_uniform_ne_apply_once", m_debug_uniform_ne_apply_once);
 
     m_air_config.low_energy_cutoff_eV = m_low_energy_cutoff_eV;
     m_air_config.photon_cutoff_eV = m_photon_cutoff_eV;
@@ -1746,7 +2378,10 @@ void RreaWarpXCoupling::ReadParameters()
             "rrea.density_profile_path requires rrea.air_density_model=altitude_profile");
     }
     std::string density_profile_altitude_column = "altitude_km_MSL";
-    std::string density_profile_value_column = "neutral_number_density_ratio_to_sea_level";
+    // Absolute density, not either of the CSV's pre-divided ratio columns:
+    // those are 1.0 at the sounding's own warm surface row, which is not a
+    // physical reference for anything.
+    std::string density_profile_value_column = "mass_density_g_cm3";
     pp.query("density_profile_altitude_column", density_profile_altitude_column);
     pp.query("density_profile_value_column", density_profile_value_column);
     m_transport_density_profile_enabled = air_density_model == "altitude_profile";
@@ -1759,121 +2394,217 @@ void RreaWarpXCoupling::ReadParameters()
             density_profile_altitude_column,
             density_profile_value_column,
             amrex::Real(1000.0),
-            amrex::Real(1.0));
+            // g/cm^3 -> kg/m^3.  The manifest reference density is not yet
+            // available here (tables load later), which is exactly why the
+            // profile stores absolute density and each consumer divides.
+            amrex::Real(1000.0),
+            /*require_positive=*/true);
     }
     m_air_config.particle_interaction.rng_seed = m_rng_seed;
     m_air_config.particle_interaction.density_ratio = m_transport_density_ratio;
-    pp.query("transport_test_mode", m_air_config.particle_interaction.test_mode);
-    pp.query("transport_event_weight", m_air_config.particle_interaction.event_weight);
-    pp.query("transport_primary_energy_eV", m_air_config.particle_interaction.primary_energy_eV);
-    pp.query("transport_secondary_energy_eV", m_air_config.particle_interaction.secondary_energy_eV);
-    pp.query("transport_photon_energy_eV", m_air_config.particle_interaction.photon_energy_eV);
-    // photon_transport_fix_2026_07/photon_beam_validator: optional test-only
-    // monoenergetic photon pencil beam driving the FIX-4A absorption-profile
-    // validator.  Default macro count 0 => never injects => production decks are
-    // unaffected and byte-identical.
-    {
-        long long photon_beam_macros = 0;
-        pp.query("transport_photon_beam_macros", photon_beam_macros);
-        m_air_config.particle_interaction.photon_beam_macros =
-            static_cast<std::uint64_t>(std::max(photon_beam_macros, 0LL));
-    }
-    pp.query(
-        "transport_photon_beam_energy_eV",
-        m_air_config.particle_interaction.photon_beam_energy_eV);
-    pp.query(
-        "transport_photon_beam_z0_m",
-        m_air_config.particle_interaction.photon_beam_z0_m);
-    pp.query(
-        "transport_photon_beam_radius_m",
-        m_air_config.particle_interaction.photon_beam_radius_m);
-    pp.query(
-        "transport_photon_beam_weight",
-        m_air_config.particle_interaction.photon_beam_weight);
-    pp.query(
-        "transport_photon_beam_inject_step",
-        m_air_config.particle_interaction.photon_beam_inject_step);
     pp.query(
         "transport_max_optical_depth_per_substep",
         m_air_config.particle_interaction.max_optical_depth_per_substep);
     long long max_subcycles =
         static_cast<long long>(m_air_config.particle_interaction.max_subcycles);
     pp.query("transport_max_subcycles", max_subcycles);
+    if (max_subcycles <= 0) {
+        amrex::Abort(
+            "rrea.transport_max_subcycles must be a positive integer; zero and "
+            "negative values are invalid and are not coerced");
+    }
     m_air_config.particle_interaction.max_subcycles =
-        static_cast<std::uint64_t>(std::max(max_subcycles, 1LL));
+        static_cast<std::uint64_t>(max_subcycles);
+    // dt_fix_2026_07: the substep-interleaved engine, the field-magnitude
+    // demotion gate, and the newborn residual advance are UNCONDITIONAL.
+    // The short-lived legacy/attribution toggles were removed 2026-07-22
+    // (user decision: the legacy physics was wrong, no runtime mode for it);
+    // fail closed if a deck still carries one.
+    for (char const* retired : {
+             "transport_charged_sequencing",
+             "transport_demotion_gate",
+             "transport_newborn_residual_advance"}) {
+        if (pp.contains(retired)) {
+            amrex::Abort(
+                std::string("rrea.") + retired
+                + " is retired: the dt_fix_2026_07 substep engine, "
+                  "field-magnitude demotion gate, and newborn residual "
+                  "advance are unconditional. Remove the input.");
+        }
+    }
     pp.query(
-        "transport_table_energy_guard_fraction",
-        m_air_config.particle_interaction.table_energy_guard_fraction);
-    m_air_config.particle_interaction.debug_disable_photon_feedback =
-        query_bool(pp, "debug_disable_photon_feedback", false);
+        "transport_max_gs_collisions_per_substep",
+        m_air_config.particle_interaction.transport_max_gs_collisions_per_substep);
     pp.query(
-        "debug_photon_feedback_rate_scale",
-        m_air_config.particle_interaction.debug_photon_feedback_rate_scale);
+        "transport_gs_total_collision_cap",
+        m_air_config.particle_interaction.transport_gs_total_collision_cap);
     pp.query(
-        "debug_bremsstrahlung_rate_scale",
-        m_air_config.particle_interaction.debug_bremsstrahlung_rate_scale);
+        "transport_max_field_impulse_fraction",
+        m_air_config.particle_interaction.transport_max_field_impulse_fraction);
     pp.query(
-        "debug_compton_channel_scale",
-        m_air_config.particle_interaction.debug_compton_channel_scale);
-    pp.query(
-        "debug_photoelectric_channel_scale",
-        m_air_config.particle_interaction.debug_photoelectric_channel_scale);
-    pp.query(
-        "debug_pair_channel_scale",
-        m_air_config.particle_interaction.debug_pair_channel_scale);
-    pp.query(
-        "debug_positron_bremsstrahlung_rate_scale",
-        m_air_config.particle_interaction.debug_positron_bremsstrahlung_rate_scale);
+        "transport_field_impulse_floor_eV",
+        m_air_config.particle_interaction.transport_field_impulse_floor_eV);
+    auto const require_positive_finite = [](amrex::Real value, char const* name) {
+        if (!std::isfinite(static_cast<double>(value))
+            || value <= amrex::Real(0.0)) {
+            amrex::Abort(
+                std::string("rrea.") + name + " must be finite and positive");
+        }
+    };
+    require_positive_finite(
+        m_air_config.particle_interaction.transport_max_gs_collisions_per_substep,
+        "transport_max_gs_collisions_per_substep");
+    require_positive_finite(
+        m_air_config.particle_interaction.transport_gs_total_collision_cap,
+        "transport_gs_total_collision_cap");
+    require_positive_finite(
+        m_air_config.particle_interaction.transport_max_field_impulse_fraction,
+        "transport_max_field_impulse_fraction");
+    require_positive_finite(
+        m_air_config.particle_interaction.transport_field_impulse_floor_eV,
+        "transport_field_impulse_floor_eV");
+    if (m_air_config.particle_interaction.transport_gs_total_collision_cap
+        > amrex::Real(1.0e6)) {
+        amrex::Abort(
+            "rrea.transport_gs_total_collision_cap above 1e6 is not "
+            "meaningful (the GS sampler is isotropic long before that) and "
+            "risks integer overflow in the substep drivers");
+    }
+    if (m_air_config.particle_interaction.max_subcycles > 16383U) {
+        // The repeated-hazard RNG layout gives the transport segment 14 bits.
+        // Event ordinals and transient lineages have their own checked fields
+        // and reject the still-uncommitted transaction if they overflow.
+        // Production decks run 8192; fail closed at input parsing instead of
+        // reaching an unrepresentable late segment.
+        amrex::Abort(
+            "rrea.transport_max_subcycles > 16383 is incompatible with the "
+            "newborn residual-advance RNG packing (14-bit fields)");
+    }
+    if (pp.contains("transport_table_energy_guard_fraction")) {
+        amrex::Abort(
+            "rrea.transport_table_energy_guard_fraction is retired: it was an "
+            "arbitrary dead input. Remove it; schema-6 uses the exact inclusive "
+            "certified table ranges.");
+    }
+    for (char const* retired_name : {
+             "debug_disable_photon_feedback",
+             "debug_photon_feedback_rate_scale",
+             "debug_bremsstrahlung_rate_scale",
+             "debug_compton_channel_scale",
+             "debug_photoelectric_channel_scale",
+             "debug_pair_channel_scale",
+             "debug_positron_bremsstrahlung_rate_scale"}) {
+        if (pp.contains(retired_name)) {
+            amrex::Abort(
+                std::string("rrea.") + retired_name
+                + " is retired; all photon and charged-particle production "
+                  "rates are physical and always enabled.");
+        }
+    }
+    m_air_config.particle_interaction.debug_disable_hard_moller_secondaries =
+        query_bool(pp, "debug_disable_hard_moller_secondaries", false);
     m_air_config.particle_interaction.strict_transport_guards =
         query_bool(pp, "transport_strict_guards", true);
+    if (m_enabled && !RreaTransportSubcycleControlsValid(
+            m_air_config.particle_interaction,
+            /*require_strict_guards=*/true)) {
+        amrex::Abort(
+            "Schema-6 production transport requires "
+            "rrea.transport_strict_guards=1, a finite positive "
+            "rrea.transport_max_optical_depth_per_substep, and a positive "
+            "rrea.transport_max_subcycles");
+    }
 
-    auto const validate_debug_scale = [](amrex::Real value, char const* name) {
-        if (!std::isfinite(static_cast<double>(value)) || value < amrex::Real(0.0)) {
-            amrex::Abort(std::string("rrea.") + name + " must be finite and nonnegative");
+    // A production physics epoch may not use validation shortcuts to bypass
+    // the schema-6 manifest/model authority or the coupled EM contract.  The
+    // separate validation model is retained for static/fixed-source fixtures
+    // that never claim production transport.
+    if (m_enabled) {
+        bool const production_model =
+            m_transport_model == kProductionTransportModel;
+        bool const validation_model =
+            m_transport_model == kValidationTransportModel;
+        if (!production_model && !validation_model) {
+            amrex::Abort(
+                "Enabled schema-6 RREA requires rrea.transport_model="
+                "rrea_mc_pic_v6_geant4_10_7_4p04, or the explicitly "
+                "non-production rrea_schema6_validation_debug fixture model.");
         }
-    };
-    validate_debug_scale(
-        m_air_config.particle_interaction.debug_photon_feedback_rate_scale,
-        "debug_photon_feedback_rate_scale");
-    validate_debug_scale(
-        m_air_config.particle_interaction.debug_bremsstrahlung_rate_scale,
-        "debug_bremsstrahlung_rate_scale");
-    validate_debug_scale(
-        m_air_config.particle_interaction.debug_compton_channel_scale,
-        "debug_compton_channel_scale");
-    validate_debug_scale(
-        m_air_config.particle_interaction.debug_photoelectric_channel_scale,
-        "debug_photoelectric_channel_scale");
-    validate_debug_scale(
-        m_air_config.particle_interaction.debug_pair_channel_scale,
-        "debug_pair_channel_scale");
-    validate_debug_scale(
-        m_air_config.particle_interaction.debug_positron_bremsstrahlung_rate_scale,
-        "debug_positron_bremsstrahlung_rate_scale");
+        if (production_model) {
+            if (m_interaction_table_manifest_path.empty()
+                || !is_sha256_hex(
+                    m_expected_interaction_table_manifest_sha256)) {
+                amrex::Abort(
+                    "Schema-6 production requires an interaction-table manifest "
+                    "and exact 64-hex manifest SHA before any state mutation.");
+            }
+            if (m_debug_disable_transport
+                || m_debug_skip_poisson_solve
+                || m_debug_disable_field_copyback
+                || m_air_config.debug_fixed_ionization_source) {
+                amrex::Abort(
+                    "Schema-6 production transport forbids "
+                    "rrea.debug_disable_transport, "
+                    "rrea.debug_skip_poisson_solve, "
+                    "rrea.debug_disable_field_copyback, and "
+                    "rrea.debug_fixed_ionization_source. Use "
+                    "rrea_schema6_validation_debug for non-production fixtures.");
+            }
+            bool const sensitivity_study =
+                rrea::DebugTransportSensitivityOptions().enable;
+            if (m_air_config.particle_interaction.debug_disable_hard_moller_secondaries
+                && !sensitivity_study) {
+                amrex::Abort(
+                    "Schema-6 production permits "
+                    "rrea.debug_disable_hard_moller_secondaries=1 only when "
+                    "rrea.debug_transport_sensitivity_enable=1 records an "
+                    "explicitly labeled sensitivity study.");
+            }
+            if (!m_photon_feedback_input_enabled
+                || !m_positron_transport_input_enabled) {
+                amrex::Abort(
+                    "Schema-6 production requires rrea.photon_feedback=1, "
+                    "and rrea.enable_positron_transport=1.");
+            }
+        }
+    }
 
-    // photon_transport_fix_2026_07/debug_scale_boost_warning: the per-channel
-    // debug scales are applied as call-site *thinning* only (the thinning draw
-    // uses PhotonChannel + 1000; see RreaParticleInteraction.cpp).  A value
-    // > 1 cannot boost a channel -- it is silently clamped to thinning-only (1.0).
-    // Warn so a mistuned debug_transport_sensitivity input is visible instead of
-    // being quietly ignored.  (Rate scales above keep >1 boosting semantics.)
-    auto const warn_if_channel_boost = [](amrex::Real value, char const* name) {
-        if (value > amrex::Real(1.0)) {
-            amrex::Warning(
-                std::string("rrea.") + name
-                + " > 1 is not supported: photon channel debug scales thin only, "
-                  "so this value is treated as 1.0 (no boosting).");
+    bool const initialization_audit_requested =
+        !m_debug_initialization_audit_path.empty()
+        || !m_debug_initialization_audit_base_input_sha256.empty();
+    if (initialization_audit_requested) {
+        if (m_debug_initialization_audit_path.empty()
+            || !is_sha256_hex(m_debug_initialization_audit_base_input_sha256)
+            || m_debug_initialization_audit_base_input_sha256
+                != lowercase_hex(
+                    m_debug_initialization_audit_base_input_sha256)) {
+            amrex::Abort(
+                "RREA initialization audit requires both an output path and one "
+                "lowercase base-input SHA256");
         }
-    };
-    warn_if_channel_boost(
-        m_air_config.particle_interaction.debug_compton_channel_scale,
-        "debug_compton_channel_scale");
-    warn_if_channel_boost(
-        m_air_config.particle_interaction.debug_photoelectric_channel_scale,
-        "debug_photoelectric_channel_scale");
-    warn_if_channel_boost(
-        m_air_config.particle_interaction.debug_pair_channel_scale,
-        "debug_pair_channel_scale");
+        if (m_transport_model != kValidationTransportModel
+            || !m_debug_disable_transport
+            || m_debug_skip_poisson_solve
+            || m_debug_disable_field_copyback
+            || m_air_config.debug_fixed_ionization_source) {
+            amrex::Abort(
+                "RREA initialization audit is restricted to the unmodified "
+                "rrea_schema6_validation_debug static-solve fixture");
+        }
+        if (amrex::ParallelDescriptor::NProcs() != 1) {
+            amrex::Abort("RREA initialization audit requires exactly one MPI rank");
+        }
+        std::filesystem::path const audit_path(m_debug_initialization_audit_path);
+        if (!audit_path.is_absolute()
+            || audit_path.filename().empty()
+            || !std::filesystem::is_directory(audit_path.parent_path())
+            || std::filesystem::exists(audit_path)
+            || std::filesystem::exists(audit_path.string() + ".part")) {
+            amrex::Abort(
+                "RREA initialization audit requires a fresh absolute output path "
+                "below an existing directory");
+        }
+    }
 
     m_parameters_read = true;
 }
@@ -1885,9 +2616,51 @@ void RreaWarpXCoupling::InitFromWarpX(WarpX& warpx)
         return;
     }
 
-    BuildBindings(warpx);
-    LoadSeedSchedule();
+    if (m_replace_warpx_poisson && warpx.DoFluidSpecies()) {
+        amrex::Abort(
+            "RREA Poisson replacement does not support native WarpX fluid species");
+    }
+
+    // Boundary semantics affect clipping, the cell-centered Poisson operator,
+    // and field copyback.  Reject unsupported combinations before loading
+    // tables, allocating coupled state, mutating fields, or consuming RNG.
+    validate_rrea_particle_boundary_contract(warpx);
+    validate_rrea_field_boundary_contract(warpx);
+
+    // Event-source deposition is intentionally the exact cell-centered
+    // WarpX order-1 RZ stencil.  A different particle shape would make the
+    // kinetic charge and low-energy reaction sources discretely inconsistent,
+    // so fail closed even if a non-canonical launcher bypasses Python's
+    // protected-override checks.
+    if (WarpX::nox != 1 || WarpX::noz != 1) {
+        amrex::Abort(
+            "RREA coupled transport requires algo.particle_shape=1 so event "
+            "sources match WarpX cell-centered charge deposition exactly");
+    }
+
+    // Validate the effective WarpX identities before table loading, coupled
+    // state allocation, or RNG use.  A species name alone is insufficient:
+    // user mass/charge overrides would otherwise silently change the pusher,
+    // field work, charge deposition, and conservation bookkeeping.
+    validate_rrea_managed_species(
+        warpx,
+        m_seed_species_name,
+        m_photon_species_name,
+        m_positron_species_name);
+    validate_rrea_warpx_mode_contract(
+        warpx,
+        m_seed_species_name,
+        m_photon_species_name,
+        m_positron_species_name);
+    validate_rrea_native_diag_current_deposit_contract(warpx);
+
+    // Validate the production model, approved manifest SHA, every deployed
+    // table/artifact hash, and certified cutoff contract before allocating or
+    // mutating any coupled field/fluid/event state.  This path consumes no RNG.
     LoadInteractionTables();
+    LoadSeedSchedule();
+    ValidateSeedSchedule(warpx);
+    BuildBindings(warpx);
 
     amrex::Vector<RreaEventAccumulatorLevelBinding> event_bindings;
     event_bindings.reserve(m_level_bindings.size());
@@ -1906,7 +2679,27 @@ void RreaWarpXCoupling::InitFromWarpX(WarpX& warpx)
     m_events = std::make_unique<RreaEventAccumulator>(event_bindings, 4);
     m_air_interaction = std::make_unique<RreaAirInteraction>(m_air_config);
     m_initialized = true;
+    bool const restoring = !m_pending_checkpoint_dir.empty();
     LoadPendingCheckpointIfAny();
+    m_restored_from_checkpoint = restoring;
+    m_advance->InitializeBackgroundState(
+        m_advance_config.field_initializer,
+        restoring
+            ? BackgroundFieldInitializationMode::PreserveBoundField
+            : BackgroundFieldInitializationMode::InitializeAnalyticField);
+    EnsurePreviousPositionComponents(warpx);
+    if (!restoring) {
+        m_initial_photon_alive_energy_eV = photon_species_energy(m_photon_species_name);
+    }
+    EnforcePopulationCeiling(
+        warpx, m_seed_species_name, m_max_electron_macros, 0,
+        "initial_population", -1);
+    EnforcePopulationCeiling(
+        warpx, m_photon_species_name, m_max_photon_macros, 0,
+        "initial_population", -1);
+    EnforcePopulationCeiling(
+        warpx, m_positron_species_name, m_max_positron_macros, 0,
+        "initial_population", -1);
 
     amrex::Print() << "RREA coupling initialized: implicit conductivity Poisson"
                    << ", low_energy_cutoff_eV=" << m_low_energy_cutoff_eV
@@ -1920,11 +2713,130 @@ void RreaWarpXCoupling::InitFromWarpX(WarpX& warpx)
                    << ", density_profile=" << (m_transport_density_profile_enabled ? 1 : 0)
                    << ", altitude_z0_msl_m=" << m_profile_altitude_msl_at_z0_m
                    << ", cloud_current_closure=" << (m_cloud_current_closure ? 1 : 0)
-                   << ", cloud_current_radius_m=" << m_cloud_current_radius_m
-                   << ", cloud_current_closure_mode=" << m_cloud_current_closure_mode
-                   << ", cloud_current_smooth_passes=" << m_cloud_current_smooth_passes
                    << ", rng_scheme=" << m_rng_scheme
                    << "\n";
+}
+
+void RreaWarpXCoupling::EnsurePreviousPositionComponents(WarpX& warpx)
+{
+    if (m_previous_position_components_ready) {
+        return;
+    }
+#if !defined(WARPX_DIM_RZ)
+    amrex::Abort("RREA schema-6 position capture currently requires WarpX RZ");
+#else
+    auto ensure = [](WarpXParticleContainer& species, char const* name) {
+        auto const names = species.GetRealSoANames();
+        if (std::find(names.begin(), names.end(), name) == names.end()) {
+            species.AddRealComp(name, true);
+        }
+    };
+    auto add_for_species = [&](std::string const& species_name) {
+        auto& species =
+            warpx.GetPartContainer().GetParticleContainerFromName(species_name);
+        int do_resampling = 0;
+        amrex::ParmParse species_pp(species_name);
+        species_pp.query("do_resampling", do_resampling);
+        if (do_resampling != 0) {
+            amrex::Abort(
+                "WarpX resampling is unsupported for RREA-managed species; "
+                "use rrea.population_ceiling_policy (strict_abort_v1 or "
+                "adaptive_resample_v1)");
+        }
+        ensure(species, "rrea_prev_r");
+        ensure(species, "rrea_prev_z");
+        ensure(species, "rrea_prev_theta");
+        ensure(species, "rrea_prev_ux");
+        ensure(species, "rrea_prev_uy");
+        ensure(species, "rrea_prev_uz");
+    };
+    add_for_species(m_seed_species_name);
+    add_for_species(m_photon_species_name);
+    add_for_species(m_positron_species_name);
+    m_previous_position_components_ready = true;
+#endif
+}
+
+void RreaWarpXCoupling::CaptureRreaPositionsBeforePush(WarpX& warpx, int step)
+{
+    ReadParameters();
+    if (!m_enabled) {
+        return;
+    }
+    InitFromWarpX(warpx);
+    EnsurePreviousPositionComponents(warpx);
+#if defined(WARPX_DIM_RZ)
+    auto capture = [&](std::string const& species_name) {
+        auto& species =
+            warpx.GetPartContainer().GetParticleContainerFromName(species_name);
+        for (WarpXParIter pti(species, 0); pti.isValid(); ++pti) {
+            auto& attribs = pti.GetAttribs();
+            auto* const r = attribs[PIdx::r].dataPtr();
+            auto* const z = attribs[PIdx::z].dataPtr();
+            auto* const theta = attribs[PIdx::theta].dataPtr();
+            auto* const ux = attribs[PIdx::ux].dataPtr();
+            auto* const uy = attribs[PIdx::uy].dataPtr();
+            auto* const uz = attribs[PIdx::uz].dataPtr();
+            auto* const prev_r = pti.GetAttribs("rrea_prev_r").dataPtr();
+            auto* const prev_z = pti.GetAttribs("rrea_prev_z").dataPtr();
+            auto* const prev_theta = pti.GetAttribs("rrea_prev_theta").dataPtr();
+            auto* const prev_ux = pti.GetAttribs("rrea_prev_ux").dataPtr();
+            auto* const prev_uy = pti.GetAttribs("rrea_prev_uy").dataPtr();
+            auto* const prev_uz = pti.GetAttribs("rrea_prev_uz").dataPtr();
+            long const np = pti.numParticles();
+            amrex::ParallelFor(
+                np,
+                [=] AMREX_GPU_DEVICE(long i) noexcept {
+                    prev_r[i] = r[i];
+                    prev_z[i] = z[i];
+                    prev_theta[i] = theta[i];
+                    prev_ux[i] = ux[i];
+                    prev_uy[i] = uy[i];
+                    prev_uz[i] = uz[i];
+                });
+        }
+        amrex::Gpu::streamSynchronize();
+    };
+    capture(m_seed_species_name);
+    capture(m_photon_species_name);
+    capture(m_positron_species_name);
+#endif
+    m_positions_captured_for_step = true;
+    m_positions_captured_step = step;
+    m_transport_completed_for_step = false;
+}
+
+void RreaWarpXCoupling::AfterParticlePushBeforeBoundaries(
+    WarpX& warpx,
+    int step,
+    amrex::Real time_s,
+    amrex::Real dt_s)
+{
+    ReadParameters();
+    if (!m_enabled) {
+        return;
+    }
+    InitFromWarpX(warpx);
+    if (dt_s <= amrex::Real(0.0)) {
+        amrex::Abort("RREA post-push transport requires positive dt");
+    }
+    if (!m_positions_captured_for_step || m_positions_captured_step != step) {
+        amrex::Abort(
+            "RREA post-push transport did not find a matching pre-push position snapshot");
+    }
+    RefreshDensityRatioFields();
+    BuildGatherFieldCache();
+    if (!m_debug_disable_transport && m_air_interaction) {
+        ABLASTR_PROFILE("RreaWarpXCoupling::PostPushTransport");
+        m_air_interaction->Apply(warpx, *this, step, time_s, dt_s);
+        // adaptive_resample_v1 population control runs on the committed
+        // post-transport population, before BeforeFieldSolve deposits
+        // charge (roulette conserves deposited charge in expectation;
+        // residual is zero-mean sampling noise ~1/sqrt(n_cell)).
+        ApplyAdaptivePopulationControl(warpx, step);
+    }
+    m_transport_completed_for_step = true;
+    m_transport_completed_step = step;
 }
 
 void RreaWarpXCoupling::LoadSeedSchedule()
@@ -1939,14 +2851,65 @@ void RreaWarpXCoupling::LoadSeedSchedule()
     m_schedule_loaded = true;
 }
 
+void RreaWarpXCoupling::ValidateSeedSchedule(WarpX const& warpx) const
+{
+    if (m_seed_schedule.Empty()) {
+        return;
+    }
+    if (!InteractionTablesRequired()) {
+        // Table-driven transport is off (rrea.debug_disable_transport or the
+        // fixed-ionization debug source without a manifest): the seeds only
+        // exercise injection and direct PIC deposition, and the schema-6
+        // production gate separately forbids every one of these debug
+        // switches, so there are legitimately no certified table ranges to
+        // validate against.  The direct_pic_charge and checkpoint_v2 gates
+        // and the debug smoke deck all seed particles in exactly this
+        // configuration (v12 gates analysis, 2026-07-11).
+        return;
+    }
+    if (m_interaction_tables.SchemaVersion() != 6) {
+        amrex::Abort(
+            "A nonempty RREA seed schedule requires loaded production schema-6 "
+            "interaction tables before seed validation");
+    }
+#if !defined(WARPX_DIM_RZ)
+    amrex::ignore_unused(warpx);
+    amrex::Abort("RREA production seed validation requires WarpX RZ geometry");
+#else
+    auto const electron_range =
+        m_interaction_tables.ElectronCertifiedEnergyRangeEv();
+    auto const& geometry = warpx.Geom(0);
+    try {
+        m_seed_schedule.ValidateProduction(
+            electron_range.min_eV,
+            electron_range.max_eV,
+            geometry.ProbLo(0),
+            geometry.ProbHi(0),
+            geometry.ProbLo(1),
+            geometry.ProbHi(1));
+    } catch (std::exception const& error) {
+        amrex::Abort(
+            std::string("RREA seed schedule production validation failed: ")
+            + error.what());
+    }
+#endif
+}
+
+bool RreaWarpXCoupling::InteractionTablesRequired() const
+{
+    // Single authority shared with ValidateSeedSchedule: when this is false
+    // the run performs no table-driven transport and loads no tables.
+    return !m_debug_disable_transport
+        && (!m_air_config.debug_fixed_ionization_source
+            || !m_interaction_table_manifest_path.empty());
+}
+
 void RreaWarpXCoupling::LoadInteractionTables()
 {
     if (m_interaction_tables_loaded) {
         return;
     }
-    bool const needs_tables =
-        !m_air_config.debug_fixed_ionization_source
-        || !m_interaction_table_manifest_path.empty();
+    bool const needs_tables = InteractionTablesRequired();
     if (!needs_tables) {
         m_interaction_tables_loaded = true;
         return;
@@ -1956,7 +2919,47 @@ void RreaWarpXCoupling::LoadInteractionTables()
             "RREA Milestone C transport requires "
             "rrea.interaction_table_manifest unless debug fixed source is enabled");
     }
+    if (m_expected_interaction_table_manifest_sha256.size() != 64U
+        || !std::all_of(
+            m_expected_interaction_table_manifest_sha256.begin(),
+            m_expected_interaction_table_manifest_sha256.end(),
+            [](unsigned char ch) { return std::isxdigit(ch) != 0; })) {
+        amrex::Abort(
+            "rrea.interaction_table_manifest_sha256 must be the required 64-hex manifest digest");
+    }
+    std::string const approved_manifest_sha256 =
+        lower_copy(m_expected_interaction_table_manifest_sha256);
+    // The independently approved manifest digest is the first production
+    // authority check.  Perform it before Load parses table declarations,
+    // allocates loader state, or follows any manifest-relative paths.
+    std::string const observed_manifest_sha256 =
+        rrea::RreaSha256File(m_interaction_table_manifest_path);
+    if (observed_manifest_sha256 != approved_manifest_sha256) {
+        amrex::Abort("RREA interaction table manifest SHA256 does not match the input");
+    }
     m_interaction_tables.Load(m_interaction_table_manifest_path);
+    if (m_interaction_tables.ManifestSha256() != observed_manifest_sha256) {
+        amrex::Abort(
+            "RREA interaction table manifest changed while it was being loaded");
+    }
+    if (m_transport_model.empty()
+        || m_transport_model != m_interaction_tables.TransportModel()) {
+        amrex::Abort(
+            "rrea.transport_model must exactly match the loaded interaction-table manifest");
+    }
+    m_interaction_tables.RequireProductionSchema6();
+    if (!RreaTransportSubcycleControlsValid(
+            m_air_config.particle_interaction,
+            /*require_strict_guards=*/true)) {
+        amrex::Abort(
+            "Loaded schema-6 production tables require strict, finite positive "
+            "transport subcycle controls");
+    }
+    if (m_photon_cutoff_eV != m_interaction_tables.BremsAbsoluteCutoffEv()) {
+        amrex::Abort(
+            "rrea.photon_cutoff_eV must exactly match the schema-6 tracked-brems "
+            "absolute cutoff (1000 eV); the relative cutoff is fixed at 0.05");
+    }
     amrex::Real const manifest_hard_moller_threshold =
         m_interaction_tables.HardMollerSecondaryThresholdEv();
     if (manifest_hard_moller_threshold > amrex::Real(0.0)) {
@@ -1973,6 +2976,13 @@ void RreaWarpXCoupling::LoadInteractionTables()
             m_hard_moller_secondary_threshold_eV = manifest_hard_moller_threshold;
         }
     }
+    // The deck's scalar rrea.transport_density_ratio is relative to the density
+    // the tables were generated at, so the fluid -- whose reduced mobilities are
+    // quoted at Loschmidt -- needs it re-expressed against that density instead.
+    // Deferred to here because the manifest reference is not parsed until now.
+    m_advance_config.fluid.transport_density_ratio =
+        m_transport_density_ratio * TransportReferenceDensityKgM3()
+        / kReducedMobilityReferenceDensityKgM3;
     // cutoff_threshold_coherence_warning (e-/e+ transport review 2026-07, B3):
     // the transport's demotion rule ("demote below the hard-secondary threshold
     // when locally nonrunaway") and the sub-cutoff secondary branches assume
@@ -1989,93 +2999,80 @@ void RreaWarpXCoupling::LoadInteractionTables()
                 "below the transport cutoff -- check the deck";
         amrex::Warning(warn.str());
     }
-    bool const debug_photon_off =
-        m_air_config.particle_interaction.debug_disable_photon_feedback
-        || m_air_config.particle_interaction.debug_photon_feedback_rate_scale
-            <= amrex::Real(0.0);
-    if (!m_photon_feedback_input_enabled && !debug_photon_off) {
+    if (!m_photon_feedback_input_enabled) {
         amrex::Abort(
             "the loaded RREA MC/PIC manifest requires "
-            "rrea.photon_feedback = 1 unless an explicit debug photon-off run is selected");
+            "rrea.photon_feedback = 1");
     }
-    if (!m_positron_transport_input_enabled && !debug_photon_off) {
+    if (!m_positron_transport_input_enabled) {
         amrex::Abort(
             "the loaded RREA MC/PIC manifest requires "
-            "rrea.enable_positron_transport = 1 unless an explicit debug photon-off run is selected");
+            "rrea.enable_positron_transport = 1");
     }
 
-    // photon_transport_fix_2026_07/table_range_startup_guard: fail (or warn) at
-    // load time -- not mid-run -- when a configured cutoff sits below a required
-    // table's minimum energy.  Photon-side lookups hard-abort out of range
-    // (un-clamped Interpolate), so a photon at photon_cutoff_eV < table_min, or an
-    // electron just above the brems entry threshold but below the brems table
-    // minimum, would abort a long run mid-flight; assert those fail-closed.  The
-    // positron MFP lookups instead CLAMP below the table minimum
-    // (interpolate_clamped_energy), so a cutoff below their min silently biases the
-    // [cutoff, table_min] band rather than crashing -- surface that with a one-time
-    // warning (do not hide the low-energy modeling gap) but do not abort.  A tiny
-    // relative tolerance avoids a spurious trip when table_min == cutoff exactly.
-    amrex::Real const tol = amrex::Real(1.0) + amrex::Real(1.0e-9);
-    auto abort_below = [](char const* name, amrex::Real table_min, amrex::Real cutoff) {
-        amrex::Abort(
-            std::string("RREA transport startup guard: table '") + name
-            + "' minimum energy " + std::to_string(table_min)
-            + " eV is above the configured cutoff " + std::to_string(cutoff)
-            + " eV; a particle at the cutoff would abort this run mid-flight. "
-              "Raise the cutoff or extend the table down to the cutoff.");
+    // Schema 6 has one inclusive certified range per species and every
+    // production interpolation is strict: there is no endpoint clamping or
+    // extrapolation to warn about.  Validate the configured entry energies
+    // against those authorities before transport/state mutation or RNG use.
+    auto require_in_certified_range = [](
+        char const* setting,
+        amrex::Real value_eV,
+        char const* species,
+        rrea::RreaCertifiedEnergyRange const& range) {
+        if (!std::isfinite(static_cast<double>(value_eV))
+            || !range.Contains(value_eV)) {
+            std::ostringstream message;
+            message << setting << "=" << std::setprecision(17) << value_eV
+                    << " eV is outside the schema-6 " << species
+                    << " certified inclusive range [" << range.min_eV << ", "
+                    << range.max_eV << "] eV; clamping and extrapolation are forbidden";
+            amrex::Abort(message.str());
+        }
     };
-    auto warn_clamped = [](char const* name, amrex::Real table_min, amrex::Real cutoff) {
-        amrex::Warning(
-            std::string("RREA transport startup guard: table '") + name
-            + "' minimum energy " + std::to_string(table_min)
-            + " eV is above the cutoff " + std::to_string(cutoff)
-            + " eV; particles in [cutoff, table_min] use the clamped table-minimum "
-              "value (that low-energy band's rate is biased, not crashed).");
-    };
-    amrex::Real lo = amrex::Real(0.0);
-    amrex::Real hi = amrex::Real(0.0);
-    // Fail-closed: un-clamped photon-side lookups.
-    if (m_interaction_tables.TableEnergyRangeEv("photon_interaction_mfp_air", lo, hi)
-        && lo > m_photon_cutoff_eV * tol) {
-        abort_below("photon_interaction_mfp_air", lo, m_photon_cutoff_eV);
-    }
-    if (m_interaction_tables.TableEnergyRangeEv("bremsstrahlung_mfp_air", lo, hi)
-        && lo > m_photon_cutoff_eV * tol) {
-        abort_below("bremsstrahlung_mfp_air", lo, m_photon_cutoff_eV);
-    }
-    if (m_interaction_tables.PhotonChannelEnergyRangeEv(lo, hi)
-        && lo > m_photon_cutoff_eV * tol) {
-        abort_below("photon_channel_probabilities_air", lo, m_photon_cutoff_eV);
-    }
-    if (m_interaction_tables.ConditionalCdfEnergyRangeEv("brems_photon_energy_cdf_air", lo, hi)
-        && lo > m_photon_cutoff_eV * tol) {
-        abort_below("brems_photon_energy_cdf_air", lo, m_photon_cutoff_eV);
-    }
-    if (m_interaction_tables.PhotoelectricSubshellEnergyRangeEv(lo, hi)
-        && lo > m_photon_cutoff_eV * tol) {
-        abort_below("photoelectric_subshell_cdf_air", lo, m_photon_cutoff_eV);
-    }
-    // Informational: clamped positron MFP lookups.
-    if (m_interaction_tables.TableEnergyRangeEv("positron_bremsstrahlung_mfp_air", lo, hi)
-        && lo > m_low_energy_cutoff_eV * tol) {
-        warn_clamped("positron_bremsstrahlung_mfp_air", lo, m_low_energy_cutoff_eV);
-    }
-    if (m_interaction_tables.TableEnergyRangeEv("positron_annihilation_mfp_air", lo, hi)
-        && lo > m_low_energy_cutoff_eV * tol) {
-        warn_clamped("positron_annihilation_mfp_air", lo, m_low_energy_cutoff_eV);
-    }
-    if (m_interaction_tables.TableEnergyRangeEv("positron_hard_bhabha_mfp_air", lo, hi)
-        && lo > m_low_energy_cutoff_eV * tol) {
-        warn_clamped("positron_hard_bhabha_mfp_air", lo, m_low_energy_cutoff_eV);
-    }
+    auto const electron_range = m_interaction_tables.ElectronCertifiedEnergyRangeEv();
+    auto const positron_range = m_interaction_tables.PositronCertifiedEnergyRangeEv();
+    auto const photon_range = m_interaction_tables.PhotonCertifiedEnergyRangeEv();
+    require_in_certified_range(
+        "rrea.low_energy_cutoff_eV", m_low_energy_cutoff_eV,
+        "electron", electron_range);
+    require_in_certified_range(
+        "rrea.low_energy_cutoff_eV", m_low_energy_cutoff_eV,
+        "positron", positron_range);
+    require_in_certified_range(
+        "rrea.photon_cutoff_eV", m_photon_cutoff_eV,
+        "photon", photon_range);
+    require_in_certified_range(
+        "rrea.hard_moller_secondary_threshold_eV",
+        m_hard_moller_secondary_threshold_eV,
+        "electron", electron_range);
+    require_in_certified_range(
+        "rrea.hard_moller_secondary_threshold_eV",
+        m_hard_moller_secondary_threshold_eV,
+        "positron", positron_range);
     m_interaction_tables_loaded = true;
 }
 
 void RreaWarpXCoupling::LoadPendingCheckpointIfAny()
 {
     if (!m_pending_checkpoint_dir.empty()) {
-        ReadMeshFields(m_pending_checkpoint_dir);
-        ReadMetadata(m_pending_checkpoint_dir);
+        std::string const nested = join_path(m_pending_checkpoint_dir, "rrea_checkpoint");
+        std::string const root = amrex::FileExists(join_path(nested, "metadata.json"))
+            ? nested
+            : m_pending_checkpoint_dir;
+        std::filesystem::path const complete_path =
+            std::filesystem::path(root) / "COMPLETE";
+        if (!std::filesystem::is_regular_file(complete_path)
+            || std::filesystem::is_symlink(complete_path)) {
+            amrex::Abort("RREA checkpoint v2 is incomplete (missing COMPLETE marker)");
+        }
+        if (read_binary_file(complete_path.string()) != checkpoint_complete_marker) {
+            amrex::Abort(
+                "RREA checkpoint v2 has invalid COMPLETE marker bytes; expected "
+                "exactly rrea_checkpoint_v2 followed by LF");
+        }
+        ReadMetadata(root);
+        ReadMeshFields(root);
+        ReadRankState(root);
         ++m_checkpoint_read_count;
         amrex::Print() << "RREA checkpoint restored from "
                        << m_pending_checkpoint_dir
@@ -2110,6 +3107,11 @@ void RreaWarpXCoupling::BuildBindings(WarpX& warpx)
     m_er_adapter.clear();
     m_ez_adapter.clear();
     m_density_ratio_fields.clear();
+    m_density_ratio_fields_refreshed = false;
+    m_gather_fab_cache.clear();
+    m_gather_er.clear();
+    m_gather_ez.clear();
+    m_gather_fab_cache_valid = false;
     m_using_field_adapters = false;
     m_level_bindings.reserve(finest_level + 1);
     m_rho_pic_old.reserve(finest_level + 1);
@@ -2145,7 +3147,7 @@ void RreaWarpXCoupling::BuildBindings(WarpX& warpx)
         // staggering_aware_handoff (EM/fluid review 2026-07): the solver-side
         // grids must be genuinely CELL-CENTERED.  The adapters used to reuse
         // rho's nodal-tagged BoxArray, whose boxes OVERLAP at shared node
-        // rows: NGP event deposits on a shared row landed in only one of two
+        // rows: event deposits on a shared row landed in only one of two
         // diverging fluid copies (partially invisible to the solve), volume
         // integrals double-counted those rows, and MLABecLaplacian -- a
         // cell-centered-only operator per the AMReX docs -- was fed
@@ -2168,7 +3170,7 @@ void RreaWarpXCoupling::BuildBindings(WarpX& warpx)
             m_phi_adapter.push_back(std::make_unique<amrex::MultiFab>(
                 cell_ba, rho->DistributionMap(), 1, 1));
             m_rho_adapter.push_back(std::make_unique<amrex::MultiFab>(
-                cell_ba, rho->DistributionMap(), 1, 0));
+                cell_ba, rho->DistributionMap(), 1, rho->nGrowVect()));
             m_er_adapter.push_back(std::make_unique<amrex::MultiFab>(
                 cell_ba, rho->DistributionMap(), 1, 0));
             m_ez_adapter.push_back(std::make_unique<amrex::MultiFab>(
@@ -2202,19 +3204,22 @@ void RreaWarpXCoupling::BuildBindings(WarpX& warpx)
         auto const& geom = warpx.Geom(lev);
         auto const dx = geom.CellSizeArray();
         auto const plo = geom.ProbLoArray();
+        auto const domain_lo = geom.Domain().smallEnd();
         for (amrex::MFIter mfi(density_mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
             auto const bx = mfi.tilebox();
             auto const arr = density_mf.array(mfi);
             amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
 #if (AMREX_SPACEDIM >= 2)
                 amrex::Real const z_m =
-                    plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
+                    plo[1]
+                    + (static_cast<amrex::Real>(j - domain_lo[1])
+                       + amrex::Real(0.5)) * dx[1];
 #else
                 amrex::ignore_unused(j);
                 amrex::Real const z_m = amrex::Real(0.0);
 #endif
                 amrex::ignore_unused(i, k);
-                arr(i, j, k) = TransportDensityRatioAtZ(z_m);
+                arr(i, j, k) = MobilityDensityRatioAtZ(z_m);
             });
         }
 
@@ -2239,10 +3244,41 @@ void RreaWarpXCoupling::BuildBindings(WarpX& warpx)
     if (m_using_field_adapters) {
         amrex::Print() << "RREA using cell-centered adapter MultiFabs for WarpX RZ field layouts\n";
     }
+    if (m_cd_plane_flux.Enabled()) {
+#if (AMREX_SPACEDIM < 2)
+        amrex::Abort("RREA C&D plane diagnostics require an RZ build");
+#else
+        auto const& geom = m_level_bindings.front().geom;
+        if (geom.isPeriodic(1)) {
+            amrex::Abort(
+                "RREA C&D plane diagnostics reject periodic z because wrapped "
+                "plane crossings have ambiguous signed-flux semantics");
+        }
+        if (m_cd_plane_core_radius_m > geom.ProbHi(0)
+            || m_cd_plane_core_radius_m <= geom.ProbLo(0)) {
+            amrex::Abort(
+                "rrea.cd_plane_core_radius_m must lie inside the radial domain");
+        }
+        for (amrex::Real const plane_z_m : m_cd_plane_flux.PlaneZ()) {
+            if (!(plane_z_m > geom.ProbLo(1) && plane_z_m < geom.ProbHi(1))) {
+                amrex::Abort(
+                    "every rrea.cd_plane_z_m location must lie strictly inside "
+                    "the non-periodic axial domain");
+            }
+        }
+#endif
+    }
 }
 
 void RreaWarpXCoupling::RefreshDensityRatioFields()
 {
+    // fluid_hot_loop_opt_2026_07: the transport density ratio is a static
+    // z-profile, so re-evaluating it over the whole mesh every step is pure
+    // waste.  Refresh once per (re)binding; m_density_ratio_fields_refreshed
+    // is cleared wherever the level bindings are rebuilt.
+    if (m_density_ratio_fields_refreshed) {
+        return;
+    }
     for (int lev = 0; lev < static_cast<int>(m_density_ratio_fields.size()); ++lev) {
         if (!m_density_ratio_fields[lev] || lev >= static_cast<int>(m_level_bindings.size())) {
             continue;
@@ -2251,22 +3287,26 @@ void RreaWarpXCoupling::RefreshDensityRatioFields()
         auto const& geom = m_level_bindings[lev].geom;
         auto const dx = geom.CellSizeArray();
         auto const plo = geom.ProbLoArray();
+        auto const domain_lo = geom.Domain().smallEnd();
         for (amrex::MFIter mfi(density_mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
             auto const bx = mfi.tilebox();
             auto const arr = density_mf.array(mfi);
             amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
 #if (AMREX_SPACEDIM >= 2)
                 amrex::Real const z_m =
-                    plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
+                    plo[1]
+                    + (static_cast<amrex::Real>(j - domain_lo[1])
+                       + amrex::Real(0.5)) * dx[1];
 #else
                 amrex::ignore_unused(j);
                 amrex::Real const z_m = amrex::Real(0.0);
 #endif
                 amrex::ignore_unused(i, k);
-                arr(i, j, k) = TransportDensityRatioAtZ(z_m);
+                arr(i, j, k) = MobilityDensityRatioAtZ(z_m);
             });
         }
     }
+    m_density_ratio_fields_refreshed = true;
 }
 
 void RreaWarpXCoupling::AuditLevelLayouts(int lev) const
@@ -2282,51 +3322,310 @@ void RreaWarpXCoupling::AuditLevelLayouts(int lev) const
     AMREX_ALWAYS_ASSERT(binding.efield_z->nComp() == 1);
 }
 
-void RreaWarpXCoupling::CopyWarpXFieldsToAdapters()
+void RreaWarpXCoupling::DepositParticleChargeToRreaGrid(WarpX& warpx)
 {
     if (!m_using_field_adapters) {
         return;
     }
-    for (int lev = 0; lev < static_cast<int>(m_level_bindings.size()); ++lev) {
-        if (m_rho_adapter[lev]) {
-            // staggering_aware_handoff: node -> cell-center bilinear average
-            // (WarpX RZ rho is fully nodal); removes the half-cell charge
-            // misregistration relative to the fluid/solver grid.
-            interp_native_to_cell(
-                *m_native_rho[lev],
-                *m_rho_adapter[lev],
-                m_level_bindings[lev].geom);
+    ablastr::fields::MultiLevelScalarField rho_cell;
+    rho_cell.reserve(m_rho_adapter.size());
+    for (auto const& rho : m_rho_adapter) {
+        if (!rho) {
+            amrex::Abort("RREA direct cell deposition is missing a rho adapter");
+        }
+        rho_cell.push_back(rho.get());
+    }
+    warpx.GetPartContainer().DepositCharge(rho_cell, amrex::Real(0.0));
+    for (int lev = 0; lev < static_cast<int>(rho_cell.size()); ++lev) {
+        auto& rho = *rho_cell[lev];
+        ablastr::utils::communication::SumBoundary(
+            rho,
+            0,
+            rho.nComp(),
+            rho.nGrowVect(),
+            rho.nGrowVect(),
+            WarpX::do_single_precision_comms,
+            m_level_bindings[lev].geom.periodicity());
+    }
+}
+
+void RreaWarpXCoupling::ApplyAdaptivePopulationControl(WarpX& warpx, int step)
+{
+    // adaptive_resample_v1 (2026-07-17, estimator fixed 2026-07-18):
+    // step-boundary unbiased population control.  Runs on the COMMITTED
+    // population after transport + secondary creation and before charge
+    // deposition, uniformly over every macro regardless of origin channel.
+    // Every observable in this engine is a weight sum, and plain
+    // Horvitz-Thompson roulette (survive p=1/2, survivor weight x2)
+    // preserves E[w] PER PARTICLE, hence every observable's expectation
+    // exactly.  Deposited charge is conserved in expectation with
+    // zero-mean white noise ~1/sqrt(n_cell) per round — the same order as
+    // the inherent PIC shot noise of the capped population.  Contrast with
+    // the retired 0e423db roulette: that pass acted only on batched
+    // secondary spawns (channel-biased), was not rank-order invariant, and
+    // its p-floor pinned the population at the hard ceiling.
+    if (m_population_ceiling_policy != "adaptive_resample_v1") {
+        return;
+    }
+    if (m_population_control_interval <= 0
+        || step % m_population_control_interval != 0) {
+        return;
+    }
+    if (m_population_target_electron_macros > 0) {
+        AdaptiveResampleOneSpecies(
+            warpx, m_seed_species_name,
+            m_population_target_electron_macros, step, true);
+    }
+    // No photon branch: rrea.population_target_photon_macros > 0 is
+    // rejected fail-closed at input parsing — photon roulette would change
+    // the realized alive photon energy, which the strict photon transport
+    // ledger does not account for (it would Abort at the first thin).
+    if (m_population_target_positron_macros > 0) {
+        // Positron resample energy shares the electron counters; no strict
+        // in-run charged-energy ledger gates it (the photon ledger's
+        // annihilation flow is tallied at realization time, so killing a
+        // positron macro before it annihilates stays consistent).
+        AdaptiveResampleOneSpecies(
+            warpx, m_positron_species_name,
+            m_population_target_positron_macros, step, true);
+    }
+}
+
+void RreaWarpXCoupling::AdaptiveResampleOneSpecies(
+    WarpX& warpx,
+    std::string const& species_name,
+    long target,
+    int step,
+    bool track_kinetic_energy)
+{
+#if defined(WARPX_DIM_RZ)
+    auto& species =
+        warpx.GetPartContainer().GetParticleContainerFromName(species_name);
+    amrex::Long count = species.TotalNumberOfParticles(true, false);
+    double const split_min_w =
+        static_cast<double>(m_population_split_min_weight);
+
+    // ---------------- THIN: halving rounds ----------------
+    // Plain Horvitz-Thompson roulette: each macro survives with p = 1/2 and
+    // survivors double their weight (w -> w/p).  E[w'] = w PER PARTICLE, so
+    // every weight-sum observable keeps its expectation exactly, with no
+    // orphan mechanism.  The deposited charge is conserved in expectation
+    // with zero-mean white sampling noise ~1/sqrt(n_cell) per round — the
+    // same order as the inherent PIC shot noise of the capped population.
+    // (A per-cell renormalization variant was removed 2026-07-18: it was a
+    // ratio estimator — biased for heterogeneous weights — and silently
+    // deleted the weight of cells whose macros all died; it also could not
+    // conserve the actual shape-factor-1 deposition anyway.)
+    int round = 0;
+    while (RreaAdaptiveResampleAction(count, target, split_min_w)
+           == RreaResampleAction::Thin) {
+        ++round;
+        if (round > 64) {
+            amrex::Abort("adaptive_resample_v1: runaway thin-round loop");
+        }
+        std::uint64_t killed_n = 0;
+        amrex::Real killed_w = amrex::Real(0.0);
+        amrex::Real killed_e = amrex::Real(0.0);
+        amrex::Real surv_before_w = amrex::Real(0.0);
+        amrex::Real surv_after_w = amrex::Real(0.0);
+        amrex::Real boost_e = amrex::Real(0.0);
+        bool any_invalidated = false;
+        for (WarpXParIter pti(species, 0); pti.isValid(); ++pti) {
+            auto& tile = pti.GetParticleTile();
+            auto& attribs = pti.GetAttribs();
+            auto* const w_data = attribs[PIdx::w].dataPtr();
+            auto* const ux_data = attribs[PIdx::ux].dataPtr();
+            auto* const uy_data = attribs[PIdx::uy].dataPtr();
+            auto* const uz_data = attribs[PIdx::uz].dataPtr();
+            long const np = pti.numParticles();
+            for (long ip = 0; ip < np; ++ip) {
+                auto particle_id = tile.id(static_cast<int>(ip));
+                if (!particle_id.is_valid()) {
+                    continue;
+                }
+                amrex::Real const w = w_data[ip];
+                std::uint64_t const rng_particle_id =
+                    static_cast<std::uint64_t>(std::llabs(
+                        static_cast<amrex::Long>(particle_id)))
+                    ^ (static_cast<std::uint64_t>(
+                           tile.cpu(static_cast<int>(ip)))
+                       << 40);
+                // One primitive, shared with the native smoke that pins its
+                // unbiasedness -- do not reimplement the rule inline.
+                auto const outcome = RreaAdaptiveResampleRouletteOutcome(
+                    m_rng_seed,
+                    rng_particle_id,
+                    static_cast<std::uint64_t>(step),
+                    static_cast<std::uint64_t>(round),
+                    static_cast<double>(w));
+                amrex::Real const energy =
+                    track_kinetic_energy
+                        ? RreaKineticEnergyEvFromProperVelocity(
+                            ux_data[ip], uy_data[ip], uz_data[ip])
+                        : amrex::Real(0.0);
+                if (outcome.kill) {
+                    ++killed_n;
+                    killed_w += w;
+                    killed_e += w * energy;
+                    particle_id.make_invalid();
+                    any_invalidated = true;
+                } else {
+                    surv_before_w += w;
+                    w_data[ip] =
+                        static_cast<amrex::Real>(outcome.boosted_weight);
+                    surv_after_w += w_data[ip];
+                    boost_e += w * energy;  // survivor gain = pre-round w
+                }
+            }
+        }
+
+        // Exact rank-local identity of plain roulette: each survivor gains
+        // exactly its pre-round weight, so the total boost equals the
+        // survivors' pre-round weight sum.  Fail closed on violation.
+        amrex::Real const boost_w = surv_after_w - surv_before_w;
+        amrex::Real const scale =
+            std::max(std::abs(surv_before_w), amrex::Real(1.0));
+        if (std::abs(boost_w - surv_before_w) > amrex::Real(1.0e-12) * scale) {
+            amrex::Abort(
+                "adaptive_resample_v1: roulette boost identity violated "
+                "(boost " + std::to_string(static_cast<double>(boost_w))
+                + " vs survivor pre-weight "
+                + std::to_string(static_cast<double>(surv_before_w)) + ")");
+        }
+        m_resample_killed_count += killed_n;
+        m_resample_killed_weight += killed_w;
+        m_resample_killed_energy_eV += killed_e;
+        // Structurally zero since the 2026-07-18 fix (kept for ledger and
+        // checkpoint layout compatibility; validators assert it stays 0).
+        m_resample_orphan_weight += amrex::Real(0.0);
+        m_resample_boost_weight += boost_w;
+        m_resample_boost_energy_eV += boost_e;
+        ++m_resample_thin_rounds;
+
+        if (any_invalidated) {
+            species.deleteInvalidParticles();
+        }
+        count = species.TotalNumberOfParticles(true, false);
+    }
+
+    // ---------------- SPLIT: one doubling round ----------------
+    if (RreaAdaptiveResampleAction(count, target, split_min_w)
+        == RreaResampleAction::Split) {
+        amrex::Vector<amrex::ParticleReal> cx;
+        amrex::Vector<amrex::ParticleReal> cy;
+        amrex::Vector<amrex::ParticleReal> cz;
+        amrex::Vector<amrex::ParticleReal> cpx;
+        amrex::Vector<amrex::ParticleReal> cpy;
+        amrex::Vector<amrex::ParticleReal> cpz;
+        amrex::Vector<amrex::ParticleReal> cw;
+        {
+            for (WarpXParIter pti(species, 0); pti.isValid(); ++pti) {
+                auto& tile = pti.GetParticleTile();
+                auto& attribs = pti.GetAttribs();
+                auto* const r_data = attribs[PIdx::r].dataPtr();
+                auto* const z_data = attribs[PIdx::z].dataPtr();
+                auto* const theta_data = attribs[PIdx::theta].dataPtr();
+                auto* const w_data = attribs[PIdx::w].dataPtr();
+                auto* const ux_data = attribs[PIdx::ux].dataPtr();
+                auto* const uy_data = attribs[PIdx::uy].dataPtr();
+                auto* const uz_data = attribs[PIdx::uz].dataPtr();
+                long const np = pti.numParticles();
+                for (long ip = 0; ip < np; ++ip) {
+                    auto particle_id = tile.id(static_cast<int>(ip));
+                    if (!particle_id.is_valid()) {
+                        continue;
+                    }
+                    // One primitive, pinned by the native smoke -- do not
+                    // reimplement the rule inline.
+                    auto const outcome = RreaAdaptiveResampleSplitOutcome(
+                        static_cast<double>(w_data[ip]), split_min_w);
+                    if (!outcome.split) {
+                        continue;
+                    }
+                    amrex::Real const child_w =
+                        static_cast<amrex::Real>(outcome.child_weight);
+                    w_data[ip] = child_w;
+                    amrex::Real const r = r_data[ip];
+                    amrex::Real const theta = theta_data[ip];
+                    cx.push_back(static_cast<amrex::ParticleReal>(
+                        r * std::cos(theta)));
+                    cy.push_back(static_cast<amrex::ParticleReal>(
+                        r * std::sin(theta)));
+                    cz.push_back(
+                        static_cast<amrex::ParticleReal>(z_data[ip]));
+                    cpx.push_back(
+                        static_cast<amrex::ParticleReal>(ux_data[ip]));
+                    cpy.push_back(
+                        static_cast<amrex::ParticleReal>(uy_data[ip]));
+                    cpz.push_back(
+                        static_cast<amrex::ParticleReal>(uz_data[ip]));
+                    cw.push_back(
+                        static_cast<amrex::ParticleReal>(child_w));
+                }
+            }
+        }
+        amrex::Long global_clone_count =
+            static_cast<amrex::Long>(cx.size());
+        amrex::ParallelDescriptor::ReduceLongSum(global_clone_count);
+        if (global_clone_count > 0) {
+            // Exact, unbiased: each split moves half the parent weight to an
+            // identical clone; Monte-Carlo transport decorrelates the pair.
+            amrex::Real clone_w_total = amrex::Real(0.0);
+            for (auto const w : cw) {
+                clone_w_total += static_cast<amrex::Real>(w);
+            }
+            amrex::Vector<amrex::Vector<amrex::ParticleReal>> attr_real;
+            attr_real.push_back(cw);
+            int const nattr_real = append_rrea_previous_position_attributes(
+                species, cx, cy, cz, cpx, cpy, cpz, attr_real);
+            amrex::Vector<amrex::Vector<int>> attr_int;
+            species.AddNParticles(
+                0,
+                static_cast<long>(cx.size()),
+                cx, cy, cz, cpx, cpy, cpz,
+                nattr_real, attr_real, 0, attr_int, 1);
+            m_resample_split_count += static_cast<std::uint64_t>(cx.size());
+            m_resample_split_weight += clone_w_total;
         }
     }
+#else
+    amrex::ignore_unused(warpx, species_name, target, step,
+                         track_kinetic_energy);
+    amrex::Abort("adaptive_resample_v1 requires the WarpX RZ build");
+#endif
 }
 
 void RreaWarpXCoupling::CopyAdaptersToWarpXFields()
 {
-    if (!m_using_field_adapters) {
-        return;
-    }
     for (int lev = 0; lev < static_cast<int>(m_level_bindings.size()); ++lev) {
+        auto const& periodicity = m_level_bindings[lev].geom.periodicity();
         // staggering_aware_handoff: cell-center -> native staggering
         // (averaging along every native NODE dim, one-sided at physical
         // edges), so the field WarpX gathers sits at the location its
         // deposition/gather kernels assume.
         if (m_phi_adapter[lev]) {
-            interp_cell_to_native(
+            rrea::InterpolateCellCenteredToNative(
                 *m_phi_adapter[lev],
                 *m_native_phi[lev],
                 m_level_bindings[lev].geom);
+        } else {
+            m_native_phi[lev]->FillBoundaryAndSync(periodicity);
         }
         if (m_er_adapter[lev]) {
-            interp_cell_to_native(
+            rrea::InterpolateCellCenteredToNative(
                 *m_er_adapter[lev],
                 *m_native_er[lev],
                 m_level_bindings[lev].geom);
+        } else {
+            m_native_er[lev]->FillBoundaryAndSync(periodicity);
         }
         if (m_ez_adapter[lev]) {
-            interp_cell_to_native(
+            rrea::InterpolateCellCenteredToNative(
                 *m_ez_adapter[lev],
                 *m_native_ez[lev],
                 m_level_bindings[lev].geom);
+        } else {
+            m_native_ez[lev]->FillBoundaryAndSync(periodicity);
         }
     }
 }
@@ -2360,33 +3659,25 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
     amrex::Real const event_window_end = time_s + dt_s;
     while (m_next_seed_event < m_seed_schedule.Size()) {
         auto const& event = m_seed_schedule.Event(m_next_seed_event);
-        if (event.time_s < time_s) {
+        // Window and momentum rules are single primitives pinned by the
+        // seed-schedule smoke -- do not reimplement them inline.
+        auto const window_class = rrea::RreaSeedEventWindowClass(
+            event.time_s, time_s, event_window_end);
+        if (window_class == rrea::RreaSeedWindowClass::SkipStale) {
             ++m_next_seed_event;
             continue;
         }
-        if (event.time_s >= event_window_end) {
+        if (window_class == rrea::RreaSeedWindowClass::BeyondWindow) {
             break;
         }
         x.push_back(static_cast<amrex::ParticleReal>(event.x_m));
         y.push_back(static_cast<amrex::ParticleReal>(event.y_m));
         z.push_back(static_cast<amrex::ParticleReal>(event.z_m));
-        amrex::Real event_ux = event.ux;
-        amrex::Real event_uy = event.uy;
-        amrex::Real event_uz = event.uz;
-        amrex::Real const event_u_norm =
-            std::sqrt(event_ux * event_ux + event_uy * event_uy + event_uz * event_uz);
-        if (event.kinetic_energy_eV > amrex::Real(0.0)
-            && event_u_norm > amrex::Real(0.0)
-            && event_u_norm < amrex::Real(1.0e6)) {
-            amrex::Real const u_mag =
-                electron_proper_velocity_from_kinetic_ev(event.kinetic_energy_eV);
-            event_ux = u_mag * event_ux / event_u_norm;
-            event_uy = u_mag * event_uy / event_u_norm;
-            event_uz = u_mag * event_uz / event_u_norm;
-        }
-        ux.push_back(static_cast<amrex::ParticleReal>(event_ux));
-        uy.push_back(static_cast<amrex::ParticleReal>(event_uy));
-        uz.push_back(static_cast<amrex::ParticleReal>(event_uz));
+        auto const momentum = rrea::RreaNormalizeSeedMomentum(
+            event.ux, event.uy, event.uz, event.kinetic_energy_eV);
+        ux.push_back(static_cast<amrex::ParticleReal>(momentum.ux));
+        uy.push_back(static_cast<amrex::ParticleReal>(momentum.uy));
+        uz.push_back(static_cast<amrex::ParticleReal>(momentum.uz));
         weights.push_back(static_cast<amrex::ParticleReal>(event.weight_real_electrons));
         m_injected_physical_weight += event.weight_real_electrons;
         ++m_next_seed_event;
@@ -2398,8 +3689,17 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
     }
 
     auto& electrons = warpx.GetPartContainer().GetParticleContainerFromName(m_seed_species_name);
+    EnforcePopulationCeiling(
+        warpx,
+        m_seed_species_name,
+        m_max_electron_macros,
+        static_cast<amrex::Long>(n),
+        "scheduled_seed",
+        step);
     amrex::Vector<amrex::Vector<amrex::ParticleReal>> attr_real;
     attr_real.push_back(weights);
+    int const nattr_real = append_rrea_previous_position_attributes(
+        electrons, x, y, z, ux, uy, uz, attr_real);
     amrex::Vector<amrex::Vector<int>> attr_int;
     electrons.AddNParticles(
         0,
@@ -2410,7 +3710,7 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
         ux,
         uy,
         uz,
-        1,
+        nattr_real,
         attr_real,
         0,
         attr_int,
@@ -2429,11 +3729,98 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
                    << "\n";
 }
 
-void RreaWarpXCoupling::ResetEventSources(int lev)
+void RreaWarpXCoupling::EnforcePopulationCeiling(
+    WarpX& warpx,
+    std::string const& species_name,
+    long ceiling,
+    amrex::Long global_candidates,
+    char const* origin,
+    int step,
+    amrex::Long global_removals) const
 {
-    if (m_events) {
-        m_events->Reset(lev);
+    if (ceiling == 0) {
+        return;
     }
+    auto& species =
+        warpx.GetPartContainer().GetParticleContainerFromName(species_name);
+    // Terminal interaction parents are marked invalid during assembly and are
+    // therefore already absent here.  global_removals contains only still-valid
+    // parents scheduled for absorbing-boundary deletion after this hook.
+    amrex::Long const current = species.TotalNumberOfParticles(true, false);
+    amrex::Long const cap = static_cast<amrex::Long>(ceiling);
+    if (current < 0 || global_candidates < 0 || global_removals < 0
+        || global_removals > current) {
+        amrex::Abort(
+            "RREA secondary transaction reported an invalid parent-removal count for "
+            + species_name);
+    }
+    std::uint64_t projected = 0;
+    bool const fits = RreaStrictPopulationProjection(
+        static_cast<std::uint64_t>(current),
+        static_cast<std::uint64_t>(global_removals),
+        static_cast<std::uint64_t>(global_candidates),
+        static_cast<std::uint64_t>(cap),
+        projected,
+        /*reject_equality=*/m_cd_plane_flux.Enabled());
+    if (fits) {
+        return;
+    }
+
+    collective_create_dir_all(m_output_dir);
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        std::ofstream output(
+            join_path(m_output_dir, "ceiling_abort.json"),
+            std::ios::out | std::ios::trunc);
+        output << "{\n"
+               << "  \"schema\": \"rrea_population_ceiling_abort_v1\",\n"
+               << "  \"policy\": \"strict_abort_v1\",\n"
+               << "  \"step\": " << step << ",\n"
+               << "  \"origin\": \"" << json_escape(origin ? origin : "unknown") << "\",\n"
+               << "  \"species\": \"" << json_escape(species_name) << "\",\n"
+               << "  \"current\": " << current << ",\n"
+               << "  \"candidates\": " << global_candidates << ",\n"
+               << "  \"removals\": " << global_removals << ",\n"
+               << "  \"projected\": " << projected << ",\n"
+               << "  \"ceiling\": " << cap << "\n"
+               << "}\n";
+    }
+    amrex::ParallelDescriptor::Barrier();
+    std::ostringstream message;
+    message << "RREA strict population ceiling "
+            << (m_cd_plane_flux.Enabled() ? "reached or exceeded" : "exceeded")
+            << " for " << species_name
+            << " at step " << step << " (origin=" << (origin ? origin : "unknown")
+            << ", current=" << current << ", candidates=" << global_candidates
+            << ", removals=" << global_removals
+            << ", projected=" << projected << ", ceiling=" << cap << ")";
+    amrex::Abort(message.str());
+}
+
+void RreaWarpXCoupling::PreflightSecondaryBatch(
+    WarpX& warpx,
+    amrex::Long local_electron_candidates,
+    amrex::Long local_photon_candidates,
+    amrex::Long local_positron_candidates,
+    amrex::Long local_electron_removals,
+    amrex::Long local_photon_removals,
+    amrex::Long local_positron_removals,
+    char const* origin,
+    int step) const
+{
+    std::array<amrex::Long, 6> global = {
+        local_electron_candidates,
+        local_photon_candidates,
+        local_positron_candidates,
+        local_electron_removals,
+        local_photon_removals,
+        local_positron_removals};
+    amrex::ParallelDescriptor::ReduceLongSum(global.data(), global.size());
+    EnforcePopulationCeiling(
+        warpx, m_seed_species_name, m_max_electron_macros, global[0], origin, step, global[3]);
+    EnforcePopulationCeiling(
+        warpx, m_photon_species_name, m_max_photon_macros, global[1], origin, step, global[4]);
+    EnforcePopulationCeiling(
+        warpx, m_positron_species_name, m_max_positron_macros, global[2], origin, step, global[5]);
 }
 
 void RreaWarpXCoupling::AccumulateIonizationEvent(
@@ -2444,21 +3831,42 @@ void RreaWarpXCoupling::AccumulateIonizationEvent(
     amrex::Real secondary_energy_eV,
     amrex::Real energy_loss_eV)
 {
-    if (!m_events || event_weight <= amrex::Real(0.0)) {
+    if (event_weight <= amrex::Real(0.0)) {
         return;
+    }
+    if (!m_events) {
+        amrex::Abort(
+            "RREA ionization source cannot be committed because the event accumulator is unavailable");
+    }
+    if (!EventSourcePositionInDomain(lev, r_m, z_m)) {
+        amrex::Abort(
+            "RREA ionization source position is outside the half-open physical domain");
     }
 
     m_events->AddPositiveIonSource(lev, r_m, z_m, event_weight);
-    m_step_positive_ion_source_weight += event_weight;
     if (secondary_energy_eV < m_low_energy_cutoff_eV) {
         m_events->AddLowElectronSource(lev, r_m, z_m, event_weight);
-        m_step_low_electron_source_weight += event_weight;
     } else {
         // Kinetic secondary creation is the next physics milestone; keeping the
         // event out of ne_low here prevents the old double-counting failure mode.
     }
     m_events->AddIonizationDiagnostic(lev, r_m, z_m, event_weight, energy_loss_eV);
-    m_step_ionization_event_weight += event_weight;
+}
+
+bool RreaWarpXCoupling::PrepareCdElectronPlaneCrossings(
+    std::vector<RreaPlaneFluxCrossing> const& crossings,
+    RreaPlaneFluxAccumulator::PreparedUpdate& prepared) const
+{
+    if (!m_cd_plane_flux.Enabled()) {
+        return crossings.empty();
+    }
+    return m_cd_plane_flux.Accumulator().PrepareCrossings(crossings, prepared);
+}
+
+void RreaWarpXCoupling::CommitPreparedCdElectronPlaneCrossings(
+    RreaPlaneFluxAccumulator::PreparedUpdate&& prepared) noexcept
+{
+    m_cd_plane_flux.Accumulator().CommitPrepared(std::move(prepared));
 }
 
 void RreaWarpXCoupling::AccumulatePositiveIonSourceOnly(
@@ -2468,13 +3876,19 @@ void RreaWarpXCoupling::AccumulatePositiveIonSourceOnly(
     amrex::Real ion_weight,
     amrex::Real energy_loss_eV)
 {
-    if (!m_events || ion_weight <= amrex::Real(0.0)) {
+    if (ion_weight <= amrex::Real(0.0)) {
         return;
     }
+    if (!m_events) {
+        amrex::Abort(
+            "RREA positive-ion source cannot be committed because the event accumulator is unavailable");
+    }
+    if (!EventSourcePositionInDomain(lev, r_m, z_m)) {
+        amrex::Abort(
+            "RREA positive-ion source position is outside the half-open physical domain");
+    }
     m_events->AddPositiveIonSource(lev, r_m, z_m, ion_weight);
-    m_step_positive_ion_source_weight += ion_weight;
     m_events->AddIonizationDiagnostic(lev, r_m, z_m, ion_weight, energy_loss_eV);
-    m_step_ionization_event_weight += ion_weight;
 }
 
 void RreaWarpXCoupling::AccumulateLowEnergyElectron(
@@ -2484,85 +3898,24 @@ void RreaWarpXCoupling::AccumulateLowEnergyElectron(
     amrex::Real electron_weight,
     amrex::Real energy_loss_eV)
 {
-    if (!m_events || electron_weight <= amrex::Real(0.0)) {
+    if (electron_weight <= amrex::Real(0.0)) {
         return;
     }
+    if (!m_events) {
+        amrex::Abort(
+            "RREA low-energy-electron source cannot be committed because the event accumulator is unavailable");
+    }
+    if (!EventSourcePositionInDomain(lev, r_m, z_m)) {
+        amrex::Abort(
+            "RREA low-energy-electron source position is outside the half-open physical domain");
+    }
     m_events->AddLowElectronSource(lev, r_m, z_m, electron_weight);
-    m_step_low_electron_source_weight += electron_weight;
     m_events->AddIonizationDiagnostic(
         lev,
         r_m,
         z_m,
         electron_weight,
         amrex::max(energy_loss_eV, amrex::Real(0.0)));
-    m_step_ionization_event_weight += electron_weight;
-}
-
-void RreaWarpXCoupling::CreateKineticElectron(
-    WarpX& warpx,
-    amrex::Real x_m,
-    amrex::Real y_m,
-    amrex::Real z_m,
-    amrex::Real ux,
-    amrex::Real uy,
-    amrex::Real uz,
-    amrex::Real weight,
-    amrex::Real kinetic_energy_eV)
-{
-    if (weight <= amrex::Real(0.0)) {
-        return;
-    }
-
-    amrex::Real px_value = ux;
-    amrex::Real py_value = uy;
-    amrex::Real pz_value = uz;
-    amrex::Real const direction_norm =
-        std::sqrt(ux * ux + uy * uy + uz * uz);
-    if (kinetic_energy_eV > amrex::Real(0.0)) {
-        amrex::Real const u_mag =
-            electron_proper_velocity_from_kinetic_ev(kinetic_energy_eV);
-        if (direction_norm > amrex::Real(0.0)) {
-            px_value = u_mag * ux / direction_norm;
-            py_value = u_mag * uy / direction_norm;
-            pz_value = u_mag * uz / direction_norm;
-        } else {
-            px_value = amrex::Real(0.0);
-            py_value = amrex::Real(0.0);
-            pz_value = u_mag;
-        }
-    }
-
-    amrex::Vector<amrex::ParticleReal> x{static_cast<amrex::ParticleReal>(x_m)};
-    amrex::Vector<amrex::ParticleReal> y{static_cast<amrex::ParticleReal>(y_m)};
-    amrex::Vector<amrex::ParticleReal> z{static_cast<amrex::ParticleReal>(z_m)};
-    amrex::Vector<amrex::ParticleReal> px{static_cast<amrex::ParticleReal>(px_value)};
-    amrex::Vector<amrex::ParticleReal> py{static_cast<amrex::ParticleReal>(py_value)};
-    amrex::Vector<amrex::ParticleReal> pz{static_cast<amrex::ParticleReal>(pz_value)};
-    amrex::Vector<amrex::ParticleReal> weights{
-        static_cast<amrex::ParticleReal>(weight)};
-    amrex::Vector<amrex::Vector<amrex::ParticleReal>> attr_real;
-    attr_real.push_back(weights);
-    amrex::Vector<amrex::Vector<int>> attr_int;
-
-    auto& electrons = warpx.GetPartContainer().GetParticleContainerFromName(m_seed_species_name);
-    electrons.AddNParticles(
-        0,
-        1,
-        x,
-        y,
-        z,
-        px,
-        py,
-        pz,
-        1,
-        attr_real,
-        0,
-        attr_int,
-        0);
-    ++m_kinetic_secondary_electron_count;
-    m_kinetic_secondary_weight += weight;
-    m_native_seed_particle_count =
-        static_cast<std::uint64_t>(electrons.TotalNumberOfParticles());
 }
 
 void RreaWarpXCoupling::CreateLocalKineticElectrons(
@@ -2575,7 +3928,8 @@ void RreaWarpXCoupling::CreateLocalKineticElectrons(
     std::vector<amrex::Real> const& uz,
     std::vector<amrex::Real> const& weight,
     std::vector<amrex::Real> const& kinetic_energy_eV,
-    int step)
+    int step,
+    bool population_ceiling_preflighted)
 {
     std::size_t const count = x_m.size();
     if (y_m.size() != count || z_m.size() != count || ux.size() != count
@@ -2599,8 +3953,6 @@ void RreaWarpXCoupling::CreateLocalKineticElectrons(
     pz.reserve(count);
     weights.reserve(count);
 
-    std::vector<std::uint64_t> spawn_hash;
-    spawn_hash.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
         if (weight[i] <= amrex::Real(0.0)) {
             continue;
@@ -2613,7 +3965,7 @@ void RreaWarpXCoupling::CreateLocalKineticElectrons(
             std::sqrt(px_value * px_value + py_value * py_value + pz_value * pz_value);
         if (kinetic_energy_eV[i] > amrex::Real(0.0)) {
             amrex::Real const u_mag =
-                electron_proper_velocity_from_kinetic_ev(kinetic_energy_eV[i]);
+                rrea::RreaElectronProperVelocityFromKineticEv(kinetic_energy_eV[i]);
             if (direction_norm > amrex::Real(0.0)) {
                 px_value = u_mag * px_value / direction_norm;
                 py_value = u_mag * py_value / direction_norm;
@@ -2632,10 +3984,6 @@ void RreaWarpXCoupling::CreateLocalKineticElectrons(
         py.push_back(static_cast<amrex::ParticleReal>(py_value));
         pz.push_back(static_cast<amrex::ParticleReal>(pz_value));
         weights.push_back(static_cast<amrex::ParticleReal>(weight[i]));
-        std::uint64_t h = roulette_splitmix64(roulette_bits64(z_m[i]));
-        h = roulette_splitmix64(h ^ roulette_bits64(pz_value));
-        h = roulette_splitmix64(h ^ roulette_bits64(weight[i]));
-        spawn_hash.push_back(h);
     }
 
     amrex::Long global_spawn_count = static_cast<amrex::Long>(x.size());
@@ -2646,33 +3994,17 @@ void RreaWarpXCoupling::CreateLocalKineticElectrons(
 
     auto& electrons = warpx.GetPartContainer().GetParticleContainerFromName(m_seed_species_name);
 
-    // electron_positron_macro_cap: rrea.max_electron_macros now actually caps
-    // the batched kinetic-secondary population via the same weight-conserving
-    // roulette as photons.  <= 0 means no cap (branch never taken; collective
-    // TotalNumberOfParticles is called on all ranks in the same globally
-    // identical branch).  Seeds and the singular CreateKineticElectron path
-    // remain uncapped.
-    amrex::Real p_survive = amrex::Real(1.0);
-    if (m_max_electron_macros > 0) {
-        amrex::Long const current_global = electrons.TotalNumberOfParticles(true, false);
-        p_survive = macro_cap_survival_probability(
-            current_global, global_spawn_count, m_max_electron_macros);
-    }
-    if (p_survive < amrex::Real(1.0)) {
-        auto const ledger = apply_macro_roulette(
-            p_survive,
-            RngSeed(),
-            step,
-            RreaRngChannel::ElectronThinningRoulette,
-            spawn_hash,
-            x, y, z, px, py, pz, weights);
-        m_electron_roulette_killed_count += ledger.killed_count;
-        m_electron_roulette_killed_weight += ledger.killed_weight;
-        m_electron_roulette_boost_weight += ledger.boost_weight;
+    if (!population_ceiling_preflighted) {
+        EnforcePopulationCeiling(
+            warpx,
+            m_seed_species_name,
+            m_max_electron_macros,
+            global_spawn_count,
+            "electron_secondary_batch",
+            step);
     }
 
-    // Total over the final (post-roulette, boosted) survivor weights.  With no
-    // cap this is the same sum in the same order as before -> bit-identical.
+    // Total over the accepted strict-ceiling payload weights.
     amrex::Real total_weight = amrex::Real(0.0);
     for (std::size_t j = 0; j < weights.size(); ++j) {
         total_weight += static_cast<amrex::Real>(weights[j]);
@@ -2680,6 +4012,8 @@ void RreaWarpXCoupling::CreateLocalKineticElectrons(
 
     amrex::Vector<amrex::Vector<amrex::ParticleReal>> attr_real;
     attr_real.push_back(weights);
+    int const nattr_real = append_rrea_previous_position_attributes(
+        electrons, x, y, z, px, py, pz, attr_real);
     amrex::Vector<amrex::Vector<int>> attr_int;
     electrons.AddNParticles(
         0,
@@ -2690,7 +4024,7 @@ void RreaWarpXCoupling::CreateLocalKineticElectrons(
         px,
         py,
         pz,
-        1,
+        nattr_real,
         attr_real,
         0,
         attr_int,
@@ -2701,8 +4035,8 @@ void RreaWarpXCoupling::CreateLocalKineticElectrons(
 
     m_kinetic_secondary_electron_count += static_cast<std::uint64_t>(x.size());
     m_kinetic_secondary_weight += total_weight;
-    m_native_seed_particle_count =
-        static_cast<std::uint64_t>(electrons.TotalNumberOfParticles());
+    // collective_batching_2026_07: native seed count refresh deferred to
+    // diag/checkpoint writes (see RefreshNativeParticleCounts call sites).
 }
 
 void RreaWarpXCoupling::CreateLocalKineticPositrons(
@@ -2715,7 +4049,8 @@ void RreaWarpXCoupling::CreateLocalKineticPositrons(
     std::vector<amrex::Real> const& uz,
     std::vector<amrex::Real> const& weight,
     std::vector<amrex::Real> const& kinetic_energy_eV,
-    int step)
+    int step,
+    bool population_ceiling_preflighted)
 {
     std::size_t const count = x_m.size();
     if (y_m.size() != count || z_m.size() != count || ux.size() != count
@@ -2739,8 +4074,6 @@ void RreaWarpXCoupling::CreateLocalKineticPositrons(
     pz.reserve(count);
     weights.reserve(count);
 
-    std::vector<std::uint64_t> spawn_hash;
-    spawn_hash.reserve(count);
     for (std::size_t i = 0; i < count; ++i) {
         if (weight[i] <= amrex::Real(0.0)) {
             continue;
@@ -2752,7 +4085,7 @@ void RreaWarpXCoupling::CreateLocalKineticPositrons(
             std::sqrt(px_value * px_value + py_value * py_value + pz_value * pz_value);
         if (kinetic_energy_eV[i] > amrex::Real(0.0)) {
             amrex::Real const u_mag =
-                electron_proper_velocity_from_kinetic_ev(kinetic_energy_eV[i]);
+                rrea::RreaElectronProperVelocityFromKineticEv(kinetic_energy_eV[i]);
             if (direction_norm > amrex::Real(0.0)) {
                 px_value = u_mag * px_value / direction_norm;
                 py_value = u_mag * py_value / direction_norm;
@@ -2770,10 +4103,6 @@ void RreaWarpXCoupling::CreateLocalKineticPositrons(
         py.push_back(static_cast<amrex::ParticleReal>(py_value));
         pz.push_back(static_cast<amrex::ParticleReal>(pz_value));
         weights.push_back(static_cast<amrex::ParticleReal>(weight[i]));
-        std::uint64_t h = roulette_splitmix64(roulette_bits64(z_m[i]));
-        h = roulette_splitmix64(h ^ roulette_bits64(pz_value));
-        h = roulette_splitmix64(h ^ roulette_bits64(weight[i]));
-        spawn_hash.push_back(h);
     }
 
     amrex::Long global_spawn_count = static_cast<amrex::Long>(x.size());
@@ -2784,25 +4113,14 @@ void RreaWarpXCoupling::CreateLocalKineticPositrons(
 
     auto& positrons = warpx.GetPartContainer().GetParticleContainerFromName(m_positron_species_name);
 
-    // electron_positron_macro_cap: rrea.max_positron_macros roulette, same
-    // collectivity contract as the electron/photon caps.
-    amrex::Real p_survive = amrex::Real(1.0);
-    if (m_max_positron_macros > 0) {
-        amrex::Long const current_global = positrons.TotalNumberOfParticles(true, false);
-        p_survive = macro_cap_survival_probability(
-            current_global, global_spawn_count, m_max_positron_macros);
-    }
-    if (p_survive < amrex::Real(1.0)) {
-        auto const ledger = apply_macro_roulette(
-            p_survive,
-            RngSeed(),
-            step,
-            RreaRngChannel::PositronThinningRoulette,
-            spawn_hash,
-            x, y, z, px, py, pz, weights);
-        m_positron_roulette_killed_count += ledger.killed_count;
-        m_positron_roulette_killed_weight += ledger.killed_weight;
-        m_positron_roulette_boost_weight += ledger.boost_weight;
+    if (!population_ceiling_preflighted) {
+        EnforcePopulationCeiling(
+            warpx,
+            m_positron_species_name,
+            m_max_positron_macros,
+            global_spawn_count,
+            "positron_secondary_batch",
+            step);
     }
 
     amrex::Real total_weight = amrex::Real(0.0);
@@ -2812,6 +4130,8 @@ void RreaWarpXCoupling::CreateLocalKineticPositrons(
 
     amrex::Vector<amrex::Vector<amrex::ParticleReal>> attr_real;
     attr_real.push_back(weights);
+    int const nattr_real = append_rrea_previous_position_attributes(
+        positrons, x, y, z, px, py, pz, attr_real);
     amrex::Vector<amrex::Vector<int>> attr_int;
     positrons.AddNParticles(
         0,
@@ -2822,65 +4142,13 @@ void RreaWarpXCoupling::CreateLocalKineticPositrons(
         px,
         py,
         pz,
-        1,
+        nattr_real,
         attr_real,
         0,
         attr_int,
         1);
     m_positron_created_count += static_cast<std::uint64_t>(x.size());
     m_positron_created_weight += total_weight;
-}
-
-void RreaWarpXCoupling::CreatePhoton(
-    WarpX& warpx,
-    amrex::Real x_m,
-    amrex::Real y_m,
-    amrex::Real z_m,
-    amrex::Real ux,
-    amrex::Real uy,
-    amrex::Real uz,
-    amrex::Real weight,
-    amrex::Real photon_energy_eV)
-{
-    if (weight <= amrex::Real(0.0) || photon_energy_eV <= amrex::Real(0.0)) {
-        return;
-    }
-
-    amrex::Vector<amrex::ParticleReal> x{static_cast<amrex::ParticleReal>(x_m)};
-    amrex::Vector<amrex::ParticleReal> y{static_cast<amrex::ParticleReal>(y_m)};
-    amrex::Vector<amrex::ParticleReal> z{static_cast<amrex::ParticleReal>(z_m)};
-    amrex::Real const direction_norm = std::sqrt(ux * ux + uy * uy + uz * uz);
-    amrex::Real const scale = direction_norm > amrex::Real(0.0)
-        ? photon_energy_eV / direction_norm
-        : photon_energy_eV;
-    amrex::Vector<amrex::ParticleReal> px{static_cast<amrex::ParticleReal>(ux * scale)};
-    amrex::Vector<amrex::ParticleReal> py{static_cast<amrex::ParticleReal>(uy * scale)};
-    amrex::Vector<amrex::ParticleReal> pz{static_cast<amrex::ParticleReal>(
-        direction_norm > amrex::Real(0.0) ? uz * scale : photon_energy_eV)};
-    amrex::Vector<amrex::ParticleReal> weights{
-        static_cast<amrex::ParticleReal>(weight)};
-    amrex::Vector<amrex::Vector<amrex::ParticleReal>> attr_real;
-    attr_real.push_back(weights);
-    amrex::Vector<amrex::Vector<int>> attr_int;
-
-    auto& photons = warpx.GetPartContainer().GetParticleContainerFromName(m_photon_species_name);
-    photons.AddNParticles(
-        0,
-        1,
-        x,
-        y,
-        z,
-        px,
-        py,
-        pz,
-        1,
-        attr_real,
-        0,
-        attr_int,
-        0);
-    ++m_photon_created_count;
-    m_photon_created_weight += weight;
-    m_transport_photon_energy_eV += weight * photon_energy_eV;
 }
 
 void RreaWarpXCoupling::CreateLocalPhotons(
@@ -2893,7 +4161,8 @@ void RreaWarpXCoupling::CreateLocalPhotons(
     std::vector<amrex::Real> const& uz,
     std::vector<amrex::Real> const& weight,
     std::vector<amrex::Real> const& photon_energy_eV,
-    int step)
+    int step,
+    bool population_ceiling_preflighted)
 {
     std::size_t const count = x_m.size();
     if (y_m.size() != count || z_m.size() != count || ux.size() != count
@@ -2901,7 +4170,6 @@ void RreaWarpXCoupling::CreateLocalPhotons(
         || photon_energy_eV.size() != count) {
         amrex::Abort("RREA local photon batch has inconsistent vector sizes");
     }
-
     amrex::Vector<amrex::ParticleReal> x;
     amrex::Vector<amrex::ParticleReal> y;
     amrex::Vector<amrex::ParticleReal> z;
@@ -2917,29 +4185,8 @@ void RreaWarpXCoupling::CreateLocalPhotons(
     pz.reserve(count);
     weights.reserve(count);
 
-    // photon_transport_fix_2026_07/photon_macro_roulette: keep a per-surviving-
-    // macro energy (for the energy ledger) and a payload-derived hash that keys the
-    // roulette draw.  Hashing (z, energy, weight) decorrelates draws for macros
-    // with identical payloads (e.g. paired 511 keV annihilation photons).  Note
-    // the RNG key ALSO folds in the vector index j below, so the survival
-    // decision is deterministic per run but NOT invariant under per-rank spawn
-    // reordering (photon review 2026-07 -- comment corrected, behavior unchanged).
     std::vector<amrex::Real> energies;
-    std::vector<std::uint64_t> spawn_hash;
     energies.reserve(count);
-    spawn_hash.reserve(count);
-    auto const bits64 = [](amrex::Real v) {
-        double const d = static_cast<double>(v);
-        std::uint64_t u = 0;
-        std::memcpy(&u, &d, sizeof(u));
-        return u;
-    };
-    auto const splitmix64 = [](std::uint64_t v) {
-        v += 0x9e3779b97f4a7c15ULL;
-        v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        v = (v ^ (v >> 27)) * 0x94d049bb133111ebULL;
-        return v ^ (v >> 31);
-    };
 
     for (std::size_t i = 0; i < count; ++i) {
         if (weight[i] <= amrex::Real(0.0) || photon_energy_eV[i] <= amrex::Real(0.0)) {
@@ -2959,10 +4206,6 @@ void RreaWarpXCoupling::CreateLocalPhotons(
             direction_norm > amrex::Real(0.0) ? uz[i] * scale : photon_energy_eV[i]));
         weights.push_back(static_cast<amrex::ParticleReal>(weight[i]));
         energies.push_back(photon_energy_eV[i]);
-        std::uint64_t h = splitmix64(bits64(z_m[i]));
-        h = splitmix64(h ^ bits64(photon_energy_eV[i]));
-        h = splitmix64(h ^ bits64(weight[i]));
-        spawn_hash.push_back(h);
     }
 
     amrex::Long global_spawn_count = static_cast<amrex::Long>(x.size());
@@ -2973,70 +4216,17 @@ void RreaWarpXCoupling::CreateLocalPhotons(
 
     auto& photons = warpx.GetPartContainer().GetParticleContainerFromName(m_photon_species_name);
 
-    // photon_transport_fix_2026_07/photon_macro_roulette: cap the photon macro
-    // population with a weight-conserving Russian roulette.  max_photon_macros <= 0
-    // means "no cap" (default -> bit-identical, and the collective below is not
-    // called).  Every input to p_survive is a GLOBAL scalar (collective current
-    // count + reduced candidate count + the manifest cap), so all ranks compute the
-    // SAME survival probability and apply it to their own local macros; the
-    // collective TotalNumberOfParticles is called on all ranks within the same
-    // (globally identical) branch to avoid deadlock.  A p_floor keeps feedback from
-    // ever being fully suppressed, so the population may overshoot the cap by up to
-    // one batch -- documented tradeoff.
-    amrex::Real p_survive = amrex::Real(1.0);
-    if (m_max_photon_macros > 0) {
-        amrex::Long const current_global = photons.TotalNumberOfParticles(true, false);
-        amrex::Long const cap = static_cast<amrex::Long>(m_max_photon_macros);
-        if (current_global + global_spawn_count > cap) {
-            constexpr amrex::Real p_floor = amrex::Real(0.01);
-            amrex::Real const room = static_cast<amrex::Real>(cap - current_global);
-            amrex::Real const candidates = static_cast<amrex::Real>(global_spawn_count);
-            p_survive = amrex::min(
-                amrex::Real(1.0),
-                amrex::max(room / amrex::max(candidates, amrex::Real(1.0)), p_floor));
-        }
+    if (!population_ceiling_preflighted) {
+        EnforcePopulationCeiling(
+            warpx,
+            m_photon_species_name,
+            m_max_photon_macros,
+            global_spawn_count,
+            "photon_secondary_batch",
+            step);
     }
 
-    if (p_survive < amrex::Real(1.0)) {
-        amrex::Real const inv_p = amrex::Real(1.0) / p_survive;
-        std::size_t keep = 0;
-        for (std::size_t j = 0; j < spawn_hash.size(); ++j) {
-            amrex::Real const u = RreaRng::Uniform01(RreaRngKey{
-                RngSeed(),
-                spawn_hash[j],
-                static_cast<std::uint64_t>(std::max(step, 0)),
-                static_cast<std::uint64_t>(j),
-                static_cast<std::uint64_t>(RreaRngChannel::ThinningRoulette)});
-            amrex::Real const w_orig = static_cast<amrex::Real>(weights[j]);
-            if (u < p_survive) {
-                // survivor: compact into slot `keep` (keep <= j) with boosted weight
-                x[keep] = x[j];
-                y[keep] = y[j];
-                z[keep] = z[j];
-                px[keep] = px[j];
-                py[keep] = py[j];
-                pz[keep] = pz[j];
-                weights[keep] = static_cast<amrex::ParticleReal>(w_orig * inv_p);
-                energies[keep] = energies[j];
-                m_photon_roulette_boost_weight += w_orig * (inv_p - amrex::Real(1.0));
-                ++keep;
-            } else {
-                m_photon_roulette_killed_count += 1;
-                m_photon_roulette_killed_weight += w_orig;
-            }
-        }
-        x.resize(keep);
-        y.resize(keep);
-        z.resize(keep);
-        px.resize(keep);
-        py.resize(keep);
-        pz.resize(keep);
-        weights.resize(keep);
-        energies.resize(keep);
-    }
-
-    // Totals over the final (post-roulette, boosted) survivor arrays.  With no cap
-    // this is the same sum in the same order as before -> bit-identical.
+    // Totals over the accepted strict-ceiling payload arrays.
     amrex::Real total_weight = amrex::Real(0.0);
     amrex::Real total_energy = amrex::Real(0.0);
     for (std::size_t j = 0; j < weights.size(); ++j) {
@@ -3046,6 +4236,8 @@ void RreaWarpXCoupling::CreateLocalPhotons(
 
     amrex::Vector<amrex::Vector<amrex::ParticleReal>> attr_real;
     attr_real.push_back(weights);
+    int const nattr_real = append_rrea_previous_position_attributes(
+        photons, x, y, z, px, py, pz, attr_real);
     amrex::Vector<amrex::Vector<int>> attr_int;
     photons.AddNParticles(
         0,
@@ -3056,14 +4248,13 @@ void RreaWarpXCoupling::CreateLocalPhotons(
         px,
         py,
         pz,
-        1,
+        nattr_real,
         attr_real,
         0,
         attr_int,
         1);
     m_photon_created_count += static_cast<std::uint64_t>(x.size());
     m_photon_created_weight += total_weight;
-    m_transport_photon_energy_eV += total_energy;
 }
 
 void RreaWarpXCoupling::RecordTransportIonization(
@@ -3104,6 +4295,15 @@ void RreaWarpXCoupling::RecordContinuousLossPartition(
         * amrex::max(explicit_hard_moller_loss_eV, amrex::Real(0.0));
 }
 
+void RreaWarpXCoupling::RecordContinuousSoftBrems(
+    amrex::Real event_weight,
+    amrex::Real energy_eV)
+{
+    if (event_weight > amrex::Real(0.0) && energy_eV > amrex::Real(0.0)) {
+        m_photon_continuous_soft_brems_energy_eV += event_weight * energy_eV;
+    }
+}
+
 void RreaWarpXCoupling::RecordHardMollerExpectation(amrex::Real expected_event_weight)
 {
     if (expected_event_weight > amrex::Real(0.0)) {
@@ -3134,12 +4334,30 @@ void RreaWarpXCoupling::RecordPhotonInteraction(
     amrex::Real event_weight,
     amrex::Real photon_energy_eV)
 {
+    amrex::ignore_unused(photon_energy_eV);
     if (event_weight <= amrex::Real(0.0)) {
         return;
     }
     ++m_photon_interaction_count;
     m_photon_interaction_weight += event_weight;
-    m_transport_photon_energy_eV += event_weight * amrex::max(photon_energy_eV, amrex::Real(0.0));
+}
+
+void RreaWarpXCoupling::RecordPhotonEscape(
+    amrex::Real event_weight,
+    amrex::Real photon_energy_eV)
+{
+    if (event_weight > amrex::Real(0.0) && photon_energy_eV > amrex::Real(0.0)) {
+        m_photon_escaped_energy_eV += event_weight * photon_energy_eV;
+    }
+}
+
+void RreaWarpXCoupling::RecordPhotonLocalDeposit(
+    amrex::Real event_weight,
+    amrex::Real photon_energy_eV)
+{
+    if (event_weight > amrex::Real(0.0) && photon_energy_eV > amrex::Real(0.0)) {
+        m_photon_local_deposit_energy_eV += event_weight * photon_energy_eV;
+    }
 }
 
 void RreaWarpXCoupling::RecordBremsPhoton(
@@ -3155,18 +4373,21 @@ void RreaWarpXCoupling::RecordBremsPhoton(
     m_electron_brems_photon_energy_eV += event_weight * photon_energy_eV;
     m_total_brems_photon_weight += event_weight;
     m_total_brems_photon_energy_eV += event_weight * photon_energy_eV;
-    m_transport_photon_energy_eV += event_weight * photon_energy_eV;
 }
 
 void RreaWarpXCoupling::RecordComptonInteraction(
     amrex::Real event_weight,
     amrex::Real photon_energy_eV,
-    amrex::Real recoil_energy_eV)
+    amrex::Real recoil_energy_eV,
+    amrex::Real scattered_photon_energy_eV,
+    amrex::Real charged_transfer_energy_eV,
+    amrex::Real local_deposit_energy_eV)
 {
+    amrex::ignore_unused(scattered_photon_energy_eV);
     RecordPhotonInteraction(event_weight, photon_energy_eV);
     ++m_compton_interaction_count;
     m_compton_interaction_weight += event_weight;
-    if (recoil_energy_eV > amrex::Real(0.0)) {
+    if (recoil_energy_eV >= amrex::Real(0.0)) {
         m_photon_seeded_electron_weight += event_weight;
         if (recoil_energy_eV >= m_low_energy_cutoff_eV) {
             m_photon_seeded_kinetic_electron_weight += event_weight;
@@ -3176,18 +4397,28 @@ void RreaWarpXCoupling::RecordComptonInteraction(
             m_compton_low_electron_weight += event_weight;
         }
     }
-    m_transport_energy_loss_eV += event_weight * amrex::max(recoil_energy_eV, amrex::Real(0.0));
+    m_photon_to_charged_energy_eV += event_weight
+        * amrex::max(charged_transfer_energy_eV, amrex::Real(0.0));
+    m_photon_local_deposit_energy_eV += event_weight
+        * amrex::max(local_deposit_energy_eV, amrex::Real(0.0));
+    m_transport_energy_loss_eV += event_weight
+        * (amrex::max(charged_transfer_energy_eV, amrex::Real(0.0))
+           + amrex::max(local_deposit_energy_eV, amrex::Real(0.0)));
 }
 
 void RreaWarpXCoupling::RecordPhotoelectricInteraction(
     amrex::Real event_weight,
     amrex::Real photon_energy_eV,
-    amrex::Real electron_energy_eV)
+    amrex::Real electron_energy_eV,
+    amrex::Real binding_energy_eV,
+    amrex::Real charged_transfer_energy_eV,
+    amrex::Real local_deposit_energy_eV)
 {
+    amrex::ignore_unused(binding_energy_eV);
     RecordPhotonInteraction(event_weight, photon_energy_eV);
     ++m_photoelectric_interaction_count;
     m_photoelectric_interaction_weight += event_weight;
-    if (electron_energy_eV > amrex::Real(0.0)) {
+    if (electron_energy_eV >= amrex::Real(0.0)) {
         m_photon_seeded_electron_weight += event_weight;
         if (electron_energy_eV >= m_low_energy_cutoff_eV) {
             m_photon_seeded_kinetic_electron_weight += event_weight;
@@ -3198,10 +4429,14 @@ void RreaWarpXCoupling::RecordPhotoelectricInteraction(
         }
     }
     m_photon_absorbed_energy_eV += event_weight * amrex::max(photon_energy_eV, amrex::Real(0.0));
+    m_photon_to_charged_energy_eV += event_weight
+        * amrex::max(charged_transfer_energy_eV, amrex::Real(0.0));
+    m_photon_local_deposit_energy_eV += event_weight
+        * amrex::max(local_deposit_energy_eV, amrex::Real(0.0));
     // Photoelectric absorption transfers the full photon energy to local
     // charged/relaxation energy. The photoelectron kinetic energy excludes the
     // shell binding energy, so using electron_energy_eV here undercounts the
-    // transport energy ledger for shell-resolved schema-4 events.
+    // transport energy ledger for shell-resolved events.
     m_transport_energy_loss_eV += event_weight * amrex::max(photon_energy_eV, amrex::Real(0.0));
 }
 
@@ -3211,6 +4446,7 @@ void RreaWarpXCoupling::RecordPairProduction(
     amrex::Real electron_energy_eV,
     amrex::Real positron_energy_eV,
     amrex::Real recoil_electron_energy_eV,
+    amrex::Real charged_transfer_energy_eV,
     amrex::Real local_deposit_energy_eV,
     bool triplet_channel)
 {
@@ -3224,7 +4460,7 @@ void RreaWarpXCoupling::RecordPairProduction(
         ++m_pair_nuclear_count;
         m_pair_nuclear_weight += event_weight;
     }
-    if (electron_energy_eV > amrex::Real(0.0)) {
+    if (electron_energy_eV >= amrex::Real(0.0)) {
         m_photon_seeded_electron_weight += event_weight;
         if (electron_energy_eV >= m_low_energy_cutoff_eV) {
             m_photon_seeded_kinetic_electron_weight += event_weight;
@@ -3242,7 +4478,7 @@ void RreaWarpXCoupling::RecordPairProduction(
         m_photon_seeded_below_cutoff_positron_weight += event_weight;
         m_pair_below_cutoff_positron_weight += event_weight;
     }
-    if (triplet_channel && recoil_electron_energy_eV > amrex::Real(0.0)) {
+    if (triplet_channel) {
         m_photon_seeded_electron_weight += event_weight;
         if (recoil_electron_energy_eV >= m_low_energy_cutoff_eV) {
             m_photon_seeded_kinetic_electron_weight += event_weight;
@@ -3257,11 +4493,16 @@ void RreaWarpXCoupling::RecordPairProduction(
     m_pair_local_deposit_energy_eV += event_weight
         * amrex::max(local_deposit_energy_eV, amrex::Real(0.0));
     m_photon_absorbed_energy_eV += event_weight * amrex::max(photon_energy_eV, amrex::Real(0.0));
+    m_photon_local_deposit_energy_eV += event_weight
+        * amrex::max(local_deposit_energy_eV, amrex::Real(0.0));
+    m_photon_to_charged_energy_eV += event_weight
+        * amrex::max(charged_transfer_energy_eV, amrex::Real(0.0));
+    static constexpr amrex::Real electron_rest_energy_eV = kRreaElectronRestEnergyEv;
     m_transport_energy_loss_eV += event_weight
-        * (amrex::max(electron_energy_eV, amrex::Real(0.0))
-           + amrex::max(positron_energy_eV, amrex::Real(0.0))
-           + amrex::max(recoil_electron_energy_eV, amrex::Real(0.0))
-           + amrex::max(local_deposit_energy_eV, amrex::Real(0.0)));
+        * amrex::max(
+            charged_transfer_energy_eV + local_deposit_energy_eV
+                - amrex::Real(2.0) * electron_rest_energy_eV,
+            amrex::Real(0.0));
 }
 
 void RreaWarpXCoupling::RecordPositronTransport(
@@ -3309,7 +4550,6 @@ void RreaWarpXCoupling::RecordPositronBremsPhoton(
     m_positron_brems_photon_energy_eV += event_weight * photon_energy_eV;
     m_total_brems_photon_weight += event_weight;
     m_total_brems_photon_energy_eV += event_weight * photon_energy_eV;
-    m_transport_photon_energy_eV += event_weight * photon_energy_eV;
 }
 
 void RreaWarpXCoupling::RecordPositronAnnihilation(
@@ -3334,11 +4574,16 @@ void RreaWarpXCoupling::RecordPositronAnnihilation(
            + amrex::max(photon2_energy_eV, amrex::Real(0.0)));
     m_positron_annihilation_local_deposit_eV += event_weight
         * amrex::max(local_deposit_energy_eV, amrex::Real(0.0));
+    // Photons created by annihilation enter the schema-2 source flow in full.
+    // If either falls below the transport cutoff, its corresponding local
+    // deposit must therefore appear on the sink side exactly once.
+    RecordPhotonLocalDeposit(event_weight, local_deposit_energy_eV);
 }
 
 void RreaWarpXCoupling::RecordTransportGuardMetrics(
     amrex::Real hard_moller_tau,
     amrex::Real brems_tau,
+    amrex::Real electron_total_competing_tau,
     amrex::Real photon_tau,
     amrex::Real positron_tau,
     std::uint64_t subcycles,
@@ -3352,6 +4597,9 @@ void RreaWarpXCoupling::RecordTransportGuardMetrics(
     m_max_transport_hard_moller_tau =
         amrex::max(m_max_transport_hard_moller_tau, hard_moller_tau);
     m_max_transport_brems_tau = amrex::max(m_max_transport_brems_tau, brems_tau);
+    m_max_transport_electron_total_competing_tau = amrex::max(
+        m_max_transport_electron_total_competing_tau,
+        electron_total_competing_tau);
     m_max_transport_photon_tau = amrex::max(m_max_transport_photon_tau, photon_tau);
     m_max_transport_positron_tau = amrex::max(m_max_transport_positron_tau, positron_tau);
     m_max_transport_subcycles = std::max(m_max_transport_subcycles, subcycles);
@@ -3376,24 +4624,138 @@ amrex::Real RreaWarpXCoupling::LowEnergyCutoffEv() const noexcept
     return m_low_energy_cutoff_eV;
 }
 
-amrex::Real RreaWarpXCoupling::InjectedPhysicalWeight() const noexcept
-{
-    return m_injected_physical_weight;
-}
-
-amrex::Real RreaWarpXCoupling::KineticSecondaryWeight() const noexcept
-{
-    return m_kinetic_secondary_weight;
-}
-
-amrex::Real RreaWarpXCoupling::PhotonCreatedWeight() const noexcept
-{
-    return m_photon_created_weight;
-}
-
 RreaInteractionTables const& RreaWarpXCoupling::InteractionTables() const noexcept
 {
     return m_interaction_tables;
+}
+
+void RreaWarpXCoupling::BuildGatherFieldCache()
+{
+    m_gather_fab_cache.clear();
+    m_gather_fab_cache.resize(m_level_bindings.size());
+    m_gather_er.resize(m_level_bindings.size());
+    m_gather_ez.resize(m_level_bindings.size());
+    for (int lev = 0; lev < static_cast<int>(m_level_bindings.size()); ++lev) {
+        auto const& binding = m_level_bindings[lev];
+        if (binding.efield_x == nullptr || binding.efield_z == nullptr) {
+            continue;
+        }
+        auto ensure_scratch = [](std::unique_ptr<amrex::MultiFab>& scratch,
+                                 amrex::MultiFab const& source) {
+            if (!scratch || scratch->boxArray() != source.boxArray()
+                || scratch->DistributionMap() != source.DistributionMap()) {
+                scratch = std::make_unique<amrex::MultiFab>(
+                    source.boxArray(), source.DistributionMap(), 1, 1);
+            }
+            scratch->setVal(amrex::Real(0.0));
+            amrex::MultiFab::Copy(*scratch, source, 0, 0, 1, 0);
+        };
+        ensure_scratch(m_gather_er[lev], *binding.efield_x);
+        ensure_scratch(m_gather_ez[lev], *binding.efield_z);
+        m_gather_er[lev]->FillBoundary(binding.geom.periodicity());
+        m_gather_ez[lev]->FillBoundary(binding.geom.periodicity());
+
+        auto const& domain = binding.geom.Domain();
+        auto& entries = m_gather_fab_cache[lev];
+        for (amrex::MFIter mfi(*m_gather_ez[lev], false); mfi.isValid(); ++mfi) {
+            GatherFabEntry entry;
+            entry.valid = mfi.validbox() & domain;
+            entry.ez = m_gather_ez[lev]->const_array(mfi);
+            entry.er_box = mfi.fabbox();
+            entry.er = m_gather_er[lev]->const_array(mfi);
+            entry.has_er = true;
+            entries.push_back(entry);
+        }
+    }
+    m_gather_fab_cache_valid = true;
+}
+
+bool RreaWarpXCoupling::TryGatherFieldRZOnThisRank(
+    int lev,
+    amrex::Real r_m,
+    amrex::Real z_m,
+    bool allow_ghost_anchor,
+    RreaFieldSample& sample) const
+{
+    if (lev < 0 || lev >= static_cast<int>(m_level_bindings.size())) {
+        amrex::Abort("RREA field gather requested an invalid AMR level");
+    }
+    auto const& binding = m_level_bindings[lev];
+    if (binding.efield_x == nullptr || binding.efield_z == nullptr) {
+        amrex::Abort("RREA field gather has no bound Er/Ez fields");
+    }
+
+    auto const& geom = binding.geom;
+    auto const& domain = geom.Domain();
+    auto const prob_lo = geom.ProbLoArray();
+    auto const dx = geom.CellSizeArray();
+    if (!m_gather_fab_cache_valid) {
+        amrex::Abort("RREA field gather cache was not built before transport");
+    }
+    if (lev >= static_cast<int>(m_gather_fab_cache.size())) {
+        amrex::Abort("RREA field gather cache has no entry for the requested AMR level");
+    }
+    amrex::Real const fx = rrea::RreaCellCenteredGatherIndexCoordinate(
+        r_m, prob_lo[0], dx[0], domain.smallEnd(0));
+    amrex::Real const fz = rrea::RreaCellCenteredGatherIndexCoordinate(
+        z_m, prob_lo[1], dx[1], domain.smallEnd(1));
+    // One primitive, pinned by the field-gather stencil smoke (periodic
+    // ghost wrap vs one-sided clamp, radial always clamped) -- do not
+    // re-derive the index rules inline.
+    auto const build = rrea::RreaFieldGatherStencilFor(
+        fx, fz,
+        domain.smallEnd(0), domain.bigEnd(0),
+        domain.smallEnd(1), domain.bigEnd(1),
+        geom.isPeriodic(1));
+    amrex::Real const tx = build.tx;
+    amrex::Real const tz = build.tz;
+    int const i0 = build.stencil.i0;
+    int const i1 = build.stencil.i1;
+    int const j0 = build.stencil.j0;
+    int const j1 = build.stencil.j1;
+    amrex::IntVect const iv(
+        AMREX_D_DECL(build.stencil.anchor_i, build.stencil.anchor_j, 0));
+
+    auto const sample_from = [&](amrex::Array4<amrex::Real const> const& ez_arr,
+                                 amrex::Array4<amrex::Real const> const& er_arr,
+                                 bool has_er,
+                                 amrex::Box const& er_box) {
+        auto const bilinear = [&](amrex::Array4<amrex::Real const> const& f) {
+            return rrea::RreaBilinearFromCorners(
+                f(i0, j0, 0), f(i0, j1, 0), f(i1, j0, 0), f(i1, j1, 0),
+                tx, tz);
+        };
+        sample.ez_v_per_m = bilinear(ez_arr);
+        if (has_er && er_box.contains(iv)) {
+            sample.er_v_per_m = bilinear(er_arr);
+        }
+    };
+
+    rrea::RreaFieldGatherStencil2D const& stencil = build.stencil;
+
+    // Prefer the rank-local valid owner.  After WarpX pushes but before it
+    // redistributes particles, the valid owner can be remote; in that case a
+    // pre-push local FAB may still serve the lookup through its synchronized
+    // one-cell halo.  Requiring the complete four-point stencil prevents an
+    // out-of-halo Array4 access when a push went farther than that contract.
+    auto const try_entries = [&](bool ghost_anchor) {
+        for (auto const& entry : m_gather_fab_cache[lev]) {
+            if (!rrea::RreaFieldGatherEntryCanServe(
+                    entry.valid,
+                    entry.er_box,
+                    stencil,
+                    ghost_anchor)) {
+                continue;
+            }
+            sample_from(entry.ez, entry.er, entry.has_er, entry.er_box);
+            return true;
+        }
+        return false;
+    };
+    if (try_entries(false)) {
+        return true;
+    }
+    return allow_ghost_anchor && try_entries(true);
 }
 
 RreaFieldSample RreaWarpXCoupling::GatherFieldRZ(
@@ -3402,63 +4764,45 @@ RreaFieldSample RreaWarpXCoupling::GatherFieldRZ(
     amrex::Real z_m) const
 {
     RreaFieldSample sample;
-    if (lev < 0 || lev >= static_cast<int>(m_level_bindings.size())) {
+    if (TryGatherFieldRZOnThisRank(
+            lev, r_m, z_m, /*allow_ghost_anchor=*/true, sample)) {
         return sample;
     }
-    auto const& binding = m_level_bindings[lev];
-    if (binding.efield_x == nullptr || binding.efield_z == nullptr) {
-        return sample;
-    }
-
-    auto const& geom = binding.geom;
-    auto const& domain = geom.Domain();
-    auto const prob_lo = geom.ProbLoArray();
-    auto const dx = geom.CellSizeArray();
-    // staggering_aware_handoff: bilinear interpolation in the cell-centered
-    // solver fields (was nearest-cell).  Informational field-work ledger and
-    // startup guard only -- the WarpX pusher remains the sole owner of field
-    // kinematics.  The 2x2 stencil is clamped to the owning fab's valid box
-    // intersected with the domain, so no ghost/MPI access is needed; at box
-    // edges this degrades gracefully toward a one-sided value.
-    amrex::Real const fx = (r_m - prob_lo[0]) / dx[0] - amrex::Real(0.5);
-    amrex::Real const fz = (z_m - prob_lo[1]) / dx[1] - amrex::Real(0.5);
-    int const ir0 = static_cast<int>(std::floor(static_cast<double>(fx)));
-    int const iz0 = static_cast<int>(std::floor(static_cast<double>(fz)));
-    amrex::Real const tx = fx - static_cast<amrex::Real>(ir0);
-    amrex::Real const tz = fz - static_cast<amrex::Real>(iz0);
-    int ir = std::max(domain.smallEnd(0), std::min(domain.bigEnd(0), ir0));
-    int iz = std::max(domain.smallEnd(1), std::min(domain.bigEnd(1), iz0));
-    amrex::IntVect const iv(AMREX_D_DECL(ir, iz, 0));
-
-    for (amrex::MFIter mfi(*binding.efield_z, false); mfi.isValid(); ++mfi) {
-        auto const valid = mfi.validbox() & domain;
-        if (!valid.contains(iv)) {
-            continue;
-        }
-        auto const clamp_i = [&](int i) {
-            return std::max(valid.smallEnd(0), std::min(valid.bigEnd(0), i));
-        };
-        auto const clamp_j = [&](int j) {
-            return std::max(valid.smallEnd(1), std::min(valid.bigEnd(1), j));
-        };
-        int const i0 = clamp_i(ir0);
-        int const i1 = clamp_i(ir0 + 1);
-        int const j0 = clamp_j(iz0);
-        int const j1 = clamp_j(iz0 + 1);
-        auto const bilinear = [&](amrex::Array4<amrex::Real const> const& f) {
-            return (amrex::Real(1.0) - tx)
-                       * ((amrex::Real(1.0) - tz) * f(i0, j0, 0)
-                          + tz * f(i0, j1, 0))
-                   + tx * ((amrex::Real(1.0) - tz) * f(i1, j0, 0)
-                           + tz * f(i1, j1, 0));
-        };
-        sample.ez_v_per_m = bilinear(binding.efield_z->const_array(mfi));
-        if (binding.efield_x->boxArray()[mfi.index()].contains(iv)) {
-            sample.er_v_per_m = bilinear(binding.efield_x->const_array(mfi));
-        }
-        return sample;
-    }
+    std::ostringstream message;
+    message << std::setprecision(17)
+            << "RREA post-push field gather has no rank-local valid or one-ghost "
+               "FAB containing the complete bilinear stencil: level=" << lev
+            << ", r_m=" << r_m
+            << ", z_m=" << z_m
+            << ", rank=" << amrex::ParallelDescriptor::MyProc()
+            << ". The particle has crossed beyond the certified one-ghost "
+               "pre-redistribution gather halo; reduce the time step or refine "
+               "the mesh.";
+    amrex::Abort(message.str());
     return sample;
+}
+
+bool RreaWarpXCoupling::EventSourcePositionInDomain(
+    int lev,
+    amrex::Real r_m,
+    amrex::Real z_m) const noexcept
+{
+    if (lev < 0 || lev >= static_cast<int>(m_level_bindings.size())) {
+        return false;
+    }
+    auto const prob_lo = m_level_bindings[lev].geom.ProbLoArray();
+    auto const prob_hi = m_level_bindings[lev].geom.ProbHiArray();
+    return RreaRzPositionInHalfOpenDomain(
+        r_m, z_m,
+        prob_lo[0], prob_hi[0], prob_lo[1], prob_hi[1]);
+}
+
+bool RreaWarpXCoupling::SecondaryGroupPositionInDomain(
+    int lev,
+    amrex::Real r_m,
+    amrex::Real z_m) const noexcept
+{
+    return EventSourcePositionInDomain(lev, r_m, z_m);
 }
 
 void RreaWarpXCoupling::RefreshNativeParticleCounts(WarpX& warpx)
@@ -3496,594 +4840,6 @@ void RreaWarpXCoupling::BuildPicCurrentDivergenceFallback(amrex::Real dt_s)
     }
 }
 
-void RreaWarpXCoupling::ApplyDebugUniformLowEnergyDensity()
-{
-    if (!m_advance || m_debug_uniform_ne_low_m3 <= amrex::Real(0.0)) {
-        return;
-    }
-    // debug_uniform_ne_apply_once: impose the debug plasma blob at the first
-    // hook call only, so drift/conduction charge evolution is observable in
-    // relaxation validations instead of being wiped by re-imposition.
-    if (m_debug_uniform_ne_apply_once && m_debug_uniform_ne_applied) {
-        return;
-    }
-    m_debug_uniform_ne_applied = true;
-    if (m_debug_uniform_ne_radius_m <= amrex::Real(0.0)) {
-        amrex::Abort("rrea.debug_uniform_ne_radius_m must be positive");
-    }
-    for (int lev = 0; lev < static_cast<int>(m_level_bindings.size()); ++lev) {
-        auto& fluid = m_advance->Fluid(lev);
-        auto& ne_mf = fluid.LowElectronDensity();
-        auto& np_mf = fluid.PositiveIonDensity();
-        auto& nn_mf = fluid.NegativeIonDensity();
-        auto const& geom = m_level_bindings[lev].geom;
-        auto const dx = geom.CellSizeArray();
-        auto const plo = geom.ProbLoArray();
-        for (amrex::MFIter mfi(ne_mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-            auto const bx = mfi.tilebox();
-            auto const ne = ne_mf.array(mfi);
-            auto const np = np_mf.array(mfi);
-            auto const nn = nn_mf.array(mfi);
-            amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
-                amrex::Real const z =
-                    plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
-#else
-                amrex::Real const z = amrex::Real(0.0);
-#endif
-                amrex::Real const r =
-                    plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0];
-                bool const inside = z >= m_debug_uniform_ne_z_min_m
-                    && z <= m_debug_uniform_ne_z_max_m
-                    && r <= m_debug_uniform_ne_radius_m;
-                ne(i, j, k) = inside ? m_debug_uniform_ne_low_m3 : amrex::Real(0.0);
-                np(i, j, k) = inside ? m_debug_uniform_ne_low_m3 : amrex::Real(0.0);
-                nn(i, j, k) = amrex::Real(0.0);
-            });
-        }
-    }
-}
-
-// ApplyCloudCurrentClosure was split into ComputeCloudCurrentClosureTarget
-// (pre-solve: builds sigma_cloud) and RecordCloudCurrentClosureDiagnostics
-// (post-solve: reports achieved fraction).  This keeps the Poisson solve
-// Gauss's-law-consistent by enhancing conductivity before the solve instead
-// of scaling E after the solve.
-void RreaWarpXCoupling::ComputeCloudCurrentClosureTarget(amrex::Real dt_s)
-{
-    if (!m_cloud_current_closure || !m_advance || dt_s <= amrex::Real(0.0)) {
-        return;
-    }
-    if (m_level_bindings.empty()) {
-        return;
-    }
-    if (m_cloud_current_radius_m <= amrex::Real(0.0)) {
-        amrex::Abort("rrea.cloud_current_radius_m must be positive when cloud_current_closure=1");
-    }
-    if (m_cloud_current_z_max_m <= m_cloud_current_z_min_m) {
-        amrex::Abort(
-            "rrea.cloud_current_z_max_m must exceed cloud_current_z_min_m when cloud_current_closure=1");
-    }
-
-    ++m_cloud_current_closure_count;
-
-    m_cloud_current_last_mode_code = 1;
-    m_cloud_current_last_carrier_code = 0;
-    m_cloud_current_last_fallback_used = false;
-    m_cloud_current_last_weight_volume_m3 = amrex::Real(0.0);
-    m_cloud_current_last_effective_weighted_volume_m3 = amrex::Real(0.0);
-    m_cloud_current_last_weight_min = amrex::Real(0.0);
-    m_cloud_current_last_weight_max = amrex::Real(0.0);
-    m_cloud_current_last_weight_mean = amrex::Real(0.0);
-    m_cloud_current_last_active_volume_m3 = amrex::Real(0.0);
-    m_cloud_current_last_mean_sigma_S_m = amrex::Real(0.0);
-    m_cloud_current_last_target_mean_fraction =
-        std::numeric_limits<amrex::Real>::quiet_NaN();
-    m_cloud_current_last_target_apply_fraction =
-        std::numeric_limits<amrex::Real>::quiet_NaN();
-    m_cloud_current_last_achieved_weighted_mean_fraction =
-        std::numeric_limits<amrex::Real>::quiet_NaN();
-    m_cloud_current_last_achieved_unweighted_active_fraction =
-        std::numeric_limits<amrex::Real>::quiet_NaN();
-    m_cloud_current_last_distribution_alpha = amrex::Real(0.0);
-
-    amrex::Real const tiny = amrex::Real(1.0e-300);
-    amrex::Real const radial_sigma_m = amrex::max(m_cloud_current_radius_m, tiny);
-    amrex::Real const z_span_m = amrex::max(
-        m_cloud_current_z_max_m - m_cloud_current_z_min_m,
-        tiny);
-    amrex::Real const z_center_m =
-        amrex::Real(0.5) * (m_cloud_current_z_min_m + m_cloud_current_z_max_m);
-    amrex::Real const z_sigma_m =
-        amrex::max(amrex::Real(0.5) * z_span_m, radial_sigma_m);
-
-    auto const nonnegative_finite = [](amrex::Real value) noexcept -> amrex::Real {
-        return std::isfinite(static_cast<double>(value))
-            ? amrex::max(value, amrex::Real(0.0))
-            : amrex::Real(0.0);
-    };
-    auto const smooth_channel_weight =
-        [=](amrex::Real r, amrex::Real z) noexcept -> amrex::Real {
-        amrex::Real const rr = r / radial_sigma_m;
-        amrex::Real const zz = (z - z_center_m) / z_sigma_m;
-        amrex::Real const exponent =
-            amrex::max(
-                -amrex::Real(0.5) * (rr * rr + zz * zz),
-                amrex::Real(-80.0));
-        return std::exp(exponent);
-    };
-    auto const effective_volume =
-        [](amrex::Real weighted_volume, amrex::Real weighted_volume2) noexcept
-        -> amrex::Real {
-        return weighted_volume > amrex::Real(0.0)
-            && weighted_volume2 > amrex::Real(0.0)
-            ? weighted_volume * weighted_volume / weighted_volume2
-            : amrex::Real(0.0);
-    };
-
-    amrex::Real sigma_peak = amrex::Real(0.0);
-    amrex::Real n_pos_peak = amrex::Real(0.0);
-    amrex::Real gaussian_weight_volume = amrex::Real(0.0);
-    amrex::Real gaussian_weight2_volume = amrex::Real(0.0);
-    for (int lev = 0; lev < static_cast<int>(m_level_bindings.size()); ++lev) {
-        auto const& fluid = m_advance->Fluid(lev);
-        auto const& sigma_mf = fluid.Conductivity();
-        auto const& n_pos_mf = fluid.PositiveIonDensity();
-        auto const& geom = m_level_bindings[lev].geom;
-        auto const dx = geom.CellSizeArray();
-        auto const plo = geom.ProbLoArray();
-        for (amrex::MFIter mfi(sigma_mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-            auto const bx = mfi.tilebox();
-            auto const sigma_arr = sigma_mf.const_array(mfi);
-            auto const n_pos_arr = n_pos_mf.const_array(mfi);
-            amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
-                amrex::Real const z =
-                    plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
-#else
-                amrex::Real const z = amrex::Real(0.0);
-#endif
-                amrex::Real const r =
-                    plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0];
-                amrex::Real const g = smooth_channel_weight(r, z);
-                amrex::Real const volume = cell_volume_rz(geom, i, j);
-                gaussian_weight_volume += g * volume;
-                gaussian_weight2_volume += g * g * volume;
-                sigma_peak = amrex::max(
-                    sigma_peak,
-                    nonnegative_finite(sigma_arr(i, j, k)));
-                n_pos_peak = amrex::max(
-                    n_pos_peak,
-                    nonnegative_finite(n_pos_arr(i, j, k)));
-            });
-        }
-    }
-    amrex::ParallelDescriptor::ReduceRealMax(sigma_peak);
-    amrex::ParallelDescriptor::ReduceRealMax(n_pos_peak);
-    amrex::ParallelDescriptor::ReduceRealSum(gaussian_weight_volume);
-    amrex::ParallelDescriptor::ReduceRealSum(gaussian_weight2_volume);
-
-    amrex::Real const gaussian_effective_volume =
-        effective_volume(gaussian_weight_volume, gaussian_weight2_volume);
-    if (gaussian_weight_volume <= amrex::Real(0.0)
-        || gaussian_effective_volume <= amrex::Real(0.0)) {
-        return;
-    }
-
-    amrex::Real sigma_raw_weight_volume = amrex::Real(0.0);
-    amrex::Real sigma_raw_weight2_volume = amrex::Real(0.0);
-    amrex::Real n_pos_raw_weight_volume = amrex::Real(0.0);
-    amrex::Real n_pos_raw_weight2_volume = amrex::Real(0.0);
-    for (int lev = 0; lev < static_cast<int>(m_level_bindings.size()); ++lev) {
-        auto const& fluid = m_advance->Fluid(lev);
-        auto const& sigma_mf = fluid.Conductivity();
-        auto const& n_pos_mf = fluid.PositiveIonDensity();
-        auto const& geom = m_level_bindings[lev].geom;
-        auto const dx = geom.CellSizeArray();
-        auto const plo = geom.ProbLoArray();
-        for (amrex::MFIter mfi(sigma_mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-            auto const bx = mfi.tilebox();
-            auto const sigma_arr = sigma_mf.const_array(mfi);
-            auto const n_pos_arr = n_pos_mf.const_array(mfi);
-            amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
-                amrex::Real const z =
-                    plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
-#else
-                amrex::Real const z = amrex::Real(0.0);
-#endif
-                amrex::Real const r =
-                    plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0];
-                amrex::Real const g = smooth_channel_weight(r, z);
-                amrex::Real const volume = cell_volume_rz(geom, i, j);
-                if (sigma_peak > amrex::Real(0.0)) {
-                    amrex::Real const raw =
-                        g * nonnegative_finite(sigma_arr(i, j, k)) / sigma_peak;
-                    sigma_raw_weight_volume += raw * volume;
-                    sigma_raw_weight2_volume += raw * raw * volume;
-                }
-                if (n_pos_peak > amrex::Real(0.0)) {
-                    amrex::Real const raw =
-                        g * nonnegative_finite(n_pos_arr(i, j, k)) / n_pos_peak;
-                    n_pos_raw_weight_volume += raw * volume;
-                    n_pos_raw_weight2_volume += raw * raw * volume;
-                }
-            });
-        }
-    }
-    amrex::ParallelDescriptor::ReduceRealSum(sigma_raw_weight_volume);
-    amrex::ParallelDescriptor::ReduceRealSum(sigma_raw_weight2_volume);
-    amrex::ParallelDescriptor::ReduceRealSum(n_pos_raw_weight_volume);
-    amrex::ParallelDescriptor::ReduceRealSum(n_pos_raw_weight2_volume);
-
-    amrex::Real const min_carrier_effective_volume =
-        amrex::max(m_cloud_current_min_carrier_volume_fraction, amrex::Real(0.0))
-        * gaussian_effective_volume;
-    amrex::Real const sigma_effective_volume =
-        effective_volume(sigma_raw_weight_volume, sigma_raw_weight2_volume);
-    amrex::Real const n_pos_effective_volume =
-        effective_volume(n_pos_raw_weight_volume, n_pos_raw_weight2_volume);
-
-    int carrier_code = 3;
-    if (sigma_peak > amrex::Real(0.0)
-        && sigma_raw_weight_volume > amrex::Real(0.0)
-        && sigma_effective_volume >= min_carrier_effective_volume) {
-        carrier_code = 1;
-    } else if (n_pos_peak > amrex::Real(0.0)
-        && n_pos_raw_weight_volume > amrex::Real(0.0)
-        && n_pos_effective_volume >= min_carrier_effective_volume) {
-        carrier_code = 2;
-    }
-    m_cloud_current_last_carrier_code = carrier_code;
-    m_cloud_current_last_fallback_used = carrier_code == 3;
-
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> weights;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> scratch;
-    weights.reserve(m_level_bindings.size());
-    scratch.reserve(m_level_bindings.size());
-    for (auto const& binding : m_level_bindings) {
-        weights.push_back(std::make_unique<amrex::MultiFab>(
-            binding.box_array,
-            binding.distribution_map,
-            1,
-            1));
-        scratch.push_back(std::make_unique<amrex::MultiFab>(
-            binding.box_array,
-            binding.distribution_map,
-            1,
-            1));
-        weights.back()->setVal(amrex::Real(0.0));
-        scratch.back()->setVal(amrex::Real(0.0));
-    }
-
-    for (int lev = 0; lev < static_cast<int>(m_level_bindings.size()); ++lev) {
-        auto const& fluid = m_advance->Fluid(lev);
-        auto const& sigma_mf = fluid.Conductivity();
-        auto const& n_pos_mf = fluid.PositiveIonDensity();
-        auto const& geom = m_level_bindings[lev].geom;
-        auto const dx = geom.CellSizeArray();
-        auto const plo = geom.ProbLoArray();
-        for (amrex::MFIter mfi(*weights[lev], amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-            auto const bx = mfi.tilebox();
-            auto const sigma_arr = sigma_mf.const_array(mfi);
-            auto const n_pos_arr = n_pos_mf.const_array(mfi);
-            auto const weight_arr = weights[lev]->array(mfi);
-            amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
-                amrex::Real const z =
-                    plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
-#else
-                amrex::Real const z = amrex::Real(0.0);
-#endif
-                amrex::Real const r =
-                    plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0];
-                amrex::Real raw = smooth_channel_weight(r, z);
-                if (carrier_code == 1) {
-                    raw *= sigma_peak > amrex::Real(0.0)
-                        ? nonnegative_finite(sigma_arr(i, j, k)) / sigma_peak
-                        : amrex::Real(0.0);
-                } else if (carrier_code == 2) {
-                    raw *= n_pos_peak > amrex::Real(0.0)
-                        ? nonnegative_finite(n_pos_arr(i, j, k)) / n_pos_peak
-                        : amrex::Real(0.0);
-                }
-                weight_arr(i, j, k) =
-                    std::isfinite(static_cast<double>(raw))
-                    ? amrex::max(raw, amrex::Real(0.0))
-                    : amrex::Real(0.0);
-            });
-        }
-        weights[lev]->FillBoundary(m_level_bindings[lev].geom.periodicity());
-    }
-
-    for (int pass = 0; pass < m_cloud_current_smooth_passes; ++pass) {
-        for (int lev = 0; lev < static_cast<int>(m_level_bindings.size()); ++lev) {
-            auto const& geom = m_level_bindings[lev].geom;
-            auto const domain = geom.Domain();
-            for (amrex::MFIter mfi(*weights[lev], amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-                auto const bx = mfi.tilebox();
-                auto const in = weights[lev]->const_array(mfi);
-                auto const out = scratch[lev]->array(mfi);
-                amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-                    int const im = i > domain.smallEnd(0) ? i - 1 : i;
-                    int const ip = i < domain.bigEnd(0) ? i + 1 : i;
-#if (AMREX_SPACEDIM >= 2)
-                    int const jm = j > domain.smallEnd(1) ? j - 1 : j;
-                    int const jp = j < domain.bigEnd(1) ? j + 1 : j;
-                    amrex::Real const value =
-                        amrex::Real(0.5) * in(i, j, k)
-                        + amrex::Real(0.125) * (
-                            in(im, j, k) + in(ip, j, k)
-                            + in(i, jm, k) + in(i, jp, k));
-#else
-                    amrex::Real const value =
-                        amrex::Real(0.5) * in(i, j, k)
-                        + amrex::Real(0.25) * (in(im, j, k) + in(ip, j, k));
-#endif
-                    out(i, j, k) =
-                        std::isfinite(static_cast<double>(value))
-                        ? amrex::max(value, amrex::Real(0.0))
-                        : amrex::Real(0.0);
-                });
-            }
-            scratch[lev]->FillBoundary(geom.periodicity());
-        }
-        weights.swap(scratch);
-    }
-
-    amrex::Real weight_volume = amrex::Real(0.0);
-    amrex::Real weight2_volume = amrex::Real(0.0);
-    amrex::Real total_volume = amrex::Real(0.0);
-    amrex::Real weighted_sigma_sum = amrex::Real(0.0);
-    amrex::Real weighted_abs_e_sum = amrex::Real(0.0);
-    amrex::Real weighted_abs_e_weight2_sum = amrex::Real(0.0);
-    amrex::Real active_abs_e_before_sum = amrex::Real(0.0);
-    amrex::Real active_volume = amrex::Real(0.0);
-    amrex::Real weight_min = std::numeric_limits<amrex::Real>::infinity();
-    amrex::Real weight_max = amrex::Real(0.0);
-    for (int lev = 0; lev < static_cast<int>(m_level_bindings.size()); ++lev) {
-        auto const& sigma_mf = m_advance->Fluid(lev).Conductivity();
-        auto const& ez_mf = *m_level_bindings[lev].efield_z;
-        auto const& geom = m_level_bindings[lev].geom;
-        auto const dx = geom.CellSizeArray();
-        auto const plo = geom.ProbLoArray();
-        for (amrex::MFIter mfi(*weights[lev], amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-            auto const bx = mfi.tilebox();
-            auto const weight_arr = weights[lev]->const_array(mfi);
-            auto const sigma_arr = sigma_mf.const_array(mfi);
-            auto const ez_arr = ez_mf.const_array(mfi);
-            amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
-                amrex::Real const z =
-                    plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
-#else
-                amrex::Real const z = amrex::Real(0.0);
-#endif
-                amrex::Real const r =
-                    plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0];
-                amrex::Real const volume = cell_volume_rz(geom, i, j);
-                amrex::Real const weight =
-                    nonnegative_finite(weight_arr(i, j, k));
-                amrex::Real const abs_e = std::abs(ez_arr(i, j, k));
-                total_volume += volume;
-                weight_volume += weight * volume;
-                weight2_volume += weight * weight * volume;
-                weighted_sigma_sum += weight
-                    * nonnegative_finite(sigma_arr(i, j, k)) * volume;
-                weighted_abs_e_sum += weight * abs_e * volume;
-                weighted_abs_e_weight2_sum += weight * weight * abs_e * volume;
-                weight_min = amrex::min(weight_min, weight);
-                weight_max = amrex::max(weight_max, weight);
-                if (r <= m_cloud_current_radius_m
-                    && z >= m_cloud_current_z_min_m
-                    && z <= m_cloud_current_z_max_m) {
-                    active_abs_e_before_sum += abs_e * volume;
-                    active_volume += volume;
-                }
-            });
-        }
-    }
-    amrex::ParallelDescriptor::ReduceRealSum(weight_volume);
-    amrex::ParallelDescriptor::ReduceRealSum(weight2_volume);
-    amrex::ParallelDescriptor::ReduceRealSum(total_volume);
-    amrex::ParallelDescriptor::ReduceRealSum(weighted_sigma_sum);
-    amrex::ParallelDescriptor::ReduceRealSum(weighted_abs_e_sum);
-    amrex::ParallelDescriptor::ReduceRealSum(weighted_abs_e_weight2_sum);
-    amrex::ParallelDescriptor::ReduceRealSum(active_abs_e_before_sum);
-    amrex::ParallelDescriptor::ReduceRealSum(active_volume);
-    amrex::ParallelDescriptor::ReduceRealMin(weight_min);
-    amrex::ParallelDescriptor::ReduceRealMax(weight_max);
-
-    if (!std::isfinite(static_cast<double>(weight_min))) {
-        weight_min = amrex::Real(0.0);
-    }
-    m_cloud_current_last_weight_volume_m3 = weight_volume;
-    m_cloud_current_last_effective_weighted_volume_m3 =
-        effective_volume(weight_volume, weight2_volume);
-    m_cloud_current_last_weight_min = weight_min;
-    m_cloud_current_last_weight_max = weight_max;
-    m_cloud_current_last_weight_mean =
-        total_volume > amrex::Real(0.0) ? weight_volume / total_volume : amrex::Real(0.0);
-    m_cloud_current_last_active_volume_m3 = active_volume;
-
-    if (weight_volume <= amrex::Real(0.0)
-        || weight_max <= amrex::Real(0.0)
-        || weighted_abs_e_sum <= amrex::Real(0.0)) {
-        return;
-    }
-
-    amrex::Real const mean_sigma = weighted_sigma_sum / weight_volume;
-    amrex::Real const current_mean_abs_e_v_per_m =
-        weighted_abs_e_sum / weight_volume;
-    m_cloud_current_last_mean_sigma_S_m = mean_sigma;
-
-    if (!m_cloud_abs_e_initialized) {
-        m_cloud_initial_abs_e_v_per_m = current_mean_abs_e_v_per_m;
-        m_cloud_initial_active_abs_e_v_per_m =
-            active_volume > amrex::Real(0.0)
-            ? active_abs_e_before_sum / active_volume
-            : current_mean_abs_e_v_per_m;
-        m_cloud_abs_e_v_per_m = m_cloud_initial_abs_e_v_per_m;
-        m_cloud_abs_e_initialized = true;
-    }
-
-    amrex::Real const numerator =
-        m_cloud_abs_e_v_per_m
-        + dt_s * amrex::max(m_cloud_charging_current_density_A_m2, amrex::Real(0.0))
-            / static_cast<amrex::Real>(eps0);
-    amrex::Real const denominator =
-        amrex::Real(1.0)
-        + mean_sigma * dt_s / static_cast<amrex::Real>(eps0);
-    m_cloud_abs_e_v_per_m =
-        amrex::max(numerator / amrex::max(denominator, amrex::Real(1.0)), amrex::Real(0.0));
-
-    amrex::Real const target_apply_fraction =
-        current_mean_abs_e_v_per_m > amrex::Real(0.0)
-        ? m_cloud_abs_e_v_per_m / current_mean_abs_e_v_per_m
-        : amrex::Real(1.0);
-    if (!std::isfinite(static_cast<double>(target_apply_fraction))
-        || target_apply_fraction < amrex::Real(0.0)) {
-        amrex::Abort("RREA cloud-current closure produced a non-finite or negative target fraction");
-    }
-    m_cloud_current_last_target_apply_fraction = target_apply_fraction;
-    m_cloud_current_last_target_mean_fraction =
-        m_cloud_initial_abs_e_v_per_m > amrex::Real(0.0)
-        ? m_cloud_abs_e_v_per_m / m_cloud_initial_abs_e_v_per_m
-        : std::numeric_limits<amrex::Real>::quiet_NaN();
-
-    amrex::Real alpha = amrex::Real(0.0);
-    if (weighted_abs_e_weight2_sum > amrex::Real(0.0)) {
-        alpha = (m_cloud_abs_e_v_per_m - current_mean_abs_e_v_per_m)
-            * weight_volume / weighted_abs_e_weight2_sum;
-    }
-    if (!std::isfinite(static_cast<double>(alpha))) {
-        amrex::Abort("RREA cloud-current closure produced a non-finite weight coefficient");
-    }
-    if (alpha < amrex::Real(0.0)
-        && weight_max > amrex::Real(0.0)
-        && amrex::Real(1.0) + alpha * weight_max < amrex::Real(0.0)) {
-        alpha = -amrex::Real(1.0) / weight_max;
-    }
-    m_cloud_current_last_distribution_alpha = alpha;
-
-    // Build the cloud conductivity enhancement that, when added to sigma
-    // before the Poisson solve, drives the implicit-conductivity update
-    // toward the target field reduction WITHOUT violating Gauss's law.
-    // For each cell the implicit solve gives approximately
-    //     E_new ~= E_old * eps0 / (eps0 + dt*(sigma + sigma_cloud))
-    // so to achieve E_new = scale * E_old we need
-    //     sigma_cloud = (eps0 + dt*sigma) * (1/scale - 1) / dt.
-    // This is an approximation (the Poisson solve is non-local), but the
-    // solved field is always Gauss's-law-consistent.  The achieved fraction
-    // is reported by RecordCloudCurrentClosureDiagnostics after the solve.
-    if (m_cloud_sigma_enhancement.empty()) {
-        m_cloud_sigma_enhancement.reserve(m_level_bindings.size());
-        for (auto const& binding : m_level_bindings) {
-            m_cloud_sigma_enhancement.push_back(std::make_unique<amrex::MultiFab>(
-                binding.box_array,
-                binding.distribution_map,
-                1,
-                0));
-        }
-    }
-    for (int lev = 0; lev < static_cast<int>(m_level_bindings.size()); ++lev) {
-        auto const& sigma_mf = m_advance->Fluid(lev).Conductivity();
-        auto const& geom = m_level_bindings[lev].geom;
-        auto& cloud_sigma = *m_cloud_sigma_enhancement[lev];
-        for (amrex::MFIter mfi(cloud_sigma, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-            auto const bx = mfi.tilebox();
-            auto const weight_arr = weights[lev]->const_array(mfi);
-            auto const sigma_arr = sigma_mf.const_array(mfi);
-            auto const cloud_arr = cloud_sigma.array(mfi);
-            amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-                amrex::Real const weight = nonnegative_finite(weight_arr(i, j, k));
-                amrex::Real const scale =
-                    amrex::max(amrex::Real(1.0) + alpha * weight, amrex::Real(1.0e-30));
-                amrex::Real const sigma_local = nonnegative_finite(sigma_arr(i, j, k));
-                amrex::Real const beta_local =
-                    static_cast<amrex::Real>(eps0) + dt_s * sigma_local;
-                amrex::Real const sigma_cloud =
-                    scale < amrex::Real(1.0)
-                        ? beta_local * (amrex::Real(1.0) / scale - amrex::Real(1.0)) / dt_s
-                        : amrex::Real(0.0);
-                cloud_arr(i, j, k) = std::isfinite(static_cast<double>(sigma_cloud))
-                    ? amrex::max(sigma_cloud, amrex::Real(0.0))
-                    : amrex::Real(0.0);
-            });
-        }
-    }
-    m_cloud_current_last_pre_solve_target_scale = target_apply_fraction;
-}
-
-void RreaWarpXCoupling::RecordCloudCurrentClosureDiagnostics()
-{
-    if (!m_cloud_current_closure || !m_advance) {
-        return;
-    }
-    if (m_level_bindings.empty() || !m_cloud_abs_e_initialized) {
-        return;
-    }
-
-    amrex::Real achieved_weighted_abs_e_sum = amrex::Real(0.0);
-    amrex::Real achieved_active_abs_e_sum = amrex::Real(0.0);
-    amrex::Real weight_volume = amrex::Real(0.0);
-    amrex::Real active_volume = amrex::Real(0.0);
-    for (int lev = 0; lev < static_cast<int>(m_level_bindings.size()); ++lev) {
-        auto& ez = *m_level_bindings[lev].efield_z;
-        auto const& fluid = m_advance->Fluid(lev);
-        auto const& sigma_mf = fluid.Conductivity();
-        auto const& geom = m_level_bindings[lev].geom;
-        auto const dx = geom.CellSizeArray();
-        auto const plo = geom.ProbLoArray();
-        for (amrex::MFIter mfi(ez, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-            auto const bx = mfi.tilebox();
-            auto const ez_arr = ez.const_array(mfi);
-            auto const sigma_arr = sigma_mf.const_array(mfi);
-            amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
-                amrex::Real const z =
-                    plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
-#else
-                amrex::Real const z = amrex::Real(0.0);
-#endif
-                amrex::Real const r =
-                    plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0];
-                amrex::Real const volume = cell_volume_rz(geom, i, j);
-                amrex::Real const abs_e_after = std::abs(ez_arr(i, j, k));
-                amrex::Real const sigma_local = nonnegative_finite(sigma_arr(i, j, k));
-                // Use sigma as the weight proxy for diagnostics so we don't
-                // need the (now-destroyed) smooth weights field.
-                achieved_weighted_abs_e_sum += sigma_local * abs_e_after * volume;
-                weight_volume += sigma_local * volume;
-                if (r <= m_cloud_current_radius_m
-                    && z >= m_cloud_current_z_min_m
-                    && z <= m_cloud_current_z_max_m) {
-                    achieved_active_abs_e_sum += abs_e_after * volume;
-                    active_volume += volume;
-                }
-            });
-        }
-    }
-    amrex::ParallelDescriptor::ReduceRealSum(achieved_weighted_abs_e_sum);
-    amrex::ParallelDescriptor::ReduceRealSum(achieved_active_abs_e_sum);
-    amrex::ParallelDescriptor::ReduceRealSum(weight_volume);
-    amrex::ParallelDescriptor::ReduceRealSum(active_volume);
-
-    amrex::Real const achieved_weighted_mean =
-        weight_volume > amrex::Real(0.0)
-        ? achieved_weighted_abs_e_sum / weight_volume
-        : amrex::Real(0.0);
-    m_cloud_current_last_achieved_weighted_mean_fraction =
-        m_cloud_initial_abs_e_v_per_m > amrex::Real(0.0)
-        ? achieved_weighted_mean / m_cloud_initial_abs_e_v_per_m
-        : std::numeric_limits<amrex::Real>::quiet_NaN();
-    m_cloud_current_last_achieved_unweighted_active_fraction =
-        active_volume > amrex::Real(0.0)
-        && m_cloud_initial_active_abs_e_v_per_m > amrex::Real(0.0)
-        ? (achieved_active_abs_e_sum / active_volume)
-            / m_cloud_initial_active_abs_e_v_per_m
-        : std::numeric_limits<amrex::Real>::quiet_NaN();
-}
 bool RreaWarpXCoupling::AllRhoPicOldInitialized() const
 {
     return std::all_of(
@@ -4104,7 +4860,7 @@ void RreaWarpXCoupling::TraceMPI(
     std::string const trace_dir = m_debug_mpi_trace_dir.empty()
         ? join_path(m_output_dir, "mpi_trace")
         : m_debug_mpi_trace_dir;
-    create_dir_all(trace_dir);
+    collective_create_dir_all(trace_dir);
 
     int const rank = amrex::ParallelDescriptor::MyProc();
     int const nprocs = amrex::ParallelDescriptor::NProcs();
@@ -4160,19 +4916,36 @@ void RreaWarpXCoupling::DebugBarrierTrace(
     TraceMPI(stage, lev, step, time_s);
 }
 
-void RreaWarpXCoupling::ValidateMPIConsensus(char const* name, int local_value) const
+void RreaWarpXCoupling::ValidateMPIConsensusBatch(
+    std::initializer_list<std::pair<char const*, int>> values) const
 {
-    int min_value = local_value;
-    int max_value = local_value;
-    amrex::ParallelDescriptor::ReduceIntMin(min_value);
-    amrex::ParallelDescriptor::ReduceIntMax(max_value);
-    if (min_value != max_value) {
-        std::ostringstream message;
-        message << "RREA MPI mismatch: " << name
-                << " local=" << local_value
-                << " min=" << min_value
-                << " max=" << max_value;
-        amrex::Abort(message.str());
+    // collective_batching_2026_07: one min + one max allreduce for the whole
+    // batch.  Each entry is still independently required to agree across
+    // ranks, and any mismatch aborts with the offending name.
+    std::vector<int> min_values;
+    std::vector<int> max_values;
+    min_values.reserve(values.size());
+    for (auto const& entry : values) {
+        min_values.push_back(entry.second);
+    }
+    max_values = min_values;
+    if (!min_values.empty()) {
+        amrex::ParallelDescriptor::ReduceIntMin(
+            min_values.data(), static_cast<int>(min_values.size()));
+        amrex::ParallelDescriptor::ReduceIntMax(
+            max_values.data(), static_cast<int>(max_values.size()));
+    }
+    std::size_t index = 0;
+    for (auto const& entry : values) {
+        if (min_values[index] != max_values[index]) {
+            std::ostringstream message;
+            message << "RREA MPI mismatch: " << entry.first
+                    << " local=" << entry.second
+                    << " min=" << min_values[index]
+                    << " max=" << max_values[index];
+            amrex::Abort(message.str());
+        }
+        ++index;
     }
 }
 
@@ -4180,15 +4953,18 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
     WarpX& warpx,
     amrex::Real dt_s,
     int step,
-    amrex::Real time_s)
+    amrex::Real time_s,
+    SpaceChargeSolvePurpose purpose)
 {
     ABLASTR_PROFILE("RreaWarpXCoupling::BeforeFieldSolve");
     ReadParameters();
     DebugBarrierTrace("BeforeFieldSolve.enter", -1, step, time_s);
     DebugBarrierTrace("ReadParameters.done", -1, step, time_s);
-    ValidateMPIConsensus("rrea.enable", m_enabled ? 1 : 0);
-    ValidateMPIConsensus("rrea.replace_warpx_poisson", m_replace_warpx_poisson ? 1 : 0);
-    ValidateMPIConsensus("m_initialized_preinit", m_initialized ? 1 : 0);
+    ValidateMPIConsensusBatch({
+        {"rrea.enable", m_enabled ? 1 : 0},
+        {"rrea.replace_warpx_poisson", m_replace_warpx_poisson ? 1 : 0},
+        {"m_initialized_preinit", m_initialized ? 1 : 0},
+    });
     if (!ReplacesWarpXPoisson()) {
         return false;
     }
@@ -4196,140 +4972,448 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
     InitFromWarpX(warpx);
     DebugBarrierTrace("InitFromWarpX.done", -1, step, time_s);
     RefreshDensityRatioFields();
-    ValidateMPIConsensus("m_initialized", m_initialized ? 1 : 0);
-    ValidateMPIConsensus("m_using_field_adapters", m_using_field_adapters ? 1 : 0);
-    ValidateMPIConsensus("m_level_bindings_size", static_cast<int>(m_level_bindings.size()));
-    ValidateMPIConsensus("m_use_div_j_fallback", m_use_div_j_fallback ? 1 : 0);
-    ValidateMPIConsensus("m_debug_disable_transport", m_debug_disable_transport ? 1 : 0);
-    ValidateMPIConsensus("m_debug_disable_diagnostics", m_debug_disable_diagnostics ? 1 : 0);
-    ValidateMPIConsensus("m_debug_skip_poisson_solve", m_debug_skip_poisson_solve ? 1 : 0);
-    ValidateMPIConsensus("m_debug_disable_field_copyback", m_debug_disable_field_copyback ? 1 : 0);
-    ValidateMPIConsensus("m_debug_disable_checkpoint", m_debug_disable_checkpoint ? 1 : 0);
-    ValidateMPIConsensus("m_cloud_current_closure", m_cloud_current_closure ? 1 : 0);
-    ValidateMPIConsensus("m_events_present", m_events ? 1 : 0);
-    ValidateMPIConsensus("m_advance_present", m_advance ? 1 : 0);
+    bool const initialization = purpose == SpaceChargeSolvePurpose::Initialization;
+    if (!initialization
+        && (!m_transport_completed_for_step || m_transport_completed_step + 1 != step)) {
+        amrex::Abort(
+            "RREA evolution field solve did not follow exactly one completed post-push transport epoch");
+    }
+    ValidateMPIConsensusBatch({
+        {"m_initialized", m_initialized ? 1 : 0},
+        {"m_using_field_adapters", m_using_field_adapters ? 1 : 0},
+        {"m_level_bindings_size", static_cast<int>(m_level_bindings.size())},
+        {"m_use_div_j_fallback", m_use_div_j_fallback ? 1 : 0},
+        {"m_debug_disable_transport", m_debug_disable_transport ? 1 : 0},
+        {"m_debug_disable_diagnostics", m_debug_disable_diagnostics ? 1 : 0},
+        {"m_debug_skip_poisson_solve", m_debug_skip_poisson_solve ? 1 : 0},
+        {"m_debug_disable_field_copyback", m_debug_disable_field_copyback ? 1 : 0},
+        {"m_debug_disable_checkpoint", m_debug_disable_checkpoint ? 1 : 0},
+        {"m_cloud_current_closure", m_cloud_current_closure ? 1 : 0},
+        {"m_events_present", m_events ? 1 : 0},
+        {"m_advance_present", m_advance ? 1 : 0},
+    });
 
-    ++m_before_field_solve_count;
-    ++m_poisson_replaced_count;
+    bool const initialization_audit_enabled =
+        !m_debug_initialization_audit_path.empty();
+    InitializationParticleSnapshot initialization_particles_before;
+    std::string initialization_counter_rng_before;
+    amrex::Real initialization_event_max_before = amrex::Real(0.0);
+    auto initialization_counter_rng_digest = [&]() {
+        auto const integers = CaptureRankIntegerState();
+        auto const reals = CaptureRankRealState();
+        // rank_state v4 has 40 fixed integer entries (37 original +
+        // adaptive_resample_v1 counters at indices 37-39) followed by
+        // per-level evolution history, and 83 fixed real entries (77
+        // original + resample ledger at 77-82) followed by diagnostic
+        // cache/history values.  Hash only state that the Initialization
+        // contract requires to remain invariant: physical/event/evolution
+        // counters, RNG sequencing, and transport/ledger accumulators.  The
+        // native-count cache, debug initialization latch, diagnostic cache,
+        // and rho-history initialization flag are deliberately excluded;
+        // the appended resample reals (77+) sit outside the hashed 0..76
+        // window, and the resample integers (37-39) are init-invariant.
+        if (integers.size() < 40U || reals.size() < 83U) {
+            amrex::Abort(
+                "RREA initialization audit found an incompatible rank-state registry");
+        }
+        std::string bytes = "rrea_initialization_counter_rng_state_v1";
+        bytes.push_back('\0');
+        append_initialization_audit_scalar(bytes, m_rng_seed);
+        append_initialization_audit_string(bytes, m_rng_scheme);
+        std::uint64_t selected_integer_count = 0;
+        for (std::size_t index = 0; index < integers.size(); ++index) {
+            if (index != 2U && index != 33U && index != 35U && index != 36U) {
+                ++selected_integer_count;
+            }
+        }
+        append_initialization_audit_scalar(bytes, selected_integer_count);
+        for (std::size_t index = 0; index < integers.size(); ++index) {
+            if (index == 2U || index == 33U || index == 35U || index == 36U) {
+                continue;
+            }
+            std::uint64_t const encoded_index =
+                static_cast<std::uint64_t>(index);
+            append_initialization_audit_scalar(bytes, encoded_index);
+            append_initialization_audit_scalar(bytes, integers[index]);
+        }
+        // Indices 0..71 are transport/ledger state, 72 is a reduced-diagnostic
+        // cache, and 73..76 are the current-step material/fluid source ledger.
+        std::uint64_t const selected_real_count = 76U;
+        append_initialization_audit_scalar(bytes, selected_real_count);
+        for (std::size_t index = 0; index <= 76U; ++index) {
+            if (index == 72U) {
+                continue;
+            }
+            amrex::Real const value = reals[index];
+            if (!std::isfinite(static_cast<double>(value))) {
+                amrex::Abort(
+                    "RREA initialization audit found non-finite invariant rank state");
+            }
+            std::uint64_t const encoded_index =
+                static_cast<std::uint64_t>(index);
+            append_initialization_audit_scalar(bytes, encoded_index);
+            append_initialization_audit_scalar(bytes, value);
+        }
+        std::string digest =
+            lowercase_hex(rrea::rrea_sha256_bytes(std::move(bytes)));
+        if (!is_sha256_hex(digest)) {
+            amrex::Abort(
+                "RREA initialization counter/RNG SHA256 computation failed");
+        }
+        return digest;
+    };
 
-    if (dt_s <= amrex::Real(0.0)) {
+    if (initialization_audit_enabled) {
+        if (!initialization
+            || step != 0
+            || time_s != amrex::Real(0.0)
+            || warpx.maxStep() != 0
+            || m_restored_from_checkpoint
+            || !m_pending_checkpoint_dir.empty()) {
+            amrex::Abort(
+                "RREA initialization audit requires one fresh max_step=0 "
+                "Initialization solve at step/time zero");
+        }
+        if (m_rng_scheme != "counter_splitmix64_v1") {
+            amrex::Abort(
+                "RREA initialization audit requires counter_splitmix64_v1 RNG");
+        }
+        initialization_particles_before =
+            capture_initialization_particle_snapshot(
+                warpx,
+                {m_seed_species_name,
+                 m_photon_species_name,
+                 m_positron_species_name});
+        if (initialization_particles_before.count == 0U
+            || std::any_of(
+                initialization_particles_before.counts_by_species.begin(),
+                initialization_particles_before.counts_by_species.end(),
+                [](std::uint64_t value) { return value == 0U; })) {
+            amrex::Abort(
+                "RREA initialization audit requires nonempty electron, photon, "
+                "and positron containers");
+        }
+        initialization_counter_rng_before =
+            initialization_counter_rng_digest();
+        initialization_event_max_before =
+            initialization_event_max_abs(*m_events);
+        if (initialization_event_max_before != amrex::Real(0.0)
+            || m_events->OffrankGhostDepositCount() != 0U
+            || m_events->OffrankClampCount() != 0U) {
+            amrex::Abort(
+                "RREA initialization audit requires exact-zero event state before solve");
+        }
+    }
+
+    if (!initialization) {
+        ++m_before_field_solve_count;
+        ++m_poisson_replaced_count;
+    }
+
+    if (!initialization && dt_s <= amrex::Real(0.0)) {
         amrex::Abort("RREA coupling requires positive dt");
     }
-    m_last_dt_s = dt_s;
-
-    amrex::Print() << "RREA replacing WarpX electrostatic Poisson: step="
-                   << step
-                   << ", time_s=" << time_s
-                   << ", dt_s=" << dt_s
-                   << ", hook_call_count=" << m_before_field_solve_count
-                   << ", poisson_replaced_count=" << m_poisson_replaced_count
-                   << "\n";
-
-    DebugBarrierTrace("AirInteraction.enter", -1, step, time_s);
-    if (!m_debug_disable_transport && m_air_interaction) {
-        m_air_interaction->Apply(warpx, *this, step, time_s, dt_s);
+    if (!initialization) {
+        m_last_dt_s = dt_s;
     }
-    DebugBarrierTrace("AirInteraction.done", -1, step, time_s);
+    bool const reduced_diag_due =
+        !initialization
+        && !m_debug_disable_diagnostics
+        && m_diag_interval > 0
+        && step % m_diag_interval == 0;
+    // log_hygiene_2026_07: long production runs used to emit one formatted
+    // status line per step (hundreds of thousands of lines).  Keep the first
+    // confirmation and the reduced-diagnostic cadence instead.
+    if (m_before_field_solve_count == 1 || reduced_diag_due) {
+        amrex::Print() << "RREA replacing WarpX electrostatic Poisson: step="
+                       << step
+                       << ", time_s=" << time_s
+                       << ", dt_s=" << dt_s
+                       << ", hook_call_count=" << m_before_field_solve_count
+                       << ", poisson_replaced_count=" << m_poisson_replaced_count
+                       << "\n";
+    }
 
-    // pic_charge_deposit_fix (EM/fluid review 2026-07): in the electrostatic
-    // branch of WarpX::OneStep, PushParticlesandDeposit runs with
-    // skip_deposition=true -- the stock design deposits rho inside
-    // ElectrostaticSolver::ComputeSpaceChargeField, which this hook REPLACES.
-    // Until now rho_fp therefore stayed identically zero in the coupled path:
-    // the kinetic electron/positron space charge (seeds and the avalanche
-    // head) never entered the field solve, leaving the fluid ion trail
-    // unbalanced by +e*(transported kinetic weight).  Mirror the stock
-    // sequence here: zero+deposit all species at their current (post-push,
-    // post-transport) positions, then SyncRho (guard-cell sum, RZ inverse
-    // volume scaling).  Running AFTER the transport also folds this step's
-    // freshly spawned secondaries into the solve, closing part of the
-    // documented one-step charge race (PHYSICS_FIX_2026_07 follow-up 6).
+    bool const preserve_restored_state = initialization && m_restored_from_checkpoint;
+    if (preserve_restored_state) {
+        // Checkpoint v2 restores rho_pic_old, div(J_pic), phi/rho/Er/Ez
+        // adapters, while WarpX restores its native rho/phi/E fields.  The
+        // initialization callback runs before the first restarted push.  A
+        // fresh native or cell-centered particle deposition here would
+        // overwrite that exact old-time state and violate the same-rank
+        // continuation contract.  Only static density/background caches are
+        // rebuilt on this path; the first evolution solve deposits the
+        // post-push charge normally.
+        if (!AllRhoPicOldInitialized()) {
+            amrex::Abort(
+                "RREA checkpoint v2 restored initialization is missing exact old PIC charge state");
+        }
+        DebugBarrierTrace("CheckpointV2RestoredFields.preserved", -1, step, time_s);
+    } else {
+        // pic_charge_deposit_fix (EM/fluid review 2026-07): in the electrostatic
+        // branch of WarpX::OneStep, PushParticlesandDeposit runs with
+        // skip_deposition=true -- the stock design deposits rho inside
+        // ElectrostaticSolver::ComputeSpaceChargeField, which this hook REPLACES.
+        // Mirror the stock native deposition and independently deposit directly
+        // on the cell-centered RREA grid.  This is done after post-push transport
+        // for evolution and once for a new-run static initialization.
+        {
+            ABLASTR_PROFILE("RreaWarpXCoupling::PicChargeDeposit");
+            using ablastr::fields::Direction;
+            using ::warpx::fields::FieldType;
+            auto& fields = warpx.GetMultiFabRegister();
+            bool const skip_lev0_coarse_patch = true;
+            const ablastr::fields::MultiLevelScalarField rho_fp =
+                fields.get_mr_levels(FieldType::rho_fp, warpx.finestLevel());
+            const ablastr::fields::MultiLevelScalarField rho_cp =
+                fields.get_mr_levels(
+                    FieldType::rho_cp, warpx.finestLevel(), skip_lev0_coarse_patch);
+            warpx.GetPartContainer().DepositCharge(rho_fp, amrex::Real(0.0));
+            amrex::Vector<std::unique_ptr<amrex::MultiFab>> rho_buf(
+                warpx.finestLevel() + 1);
+            warpx.SyncRho(rho_fp, rho_cp, amrex::GetVecOfPtrs(rho_buf));
+        }
+        DebugBarrierTrace("DepositCharge.done", -1, step, time_s);
+
+        {
+            ABLASTR_PROFILE("RreaWarpXCoupling::FieldHandoff");
+            DepositParticleChargeToRreaGrid(warpx);
+            DebugBarrierTrace("DepositParticleChargeToRreaGrid.done", -1, step, time_s);
+            if (!initialization) {
+                BuildPicCurrentDivergenceFallback(dt_s);
+                DebugBarrierTrace("BuildPicCurrentDivergenceFallback.done", -1, step, time_s);
+            }
+        }
+    }
+
+    if (initialization) {
+        if (!m_restored_from_checkpoint) {
+            if (!m_debug_skip_poisson_solve) {
+                m_advance->SolveInitialElectrostaticState(m_advance_config);
+            }
+            if (!m_debug_disable_field_copyback && !m_debug_skip_poisson_solve) {
+                CopyAdaptersToWarpXFields();
+            }
+            if (initialization_audit_enabled) {
+                auto const particles_after =
+                    capture_initialization_particle_snapshot(
+                        warpx,
+                        {m_seed_species_name,
+                         m_photon_species_name,
+                         m_positron_species_name});
+                std::string const counter_rng_after =
+                    initialization_counter_rng_digest();
+                amrex::Real const event_max_after =
+                    initialization_event_max_abs(*m_events);
+                if (particles_after.sha256
+                        != initialization_particles_before.sha256
+                    || particles_after.count
+                        != initialization_particles_before.count
+                    || particles_after.counts_by_species
+                        != initialization_particles_before.counts_by_species) {
+                    amrex::Abort(
+                        "RREA Initialization solve changed managed particle state");
+                }
+                if (counter_rng_after != initialization_counter_rng_before) {
+                    amrex::Abort(
+                        "RREA Initialization solve changed invariant counter/RNG state");
+                }
+                if (event_max_after != amrex::Real(0.0)
+                    || m_events->OffrankGhostDepositCount() != 0U
+                    || m_events->OffrankClampCount() != 0U) {
+                    amrex::Abort(
+                        "RREA Initialization solve changed exact-zero event state");
+                }
+
+                amrex::Real rho_pic_max = amrex::Real(0.0);
+                amrex::Real phi_max = amrex::Real(0.0);
+                amrex::Real er_max = amrex::Real(0.0);
+                amrex::Real ez_max = amrex::Real(0.0);
+                auto include_static = [](amrex::Real& maximum,
+                                         amrex::MultiFab const& field,
+                                         char const* label) {
+                    amrex::Real const value = field.norm0(0, 0, true);
+                    if (!std::isfinite(static_cast<double>(value))) {
+                        amrex::Abort(
+                            std::string("RREA initialization audit found non-finite ")
+                            + label);
+                    }
+                    maximum = amrex::max(maximum, value);
+                };
+                for (auto const& binding : m_level_bindings) {
+                    if (binding.rho_c_per_m3 == nullptr
+                        || binding.phi == nullptr
+                        || binding.efield_x == nullptr
+                        || binding.efield_z == nullptr) {
+                        amrex::Abort(
+                            "RREA initialization audit found an unbound static field");
+                    }
+                    include_static(
+                        rho_pic_max, *binding.rho_c_per_m3, "PIC charge state");
+                    include_static(phi_max, *binding.phi, "potential state");
+                    include_static(er_max, *binding.efield_x, "radial field state");
+                    include_static(ez_max, *binding.efield_z, "axial field state");
+                }
+                if (rho_pic_max <= amrex::Real(0.0)) {
+                    amrex::Abort(
+                        "RREA initialization audit did not observe direct PIC charge");
+                }
+
+                std::string const executable_sha256 =
+                    current_executable_sha256();
+                std::string const physics_config_sha256 = lowercase_hex(
+                    rrea::rrea_sha256_bytes(CanonicalPhysicsConfiguration()));
+                if (!is_sha256_hex(executable_sha256)
+                    || !is_sha256_hex(physics_config_sha256)) {
+                    amrex::Abort(
+                        "RREA initialization audit provenance SHA256 failed");
+                }
+                auto const& before_counts =
+                    initialization_particles_before.counts_by_species;
+                auto const& after_counts = particles_after.counts_by_species;
+                std::ostringstream audit;
+                audit.imbue(std::locale::classic());
+                // Lexicographically sorted keys and string-encoded %.17g
+                // field values make this canonical LF JSON without depending
+                // on platform-specific floating JSON formatting.  No runtime
+                // path, hostname, or timestamp is retained.
+                audit << "{\n"
+                      << "  \"base_input_sha256\": \""
+                      << m_debug_initialization_audit_base_input_sha256 << "\",\n"
+                      << "  \"contract\": \"rrea-initialization-state-audit-v1\",\n"
+                      << "  \"counter_rng_sha256_after\": \""
+                      << counter_rng_after << "\",\n"
+                      << "  \"counter_rng_sha256_before\": \""
+                      << initialization_counter_rng_before << "\",\n"
+                      << "  \"event_fields_exact_zero_after\": true,\n"
+                      << "  \"event_fields_exact_zero_before\": true,\n"
+                      << "  \"event_max_abs_after\": \"0\",\n"
+                      << "  \"event_max_abs_before\": \"0\",\n"
+                      << "  \"executable_sha256\": \""
+                      << executable_sha256 << "\",\n"
+                      << "  \"fresh_run\": true,\n"
+                      << "  \"particle_count_after\": "
+                      << particles_after.count << ",\n"
+                      << "  \"particle_count_before\": "
+                      << initialization_particles_before.count << ",\n"
+                      << "  \"particle_counts_after\": {\n"
+                      << "    \"electron\": " << after_counts[0] << ",\n"
+                      << "    \"photon\": " << after_counts[1] << ",\n"
+                      << "    \"positron\": " << after_counts[2] << "\n"
+                      << "  },\n"
+                      << "  \"particle_counts_before\": {\n"
+                      << "    \"electron\": " << before_counts[0] << ",\n"
+                      << "    \"photon\": " << before_counts[1] << ",\n"
+                      << "    \"positron\": " << before_counts[2] << "\n"
+                      << "  },\n"
+                      << "  \"particle_state_sha256_after\": \""
+                      << particles_after.sha256 << "\",\n"
+                      << "  \"particle_state_sha256_before\": \""
+                      << initialization_particles_before.sha256 << "\",\n"
+                      << "  \"physics_config_sha256\": \""
+                      << physics_config_sha256 << "\",\n"
+                      << "  \"purpose\": \"Initialization\",\n"
+                      << "  \"rank_count\": 1,\n"
+                      << "  \"rng_scheme\": \"counter_splitmix64_v1\",\n"
+                      << "  \"schema_version\": 1,\n"
+                      << "  \"state_registries_equal\": true,\n"
+                      << "  \"static_state_after\": {\n"
+                      << "    \"er_max_abs_v_per_m\": \""
+                      << initialization_audit_decimal(er_max) << "\",\n"
+                      << "    \"ez_max_abs_v_per_m\": \""
+                      << initialization_audit_decimal(ez_max) << "\",\n"
+                      << "    \"phi_max_abs_v\": \""
+                      << initialization_audit_decimal(phi_max) << "\",\n"
+                      << "    \"rho_pic_max_abs_c_per_m3\": \""
+                      << initialization_audit_decimal(rho_pic_max) << "\"\n"
+                      << "  },\n"
+                      << "  \"status\": \"PASS\",\n"
+                      << "  \"step\": 0,\n"
+                      << "  \"transport_model\": \"rrea_schema6_validation_debug\"\n"
+                      << "}\n";
+                std::string const audit_path =
+                    m_debug_initialization_audit_path;
+                std::string const temporary_path = audit_path + ".part";
+                write_binary_file(temporary_path, audit.str());
+                std::error_code rename_error;
+                std::filesystem::rename(
+                    temporary_path, audit_path, rename_error);
+                if (rename_error
+                    || !std::filesystem::is_regular_file(audit_path)) {
+                    amrex::Abort(
+                        "RREA initialization audit atomic publication failed: "
+                        + rename_error.message());
+                }
+            }
+        }
+        if (!m_debug_disable_field_copyback && !m_debug_skip_poisson_solve) {
+            // This hook replaces WarpX's electrostatic solve and returns before
+            // its normal post-solve boundary path.  Refresh physical field
+            // guards on both a fresh initialization and a restored native
+            // field state; the latter preserves valid data while making the
+            // first restarted gather independent of checkpointed ghost bytes.
+            for (int lev = 0;
+                 lev < static_cast<int>(m_level_bindings.size()); ++lev) {
+                warpx.ApplyEfieldBoundary(lev, PatchType::fine, time_s);
+            }
+            DebugBarrierTrace(
+                "ApplyEfieldBoundary.initialization_done", -1, step, time_s);
+        }
+        m_gather_fab_cache_valid = false;
+        DebugBarrierTrace("BeforeFieldSolve.initialization_done", -1, step, time_s);
+        return true;
+    }
+
     {
-        using ablastr::fields::Direction;
-        using ::warpx::fields::FieldType;
-        auto& fields = warpx.GetMultiFabRegister();
-        bool const skip_lev0_coarse_patch = true;
-        const ablastr::fields::MultiLevelScalarField rho_fp =
-            fields.get_mr_levels(FieldType::rho_fp, warpx.finestLevel());
-        const ablastr::fields::MultiLevelScalarField rho_cp =
-            fields.get_mr_levels(
-                FieldType::rho_cp, warpx.finestLevel(), skip_lev0_coarse_patch);
-        warpx.GetPartContainer().DepositCharge(rho_fp, amrex::Real(0.0));
-        amrex::Vector<std::unique_ptr<amrex::MultiFab>> rho_buf(
-            warpx.finestLevel() + 1);
-        warpx.SyncRho(rho_fp, rho_cp, amrex::GetVecOfPtrs(rho_buf));
-    }
-    DebugBarrierTrace("DepositCharge.done", -1, step, time_s);
-
-    CopyWarpXFieldsToAdapters();
-    DebugBarrierTrace("CopyWarpXFieldsToAdapters.done", -1, step, time_s);
-    BuildPicCurrentDivergenceFallback(dt_s);
-    DebugBarrierTrace("BuildPicCurrentDivergenceFallback.done", -1, step, time_s);
-
-    for (int lev = 0; lev <= m_events->FinestLevel(); ++lev) {
-        DebugBarrierTrace("EventNormalize.enter", lev, step, time_s);
-        m_events->NormalizeAndSync(lev, dt_s);
-        DebugBarrierTrace("EventNormalize.done", lev, step, time_s);
-        auto& fluid = m_advance->Fluid(lev);
-        amrex::MultiFab::Copy(
-            fluid.LowElectronSourceRate(),
-            m_events->LowElectronSourceRate(lev),
-            0,
-            0,
-            1,
-            0);
-        amrex::MultiFab::Copy(
-            fluid.PositiveIonSourceRate(),
-            m_events->PositiveIonSourceRate(lev),
-            0,
-            0,
-            1,
-            0);
-        amrex::MultiFab::Copy(
-            fluid.DirectNegativeIonSourceRate(),
-            m_events->DirectNegativeIonSourceRate(lev),
-            0,
-            0,
-            1,
-            0);
+        ABLASTR_PROFILE("RreaWarpXCoupling::EventSync");
+        for (int lev = 0; lev <= m_events->FinestLevel(); ++lev) {
+            DebugBarrierTrace("EventNormalize.enter", lev, step, time_s);
+            m_events->NormalizeAndSync(
+                lev,
+                dt_s,
+                /*normalize_diagnostic_fields=*/reduced_diag_due,
+                /*fill_boundaries=*/true);
+            DebugBarrierTrace("EventNormalize.done", lev, step, time_s);
+            auto& fluid = m_advance->Fluid(lev);
+            amrex::MultiFab::Copy(
+                fluid.LowElectronSourceRate(),
+                m_events->LowElectronSourceRate(lev),
+                0,
+                0,
+                1,
+                0);
+            amrex::MultiFab::Copy(
+                fluid.PositiveIonSourceRate(),
+                m_events->PositiveIonSourceRate(lev),
+                0,
+                0,
+                1,
+                0);
+            amrex::MultiFab::Copy(
+                fluid.DirectNegativeIonSourceRate(),
+                m_events->DirectNegativeIonSourceRate(lev),
+                0,
+                0,
+                1,
+                0);
+        }
     }
 
     if (m_debug_skip_poisson_solve) {
         DebugBarrierTrace("AdvanceOneStep.skipped", -1, step, time_s);
     } else {
-        DebugBarrierTrace("DebugUniformLowEnergyDensity.enter", -1, step, time_s);
-        ApplyDebugUniformLowEnergyDensity();
-        DebugBarrierTrace(
-            m_debug_uniform_ne_low_m3 > amrex::Real(0.0)
-                ? "DebugUniformLowEnergyDensity.done"
-                : "DebugUniformLowEnergyDensity.skipped",
-            -1,
-            step,
-            time_s);
-        DebugBarrierTrace("CloudCurrentClosureTarget.enter", -1, step, time_s);
-        ComputeCloudCurrentClosureTarget(dt_s);
-        DebugBarrierTrace(
-            m_cloud_current_closure ? "CloudCurrentClosureTarget.done" : "CloudCurrentClosureTarget.skipped",
-            -1,
-            step,
-            time_s);
-        // Pass cloud sigma enhancement to the advance config so the Poisson
-        // solver sees the enhanced conductivity during the solve.
-        m_advance_config.cloud_sigma_enhancement.clear();
-        for (int lev = 0; lev < static_cast<int>(m_cloud_sigma_enhancement.size()); ++lev) {
-            m_advance_config.cloud_sigma_enhancement.push_back(
-                m_cloud_sigma_enhancement[lev].get());
-        }
+        // fluid_hot_loop_opt_2026_07: the ion-drift center-of-mass sweep is
+        // consumed only by AppendReducedDiagnostics, so collect it only on
+        // reduced-CSV diag steps (the initial-center latch inside the fluid
+        // keeps its historical first-step value regardless).
+        m_advance_config.collect_ion_drift_center_diagnostics = reduced_diag_due;
+        m_advance_config.collect_electrostatic_charge_diagnostics = reduced_diag_due;
         DebugBarrierTrace("AdvanceOneStep.enter", -1, step, time_s);
-        m_advance->AdvanceOneStep(dt_s, m_advance_config);
+        {
+            ABLASTR_PROFILE("RreaWarpXCoupling::FluidAndPoisson");
+            m_advance->AdvanceOneStep(dt_s, m_advance_config);
+        }
         DebugBarrierTrace("AdvanceOneStep.done", -1, step, time_s);
-        DebugBarrierTrace("CloudCurrentClosureDiagnostics.enter", -1, step, time_s);
-        RecordCloudCurrentClosureDiagnostics();
-        DebugBarrierTrace(
-            m_cloud_current_closure ? "CloudCurrentClosureDiagnostics.done" : "CloudCurrentClosureDiagnostics.skipped",
-            -1,
-            step,
-            time_s);
     }
 
     if (m_debug_disable_field_copyback) {
@@ -4339,42 +5423,45 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
         DebugBarrierTrace("CopyAdaptersToWarpXFields.skipped_no_solve", -1, step, time_s);
         DebugBarrierTrace("FillBoundary.skipped_no_solve", -1, step, time_s);
     } else if (!m_debug_skip_poisson_solve) {
+        ABLASTR_PROFILE("RreaWarpXCoupling::FieldCopyback");
         CopyAdaptersToWarpXFields();
         DebugBarrierTrace("CopyAdaptersToWarpXFields.done", -1, step, time_s);
-        DebugBarrierTrace("FillBoundary.enter", -1, step, time_s);
+        DebugBarrierTrace("FillBoundaryAndSync.done", -1, step, time_s);
         for (int lev = 0; lev < static_cast<int>(m_level_bindings.size()); ++lev) {
-            auto const& periodicity = m_level_bindings[lev].geom.periodicity();
-            m_native_phi[lev]->FillBoundary(periodicity);
-            m_native_er[lev]->FillBoundary(periodicity);
-            m_native_ez[lev]->FillBoundary(periodicity);
+            // The RREA hook returns before WarpX's electrostatic solver can run
+            // its normal boundary path.  Apply the configured physical E-field
+            // boundary conditions after the valid nodal/Yee values have been
+            // synchronized and the interior/periodic guards filled.
+            warpx.ApplyEfieldBoundary(lev, PatchType::fine, time_s);
         }
-        DebugBarrierTrace("FillBoundary.done", -1, step, time_s);
+        DebugBarrierTrace("ApplyEfieldBoundary.done", -1, step, time_s);
+    }
+
+    if (!initialization && m_cd_plane_flux.Enabled()) {
+        m_cd_plane_last_observed_step = step;
+        m_cd_plane_last_observed_time_s = time_s;
+        DebugBarrierTrace("CdPlaneDiagnostics.enter", -1, step, time_s);
+        MaybeWriteCdPlaneFlux(step, time_s, /*force=*/false);
+        DebugBarrierTrace("CdPlaneDiagnostics.done", -1, step, time_s);
     }
 
     if (m_video_diag_enable) {
         DebugBarrierTrace("VideoDiagnostics.enter", -1, step, time_s);
+        ABLASTR_PROFILE("RreaWarpXCoupling::VideoFrame");
         MaybeWriteVideoFrame(warpx, step, time_s);
         DebugBarrierTrace("VideoDiagnostics.done", -1, step, time_s);
     } else {
         DebugBarrierTrace("VideoDiagnostics.skipped", -1, step, time_s);
     }
 
-    if (m_fluid_continuation_export_enable) {
-        DebugBarrierTrace("FluidContinuationExport.enter", -1, step, time_s);
-        MaybeWriteFluidContinuationExport(step, time_s);
-        DebugBarrierTrace(
-            m_fluid_continuation_export_written
-                ? "FluidContinuationExport.done_or_already_written"
-                : "FluidContinuationExport.pending",
-            -1,
-            step,
-            time_s);
-    } else {
-        DebugBarrierTrace("FluidContinuationExport.skipped", -1, step, time_s);
-    }
-
-    if (!m_debug_disable_diagnostics && m_diag_interval > 0 && step % m_diag_interval == 0) {
+    if (reduced_diag_due) {
         DebugBarrierTrace("WriteDiagnostics.enter", -1, step, time_s);
+        ABLASTR_PROFILE("RreaWarpXCoupling::WriteDiagnostics");
+        // collective_batching_2026_07: refresh the diagnostic-only native seed
+        // count here (and in WriteCheckpoint) instead of after every spawn.
+        // No particles are created or removed between the transport spawns and
+        // this point, so the value is identical to the old per-spawn refresh.
+        RefreshNativeParticleCounts(warpx);
         WriteDiagnostics(m_output_dir, step, time_s);
         DebugBarrierTrace("WriteDiagnostics.done", -1, step, time_s);
     } else {
@@ -4384,12 +5471,1220 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
     for (int lev = 0; lev <= m_events->FinestLevel(); ++lev) {
         m_events->Reset(lev);
     }
-    m_step_low_electron_source_weight = amrex::Real(0.0);
-    m_step_positive_ion_source_weight = amrex::Real(0.0);
-    m_step_direct_negative_ion_source_weight = amrex::Real(0.0);
-    m_step_ionization_event_weight = amrex::Real(0.0);
     DebugBarrierTrace("BeforeFieldSolve.return_true", -1, step, time_s);
     return true;
+}
+
+std::vector<std::uint64_t> RreaWarpXCoupling::CaptureRankIntegerState() const
+{
+    std::vector<std::uint64_t> values = {
+        static_cast<std::uint64_t>(m_next_seed_event),
+        m_injected_macro_count,
+        m_native_seed_particle_count,
+        m_kinetic_secondary_electron_count,
+        m_photon_created_count,
+        m_photon_interaction_count,
+        m_electron_brems_photon_count,
+        m_total_brems_photon_count,
+        m_positron_created_count,
+        m_compton_interaction_count,
+        m_photoelectric_interaction_count,
+        m_pair_production_count,
+        m_pair_nuclear_count,
+        m_pair_triplet_count,
+        m_positron_thermalized_count,
+        m_positron_bhabha_event_count,
+        m_positron_brems_event_count,
+        m_positron_annihilation_count,
+        m_positron_annihilation_at_rest_count,
+        m_positron_annihilation_in_flight_count,
+        m_hard_moller_event_count,
+        m_max_transport_subcycles,
+        m_transport_optical_depth_violation_count,
+        m_strict_transport_abort_count,
+        m_events ? m_events->OffrankGhostDepositCount() : 0,
+        m_events ? m_events->OffrankClampCount() : 0,
+        m_injection_hook_count,
+        m_before_field_solve_count,
+        m_poisson_replaced_count,
+        m_diagnostics_write_count,
+        m_video_frame_write_count,
+        m_checkpoint_write_count,
+        m_checkpoint_read_count,
+        static_cast<std::uint64_t>(m_next_video_frame),
+        AllRhoPicOldInitialized() ? 1U : 0U,
+        // adaptive_resample_v1 (2026-07-17): appended in-order; restart legs
+        // must continue these cumulative tallies.
+        m_resample_killed_count,
+        m_resample_split_count,
+        m_resample_thin_rounds};
+    if (m_advance) {
+        for (int lev = 0; lev <= m_advance->FinestLevel(); ++lev) {
+            auto const history = m_advance->Fluid(lev).SnapshotHistoricalState();
+            values.push_back(history.positive_ion_initial_center_set ? 1U : 0U);
+            values.push_back(static_cast<std::uint64_t>(
+                std::max(history.last_carrier_drift.substeps, 0)));
+        }
+    }
+    if (m_cd_plane_flux.Enabled()) {
+        values.push_back(m_cd_plane_flux.WriteCount());
+        int const last_write_step = m_cd_plane_flux.LastWriteStep();
+        values.push_back(last_write_step < 0
+            ? 0U
+            : static_cast<std::uint64_t>(last_write_step) + 1U);
+    }
+    return values;
+}
+
+std::vector<amrex::Real> RreaWarpXCoupling::CaptureRankRealState() const
+{
+    std::vector<amrex::Real> values = {
+        m_injected_physical_weight,
+        m_kinetic_secondary_weight,
+        m_photon_created_weight,
+        m_photon_interaction_weight,
+        m_electron_brems_photon_weight,
+        m_electron_brems_photon_energy_eV,
+        m_total_brems_photon_weight,
+        m_total_brems_photon_energy_eV,
+        m_photon_continuous_soft_brems_energy_eV,
+        m_positron_created_weight,
+        m_compton_interaction_weight,
+        m_photoelectric_interaction_weight,
+        m_pair_production_weight,
+        m_pair_nuclear_weight,
+        m_pair_triplet_weight,
+        m_pair_recoil_electron_energy_eV,
+        m_pair_local_deposit_energy_eV,
+        m_photon_seeded_electron_weight,
+        m_photon_seeded_positron_weight,
+        m_photon_seeded_kinetic_electron_weight,
+        m_photon_seeded_low_electron_weight,
+        m_photon_seeded_kinetic_positron_weight,
+        m_photon_seeded_below_cutoff_positron_weight,
+        m_compton_kinetic_electron_weight,
+        m_compton_low_electron_weight,
+        m_photoelectric_kinetic_electron_weight,
+        m_photoelectric_low_electron_weight,
+        m_pair_kinetic_electron_weight,
+        m_pair_low_electron_weight,
+        m_pair_kinetic_positron_weight,
+        m_pair_below_cutoff_positron_weight,
+        m_pair_triplet_recoil_kinetic_electron_weight,
+        m_pair_triplet_recoil_low_electron_weight,
+        m_photon_absorbed_energy_eV,
+        m_initial_photon_alive_energy_eV,
+        m_photon_escaped_energy_eV,
+        m_photon_to_charged_energy_eV,
+        m_photon_local_deposit_energy_eV,
+        m_positron_transport_energy_loss_eV,
+        m_positron_bhabha_event_weight,
+        m_positron_bhabha_secondary_energy_eV,
+        m_positron_bhabha_kinetic_secondary_weight,
+        m_positron_brems_event_weight,
+        m_positron_brems_photon_energy_eV,
+        m_positron_annihilation_weight,
+        m_positron_annihilation_photon_energy_eV,
+        m_positron_annihilation_local_deposit_eV,
+        m_transport_ionization_weight,
+        m_transport_low_secondary_weight,
+        m_transport_kinetic_secondary_weight,
+        m_transport_energy_loss_eV,
+        m_hard_moller_event_weight,
+        m_direct_hard_moller_electron_weight,
+        m_hard_moller_expected_event_weight,
+        m_hard_moller_secondary_energy_weighted_sum_eV,
+        m_hard_moller_secondary_energy_weight_sum,
+        m_hard_moller_secondary_energy_max_eV,
+        m_parent_drag_loss_eV,
+        m_ion_pair_source_loss_eV,
+        m_restricted_collision_loss_eV,
+        m_explicit_hard_moller_energy_loss_eV,
+        m_max_transport_hard_moller_tau,
+        m_max_transport_brems_tau,
+        m_max_transport_electron_total_competing_tau,
+        m_max_transport_photon_tau,
+        m_max_transport_positron_tau,
+        m_max_transport_electron_energy_eV,
+        m_max_transport_photon_energy_seen_eV,
+        m_max_transport_positron_energy_eV,
+        m_max_transport_table_energy_guard_fraction,
+        m_last_dt_s,
+        // adaptive_resample_v1 (2026-07-17): appended in-order.
+        m_resample_killed_weight,
+        m_resample_boost_weight,
+        m_resample_orphan_weight,
+        m_resample_split_weight,
+        m_resample_killed_energy_eV,
+        m_resample_boost_energy_eV};
+    if (m_advance) {
+        for (int lev = 0; lev <= m_advance->FinestLevel(); ++lev) {
+            auto const history = m_advance->Fluid(lev).SnapshotHistoricalState();
+            auto const& drift = history.last_carrier_drift;
+            values.push_back(static_cast<amrex::Real>(drift.max_drift_speed_m_per_s));
+            values.push_back(static_cast<amrex::Real>(drift.cfl_dt_s));
+            values.push_back(static_cast<amrex::Real>(drift.positive_ion_center_r_m));
+            values.push_back(static_cast<amrex::Real>(drift.positive_ion_center_z_m));
+            values.push_back(static_cast<amrex::Real>(drift.positive_ion_initial_center_z_m));
+            values.push_back(static_cast<amrex::Real>(drift.positive_ion_drift_z_m));
+            values.push_back(static_cast<amrex::Real>(drift.negative_ion_center_r_m));
+            values.push_back(static_cast<amrex::Real>(drift.negative_ion_center_z_m));
+            values.push_back(static_cast<amrex::Real>(
+                drift.density_ratio_at_positive_ion_center));
+            values.push_back(static_cast<amrex::Real>(
+                drift.mu_pos_at_positive_ion_center_m2_per_vs));
+            values.push_back(static_cast<amrex::Real>(
+                history.positive_ion_initial_center_z_m));
+        }
+    }
+    if (m_cd_plane_flux.Enabled()) {
+        values.push_back(m_cd_plane_flux.NextOutputTimeS());
+        values.push_back(
+            m_cd_plane_flux.LastWriteStep() >= 0
+                ? m_cd_plane_flux.LastWriteTimeS()
+                : amrex::Real(0.0));
+        auto const plane_values = m_cd_plane_flux.Accumulator().Flatten();
+        values.insert(values.end(), plane_values.begin(), plane_values.end());
+    }
+    return values;
+}
+
+void RreaWarpXCoupling::RestoreRankState(
+    std::vector<std::uint64_t> const& integers,
+    std::vector<amrex::Real> const& reals)
+{
+    std::size_t i = 0;
+    auto next_i = [&]() -> std::uint64_t {
+        if (i >= integers.size()) {
+            amrex::Abort("RREA checkpoint integer registry is truncated");
+        }
+        return integers[i++];
+    };
+    m_next_seed_event = static_cast<std::size_t>(next_i());
+    m_injected_macro_count = next_i();
+    m_native_seed_particle_count = next_i();
+    m_kinetic_secondary_electron_count = next_i();
+    m_photon_created_count = next_i();
+    m_photon_interaction_count = next_i();
+    m_electron_brems_photon_count = next_i();
+    m_total_brems_photon_count = next_i();
+    m_positron_created_count = next_i();
+    m_compton_interaction_count = next_i();
+    m_photoelectric_interaction_count = next_i();
+    m_pair_production_count = next_i();
+    m_pair_nuclear_count = next_i();
+    m_pair_triplet_count = next_i();
+    m_positron_thermalized_count = next_i();
+    m_positron_bhabha_event_count = next_i();
+    m_positron_brems_event_count = next_i();
+    m_positron_annihilation_count = next_i();
+    m_positron_annihilation_at_rest_count = next_i();
+    m_positron_annihilation_in_flight_count = next_i();
+    m_hard_moller_event_count = next_i();
+    m_max_transport_subcycles = next_i();
+    m_transport_optical_depth_violation_count = next_i();
+    m_strict_transport_abort_count = next_i();
+    std::uint64_t const offrank_ghost = next_i();
+    std::uint64_t const offrank_clamp = next_i();
+    m_injection_hook_count = next_i();
+    m_before_field_solve_count = next_i();
+    m_poisson_replaced_count = next_i();
+    m_diagnostics_write_count = next_i();
+    m_video_frame_write_count = next_i();
+    m_checkpoint_write_count = next_i();
+    m_checkpoint_read_count = next_i();
+    m_next_video_frame = static_cast<std::size_t>(next_i());
+    bool const rho_initialized = next_i() != 0;
+    m_resample_killed_count = next_i();
+    m_resample_split_count = next_i();
+    m_resample_thin_rounds = next_i();
+    std::vector<LowEnergyFluidHistoricalState> fluid_history;
+    if (m_advance) {
+        fluid_history.resize(static_cast<std::size_t>(m_advance->FinestLevel() + 1));
+        for (auto& history : fluid_history) {
+            history.positive_ion_initial_center_set = next_i() != 0;
+            std::uint64_t const substeps = next_i();
+            if (substeps > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+                amrex::Abort("RREA checkpoint carrier-drift substep count overflows int");
+            }
+            history.last_carrier_drift.substeps = static_cast<int>(substeps);
+        }
+    }
+    std::uint64_t cd_plane_write_count = 0;
+    int cd_plane_last_write_step = -1;
+    if (m_cd_plane_flux.Enabled()) {
+        cd_plane_write_count = next_i();
+        std::uint64_t const encoded_step = next_i();
+        if (encoded_step > 0U
+            && encoded_step - 1U
+                > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+            amrex::Abort("RREA checkpoint C&D plane write step overflows int");
+        }
+        cd_plane_last_write_step = encoded_step == 0U
+            ? -1
+            : static_cast<int>(encoded_step - 1U);
+    }
+    if (i != integers.size()) {
+        amrex::Abort("RREA checkpoint integer registry size mismatch");
+    }
+    if (m_events) {
+        m_events->RestoreOffrankDepositCounts(offrank_ghost, offrank_clamp);
+    }
+    for (auto& value : m_rho_pic_old_initialized) {
+        value = rho_initialized ? 1 : 0;
+    }
+
+    std::size_t r = 0;
+    auto next_r = [&]() -> amrex::Real {
+        if (r >= reals.size()) {
+            amrex::Abort("RREA checkpoint real registry is truncated");
+        }
+        return reals[r++];
+    };
+    m_injected_physical_weight = next_r();
+    m_kinetic_secondary_weight = next_r();
+    m_photon_created_weight = next_r();
+    m_photon_interaction_weight = next_r();
+    m_electron_brems_photon_weight = next_r();
+    m_electron_brems_photon_energy_eV = next_r();
+    m_total_brems_photon_weight = next_r();
+    m_total_brems_photon_energy_eV = next_r();
+    m_photon_continuous_soft_brems_energy_eV = next_r();
+    m_positron_created_weight = next_r();
+    m_compton_interaction_weight = next_r();
+    m_photoelectric_interaction_weight = next_r();
+    m_pair_production_weight = next_r();
+    m_pair_nuclear_weight = next_r();
+    m_pair_triplet_weight = next_r();
+    m_pair_recoil_electron_energy_eV = next_r();
+    m_pair_local_deposit_energy_eV = next_r();
+    m_photon_seeded_electron_weight = next_r();
+    m_photon_seeded_positron_weight = next_r();
+    m_photon_seeded_kinetic_electron_weight = next_r();
+    m_photon_seeded_low_electron_weight = next_r();
+    m_photon_seeded_kinetic_positron_weight = next_r();
+    m_photon_seeded_below_cutoff_positron_weight = next_r();
+    m_compton_kinetic_electron_weight = next_r();
+    m_compton_low_electron_weight = next_r();
+    m_photoelectric_kinetic_electron_weight = next_r();
+    m_photoelectric_low_electron_weight = next_r();
+    m_pair_kinetic_electron_weight = next_r();
+    m_pair_low_electron_weight = next_r();
+    m_pair_kinetic_positron_weight = next_r();
+    m_pair_below_cutoff_positron_weight = next_r();
+    m_pair_triplet_recoil_kinetic_electron_weight = next_r();
+    m_pair_triplet_recoil_low_electron_weight = next_r();
+    m_photon_absorbed_energy_eV = next_r();
+    m_initial_photon_alive_energy_eV = next_r();
+    m_photon_escaped_energy_eV = next_r();
+    m_photon_to_charged_energy_eV = next_r();
+    m_photon_local_deposit_energy_eV = next_r();
+    m_positron_transport_energy_loss_eV = next_r();
+    m_positron_bhabha_event_weight = next_r();
+    m_positron_bhabha_secondary_energy_eV = next_r();
+    m_positron_bhabha_kinetic_secondary_weight = next_r();
+    m_positron_brems_event_weight = next_r();
+    m_positron_brems_photon_energy_eV = next_r();
+    m_positron_annihilation_weight = next_r();
+    m_positron_annihilation_photon_energy_eV = next_r();
+    m_positron_annihilation_local_deposit_eV = next_r();
+    m_transport_ionization_weight = next_r();
+    m_transport_low_secondary_weight = next_r();
+    m_transport_kinetic_secondary_weight = next_r();
+    m_transport_energy_loss_eV = next_r();
+    m_hard_moller_event_weight = next_r();
+    m_direct_hard_moller_electron_weight = next_r();
+    m_hard_moller_expected_event_weight = next_r();
+    m_hard_moller_secondary_energy_weighted_sum_eV = next_r();
+    m_hard_moller_secondary_energy_weight_sum = next_r();
+    m_hard_moller_secondary_energy_max_eV = next_r();
+    m_parent_drag_loss_eV = next_r();
+    m_ion_pair_source_loss_eV = next_r();
+    m_restricted_collision_loss_eV = next_r();
+    m_explicit_hard_moller_energy_loss_eV = next_r();
+    m_max_transport_hard_moller_tau = next_r();
+    m_max_transport_brems_tau = next_r();
+    m_max_transport_electron_total_competing_tau = next_r();
+    m_max_transport_photon_tau = next_r();
+    m_max_transport_positron_tau = next_r();
+    m_max_transport_electron_energy_eV = next_r();
+    m_max_transport_photon_energy_seen_eV = next_r();
+    m_max_transport_positron_energy_eV = next_r();
+    m_max_transport_table_energy_guard_fraction = next_r();
+    m_last_dt_s = next_r();
+    m_resample_killed_weight = next_r();
+    m_resample_boost_weight = next_r();
+    m_resample_orphan_weight = next_r();
+    m_resample_split_weight = next_r();
+    m_resample_killed_energy_eV = next_r();
+    m_resample_boost_energy_eV = next_r();
+    for (auto& history : fluid_history) {
+        auto& drift = history.last_carrier_drift;
+        drift.max_drift_speed_m_per_s = static_cast<double>(next_r());
+        drift.cfl_dt_s = static_cast<double>(next_r());
+        drift.positive_ion_center_r_m = static_cast<double>(next_r());
+        drift.positive_ion_center_z_m = static_cast<double>(next_r());
+        drift.positive_ion_initial_center_z_m = static_cast<double>(next_r());
+        drift.positive_ion_drift_z_m = static_cast<double>(next_r());
+        drift.negative_ion_center_r_m = static_cast<double>(next_r());
+        drift.negative_ion_center_z_m = static_cast<double>(next_r());
+        drift.density_ratio_at_positive_ion_center = static_cast<double>(next_r());
+        drift.mu_pos_at_positive_ion_center_m2_per_vs = static_cast<double>(next_r());
+        history.positive_ion_initial_center_z_m = static_cast<double>(next_r());
+    }
+    if (m_cd_plane_flux.Enabled()) {
+        amrex::Real const next_output_time_s = next_r();
+        amrex::Real const last_write_time_s = next_r();
+        std::vector<amrex::Real> plane_values(
+            m_cd_plane_flux.PlaneZ().size() * RreaPlaneFluxValuesPerPlane);
+        for (auto& value : plane_values) {
+            value = next_r();
+        }
+        if (!m_cd_plane_flux.Accumulator().RestoreFlat(plane_values)) {
+            amrex::Abort("RREA checkpoint C&D plane counters are invalid");
+        }
+        try {
+            m_cd_plane_flux.RestoreSchedule(
+                cd_plane_write_count,
+                cd_plane_last_write_step,
+                last_write_time_s,
+                next_output_time_s);
+        } catch (std::invalid_argument const& error) {
+            amrex::Abort(
+                std::string("RREA checkpoint C&D plane schedule is invalid: ")
+                + error.what());
+        }
+        m_cd_plane_last_observed_step = cd_plane_last_write_step;
+        m_cd_plane_last_observed_time_s = cd_plane_last_write_step >= 0
+            ? last_write_time_s
+            : -std::numeric_limits<amrex::Real>::infinity();
+        m_cd_plane_stream_initialized = false;
+    }
+    std::uint64_t const restored_cd_plane_write_count =
+        m_cd_plane_flux.Enabled() ? m_cd_plane_flux.WriteCount() : 0U;
+    if (!m_pending_video_frame_write_count_set
+        || m_video_frame_write_count != m_pending_video_frame_write_count) {
+        std::ostringstream message;
+        message << "RREA checkpoint video frame write count disagrees between "
+                   "metadata.json and rank_state.bin"
+                << " (metadata_present="
+                << (m_pending_video_frame_write_count_set ? 1 : 0)
+                << ", metadata_count=" << m_pending_video_frame_write_count
+                << ", rank_state_count=" << m_video_frame_write_count
+                << ')';
+        amrex::Abort(message.str());
+    }
+    m_pending_video_frame_write_count_set = false;
+    if (!m_pending_cd_plane_write_count_set
+        || restored_cd_plane_write_count != m_pending_cd_plane_write_count) {
+        std::ostringstream message;
+        message << "RREA checkpoint C&D plane write count disagrees between "
+                   "metadata.json and rank_state.bin"
+                << " (metadata_present="
+                << (m_pending_cd_plane_write_count_set ? 1 : 0)
+                << ", metadata_count=" << m_pending_cd_plane_write_count
+                << ", rank_state_count=" << restored_cd_plane_write_count
+                << ')';
+        amrex::Abort(message.str());
+    }
+    m_pending_cd_plane_write_count_set = false;
+    if (r != reals.size()) {
+        amrex::Abort("RREA checkpoint real registry size mismatch");
+    }
+    if (m_advance) {
+        for (int lev = 0; lev <= m_advance->FinestLevel(); ++lev) {
+            m_advance->Fluid(lev).RestoreHistoricalState(
+                fluid_history[static_cast<std::size_t>(lev)]);
+        }
+    }
+}
+
+void RreaWarpXCoupling::WriteRankState(std::string const& dir) const
+{
+    auto const local_i = CaptureRankIntegerState();
+    auto const local_r = CaptureRankRealState();
+    int const nprocs = amrex::ParallelDescriptor::NProcs();
+    int const root = amrex::ParallelDescriptor::IOProcessorNumber();
+    auto const layout = RreaValidateRankStatePayloadLayout(
+        static_cast<std::uint64_t>(nprocs),
+        static_cast<std::uint64_t>(local_i.size()),
+        static_cast<std::uint64_t>(local_r.size()),
+        static_cast<std::uint32_t>(sizeof(amrex::Real)));
+    if (!layout.valid) {
+        amrex::Abort(
+            std::string("cannot write RREA rank_state.bin: ") + layout.error);
+    }
+    std::vector<std::uint64_t> all_i;
+    std::vector<amrex::Real> all_r;
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        all_i.resize(layout.integer_count);
+        all_r.resize(layout.real_count);
+    }
+    amrex::ParallelDescriptor::Gather(
+        local_i.data(), static_cast<int>(local_i.size()),
+        all_i.data(), static_cast<int>(local_i.size()), root);
+    amrex::ParallelDescriptor::Gather(
+        local_r.data(), static_cast<int>(local_r.size()),
+        all_r.data(), static_cast<int>(local_r.size()), root);
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        std::ofstream output(
+            join_path(dir, "rank_state.bin"),
+            std::ios::out | std::ios::binary | std::ios::trunc);
+        if (!output) {
+            amrex::FileOpenFailed(join_path(dir, "rank_state.bin"));
+        }
+        char const magic[8] = {'R','R','E','A','C','K','2','\0'};
+        std::uint32_t const version = checkpoint_rank_state_binary_version;
+        std::uint32_t const endian = 0x01020304U;
+        std::uint32_t const real_size = sizeof(amrex::Real);
+        std::uint32_t const reserved = 0;
+        std::uint64_t const np = static_cast<std::uint64_t>(nprocs);
+        std::uint64_t const ni = static_cast<std::uint64_t>(local_i.size());
+        std::uint64_t const nr = static_cast<std::uint64_t>(local_r.size());
+        output.write(magic, sizeof(magic));
+        output.write(reinterpret_cast<char const*>(&version), sizeof(version));
+        output.write(reinterpret_cast<char const*>(&endian), sizeof(endian));
+        output.write(reinterpret_cast<char const*>(&real_size), sizeof(real_size));
+        output.write(reinterpret_cast<char const*>(&reserved), sizeof(reserved));
+        output.write(reinterpret_cast<char const*>(&np), sizeof(np));
+        output.write(reinterpret_cast<char const*>(&ni), sizeof(ni));
+        output.write(reinterpret_cast<char const*>(&nr), sizeof(nr));
+        output.write(
+            reinterpret_cast<char const*>(all_i.data()),
+            static_cast<std::streamsize>(layout.integer_bytes));
+        output.write(
+            reinterpret_cast<char const*>(all_r.data()),
+            static_cast<std::streamsize>(layout.real_bytes));
+        if (!output) {
+            amrex::Abort("failed writing RREA rank_state.bin");
+        }
+    }
+    amrex::ParallelDescriptor::Barrier();
+}
+
+void RreaWarpXCoupling::ReadRankState(std::string const& dir)
+{
+    std::string const path = join_path(dir, "rank_state.bin");
+    if (!amrex::FileExists(path)) {
+        amrex::Abort("RREA checkpoint v2 is missing rank_state.bin");
+    }
+    if (!m_pending_rank_state_sha256.empty()
+        && RreaSha256File(path) != m_pending_rank_state_sha256) {
+        amrex::Abort("RREA checkpoint rank_state.bin SHA256 mismatch");
+    }
+    int const nprocs = amrex::ParallelDescriptor::NProcs();
+    int const root = amrex::ParallelDescriptor::IOProcessorNumber();
+    std::uint64_t ni = 0;
+    std::uint64_t nr = 0;
+    std::vector<std::uint64_t> all_i;
+    std::vector<amrex::Real> all_r;
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        std::ifstream input(path, std::ios::in | std::ios::binary);
+        if (!input) {
+            amrex::FileOpenFailed(path);
+        }
+        char magic[8] = {};
+        std::uint32_t version = 0;
+        std::uint32_t endian = 0;
+        std::uint32_t real_size = 0;
+        std::uint32_t reserved = 0;
+        std::uint64_t saved_nprocs = 0;
+        input.read(magic, sizeof(magic));
+        input.read(reinterpret_cast<char*>(&version), sizeof(version));
+        input.read(reinterpret_cast<char*>(&endian), sizeof(endian));
+        input.read(reinterpret_cast<char*>(&real_size), sizeof(real_size));
+        input.read(reinterpret_cast<char*>(&reserved), sizeof(reserved));
+        input.read(reinterpret_cast<char*>(&saved_nprocs), sizeof(saved_nprocs));
+        input.read(reinterpret_cast<char*>(&ni), sizeof(ni));
+        input.read(reinterpret_cast<char*>(&nr), sizeof(nr));
+        if (!input) {
+            amrex::Abort("RREA checkpoint rank_state.bin header is truncated");
+        }
+        char const expected_magic[8] = {'R','R','E','A','C','K','2','\0'};
+        if (std::memcmp(magic, expected_magic, sizeof(magic)) != 0
+            || version != checkpoint_rank_state_binary_version
+            || endian != 0x01020304U
+            || real_size != sizeof(amrex::Real)
+            || saved_nprocs != static_cast<std::uint64_t>(nprocs)) {
+            amrex::Abort("RREA checkpoint rank_state.bin header is incompatible");
+        }
+        if (reserved != 0U) {
+            amrex::Abort(
+                "RREA checkpoint rank_state.bin reserved header field is nonzero");
+        }
+        auto const layout = RreaValidateRankStatePayloadLayout(
+            saved_nprocs, ni, nr, real_size);
+        if (!layout.valid) {
+            amrex::Abort(
+                std::string("RREA checkpoint rank_state.bin has unsafe dimensions: ")
+                + layout.error);
+        }
+        all_i.resize(layout.integer_count);
+        all_r.resize(layout.real_count);
+        input.read(
+            reinterpret_cast<char*>(all_i.data()),
+            static_cast<std::streamsize>(layout.integer_bytes));
+        input.read(
+            reinterpret_cast<char*>(all_r.data()),
+            static_cast<std::streamsize>(layout.real_bytes));
+        if (!input) {
+            amrex::Abort("RREA checkpoint rank_state.bin is truncated");
+        }
+        char trailing = 0;
+        input.read(&trailing, 1);
+        if (input.gcount() != 0) {
+            amrex::Abort("RREA checkpoint rank_state.bin has trailing bytes");
+        }
+        if (!input.eof()) {
+            amrex::Abort("failed checking the end of RREA rank_state.bin");
+        }
+    }
+    amrex::ParallelDescriptor::Bcast(&ni, 1, root);
+    amrex::ParallelDescriptor::Bcast(&nr, 1, root);
+    auto const layout = RreaValidateRankStatePayloadLayout(
+        static_cast<std::uint64_t>(nprocs), ni, nr,
+        static_cast<std::uint32_t>(sizeof(amrex::Real)));
+    if (!layout.valid) {
+        amrex::Abort(
+            std::string("RREA checkpoint rank_state.bin has unsafe dimensions: ")
+            + layout.error);
+    }
+    if (!amrex::ParallelDescriptor::IOProcessor()) {
+        all_i.resize(layout.integer_count);
+        all_r.resize(layout.real_count);
+    }
+    amrex::ParallelDescriptor::Bcast(
+        all_i.data(), static_cast<int>(layout.integer_count), root);
+    amrex::ParallelDescriptor::Bcast(
+        all_r.data(), static_cast<int>(layout.real_count), root);
+    std::size_t const rank = static_cast<std::size_t>(amrex::ParallelDescriptor::MyProc());
+    std::vector<std::uint64_t> local_i(
+        all_i.begin() + static_cast<std::ptrdiff_t>(rank * ni),
+        all_i.begin() + static_cast<std::ptrdiff_t>((rank + 1) * ni));
+    std::vector<amrex::Real> local_r(
+        all_r.begin() + static_cast<std::ptrdiff_t>(rank * nr),
+        all_r.begin() + static_cast<std::ptrdiff_t>((rank + 1) * nr));
+    RestoreRankState(local_i, local_r);
+}
+
+std::string RreaWarpXCoupling::CanonicalPhysicsConfiguration() const
+{
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << "rrea_physics_configuration_v1\n";
+    auto put_bool = [&](char const* key, bool value) {
+        out << key << '=' << (value ? 1 : 0) << '\n';
+    };
+    auto put_int = [&](char const* key, auto value) {
+        out << key << '=' << value << '\n';
+    };
+    auto put_real = [&](char const* key, auto value) {
+        out << key << '=' << std::hexfloat << value << std::defaultfloat << '\n';
+    };
+    auto put_string = [&](char const* key, std::string const& value) {
+        out << key << '=' << value.size() << ':' << value << '\n';
+    };
+
+    put_bool("rrea.enable", m_enabled);
+    put_bool(
+        "rrea.particle_external_field_allowed",
+        m_particle_external_field_allowed);
+    put_bool("rrea.replace_warpx_poisson", m_replace_warpx_poisson);
+    put_bool("rrea.use_div_j_fallback", m_use_div_j_fallback);
+    put_bool("rrea.force_field_adapters", m_force_field_adapters);
+    put_bool("rrea.debug_disable_transport", m_debug_disable_transport);
+    put_bool("rrea.debug_skip_poisson_solve", m_debug_skip_poisson_solve);
+    put_bool("rrea.debug_disable_field_copyback", m_debug_disable_field_copyback);
+    put_bool(
+        "rrea.debug_initialization_audit_enabled",
+        !m_debug_initialization_audit_path.empty());
+    put_string(
+        "rrea.debug_initialization_audit_base_input_sha256",
+        m_debug_initialization_audit_base_input_sha256);
+    put_bool("rrea.photon_feedback", m_photon_feedback_input_enabled);
+    put_bool("rrea.enable_positron_transport", m_positron_transport_input_enabled);
+    put_bool("rrea.cloud_current_closure", m_cloud_current_closure);
+    put_string("rrea.population_ceiling_policy", m_population_ceiling_policy);
+    put_int("rrea.max_electron_macros", m_max_electron_macros);
+    put_int("rrea.max_photon_macros", m_max_photon_macros);
+    put_int("rrea.max_positron_macros", m_max_positron_macros);
+    put_int(
+        "rrea.population_target_electron_macros",
+        m_population_target_electron_macros);
+    put_int(
+        "rrea.population_target_photon_macros",
+        m_population_target_photon_macros);
+    put_int(
+        "rrea.population_target_positron_macros",
+        m_population_target_positron_macros);
+    put_int(
+        "rrea.population_control_interval", m_population_control_interval);
+    put_real(
+        "rrea.population_split_min_weight", m_population_split_min_weight);
+    put_real("rrea.low_energy_cutoff_eV", m_low_energy_cutoff_eV);
+    put_real(
+        "rrea.hard_moller_secondary_threshold_eV",
+        m_hard_moller_secondary_threshold_eV);
+    put_real("rrea.photon_cutoff_eV", m_photon_cutoff_eV);
+    put_string("rrea.case_id", m_case_id);
+    put_string("rrea.electron_species", m_seed_species_name);
+    put_string("rrea.photon_species", m_photon_species_name);
+    put_string("rrea.positron_species", m_positron_species_name);
+    put_string("rrea.transport_model", m_transport_model);
+    put_string(
+        "rrea.expected_interaction_table_manifest_sha256",
+        checkpoint_interaction_manifest_sha256(
+            m_expected_interaction_table_manifest_sha256));
+    put_string(
+        "rrea.interaction_table_manifest_sha256",
+        checkpoint_interaction_manifest_sha256(
+            m_interaction_tables.ManifestSha256()));
+    put_string("rrea.interaction_table_class", m_interaction_tables.TableClass());
+    put_bool(
+        "rrea.photon_feedback_effective",
+        m_interaction_tables.PhotonFeedbackEnabled());
+    put_string(
+        "rrea.seed_schedule_sha256",
+        checkpoint_seed_schedule_sha256(m_seed_schedule.Sha256()));
+    put_string("rrea.rng_scheme", m_rng_scheme);
+    put_int("rrea.rng_seed", m_rng_seed);
+    put_real("rrea.transport_density_ratio", m_transport_density_ratio);
+    put_bool(
+        "rrea.transport_density_profile_enabled",
+        m_transport_density_profile_enabled);
+    put_string(
+        "rrea.density_profile_sha256",
+        optional_file_sha256(m_density_profile_path));
+    put_string(
+        "rrea.density_profile_altitude_column",
+        m_transport_density_profile.Loaded()
+            ? m_transport_density_profile.AltitudeColumn()
+            : std::string{});
+    put_string(
+        "rrea.density_profile_value_column",
+        m_transport_density_profile.Loaded()
+            ? m_transport_density_profile.ValueColumn()
+            : std::string{});
+    put_real("rrea.profile_altitude_msl_at_z0_m", m_profile_altitude_msl_at_z0_m);
+    put_real("rrea.profile_active_z_min_m", m_profile_active_z_min_m);
+    put_real("rrea.profile_active_z_max_m", m_profile_active_z_max_m);
+    put_real("rrea.profile_injection_z_min_m", m_profile_injection_z_min_m);
+    put_real("rrea.profile_injection_z_max_m", m_profile_injection_z_max_m);
+    put_bool("rrea.cd_plane_diagnostics_enabled", m_cd_plane_flux.Enabled());
+    put_int("rrea.cd_plane_count", m_cd_plane_flux.PlaneZ().size());
+    if (m_cd_plane_flux.Enabled()) {
+        put_real(
+            "rrea.cd_plane_output_interval_s",
+            m_cd_plane_flux.OutputIntervalS());
+        put_real("rrea.cd_plane_core_radius_m", m_cd_plane_core_radius_m);
+        for (std::size_t index = 0; index < m_cd_plane_flux.PlaneZ().size(); ++index) {
+            out << "rrea.cd_plane_z_m[" << index << "]="
+                << std::hexfloat << m_cd_plane_flux.PlaneZ()[index]
+                << std::defaultfloat << '\n';
+        }
+    }
+
+    put_bool(
+        "rrea.debug_fixed_ionization_source",
+        m_air_config.debug_fixed_ionization_source);
+    put_real(
+        "rrea.fixed_ionization_source_weight",
+        m_air_config.fixed_ionization_source_weight);
+    put_real(
+        "rrea.fixed_ionization_secondary_eV",
+        m_air_config.fixed_ionization_secondary_eV);
+    put_real(
+        "rrea.fixed_ionization_loss_eV",
+        m_air_config.fixed_ionization_loss_eV);
+    auto const& particle = m_air_config.particle_interaction;
+    put_real(
+        "rrea.transport_max_optical_depth_per_substep",
+        particle.max_optical_depth_per_substep);
+    put_int("rrea.transport_max_subcycles", particle.max_subcycles);
+    put_bool("rrea.transport_strict_guards", particle.strict_transport_guards);
+    // dt_fix_2026_07: substep-driver configuration is part of the physics
+    // epoch; a checkpoint written under one setting can never be silently
+    // continued under another (physics_config_sha256 strict match).  The
+    // engine/gate/advance themselves are unconditional and carry no keys.
+    put_real(
+        "rrea.transport_max_gs_collisions_per_substep",
+        particle.transport_max_gs_collisions_per_substep);
+    put_real(
+        "rrea.transport_gs_total_collision_cap",
+        particle.transport_gs_total_collision_cap);
+    put_real(
+        "rrea.transport_max_field_impulse_fraction",
+        particle.transport_max_field_impulse_fraction);
+    put_real(
+        "rrea.transport_field_impulse_floor_eV",
+        particle.transport_field_impulse_floor_eV);
+    put_bool(
+        "rrea.debug_disable_hard_moller_secondaries",
+        particle.debug_disable_hard_moller_secondaries);
+
+    auto const& sensitivity = rrea::DebugTransportSensitivityOptions();
+    put_bool("rrea.debug_transport_sensitivity_active", sensitivity.enable);
+    put_real(
+        "rrea.debug_scale_electron_collision_loss",
+        sensitivity.electron_collision_loss);
+    put_real("rrea.debug_scale_hard_moller_mfp", sensitivity.hard_moller_mfp);
+    put_real(
+        "rrea.debug_scale_electron_scattering_theta",
+        sensitivity.electron_scattering_theta);
+    put_real(
+        "rrea.debug_scale_electron_wentzel_mfp",
+        sensitivity.electron_wentzel_mfp);
+    put_real(
+        "rrea.debug_scale_hard_moller_secondary_excess_energy",
+        sensitivity.hard_moller_secondary_excess_energy);
+
+    auto const& fluid = m_advance_config.fluid;
+    put_real("rrea.fluid_attachment_frequency_s", fluid.attachment_frequency_s);
+    put_string("rrea.fluid_attachment_model", fluid.attachment_model);
+    put_real("rrea.attachment_nu2_stp_s", fluid.attachment_nu2_stp_s);
+    put_real("rrea.attachment_nu3_stp_s", fluid.attachment_nu3_stp_s);
+    put_real(
+        "rrea.fluid_recombination_coefficient_m3_s",
+        fluid.recombination_coefficient_m3_per_s);
+    put_bool("rrea.electron_drift_enable", fluid.electron_drift_enable);
+    put_bool("rrea.ion_drift_enable", fluid.ion_drift_enable);
+    put_string("rrea.electron_mobility_model", fluid.electron_mobility_model);
+    put_real("rrea.electron_mobility_m2_per_vs", fluid.electron_mobility_m2_per_vs);
+    put_real(
+        "rrea.electron_reduced_mobility_stp_m2_per_vs",
+        fluid.electron_reduced_mobility_stp_m2_per_vs);
+    put_string("rrea.ion_mobility_model", fluid.ion_mobility_model);
+    put_real(
+        "rrea.positive_ion_mobility_m2_per_vs",
+        fluid.positive_ion_mobility_m2_per_vs);
+    put_real(
+        "rrea.negative_ion_mobility_m2_per_vs",
+        fluid.negative_ion_mobility_m2_per_vs);
+    put_real(
+        "rrea.positive_ion_reduced_mobility_stp_m2_per_vs",
+        fluid.positive_ion_reduced_mobility_stp_m2_per_vs);
+    put_real(
+        "rrea.negative_ion_reduced_mobility_stp_m2_per_vs",
+        fluid.negative_ion_reduced_mobility_stp_m2_per_vs);
+    put_real(
+        "rrea.ion_mobility_density_ratio_floor",
+        fluid.ion_mobility_density_ratio_floor);
+    put_real("rrea.ion_drift_cfl", fluid.ion_drift_cfl);
+    put_int("rrea.transport_omp_threads", m_transport_omp_threads);
+    put_int("rrea.fluid_omp_threads", fluid.omp_threads);
+
+    auto const& poisson = m_advance_config.poisson;
+    put_real("rrea.poisson_relative_tolerance", poisson.relative_tolerance);
+    put_real("rrea.poisson_absolute_tolerance", poisson.absolute_tolerance);
+    put_real(
+        "rrea.poisson_static_relative_tolerance",
+        poisson.static_relative_tolerance);
+    put_real(
+        "rrea.poisson_static_absolute_tolerance",
+        poisson.static_absolute_tolerance);
+    put_int("rrea.poisson_max_mg_iterations", poisson.max_mg_iterations);
+    put_string("rrea.poisson_bottom_solver", poisson.bottom_solver);
+    put_int("rrea.poisson_max_bottom_iterations", poisson.max_bottom_iterations);
+    put_real(
+        "rrea.poisson_bottom_relative_tolerance",
+        poisson.bottom_relative_tolerance);
+
+    auto const& field = m_advance_config.field_initializer;
+    put_string("rrea.initial_field_mode", m_initial_field_mode);
+    put_real("rrea.acceleration_field_v_per_m", field.ez_acceleration_v_per_m);
+    put_real("rrea.acceleration_z_max_m", field.acceleration_z_max_m);
+    put_bool("rrea.use_altitude_field_profile", field.use_altitude_profile);
+    put_real(
+        "rrea.profile_phi_integration_step_m",
+        field.profile_phi_integration_step_m);
+    put_real("rrea.field_taper_r_start_m", field.taper_r_start_m);
+    put_real("rrea.field_taper_r_end_m", field.taper_r_end_m);
+    put_string(
+        "rrea.field_profile_sha256",
+        optional_file_sha256(m_field_profile_path));
+    put_string(
+        "rrea.field_profile_altitude_column",
+        field.ez_altitude_profile.Loaded()
+            ? field.ez_altitude_profile.AltitudeColumn()
+            : std::string{});
+    put_string(
+        "rrea.field_profile_value_column",
+        field.ez_altitude_profile.Loaded()
+            ? field.ez_altitude_profile.ValueColumn()
+            : std::string{});
+
+
+    put_int("warpx.particle_shape", WarpX::nox);
+    put_int(
+        "warpx.current_deposition_algo",
+        static_cast<int>(WarpX::current_deposition_algo));
+    put_int(
+        "warpx.charge_deposition_algo",
+        static_cast<int>(WarpX::charge_deposition_algo));
+    put_int(
+        "warpx.field_gathering_algo",
+        static_cast<int>(WarpX::field_gathering_algo));
+    put_int(
+        "warpx.particle_pusher_algo",
+        static_cast<int>(WarpX::particle_pusher_algo));
+    put_int(
+        "warpx.electromagnetic_solver_id",
+        static_cast<int>(WarpX::electromagnetic_solver_id));
+    put_int(
+        "warpx.electrostatic_solver_id",
+        static_cast<int>(WarpX::electrostatic_solver_id));
+    put_int(
+        "warpx.poisson_solver_id",
+        static_cast<int>(WarpX::poisson_solver_id));
+    WarpX& warpx = WarpX::GetInstance();
+    put_int("warpx.evolve_scheme", static_cast<int>(warpx.evolve_scheme));
+    put_int("warpx.n_rz_azimuthal_modes", WarpX::n_rz_azimuthal_modes);
+    put_int("warpx.max_level", warpx.maxLevel());
+    put_bool("warpx.moving_window_enabled", warpx.getdo_moving_window() != 0);
+    put_real("warpx.gamma_boost", WarpX::gamma_boost);
+    put_bool(
+        "warpx.single_precision_comms", WarpX::do_single_precision_comms);
+    put_bool(
+        "warpx.load_balance_intervals_active",
+        warpx.get_load_balance_intervals().isActivated());
+    put_bool("warpx.dynamic_regrid_configured", dynamic_regrid_requested());
+    put_bool("warpx.embedded_boundary_enabled", EB::enabled());
+    auto put_managed_species = [
+                                   &warpx,
+                                   &put_bool,
+                                   &put_int,
+                                   &put_real,
+                                   &put_string](
+        char const* role,
+        std::string const& configured_name) {
+        auto& particles = warpx.GetPartContainer()
+            .GetParticleContainerFromName(configured_name);
+        std::string const prefix = std::string("warpx.rrea_") + role + "_species_";
+        put_string(
+            (prefix + "effective_type").c_str(),
+            particles.getSpeciesTypeName());
+        put_real(
+            (prefix + "effective_mass_kg").c_str(),
+            static_cast<amrex::Real>(particles.getMass()));
+        put_real(
+            (prefix + "effective_charge_c").c_str(),
+            static_cast<amrex::Real>(particles.getCharge()));
+        amrex::ParmParse pp(configured_name);
+        std::string injection_style = "none";
+        pp.query("injection_style", injection_style);
+        put_string(
+            (prefix + "injection_style").c_str(),
+            lower_copy(injection_style));
+        auto put_input_bool = [&pp, &put_bool, &prefix](char const* key) {
+            int value = 0;
+            pp.query(key, value);
+            put_bool((prefix + key).c_str(), value != 0);
+        };
+        put_bool(
+            (prefix + "do_continuous_injection_effective").c_str(),
+            particles.doContinuousInjection());
+        put_bool(
+            (prefix + "do_splitting_effective").c_str(),
+            particles.do_splitting);
+        put_int(
+            (prefix + "do_not_deposit_effective").c_str(),
+            particles.do_not_deposit);
+        put_int(
+            (prefix + "do_field_ionization_effective").c_str(),
+            particles.DoFieldIonization());
+        put_int(
+            (prefix + "do_qed_effective").c_str(),
+            particles.DoQED());
+        put_input_bool("do_resampling");
+        put_input_bool("do_not_push");
+        put_input_bool("do_not_gather");
+        put_input_bool("do_classical_radiation_reaction");
+        put_input_bool("do_qed_quantum_sync");
+        put_input_bool("do_qed_breit_wheeler");
+        put_input_bool("do_qed_virtual_photons");
+        put_input_bool("initialize_self_fields");
+    };
+    put_managed_species("electron", m_seed_species_name);
+    put_managed_species("photon", m_photon_species_name);
+    put_managed_species("positron", m_positron_species_name);
+    amrex::ParmParse collisions("collisions");
+    amrex::Vector<std::string> collision_names;
+    collisions.queryarr("collision_names", collision_names);
+    put_int("warpx.native_collision_count", collision_names.size());
+    for (int lev = 0; lev <= m_advance->FinestLevel(); ++lev) {
+        put_real(
+            ("warpx.dt_level_" + std::to_string(lev)).c_str(),
+            warpx.getdt(lev));
+    }
+    for (int dim = 0; dim < AMREX_SPACEDIM; ++dim) {
+        std::string const suffix = std::to_string(dim);
+        put_int(
+            ("warpx.field_boundary_lo_" + suffix).c_str(),
+            static_cast<int>(WarpX::field_boundary_lo[dim]));
+        put_int(
+            ("warpx.field_boundary_hi_" + suffix).c_str(),
+            static_cast<int>(WarpX::field_boundary_hi[dim]));
+        put_int(
+            ("warpx.particle_boundary_lo_" + suffix).c_str(),
+            static_cast<int>(WarpX::particle_boundary_lo[dim]));
+        put_int(
+            ("warpx.particle_boundary_hi_" + suffix).c_str(),
+            static_cast<int>(WarpX::particle_boundary_hi[dim]));
+    }
+    return out.str();
+}
+
+std::string RreaWarpXCoupling::CanonicalMeshLayout() const
+{
+    if (!m_initialized || !m_advance || !m_events) {
+        amrex::Abort("RREA checkpoint mesh fingerprint requested before initialization");
+    }
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << "rrea_mesh_layout_v1\n"
+        << "spacedim=" << AMREX_SPACEDIM << '\n'
+        << "real_bytes=" << sizeof(amrex::Real) << '\n'
+        << "finest_level=" << m_advance->FinestLevel() << '\n'
+        << "using_field_adapters=" << (m_using_field_adapters ? 1 : 0) << '\n';
+    auto append_box_array = [&](amrex::BoxArray const& ba) {
+        out << "boxes=" << ba.size() << '\n';
+        for (int ibox = 0; ibox < static_cast<int>(ba.size()); ++ibox) {
+            amrex::Box const& box = ba[ibox];
+            out << "box=" << ibox;
+            for (int dim = 0; dim < AMREX_SPACEDIM; ++dim) {
+                out << ',' << box.smallEnd(dim) << ':' << box.bigEnd(dim)
+                    << ':' << box.type(dim);
+            }
+            out << '\n';
+        }
+    };
+    auto append_dmap = [&](amrex::DistributionMapping const& dm) {
+        auto const& pmap = dm.ProcessorMap();
+        out << "pmap=" << pmap.size();
+        for (int rank : pmap) {
+            out << ',' << rank;
+        }
+        out << '\n';
+    };
+    auto append_mf = [&](char const* name, amrex::MultiFab const& mf) {
+        out << "field=" << name << '\n'
+            << "ncomp=" << mf.nComp() << '\n';
+        out << "ngrow=";
+        for (int dim = 0; dim < AMREX_SPACEDIM; ++dim) {
+            if (dim != 0) {
+                out << ',';
+            }
+            out << mf.nGrowVect()[dim];
+        }
+        out << "\nindex_type=";
+        for (int dim = 0; dim < AMREX_SPACEDIM; ++dim) {
+            if (dim != 0) {
+                out << ',';
+            }
+            out << (mf.ixType().nodeCentered(dim) ? 1 : 0);
+        }
+        out << '\n';
+        append_box_array(mf.boxArray());
+        append_dmap(mf.DistributionMap());
+    };
+
+    for (int lev = 0; lev <= m_advance->FinestLevel(); ++lev) {
+        auto const& binding = m_level_bindings[lev];
+        auto const& geom = binding.geom;
+        auto const& domain = geom.Domain();
+        out << "level=" << lev << '\n'
+            << "coord=" << geom.Coord() << '\n';
+        for (int dim = 0; dim < AMREX_SPACEDIM; ++dim) {
+            out << "geometry_dim=" << dim
+                << ',' << domain.smallEnd(dim)
+                << ',' << domain.bigEnd(dim)
+                << ',' << domain.type(dim)
+                << ',' << std::hexfloat << geom.ProbLo(dim)
+                << ',' << geom.ProbHi(dim) << std::defaultfloat
+                << ',' << (geom.isPeriodic(dim) ? 1 : 0) << '\n';
+        }
+        auto const& fluid = m_advance->Fluid(lev);
+        append_mf("ne_low", fluid.LowElectronDensity());
+        append_mf("n_pos", fluid.PositiveIonDensity());
+        append_mf("n_neg", fluid.NegativeIonDensity());
+        append_mf("rho_fluid", fluid.FluidChargeDensity());
+        append_mf("sigma", fluid.Conductivity());
+        append_mf("tau_m", fluid.MaxwellTime());
+        append_mf("S_low_electron", m_events->LowElectronSourceRate(lev));
+        append_mf("S_positive_ion", m_events->PositiveIonSourceRate(lev));
+        append_mf(
+            "S_direct_negative_ion",
+            m_events->DirectNegativeIonSourceRate(lev));
+        append_mf("ionization_event_count", m_events->IonizationEventCount(lev));
+        append_mf(
+            "energy_loss_density_ev_per_m3",
+            m_events->EnergyLossDensityEvPerM3(lev));
+        append_mf("rho_pic_old", *m_rho_pic_old[lev]);
+        append_mf("div_j_pic", *m_div_j_pic[lev]);
+        append_mf("phi_adapter", *binding.phi);
+        append_mf("rho_adapter", *binding.rho_c_per_m3);
+        append_mf("er_adapter", *binding.efield_x);
+        append_mf("ez_adapter", *binding.efield_z);
+        if (binding.density_ratio != nullptr) {
+            append_mf("density_ratio", *binding.density_ratio);
+        } else {
+            out << "field=density_ratio\nabsent=1\n";
+        }
+    }
+    return out.str();
+}
+
+void RreaWarpXCoupling::WriteCheckpointSidecars(std::string const& dir) const
+{
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        std::string const physics_config = CanonicalPhysicsConfiguration();
+        write_binary_file(join_path(dir, "physics_config.txt"), physics_config);
+        write_binary_file(
+            join_path(dir, "mesh_state.sha256"),
+            make_mesh_state_manifest(dir));
+    }
+    amrex::ParallelDescriptor::Barrier();
+}
+
+void RreaWarpXCoupling::ValidateCheckpointSidecars(
+    std::string const& dir,
+    std::string const& metadata_text) const
+{
+    if (!amrex::ParallelDescriptor::IOProcessor()) {
+        return;
+    }
+    namespace fs = std::filesystem;
+    auto required_digest = [&](char const* key) {
+        std::string const value = lowercase_hex(json_string_value(metadata_text, key));
+        if (!is_sha256_hex(value)) {
+            amrex::Abort(
+                std::string("RREA checkpoint v2 has no valid ") + key);
+        }
+        return value;
+    };
+    auto require_plain_file = [&](char const* name) {
+        fs::path const path = fs::path(dir) / name;
+        if (!fs::is_regular_file(path) || fs::is_symlink(path)) {
+            amrex::Abort(
+                std::string("RREA checkpoint v2 is missing required regular file ")
+                + name);
+        }
+        return path.string();
+    };
+
+    std::string const executable_digest = required_digest("executable_sha256");
+    if (current_executable_sha256() != executable_digest) {
+        amrex::Abort(
+            "RREA checkpoint executable SHA256 mismatch; exact continuation "
+            "requires the writer executable");
+    }
+
+    std::string const physics_path = require_plain_file("physics_config.txt");
+    std::string const physics_digest = required_digest("physics_config_sha256");
+    if (lowercase_hex(RreaSha256File(physics_path)) != physics_digest) {
+        amrex::Abort("RREA checkpoint physics_config.txt SHA256 mismatch");
+    }
+    std::string const current_physics = CanonicalPhysicsConfiguration();
+    if (read_binary_file(physics_path) != current_physics
+        || lowercase_hex(rrea::rrea_sha256_bytes(current_physics)) != physics_digest) {
+        amrex::Abort(
+            "RREA checkpoint canonical physics configuration is incompatible");
+    }
+
+    std::string const layout_digest = required_digest("mesh_layout_sha256");
+    if (lowercase_hex(rrea::rrea_sha256_bytes(CanonicalMeshLayout()))
+        != layout_digest) {
+        amrex::Abort(
+            "RREA checkpoint mesh layout or rank-to-box mapping is incompatible");
+    }
+
+    std::string const rank_state_path = require_plain_file("rank_state.bin");
+    std::string const rank_state_digest = required_digest("rank_state_sha256");
+    if (lowercase_hex(RreaSha256File(rank_state_path)) != rank_state_digest) {
+        amrex::Abort("RREA checkpoint rank_state.bin SHA256 mismatch");
+    }
+
+    std::string const manifest_path = require_plain_file("mesh_state.sha256");
+    std::string const manifest_digest = required_digest("mesh_state_manifest_sha256");
+    if (lowercase_hex(RreaSha256File(manifest_path)) != manifest_digest) {
+        amrex::Abort("RREA checkpoint mesh_state.sha256 digest mismatch");
+    }
+
+    std::set<std::string> declared;
+    std::istringstream manifest(read_binary_file(manifest_path));
+    std::string line;
+    while (std::getline(manifest, line)) {
+        if (line.size() < 67U || line[64] != ' ' || line[65] != ' ') {
+            amrex::Abort("RREA checkpoint mesh-state manifest is malformed");
+        }
+        std::string const digest = lowercase_hex(line.substr(0U, 64U));
+        std::string const relative = line.substr(66U);
+        fs::path const relative_path(relative);
+        if (!is_sha256_hex(digest) || relative.empty() || relative_path.is_absolute()
+            || relative_path.lexically_normal().generic_string() != relative
+            || relative_path.begin() == relative_path.end()
+            || !is_checkpoint_level_name(relative_path.begin()->string())) {
+            amrex::Abort("RREA checkpoint mesh-state manifest has an unsafe entry");
+        }
+        for (auto const& component : relative_path) {
+            if (component == "." || component == "..") {
+                amrex::Abort("RREA checkpoint mesh-state manifest path escapes its root");
+            }
+        }
+        if (!declared.insert(relative).second) {
+            amrex::Abort("RREA checkpoint mesh-state manifest contains duplicate paths");
+        }
+        fs::path const state_path = fs::path(dir) / relative_path;
+        if (!fs::is_regular_file(state_path) || fs::is_symlink(state_path)) {
+            amrex::Abort(
+                "RREA checkpoint mesh-state file is missing or is a symlink: "
+                + relative);
+        }
+        if (lowercase_hex(RreaSha256File(state_path.string())) != digest) {
+            amrex::Abort(
+                "RREA checkpoint mesh-state SHA256 mismatch: " + relative);
+        }
+    }
+    std::vector<std::string> const actual_files = checkpoint_mesh_files(dir);
+    std::set<std::string> const actual(actual_files.begin(), actual_files.end());
+    if (declared.empty() || declared != actual) {
+        amrex::Abort(
+            "RREA checkpoint mesh-state manifest does not exactly cover Level_* files");
+    }
+
+    std::array<char const*, 17> const fields = {{
+        "ne_low",
+        "n_pos",
+        "n_neg",
+        "rho_fluid",
+        "sigma",
+        "tau_m",
+        "S_low_electron",
+        "S_positive_ion",
+        "S_direct_negative_ion",
+        "ionization_event_count",
+        "energy_loss_density_ev_per_m3",
+        "rho_pic_old",
+        "div_j_pic",
+        "phi_adapter",
+        "rho_adapter",
+        "er_adapter",
+        "ez_adapter"}};
+    for (int lev = 0; lev <= m_advance->FinestLevel(); ++lev) {
+        fs::path const level_dir = fs::path(dir) / amrex::Concatenate("Level_", lev, 1);
+        for (char const* field : fields) {
+            fs::path const prefix = level_dir / field;
+            fs::path header(prefix.string() + "_H");
+            if (!fs::is_regular_file(header)) {
+                header = prefix / "Header";
+            }
+            if (!fs::is_regular_file(header) || fs::is_symlink(header)) {
+                amrex::Abort(
+                    std::string("RREA checkpoint v2 is missing mesh field ")
+                    + field + " at level " + std::to_string(lev));
+            }
+        }
+    }
 }
 
 void RreaWarpXCoupling::WriteMeshFields(std::string const& dir) const
@@ -4397,11 +6692,11 @@ void RreaWarpXCoupling::WriteMeshFields(std::string const& dir) const
     if (!m_initialized || !m_advance || !m_events) {
         return;
     }
-    create_dir_all(dir);
+    collective_create_dir_all(dir);
     for (int lev = 0; lev <= m_advance->FinestLevel(); ++lev) {
         auto const& fluid = m_advance->Fluid(lev);
         std::string const level_dir = join_path(dir, amrex::Concatenate("Level_", lev, 1));
-        create_dir_all(level_dir);
+        collective_create_dir_all(level_dir);
         amrex::VisMF::Write(fluid.LowElectronDensity(), join_path(level_dir, "ne_low"));
         amrex::VisMF::Write(fluid.PositiveIonDensity(), join_path(level_dir, "n_pos"));
         amrex::VisMF::Write(fluid.NegativeIonDensity(), join_path(level_dir, "n_neg"));
@@ -4425,6 +6720,11 @@ void RreaWarpXCoupling::WriteMeshFields(std::string const& dir) const
             join_path(level_dir, "energy_loss_density_ev_per_m3"));
         amrex::VisMF::Write(*m_rho_pic_old[lev], join_path(level_dir, "rho_pic_old"));
         amrex::VisMF::Write(*m_div_j_pic[lev], join_path(level_dir, "div_j_pic"));
+        auto const& binding = m_level_bindings[lev];
+        amrex::VisMF::Write(*binding.phi, join_path(level_dir, "phi_adapter"));
+        amrex::VisMF::Write(*binding.rho_c_per_m3, join_path(level_dir, "rho_adapter"));
+        amrex::VisMF::Write(*binding.efield_x, join_path(level_dir, "er_adapter"));
+        amrex::VisMF::Write(*binding.efield_z, join_path(level_dir, "ez_adapter"));
     }
 }
 
@@ -4438,9 +6738,11 @@ void RreaWarpXCoupling::ReadMeshFields(std::string const& dir)
     std::string const root = amrex::FileExists(metadata)
         ? join_path(dir, "rrea_checkpoint")
         : dir;
-    if (!amrex::FileExists(join_path(root, "Level_0/ne_low_H"))
-        && !amrex::FileExists(join_path(root, "Level_0/ne_low/Header"))) {
-        return;
+    if ((!amrex::FileExists(join_path(root, "Level_0/ne_low_H"))
+         && !amrex::FileExists(join_path(root, "Level_0/ne_low/Header")))
+        || (!amrex::FileExists(join_path(root, "Level_0/phi_adapter_H"))
+            && !amrex::FileExists(join_path(root, "Level_0/phi_adapter/Header")))) {
+        amrex::Abort("RREA checkpoint v2 is missing required mesh fields");
     }
     for (int lev = 0; lev <= m_advance->FinestLevel(); ++lev) {
         auto& fluid = m_advance->Fluid(lev);
@@ -4468,222 +6770,24 @@ void RreaWarpXCoupling::ReadMeshFields(std::string const& dir)
             join_path(level_dir, "energy_loss_density_ev_per_m3"));
         amrex::VisMF::Read(*m_rho_pic_old[lev], join_path(level_dir, "rho_pic_old"));
         amrex::VisMF::Read(*m_div_j_pic[lev], join_path(level_dir, "div_j_pic"));
+        auto& binding = m_level_bindings[lev];
+        amrex::VisMF::Read(*binding.phi, join_path(level_dir, "phi_adapter"));
+        amrex::VisMF::Read(
+            *const_cast<amrex::MultiFab*>(binding.rho_c_per_m3),
+            join_path(level_dir, "rho_adapter"));
+        amrex::VisMF::Read(*binding.efield_x, join_path(level_dir, "er_adapter"));
+        amrex::VisMF::Read(*binding.efield_z, join_path(level_dir, "ez_adapter"));
         m_rho_pic_old_initialized[lev] = 1;
     }
+    m_gather_fab_cache_valid = false;
 }
 
 void RreaWarpXCoupling::WriteMetadata(std::string const& dir) const
 {
-    std::uint64_t const global_kinetic_secondary_electron_count =
-        global_count_sum(m_kinetic_secondary_electron_count);
-    std::uint64_t const global_photon_created_count =
-        global_count_sum(m_photon_created_count);
-    std::uint64_t const global_photon_interaction_count =
-        global_count_sum(m_photon_interaction_count);
-    std::uint64_t const global_electron_brems_photon_count =
-        global_count_sum(m_electron_brems_photon_count);
-    std::uint64_t const global_total_brems_photon_count =
-        global_count_sum(m_total_brems_photon_count);
-    std::uint64_t const global_positron_created_count =
-        global_count_sum(m_positron_created_count);
-    std::uint64_t const global_compton_interaction_count =
-        global_count_sum(m_compton_interaction_count);
-    std::uint64_t const global_photoelectric_interaction_count =
-        global_count_sum(m_photoelectric_interaction_count);
-    std::uint64_t const global_pair_production_count =
-        global_count_sum(m_pair_production_count);
-    std::uint64_t const global_pair_nuclear_count =
-        global_count_sum(m_pair_nuclear_count);
-    std::uint64_t const global_pair_triplet_count =
-        global_count_sum(m_pair_triplet_count);
-    std::uint64_t const global_positron_thermalized_count =
-        global_count_sum(m_positron_thermalized_count);
-    std::uint64_t const global_positron_bhabha_event_count =
-        global_count_sum(m_positron_bhabha_event_count);
-    std::uint64_t const global_positron_brems_event_count =
-        global_count_sum(m_positron_brems_event_count);
-    std::uint64_t const global_positron_annihilation_count =
-        global_count_sum(m_positron_annihilation_count);
-    std::uint64_t const global_positron_annihilation_at_rest_count =
-        global_count_sum(m_positron_annihilation_at_rest_count);
-    std::uint64_t const global_positron_annihilation_in_flight_count =
-        global_count_sum(m_positron_annihilation_in_flight_count);
-    std::uint64_t const global_thinned_particle_count =
-        global_count_sum(m_thinned_particle_count);
-    std::uint64_t const global_split_particle_count =
-        global_count_sum(m_split_particle_count);
-    std::uint64_t const global_hard_moller_event_count =
-        global_count_sum(m_hard_moller_event_count);
-    amrex::Real const global_kinetic_secondary_weight =
-        global_real_sum(m_kinetic_secondary_weight);
-    amrex::Real const global_photon_created_weight =
-        global_real_sum(m_photon_created_weight);
-    std::uint64_t const global_photon_roulette_killed_count =
-        global_count_sum(m_photon_roulette_killed_count);
-    amrex::Real const global_photon_roulette_killed_weight =
-        global_real_sum(m_photon_roulette_killed_weight);
-    amrex::Real const global_photon_roulette_boost_weight =
-        global_real_sum(m_photon_roulette_boost_weight);
-    std::uint64_t const global_offrank_ghost_deposit_count =
-        global_count_sum(m_events ? m_events->OffrankGhostDepositCount() : 0);
-    std::uint64_t const global_offrank_clamp_count =
-        global_count_sum(m_events ? m_events->OffrankClampCount() : 0);
-    std::uint64_t const global_electron_roulette_killed_count =
-        global_count_sum(m_electron_roulette_killed_count);
-    amrex::Real const global_electron_roulette_killed_weight =
-        global_real_sum(m_electron_roulette_killed_weight);
-    amrex::Real const global_electron_roulette_boost_weight =
-        global_real_sum(m_electron_roulette_boost_weight);
-    std::uint64_t const global_positron_roulette_killed_count =
-        global_count_sum(m_positron_roulette_killed_count);
-    amrex::Real const global_positron_roulette_killed_weight =
-        global_real_sum(m_positron_roulette_killed_weight);
-    amrex::Real const global_positron_roulette_boost_weight =
-        global_real_sum(m_positron_roulette_boost_weight);
-    amrex::Real const global_photon_interaction_weight =
-        global_real_sum(m_photon_interaction_weight);
-    amrex::Real const global_electron_brems_photon_weight =
-        global_real_sum(m_electron_brems_photon_weight);
-    amrex::Real const global_electron_brems_photon_energy_eV =
-        global_real_sum(m_electron_brems_photon_energy_eV);
-    amrex::Real const global_total_brems_photon_weight =
-        global_real_sum(m_total_brems_photon_weight);
-    amrex::Real const global_total_brems_photon_energy_eV =
-        global_real_sum(m_total_brems_photon_energy_eV);
-    amrex::Real const global_transport_ionization_weight =
-        global_real_sum(m_transport_ionization_weight);
-    amrex::Real const global_transport_low_secondary_weight =
-        global_real_sum(m_transport_low_secondary_weight);
-    amrex::Real const global_transport_kinetic_secondary_weight =
-        global_real_sum(m_transport_kinetic_secondary_weight);
-    amrex::Real const global_transport_energy_loss_eV =
-        global_real_sum(m_transport_energy_loss_eV);
-    amrex::Real const global_transport_photon_energy_eV =
-        global_real_sum(m_transport_photon_energy_eV);
-    amrex::Real const global_hard_moller_event_weight =
-        global_real_sum(m_hard_moller_event_weight);
-    amrex::Real const global_direct_hard_moller_electron_weight =
-        global_real_sum(m_direct_hard_moller_electron_weight);
-    amrex::Real const global_hard_moller_expected_event_weight =
-        global_real_sum(m_hard_moller_expected_event_weight);
-    amrex::Real const global_hard_moller_secondary_energy_weighted_sum_eV =
-        global_real_sum(m_hard_moller_secondary_energy_weighted_sum_eV);
-    amrex::Real const global_hard_moller_secondary_energy_weight_sum =
-        global_real_sum(m_hard_moller_secondary_energy_weight_sum);
-    amrex::Real const global_hard_moller_secondary_energy_max_eV =
-        global_real_max(m_hard_moller_secondary_energy_max_eV);
-    amrex::Real const global_hard_moller_secondary_energy_mean_eV =
-        global_hard_moller_secondary_energy_weight_sum > amrex::Real(0.0)
-        ? global_hard_moller_secondary_energy_weighted_sum_eV
-            / global_hard_moller_secondary_energy_weight_sum
-        : amrex::Real(0.0);
-    amrex::Real const global_parent_drag_loss_eV =
-        global_real_sum(m_parent_drag_loss_eV);
-    amrex::Real const global_ion_pair_source_loss_eV =
-        global_real_sum(m_ion_pair_source_loss_eV);
-    amrex::Real const global_restricted_collision_loss_eV =
-        global_real_sum(m_restricted_collision_loss_eV);
-    amrex::Real const global_explicit_hard_moller_energy_loss_eV =
-        global_real_sum(m_explicit_hard_moller_energy_loss_eV);
-    amrex::Real const global_positron_created_weight =
-        global_real_sum(m_positron_created_weight);
-    amrex::Real const global_compton_interaction_weight =
-        global_real_sum(m_compton_interaction_weight);
-    amrex::Real const global_photoelectric_interaction_weight =
-        global_real_sum(m_photoelectric_interaction_weight);
-    amrex::Real const global_pair_production_weight =
-        global_real_sum(m_pair_production_weight);
-    amrex::Real const global_pair_nuclear_weight =
-        global_real_sum(m_pair_nuclear_weight);
-    amrex::Real const global_pair_triplet_weight =
-        global_real_sum(m_pair_triplet_weight);
-    amrex::Real const global_pair_recoil_electron_energy_eV =
-        global_real_sum(m_pair_recoil_electron_energy_eV);
-    amrex::Real const global_pair_local_deposit_energy_eV =
-        global_real_sum(m_pair_local_deposit_energy_eV);
-    amrex::Real const global_photon_seeded_electron_weight =
-        global_real_sum(m_photon_seeded_electron_weight);
-    amrex::Real const global_photon_seeded_positron_weight =
-        global_real_sum(m_photon_seeded_positron_weight);
-    amrex::Real const global_photon_seeded_kinetic_electron_weight =
-        global_real_sum(m_photon_seeded_kinetic_electron_weight);
-    amrex::Real const global_photon_seeded_low_electron_weight =
-        global_real_sum(m_photon_seeded_low_electron_weight);
-    amrex::Real const global_photon_seeded_kinetic_positron_weight =
-        global_real_sum(m_photon_seeded_kinetic_positron_weight);
-    amrex::Real const global_photon_seeded_below_cutoff_positron_weight =
-        global_real_sum(m_photon_seeded_below_cutoff_positron_weight);
-    amrex::Real const global_compton_kinetic_electron_weight =
-        global_real_sum(m_compton_kinetic_electron_weight);
-    amrex::Real const global_compton_low_electron_weight =
-        global_real_sum(m_compton_low_electron_weight);
-    amrex::Real const global_photoelectric_kinetic_electron_weight =
-        global_real_sum(m_photoelectric_kinetic_electron_weight);
-    amrex::Real const global_photoelectric_low_electron_weight =
-        global_real_sum(m_photoelectric_low_electron_weight);
-    amrex::Real const global_pair_kinetic_electron_weight =
-        global_real_sum(m_pair_kinetic_electron_weight);
-    amrex::Real const global_pair_low_electron_weight =
-        global_real_sum(m_pair_low_electron_weight);
-    amrex::Real const global_pair_kinetic_positron_weight =
-        global_real_sum(m_pair_kinetic_positron_weight);
-    amrex::Real const global_pair_below_cutoff_positron_weight =
-        global_real_sum(m_pair_below_cutoff_positron_weight);
-    amrex::Real const global_pair_triplet_recoil_kinetic_electron_weight =
-        global_real_sum(m_pair_triplet_recoil_kinetic_electron_weight);
-    amrex::Real const global_pair_triplet_recoil_low_electron_weight =
-        global_real_sum(m_pair_triplet_recoil_low_electron_weight);
-    amrex::Real const global_photon_absorbed_energy_eV =
-        global_real_sum(m_photon_absorbed_energy_eV);
-    amrex::Real const global_positron_transport_energy_loss_eV =
-        global_real_sum(m_positron_transport_energy_loss_eV);
-    amrex::Real const global_positron_bhabha_event_weight =
-        global_real_sum(m_positron_bhabha_event_weight);
-    amrex::Real const global_positron_bhabha_secondary_energy_eV =
-        global_real_sum(m_positron_bhabha_secondary_energy_eV);
-    amrex::Real const global_positron_bhabha_kinetic_secondary_weight =
-        global_real_sum(m_positron_bhabha_kinetic_secondary_weight);
-    amrex::Real const global_positron_brems_event_weight =
-        global_real_sum(m_positron_brems_event_weight);
-    amrex::Real const global_positron_brems_photon_energy_eV =
-        global_real_sum(m_positron_brems_photon_energy_eV);
-    amrex::Real const global_positron_annihilation_weight =
-        global_real_sum(m_positron_annihilation_weight);
-    amrex::Real const global_positron_annihilation_photon_energy_eV =
-        global_real_sum(m_positron_annihilation_photon_energy_eV);
-    amrex::Real const global_positron_annihilation_local_deposit_eV =
-        global_real_sum(m_positron_annihilation_local_deposit_eV);
-    amrex::Real const global_thinning_weight_delta =
-        global_real_sum(m_thinning_weight_delta);
-    amrex::Real const global_thinning_energy_delta_eV =
-        global_real_sum(m_thinning_energy_delta_eV);
-    amrex::Real const global_max_transport_hard_moller_tau =
-        global_real_max(m_max_transport_hard_moller_tau);
-    amrex::Real const global_max_transport_brems_tau =
-        global_real_max(m_max_transport_brems_tau);
-    amrex::Real const global_max_transport_photon_tau =
-        global_real_max(m_max_transport_photon_tau);
-    amrex::Real const global_max_transport_positron_tau =
-        global_real_max(m_max_transport_positron_tau);
-    amrex::Real const global_max_transport_optical_depth = amrex::max(
-        amrex::max(global_max_transport_hard_moller_tau, global_max_transport_brems_tau),
-        amrex::max(global_max_transport_photon_tau, global_max_transport_positron_tau));
-    amrex::Real const global_max_transport_electron_energy_eV =
-        global_real_max(m_max_transport_electron_energy_eV);
-    amrex::Real const global_max_transport_photon_energy_seen_eV =
-        global_real_max(m_max_transport_photon_energy_seen_eV);
-    amrex::Real const global_max_transport_positron_energy_eV =
-        global_real_max(m_max_transport_positron_energy_eV);
-    amrex::Real const global_max_transport_table_energy_guard_fraction =
-        global_real_max(m_max_transport_table_energy_guard_fraction);
-    std::uint64_t const global_max_transport_subcycles =
-        static_cast<std::uint64_t>(
-            global_real_max(static_cast<amrex::Real>(m_max_transport_subcycles)));
-    std::uint64_t const global_transport_optical_depth_violation_count =
-        global_count_sum(m_transport_optical_depth_violation_count);
-    std::uint64_t const global_strict_transport_abort_count =
-        global_count_sum(m_strict_transport_abort_count);
-
+    // metadata.json is the restart identity contract: exactly the keys
+    // ReadMetadata requires plus the two capture write counts.  Cumulative
+    // physics counters live in rank_state.bin (counter_semantics
+    // rank_local_v1) and the reduced CSV, never here.
     if (!amrex::ParallelDescriptor::IOProcessor()) {
         return;
     }
@@ -4693,14 +6797,97 @@ void RreaWarpXCoupling::WriteMetadata(std::string const& dir) const
     }
     output << std::setprecision(17);
     output << "{\n";
-    output << "  \"schema\": \"rrea_milestone_c_checkpoint_v1\",\n";
+    std::string const rank_state_path = join_path(dir, "rank_state.bin");
+    std::string const rank_state_sha = amrex::FileExists(rank_state_path)
+        ? lowercase_hex(RreaSha256File(rank_state_path))
+        : std::string{};
+    bool const checkpoint_metadata = !rank_state_sha.empty();
+    std::string const physics_config = checkpoint_metadata
+        ? CanonicalPhysicsConfiguration()
+        : std::string{};
+    std::string const physics_config_sha = checkpoint_metadata
+        ? lowercase_hex(rrea::rrea_sha256_bytes(physics_config))
+        : std::string{};
+    std::string const mesh_layout_sha = checkpoint_metadata
+        ? lowercase_hex(rrea::rrea_sha256_bytes(CanonicalMeshLayout()))
+        : std::string{};
+    // The writing executable's identity binds both checkpoint and diagnostic
+    // mesh trees to the build that produced them; the digest is computed once
+    // and cached.
+    std::string const executable_sha = current_executable_sha256();
+    std::string const mesh_manifest_path = join_path(dir, "mesh_state.sha256");
+    std::string const mesh_manifest_sha = amrex::FileExists(mesh_manifest_path)
+        ? lowercase_hex(RreaSha256File(mesh_manifest_path))
+        : std::string{};
+    if (checkpoint_metadata) {
+        std::string const physics_path = join_path(dir, "physics_config.txt");
+        if (!amrex::FileExists(physics_path)
+            || lowercase_hex(RreaSha256File(physics_path)) != physics_config_sha
+            || !is_sha256_hex(mesh_manifest_sha)) {
+            amrex::Abort(
+                "RREA checkpoint sidecars must be complete before metadata is written");
+        }
+    }
+    output << "  \"schema\": \"rrea_checkpoint_v2\",\n";
+    output << "  \"state_version\": " << checkpoint_state_version << ",\n";
+    output << "  \"em_pic_integrator_version\": "
+           << checkpoint_em_pic_integrator_version << ",\n";
+    output << "  \"reduced_diagnostic_schema_version\": "
+           << checkpoint_reduced_diagnostic_schema_version << ",\n";
+    output << "  \"field_handoff_version\": \""
+           << checkpoint_field_handoff_version << "\",\n";
+    output << "  \"counter_semantics\": \"rank_local_v1\",\n";
+    output << "  \"rank_state_version\": "
+           << checkpoint_rank_state_version << ",\n";
+    output << "  \"writer_nprocs\": " << amrex::ParallelDescriptor::NProcs() << ",\n";
+    output << "  \"using_field_adapters\": " << (m_using_field_adapters ? 1 : 0) << ",\n";
+    output << "  \"rank_state_sha256\": \"" << rank_state_sha << "\",\n";
+    output << "  \"executable_sha256\": \"" << executable_sha << "\",\n";
+    output << "  \"physics_config_format\": \"rrea_physics_configuration_v1\",\n";
+    output << "  \"physics_config_sha256\": \"" << physics_config_sha << "\",\n";
+    output << "  \"mesh_layout_format\": \"rrea_mesh_layout_v1\",\n";
+    output << "  \"mesh_layout_sha256\": \"" << mesh_layout_sha << "\",\n";
+    output << "  \"mesh_state_manifest_sha256\": \""
+           << mesh_manifest_sha << "\",\n";
+    output << "  \"population_ceiling_policy\": \""
+           << json_escape(m_population_ceiling_policy) << "\",\n";
+    output << "  \"max_electron_macros\": " << m_max_electron_macros << ",\n";
+    output << "  \"max_photon_macros\": " << m_max_photon_macros << ",\n";
+    output << "  \"max_positron_macros\": " << m_max_positron_macros << ",\n";
+    output << "  \"population_target_electron_macros\": "
+           << m_population_target_electron_macros << ",\n";
+    output << "  \"population_target_photon_macros\": "
+           << m_population_target_photon_macros << ",\n";
+    output << "  \"population_target_positron_macros\": "
+           << m_population_target_positron_macros << ",\n";
+    output << "  \"population_control_interval\": "
+           << m_population_control_interval << ",\n";
+    output << "  \"population_split_min_weight\": "
+           << m_population_split_min_weight << ",\n";
+    output << "  \"transport_model\": \"" << json_escape(m_transport_model) << "\",\n";
+    output << "  \"poisson_relative_tolerance\": "
+           << m_advance_config.poisson.relative_tolerance << ",\n";
+    output << "  \"poisson_absolute_tolerance\": "
+           << m_advance_config.poisson.absolute_tolerance << ",\n";
+    output << "  \"poisson_static_relative_tolerance\": "
+           << m_advance_config.poisson.static_relative_tolerance << ",\n";
+    output << "  \"poisson_static_absolute_tolerance\": "
+           << m_advance_config.poisson.static_absolute_tolerance << ",\n";
+    output << "  \"poisson_max_mg_iterations\": "
+           << m_advance_config.poisson.max_mg_iterations << ",\n";
+    output << "  \"poisson_max_bottom_iterations\": "
+           << m_advance_config.poisson.max_bottom_iterations << ",\n";
+    output << "  \"expected_interaction_table_manifest_sha256\": \""
+           << checkpoint_interaction_manifest_sha256(
+                  m_expected_interaction_table_manifest_sha256)
+           << "\",\n";
     output << "  \"case_id\": \"" << json_escape(m_case_id) << "\",\n";
-    output << "  \"seed_schedule_path\": \"" << json_escape(m_seed_schedule.Path()) << "\",\n";
-    output << "  \"seed_schedule_sha256\": \"" << json_escape(m_seed_schedule.Sha256()) << "\",\n";
-    output << "  \"interaction_table_manifest_path\": \""
-           << json_escape(m_interaction_tables.ManifestPath()) << "\",\n";
+    output << "  \"seed_schedule_sha256\": \""
+           << checkpoint_seed_schedule_sha256(m_seed_schedule.Sha256()) << "\",\n";
     output << "  \"interaction_table_manifest_sha256\": \""
-           << json_escape(m_interaction_tables.ManifestSha256()) << "\",\n";
+           << checkpoint_interaction_manifest_sha256(
+                  m_interaction_tables.ManifestSha256())
+           << "\",\n";
     output << "  \"interaction_table_class\": \""
            << json_escape(m_interaction_tables.TableClass()) << "\",\n";
     output << "  \"photon_feedback_enabled\": "
@@ -4709,258 +6896,14 @@ void RreaWarpXCoupling::WriteMetadata(std::string const& dir) const
            << (m_positron_transport_input_enabled ? 1 : 0) << ",\n";
     output << "  \"rng_scheme\": \"" << json_escape(m_rng_scheme) << "\",\n";
     output << "  \"rng_seed\": " << m_rng_seed << ",\n";
+    output << "  \"low_energy_cutoff_eV\": " << m_low_energy_cutoff_eV << ",\n";
+    output << "  \"photon_cutoff_eV\": " << m_photon_cutoff_eV << ",\n";
     output << "  \"hard_moller_secondary_threshold_eV\": "
            << m_hard_moller_secondary_threshold_eV << ",\n";
-    output << "  \"hard_moller_mfp_scale\": "
-           << m_interaction_tables.HardMollerMfpScale() << ",\n";
-    output << "  \"electron_collision_loss_scale\": "
-           << m_interaction_tables.ElectronCollisionLossScale() << ",\n";
-    output << "  \"electron_scattering_theta_scale\": "
-           << m_interaction_tables.ElectronScatteringThetaScale() << ",\n";
-    {
-        auto const& sensitivity = rrea::DebugTransportSensitivityOptions();
-        output << "  \"debug_transport_sensitivity_active\": "
-               << (sensitivity.enable ? 1 : 0) << ",\n";
-        output << "  \"debug_scale_electron_collision_loss\": "
-               << sensitivity.electron_collision_loss << ",\n";
-        output << "  \"debug_scale_hard_moller_mfp\": "
-               << sensitivity.hard_moller_mfp << ",\n";
-        output << "  \"debug_scale_hard_moller_energy_loss\": "
-               << sensitivity.hard_moller_energy_loss << ",\n";
-        output << "  \"debug_scale_electron_scattering_theta\": "
-               << sensitivity.electron_scattering_theta << ",\n";
-        output << "  \"debug_scale_electron_wentzel_mfp\": "
-               << sensitivity.electron_wentzel_mfp << ",\n";
-        output << "  \"debug_scale_hard_moller_secondary_excess_energy\": "
-               << sensitivity.hard_moller_secondary_excess_energy << ",\n";
-    }
-    {
-        auto const& particle_debug = m_air_config.particle_interaction;
-        output << "  \"debug_disable_photon_feedback_active\": "
-               << (particle_debug.debug_disable_photon_feedback ? 1 : 0) << ",\n";
-        output << "  \"debug_photon_feedback_rate_scale\": "
-               << particle_debug.debug_photon_feedback_rate_scale << ",\n";
-        output << "  \"debug_bremsstrahlung_rate_scale\": "
-               << particle_debug.debug_bremsstrahlung_rate_scale << ",\n";
-        output << "  \"debug_compton_channel_scale\": "
-               << particle_debug.debug_compton_channel_scale << ",\n";
-        output << "  \"debug_photoelectric_channel_scale\": "
-               << particle_debug.debug_photoelectric_channel_scale << ",\n";
-        output << "  \"debug_pair_channel_scale\": "
-               << particle_debug.debug_pair_channel_scale << ",\n";
-        output << "  \"debug_positron_bremsstrahlung_rate_scale\": "
-               << particle_debug.debug_positron_bremsstrahlung_rate_scale << ",\n";
-    }
-    output << "  \"fluid_attachment_model\": \""
-           << json_escape(m_advance_config.fluid.attachment_model) << "\",\n";
-    output << "  \"attachment_frequency_s\": "
-           << m_advance_config.fluid.attachment_frequency_s << ",\n";
-    output << "  \"attachment_nu2_stp_s\": "
-           << m_advance_config.fluid.attachment_nu2_stp_s << ",\n";
-    output << "  \"attachment_nu3_stp_s\": "
-           << m_advance_config.fluid.attachment_nu3_stp_s << ",\n";
-    output << "  \"electron_mobility_model\": \""
-           << json_escape(m_advance_config.fluid.electron_mobility_model) << "\",\n";
-    output << "  \"electron_mobility_m2_per_vs\": "
-           << m_advance_config.fluid.electron_mobility_m2_per_vs << ",\n";
-    output << "  \"electron_reduced_mobility_stp_m2_per_vs\": "
-           << m_advance_config.fluid.electron_reduced_mobility_stp_m2_per_vs << ",\n";
-    output << "  \"ion_drift_enable\": "
-           << (m_advance_config.fluid.ion_drift_enable ? 1 : 0) << ",\n";
-    output << "  \"ion_mobility_model_input\": \"" << json_escape(m_ion_mobility_model)
-           << "\",\n";
-    output << "  \"cxx_low_energy_mobility_model_effective\": \""
-           << json_escape(m_advance_config.fluid.ion_mobility_model) << "\",\n";
-    output << "  \"positive_ion_mobility_m2_per_vs\": "
-           << m_advance_config.fluid.positive_ion_mobility_m2_per_vs << ",\n";
-    output << "  \"negative_ion_mobility_m2_per_vs\": "
-           << m_advance_config.fluid.negative_ion_mobility_m2_per_vs << ",\n";
-    output << "  \"positive_ion_reduced_mobility_stp_m2_per_vs\": "
-           << m_positive_ion_reduced_mobility_stp_m2_per_vs << ",\n";
-    output << "  \"negative_ion_reduced_mobility_stp_m2_per_vs\": "
-           << m_negative_ion_reduced_mobility_stp_m2_per_vs << ",\n";
-    output << "  \"ion_mobility_density_ratio_floor\": "
-           << m_ion_mobility_density_ratio_floor << ",\n";
-    output << "  \"ion_drift_cfl\": "
-           << m_advance_config.fluid.ion_drift_cfl << ",\n";
-    output << "  \"transport_density_ratio\": " << m_transport_density_ratio << ",\n";
-    output << "  \"initial_field_mode\": \"" << json_escape(m_initial_field_mode) << "\",\n";
-    output << "  \"field_profile_path\": \"" << json_escape(m_field_profile_path) << "\",\n";
-    output << "  \"density_profile_path\": \"" << json_escape(m_density_profile_path) << "\",\n";
-    output << "  \"profile_altitude_msl_at_z0_m\": " << m_profile_altitude_msl_at_z0_m << ",\n";
-    output << "  \"transport_density_profile_enabled\": "
-           << (m_transport_density_profile_enabled ? 1 : 0) << ",\n";
-    output << "  \"profile_e0_peak_v_per_m\": "
-           << std::abs(m_advance_config.field_initializer.ez_acceleration_v_per_m) << ",\n";
-    output << "  \"cloud_current_closure\": " << (m_cloud_current_closure ? 1 : 0) << ",\n";
-    output << "  \"cloud_current_radius_m\": " << m_cloud_current_radius_m << ",\n";
-    output << "  \"cloud_current_z_min_m\": " << m_cloud_current_z_min_m << ",\n";
-    output << "  \"cloud_current_z_max_m\": " << m_cloud_current_z_max_m << ",\n";
-    output << "  \"cloud_charging_current_density_A_m2\": "
-           << m_cloud_charging_current_density_A_m2 << ",\n";
-    output << "  \"cloud_abs_e_initialized\": " << (m_cloud_abs_e_initialized ? 1 : 0) << ",\n";
-    output << "  \"cloud_abs_e_v_per_m\": " << m_cloud_abs_e_v_per_m << ",\n";
-    output << "  \"cloud_initial_abs_e_v_per_m\": " << m_cloud_initial_abs_e_v_per_m << ",\n";
-    output << "  \"debug_uniform_ne_low_m3\": " << m_debug_uniform_ne_low_m3 << ",\n";
-    output << "  \"debug_uniform_ne_radius_m\": " << m_debug_uniform_ne_radius_m << ",\n";
-    output << "  \"seed_species_name\": \"" << json_escape(m_seed_species_name) << "\",\n";
-    output << "  \"photon_species_name\": \"" << json_escape(m_photon_species_name) << "\",\n";
-    output << "  \"positron_species_name\": \"" << json_escape(m_positron_species_name) << "\",\n";
-    output << "  \"next_seed_event\": " << m_next_seed_event << ",\n";
-    output << "  \"injected_macro_count\": " << m_injected_macro_count << ",\n";
-    output << "  \"native_seed_particle_count\": " << m_native_seed_particle_count << ",\n";
-    output << "  \"injected_physical_weight\": " << m_injected_physical_weight << ",\n";
-    output << "  \"kinetic_secondary_electron_count\": " << global_kinetic_secondary_electron_count << ",\n";
-    output << "  \"kinetic_secondary_weight\": " << global_kinetic_secondary_weight << ",\n";
-    output << "  \"photon_created_count\": " << global_photon_created_count << ",\n";
-    output << "  \"photon_created_weight\": " << global_photon_created_weight << ",\n";
-    output << "  \"photon_roulette_killed_count\": " << global_photon_roulette_killed_count << ",\n";
-    output << "  \"photon_roulette_killed_weight\": " << global_photon_roulette_killed_weight << ",\n";
-    output << "  \"photon_roulette_boost_weight\": " << global_photon_roulette_boost_weight << ",\n";
-    output << "  \"offrank_event_ghost_deposit_count\": "
-           << global_offrank_ghost_deposit_count << ",\n";
-    output << "  \"offrank_event_clamp_count\": "
-           << global_offrank_clamp_count << ",\n";
-    output << "  \"electron_roulette_killed_count\": "
-           << global_electron_roulette_killed_count << ",\n";
-    output << "  \"electron_roulette_killed_weight\": "
-           << global_electron_roulette_killed_weight << ",\n";
-    output << "  \"electron_roulette_boost_weight\": "
-           << global_electron_roulette_boost_weight << ",\n";
-    output << "  \"positron_roulette_killed_count\": "
-           << global_positron_roulette_killed_count << ",\n";
-    output << "  \"positron_roulette_killed_weight\": "
-           << global_positron_roulette_killed_weight << ",\n";
-    output << "  \"positron_roulette_boost_weight\": "
-           << global_positron_roulette_boost_weight << ",\n";
-    output << "  \"photon_interaction_count\": " << global_photon_interaction_count << ",\n";
-    output << "  \"photon_interaction_weight\": " << global_photon_interaction_weight << ",\n";
-    output << "  \"electron_brems_photon_count\": " << global_electron_brems_photon_count << ",\n";
-    output << "  \"electron_brems_photon_weight\": " << global_electron_brems_photon_weight << ",\n";
-    output << "  \"electron_brems_photon_energy_eV\": "
-           << global_electron_brems_photon_energy_eV << ",\n";
-    output << "  \"total_brems_photon_count\": " << global_total_brems_photon_count << ",\n";
-    output << "  \"total_brems_photon_weight\": " << global_total_brems_photon_weight << ",\n";
-    output << "  \"total_brems_photon_energy_eV\": "
-           << global_total_brems_photon_energy_eV << ",\n";
-    output << "  \"positron_created_count\": " << global_positron_created_count << ",\n";
-    output << "  \"positron_created_weight\": " << global_positron_created_weight << ",\n";
-    output << "  \"compton_interaction_count\": " << global_compton_interaction_count << ",\n";
-    output << "  \"compton_interaction_weight\": " << global_compton_interaction_weight << ",\n";
-    output << "  \"photoelectric_interaction_count\": " << global_photoelectric_interaction_count << ",\n";
-    output << "  \"photoelectric_interaction_weight\": " << global_photoelectric_interaction_weight << ",\n";
-    output << "  \"pair_production_count\": " << global_pair_production_count << ",\n";
-    output << "  \"pair_nuclear_count\": " << global_pair_nuclear_count << ",\n";
-    output << "  \"pair_triplet_count\": " << global_pair_triplet_count << ",\n";
-    output << "  \"pair_production_weight\": " << global_pair_production_weight << ",\n";
-    output << "  \"pair_nuclear_weight\": " << global_pair_nuclear_weight << ",\n";
-    output << "  \"pair_triplet_weight\": " << global_pair_triplet_weight << ",\n";
-    output << "  \"pair_recoil_electron_energy_eV\": " << global_pair_recoil_electron_energy_eV << ",\n";
-    output << "  \"pair_local_deposit_energy_eV\": " << global_pair_local_deposit_energy_eV << ",\n";
-    output << "  \"photon_seeded_electron_weight\": " << global_photon_seeded_electron_weight << ",\n";
-    output << "  \"photon_seeded_positron_weight\": " << global_photon_seeded_positron_weight << ",\n";
-    output << "  \"photon_seeded_kinetic_electron_weight\": "
-           << global_photon_seeded_kinetic_electron_weight << ",\n";
-    output << "  \"photon_seeded_low_electron_weight\": "
-           << global_photon_seeded_low_electron_weight << ",\n";
-    output << "  \"photon_seeded_kinetic_positron_weight\": "
-           << global_photon_seeded_kinetic_positron_weight << ",\n";
-    output << "  \"photon_seeded_below_cutoff_positron_weight\": "
-           << global_photon_seeded_below_cutoff_positron_weight << ",\n";
-    output << "  \"compton_kinetic_electron_weight\": "
-           << global_compton_kinetic_electron_weight << ",\n";
-    output << "  \"compton_low_electron_weight\": "
-           << global_compton_low_electron_weight << ",\n";
-    output << "  \"photoelectric_kinetic_electron_weight\": "
-           << global_photoelectric_kinetic_electron_weight << ",\n";
-    output << "  \"photoelectric_low_electron_weight\": "
-           << global_photoelectric_low_electron_weight << ",\n";
-    output << "  \"pair_kinetic_electron_weight\": "
-           << global_pair_kinetic_electron_weight << ",\n";
-    output << "  \"pair_low_electron_weight\": "
-           << global_pair_low_electron_weight << ",\n";
-    output << "  \"pair_kinetic_positron_weight\": "
-           << global_pair_kinetic_positron_weight << ",\n";
-    output << "  \"pair_below_cutoff_positron_weight\": "
-           << global_pair_below_cutoff_positron_weight << ",\n";
-    output << "  \"pair_triplet_recoil_kinetic_electron_weight\": "
-           << global_pair_triplet_recoil_kinetic_electron_weight << ",\n";
-    output << "  \"pair_triplet_recoil_low_electron_weight\": "
-           << global_pair_triplet_recoil_low_electron_weight << ",\n";
-    output << "  \"photon_absorbed_energy_eV\": " << global_photon_absorbed_energy_eV << ",\n";
-    output << "  \"positron_transport_energy_loss_eV\": " << global_positron_transport_energy_loss_eV << ",\n";
-    output << "  \"positron_thermalized_count\": " << global_positron_thermalized_count << ",\n";
-    output << "  \"positron_bhabha_event_count\": " << global_positron_bhabha_event_count << ",\n";
-    output << "  \"positron_bhabha_event_weight\": " << global_positron_bhabha_event_weight << ",\n";
-    output << "  \"positron_bhabha_secondary_energy_eV\": "
-           << global_positron_bhabha_secondary_energy_eV << ",\n";
-    output << "  \"positron_bhabha_kinetic_secondary_weight\": "
-           << global_positron_bhabha_kinetic_secondary_weight << ",\n";
-    output << "  \"positron_brems_event_count\": " << global_positron_brems_event_count << ",\n";
-    output << "  \"positron_brems_event_weight\": " << global_positron_brems_event_weight << ",\n";
-    output << "  \"positron_brems_photon_energy_eV\": "
-           << global_positron_brems_photon_energy_eV << ",\n";
-    output << "  \"positron_annihilation_count\": " << global_positron_annihilation_count << ",\n";
-    output << "  \"positron_annihilation_at_rest_count\": "
-           << global_positron_annihilation_at_rest_count << ",\n";
-    output << "  \"positron_annihilation_in_flight_count\": "
-           << global_positron_annihilation_in_flight_count << ",\n";
-    output << "  \"positron_annihilation_weight\": " << global_positron_annihilation_weight << ",\n";
-    output << "  \"positron_annihilation_photon_energy_eV\": "
-           << global_positron_annihilation_photon_energy_eV << ",\n";
-    output << "  \"positron_annihilation_local_deposit_eV\": "
-           << global_positron_annihilation_local_deposit_eV << ",\n";
-    output << "  \"thinned_particle_count\": " << global_thinned_particle_count << ",\n";
-    output << "  \"split_particle_count\": " << global_split_particle_count << ",\n";
-    output << "  \"thinning_weight_delta\": " << global_thinning_weight_delta << ",\n";
-    output << "  \"thinning_energy_delta_eV\": " << global_thinning_energy_delta_eV << ",\n";
-    output << "  \"transport_ionization_weight\": " << global_transport_ionization_weight << ",\n";
-    output << "  \"transport_low_secondary_weight\": " << global_transport_low_secondary_weight << ",\n";
-    output << "  \"transport_kinetic_secondary_weight\": " << global_transport_kinetic_secondary_weight << ",\n";
-    output << "  \"transport_energy_loss_eV\": " << global_transport_energy_loss_eV << ",\n";
-    output << "  \"hard_moller_event_count\": " << global_hard_moller_event_count << ",\n";
-    output << "  \"hard_moller_event_weight\": " << global_hard_moller_event_weight << ",\n";
-    output << "  \"direct_hard_moller_electron_weight\": "
-           << global_direct_hard_moller_electron_weight << ",\n";
-    output << "  \"hard_moller_expected_event_weight\": "
-           << global_hard_moller_expected_event_weight << ",\n";
-    output << "  \"hard_moller_sampled_secondary_energy_mean_eV\": "
-           << global_hard_moller_secondary_energy_mean_eV << ",\n";
-    output << "  \"hard_moller_sampled_secondary_energy_max_eV\": "
-           << global_hard_moller_secondary_energy_max_eV << ",\n";
-    output << "  \"parent_drag_loss_eV\": "
-           << global_parent_drag_loss_eV << ",\n";
-    output << "  \"ion_pair_source_loss_eV\": "
-           << global_ion_pair_source_loss_eV << ",\n";
-    output << "  \"restricted_collision_loss_eV\": "
-           << global_restricted_collision_loss_eV << ",\n";
-    output << "  \"explicit_hard_moller_energy_loss_eV\": "
-           << global_explicit_hard_moller_energy_loss_eV << ",\n";
-    output << "  \"transport_photon_energy_eV\": " << global_transport_photon_energy_eV << ",\n";
-    output << "  \"max_transport_hard_moller_tau\": " << global_max_transport_hard_moller_tau << ",\n";
-    output << "  \"max_transport_brems_tau\": " << global_max_transport_brems_tau << ",\n";
-    output << "  \"max_transport_photon_tau\": " << global_max_transport_photon_tau << ",\n";
-    output << "  \"max_transport_positron_tau\": " << global_max_transport_positron_tau << ",\n";
-    output << "  \"max_transport_subcycles\": " << global_max_transport_subcycles << ",\n";
-    output << "  \"transport_optical_depth_violation_count\": "
-           << global_transport_optical_depth_violation_count << ",\n";
-    output << "  \"max_electron_energy_eV\": " << global_max_transport_electron_energy_eV << ",\n";
-    output << "  \"max_photon_energy_eV\": " << global_max_transport_photon_energy_seen_eV << ",\n";
-    output << "  \"max_positron_energy_eV\": " << global_max_transport_positron_energy_eV << ",\n";
-    output << "  \"max_table_energy_guard_fraction\": "
-           << global_max_transport_table_energy_guard_fraction << ",\n";
-    output << "  \"strict_transport_abort\": "
-           << (global_strict_transport_abort_count > 0 ? 1 : 0) << ",\n";
-    output << "  \"injection_hook_count\": " << m_injection_hook_count << ",\n";
-    output << "  \"before_field_solve_count\": " << m_before_field_solve_count << ",\n";
-    output << "  \"poisson_replaced_count\": " << m_poisson_replaced_count << ",\n";
-    output << "  \"diagnostics_write_count\": " << m_diagnostics_write_count << ",\n";
-    output << "  \"checkpoint_write_count\": " << m_checkpoint_write_count << ",\n";
-    output << "  \"checkpoint_read_count\": " << m_checkpoint_read_count << ",\n";
-    output << "  \"cloud_current_closure_count\": " << m_cloud_current_closure_count << ",\n";
     output << "  \"video_frame_write_count\": " << m_video_frame_write_count << ",\n";
-    output << "  \"rho_pic_old_initialized\": "
-           << (AllRhoPicOldInitialized() ? 1 : 0) << "\n";
+    output << "  \"cd_plane_write_count\": "
+           << (m_cd_plane_flux.Enabled() ? m_cd_plane_flux.WriteCount() : 0U)
+           << "\n";
     output << "}\n";
 }
 
@@ -4971,440 +6914,213 @@ void RreaWarpXCoupling::ReadMetadata(std::string const& dir)
         ? join_path(checkpoint_dir, "metadata.json")
         : join_path(dir, "metadata.json");
     if (!amrex::FileExists(metadata)) {
-        return;
+        amrex::Abort("RREA restart requires checkpoint-v2 metadata.json");
     }
     std::ifstream input(metadata);
     std::string text(
         (std::istreambuf_iterator<char>(input)),
         std::istreambuf_iterator<char>());
-    std::string const saved_sha = json_string_value(text, "seed_schedule_sha256");
-    if (!saved_sha.empty() && !m_seed_schedule.Sha256().empty()
-        && saved_sha != m_seed_schedule.Sha256()) {
+    std::vector<char const*> const required_metadata_fields = {
+        "schema",
+        "state_version",
+        "em_pic_integrator_version",
+        "reduced_diagnostic_schema_version",
+        "field_handoff_version",
+        "counter_semantics",
+        "rank_state_version",
+        "writer_nprocs",
+        "using_field_adapters",
+        "rank_state_sha256",
+        "executable_sha256",
+        "physics_config_format",
+        "physics_config_sha256",
+        "mesh_layout_format",
+        "mesh_layout_sha256",
+        "mesh_state_manifest_sha256",
+        "seed_schedule_sha256",
+        "expected_interaction_table_manifest_sha256",
+        "interaction_table_manifest_sha256",
+        "population_ceiling_policy",
+        "max_electron_macros",
+        "max_photon_macros",
+        "max_positron_macros",
+        "population_target_electron_macros",
+        "population_target_photon_macros",
+        "population_target_positron_macros",
+        "population_control_interval",
+        "population_split_min_weight",
+        "video_frame_write_count",
+        "cd_plane_write_count",
+        "case_id",
+        "transport_model",
+        "interaction_table_class",
+        "photon_feedback_enabled",
+        "positron_transport_enabled",
+        "rng_scheme",
+        "rng_seed",
+        "low_energy_cutoff_eV",
+        "photon_cutoff_eV",
+        "hard_moller_secondary_threshold_eV",
+        "poisson_relative_tolerance",
+        "poisson_absolute_tolerance",
+        "poisson_static_relative_tolerance",
+        "poisson_static_absolute_tolerance",
+        "poisson_max_mg_iterations",
+        "poisson_max_bottom_iterations"};
+    for (char const* key : required_metadata_fields) {
+        if (!json_has_key(text, key)) {
+            amrex::Abort(
+                std::string("RREA checkpoint v2 metadata is missing required field ")
+                + key);
+        }
+    }
+    if (json_string_value(text, "schema") != "rrea_checkpoint_v2") {
+        amrex::Abort("RREA restart rejects checkpoint v1 or unknown checkpoint schemas");
+    }
+    int const writer_nprocs = json_number_value<int>(text, "writer_nprocs", -1);
+    if (writer_nprocs != amrex::ParallelDescriptor::NProcs()) {
+        amrex::Abort(
+            "RREA checkpoint v2 requires the same MPI-rank count as the writer");
+    }
+    if (json_number_value<int>(text, "state_version", -1)
+            != checkpoint_state_version
+        || json_number_value<int>(text, "em_pic_integrator_version", -1)
+            != checkpoint_em_pic_integrator_version
+        || json_number_value<int>(
+               text, "reduced_diagnostic_schema_version", -1)
+            != checkpoint_reduced_diagnostic_schema_version
+        || json_number_value<int>(text, "rank_state_version", -1)
+            != checkpoint_rank_state_version
+        || json_string_value(text, "field_handoff_version")
+            != checkpoint_field_handoff_version
+        || json_string_value(text, "counter_semantics") != "rank_local_v1"
+        || json_string_value(text, "physics_config_format")
+            != "rrea_physics_configuration_v1"
+        || json_string_value(text, "mesh_layout_format") != "rrea_mesh_layout_v1"
+        || json_number_value<int>(text, "using_field_adapters", -1)
+            != (m_using_field_adapters ? 1 : 0)) {
+        amrex::Abort(
+            "RREA checkpoint-v2 schema/integrator/diagnostic/layout contract is incompatible");
+    }
+    m_pending_rank_state_sha256 = json_string_value(text, "rank_state_sha256");
+    if (!is_sha256_hex(m_pending_rank_state_sha256)) {
+        amrex::Abort("RREA checkpoint v2 has no valid rank_state SHA256");
+    }
+    m_pending_rank_state_sha256 = lowercase_hex(m_pending_rank_state_sha256);
+    std::string const saved_sha =
+        lowercase_hex(json_string_value(text, "seed_schedule_sha256"));
+    if (!is_sha256_hex(saved_sha)) {
+        amrex::Abort("RREA checkpoint has no valid seed-schedule SHA256");
+    }
+    if (saved_sha != checkpoint_seed_schedule_sha256(m_seed_schedule.Sha256())) {
         amrex::Abort("RREA seed schedule SHA256 mismatch during restart");
     }
+    std::string const saved_expected_manifest_sha = lowercase_hex(
+        json_string_value(text, "expected_interaction_table_manifest_sha256"));
+    if (!is_sha256_hex(saved_expected_manifest_sha)) {
+        amrex::Abort(
+            "RREA checkpoint has no valid expected transport-manifest SHA256");
+    }
+    if (saved_expected_manifest_sha
+        != checkpoint_interaction_manifest_sha256(
+            m_expected_interaction_table_manifest_sha256)) {
+        amrex::Abort(
+            "RREA expected interaction table manifest SHA256 mismatch during restart");
+    }
     std::string const saved_manifest_sha =
-        json_string_value(text, "interaction_table_manifest_sha256");
-    if (!saved_manifest_sha.empty() && !m_interaction_tables.ManifestSha256().empty()
-        && saved_manifest_sha != m_interaction_tables.ManifestSha256()) {
+        lowercase_hex(json_string_value(text, "interaction_table_manifest_sha256"));
+    if (!is_sha256_hex(saved_manifest_sha)) {
+        amrex::Abort("RREA checkpoint has no valid transport-manifest SHA256");
+    }
+    if (saved_manifest_sha
+        != checkpoint_interaction_manifest_sha256(
+            m_interaction_tables.ManifestSha256())) {
         amrex::Abort("RREA interaction table manifest SHA256 mismatch during restart");
     }
-    m_next_seed_event = json_number_value<std::size_t>(
-        text,
-        "next_seed_event",
-        m_next_seed_event);
-    m_injected_macro_count = json_number_value<std::uint64_t>(
-        text,
-        "injected_macro_count",
-        m_injected_macro_count);
-    m_native_seed_particle_count = json_number_value<std::uint64_t>(
-        text,
-        "native_seed_particle_count",
-        m_native_seed_particle_count);
-    m_injected_physical_weight = json_number_value<amrex::Real>(
-        text,
-        "injected_physical_weight",
-        m_injected_physical_weight);
-    m_kinetic_secondary_electron_count = json_number_value<std::uint64_t>(
-        text,
-        "kinetic_secondary_electron_count",
-        m_kinetic_secondary_electron_count);
-    m_kinetic_secondary_weight = json_number_value<amrex::Real>(
-        text,
-        "kinetic_secondary_weight",
-        m_kinetic_secondary_weight);
-    m_photon_created_count = json_number_value<std::uint64_t>(
-        text,
-        "photon_created_count",
-        m_photon_created_count);
-    m_photon_created_weight = json_number_value<amrex::Real>(
-        text,
-        "photon_created_weight",
-        m_photon_created_weight);
-    m_photon_interaction_count = json_number_value<std::uint64_t>(
-        text,
-        "photon_interaction_count",
-        m_photon_interaction_count);
-    m_photon_interaction_weight = json_number_value<amrex::Real>(
-        text,
-        "photon_interaction_weight",
-        m_photon_interaction_weight);
-    m_electron_brems_photon_count = json_number_value<std::uint64_t>(
-        text,
-        "electron_brems_photon_count",
-        m_electron_brems_photon_count);
-    m_electron_brems_photon_weight = json_number_value<amrex::Real>(
-        text,
-        "electron_brems_photon_weight",
-        m_electron_brems_photon_weight);
-    m_electron_brems_photon_energy_eV = json_number_value<amrex::Real>(
-        text,
-        "electron_brems_photon_energy_eV",
-        m_electron_brems_photon_energy_eV);
-    m_total_brems_photon_count = json_number_value<std::uint64_t>(
-        text,
-        "total_brems_photon_count",
-        m_total_brems_photon_count);
-    m_total_brems_photon_weight = json_number_value<amrex::Real>(
-        text,
-        "total_brems_photon_weight",
-        m_total_brems_photon_weight);
-    m_total_brems_photon_energy_eV = json_number_value<amrex::Real>(
-        text,
-        "total_brems_photon_energy_eV",
-        m_total_brems_photon_energy_eV);
-    m_positron_created_count = json_number_value<std::uint64_t>(
-        text,
-        "positron_created_count",
-        m_positron_created_count);
-    m_positron_created_weight = json_number_value<amrex::Real>(
-        text,
-        "positron_created_weight",
-        m_positron_created_weight);
-    m_compton_interaction_count = json_number_value<std::uint64_t>(
-        text,
-        "compton_interaction_count",
-        m_compton_interaction_count);
-    m_compton_interaction_weight = json_number_value<amrex::Real>(
-        text,
-        "compton_interaction_weight",
-        m_compton_interaction_weight);
-    m_photoelectric_interaction_count = json_number_value<std::uint64_t>(
-        text,
-        "photoelectric_interaction_count",
-        m_photoelectric_interaction_count);
-    m_photoelectric_interaction_weight = json_number_value<amrex::Real>(
-        text,
-        "photoelectric_interaction_weight",
-        m_photoelectric_interaction_weight);
-    m_pair_production_count = json_number_value<std::uint64_t>(
-        text,
-        "pair_production_count",
-        m_pair_production_count);
-    m_pair_nuclear_count = json_number_value<std::uint64_t>(
-        text,
-        "pair_nuclear_count",
-        m_pair_nuclear_count);
-    m_pair_triplet_count = json_number_value<std::uint64_t>(
-        text,
-        "pair_triplet_count",
-        m_pair_triplet_count);
-    m_pair_production_weight = json_number_value<amrex::Real>(
-        text,
-        "pair_production_weight",
-        m_pair_production_weight);
-    m_pair_nuclear_weight = json_number_value<amrex::Real>(
-        text,
-        "pair_nuclear_weight",
-        m_pair_nuclear_weight);
-    m_pair_triplet_weight = json_number_value<amrex::Real>(
-        text,
-        "pair_triplet_weight",
-        m_pair_triplet_weight);
-    m_pair_recoil_electron_energy_eV = json_number_value<amrex::Real>(
-        text,
-        "pair_recoil_electron_energy_eV",
-        m_pair_recoil_electron_energy_eV);
-    m_pair_local_deposit_energy_eV = json_number_value<amrex::Real>(
-        text,
-        "pair_local_deposit_energy_eV",
-        m_pair_local_deposit_energy_eV);
-    m_photon_seeded_electron_weight = json_number_value<amrex::Real>(
-        text,
-        "photon_seeded_electron_weight",
-        m_photon_seeded_electron_weight);
-    m_photon_seeded_positron_weight = json_number_value<amrex::Real>(
-        text,
-        "photon_seeded_positron_weight",
-        m_photon_seeded_positron_weight);
-    m_photon_seeded_kinetic_electron_weight = json_number_value<amrex::Real>(
-        text,
-        "photon_seeded_kinetic_electron_weight",
-        m_photon_seeded_kinetic_electron_weight);
-    m_photon_seeded_low_electron_weight = json_number_value<amrex::Real>(
-        text,
-        "photon_seeded_low_electron_weight",
-        m_photon_seeded_low_electron_weight);
-    m_photon_seeded_kinetic_positron_weight = json_number_value<amrex::Real>(
-        text,
-        "photon_seeded_kinetic_positron_weight",
-        m_photon_seeded_kinetic_positron_weight);
-    m_photon_seeded_below_cutoff_positron_weight = json_number_value<amrex::Real>(
-        text,
-        "photon_seeded_below_cutoff_positron_weight",
-        m_photon_seeded_below_cutoff_positron_weight);
-    m_compton_kinetic_electron_weight = json_number_value<amrex::Real>(
-        text,
-        "compton_kinetic_electron_weight",
-        m_compton_kinetic_electron_weight);
-    m_compton_low_electron_weight = json_number_value<amrex::Real>(
-        text,
-        "compton_low_electron_weight",
-        m_compton_low_electron_weight);
-    m_photoelectric_kinetic_electron_weight = json_number_value<amrex::Real>(
-        text,
-        "photoelectric_kinetic_electron_weight",
-        m_photoelectric_kinetic_electron_weight);
-    m_photoelectric_low_electron_weight = json_number_value<amrex::Real>(
-        text,
-        "photoelectric_low_electron_weight",
-        m_photoelectric_low_electron_weight);
-    m_pair_kinetic_electron_weight = json_number_value<amrex::Real>(
-        text,
-        "pair_kinetic_electron_weight",
-        m_pair_kinetic_electron_weight);
-    m_pair_low_electron_weight = json_number_value<amrex::Real>(
-        text,
-        "pair_low_electron_weight",
-        m_pair_low_electron_weight);
-    m_pair_kinetic_positron_weight = json_number_value<amrex::Real>(
-        text,
-        "pair_kinetic_positron_weight",
-        m_pair_kinetic_positron_weight);
-    m_pair_below_cutoff_positron_weight = json_number_value<amrex::Real>(
-        text,
-        "pair_below_cutoff_positron_weight",
-        m_pair_below_cutoff_positron_weight);
-    m_pair_triplet_recoil_kinetic_electron_weight = json_number_value<amrex::Real>(
-        text,
-        "pair_triplet_recoil_kinetic_electron_weight",
-        m_pair_triplet_recoil_kinetic_electron_weight);
-    m_pair_triplet_recoil_low_electron_weight = json_number_value<amrex::Real>(
-        text,
-        "pair_triplet_recoil_low_electron_weight",
-        m_pair_triplet_recoil_low_electron_weight);
-    m_photon_absorbed_energy_eV = json_number_value<amrex::Real>(
-        text,
-        "photon_absorbed_energy_eV",
-        m_photon_absorbed_energy_eV);
-    m_positron_transport_energy_loss_eV = json_number_value<amrex::Real>(
-        text,
-        "positron_transport_energy_loss_eV",
-        m_positron_transport_energy_loss_eV);
-    m_positron_thermalized_count = json_number_value<std::uint64_t>(
-        text,
-        "positron_thermalized_count",
-        m_positron_thermalized_count);
-    m_positron_bhabha_event_count = json_number_value<std::uint64_t>(
-        text,
-        "positron_bhabha_event_count",
-        m_positron_bhabha_event_count);
-    m_positron_bhabha_event_weight = json_number_value<amrex::Real>(
-        text,
-        "positron_bhabha_event_weight",
-        m_positron_bhabha_event_weight);
-    m_positron_bhabha_secondary_energy_eV = json_number_value<amrex::Real>(
-        text,
-        "positron_bhabha_secondary_energy_eV",
-        m_positron_bhabha_secondary_energy_eV);
-    m_positron_bhabha_kinetic_secondary_weight = json_number_value<amrex::Real>(
-        text,
-        "positron_bhabha_kinetic_secondary_weight",
-        m_positron_bhabha_kinetic_secondary_weight);
-    m_positron_brems_event_count = json_number_value<std::uint64_t>(
-        text,
-        "positron_brems_event_count",
-        m_positron_brems_event_count);
-    m_positron_brems_event_weight = json_number_value<amrex::Real>(
-        text,
-        "positron_brems_event_weight",
-        m_positron_brems_event_weight);
-    m_positron_brems_photon_energy_eV = json_number_value<amrex::Real>(
-        text,
-        "positron_brems_photon_energy_eV",
-        m_positron_brems_photon_energy_eV);
-    m_positron_annihilation_count = json_number_value<std::uint64_t>(
-        text,
-        "positron_annihilation_count",
-        m_positron_annihilation_count);
-    m_positron_annihilation_at_rest_count = json_number_value<std::uint64_t>(
-        text,
-        "positron_annihilation_at_rest_count",
-        m_positron_annihilation_at_rest_count);
-    m_positron_annihilation_in_flight_count = json_number_value<std::uint64_t>(
-        text,
-        "positron_annihilation_in_flight_count",
-        m_positron_annihilation_in_flight_count);
-    m_positron_annihilation_weight = json_number_value<amrex::Real>(
-        text,
-        "positron_annihilation_weight",
-        m_positron_annihilation_weight);
-    m_positron_annihilation_photon_energy_eV = json_number_value<amrex::Real>(
-        text,
-        "positron_annihilation_photon_energy_eV",
-        m_positron_annihilation_photon_energy_eV);
-    m_positron_annihilation_local_deposit_eV = json_number_value<amrex::Real>(
-        text,
-        "positron_annihilation_local_deposit_eV",
-        m_positron_annihilation_local_deposit_eV);
-    m_thinned_particle_count = json_number_value<std::uint64_t>(
-        text,
-        "thinned_particle_count",
-        m_thinned_particle_count);
-    m_split_particle_count = json_number_value<std::uint64_t>(
-        text,
-        "split_particle_count",
-        m_split_particle_count);
-    m_thinning_weight_delta = json_number_value<amrex::Real>(
-        text,
-        "thinning_weight_delta",
-        m_thinning_weight_delta);
-    m_thinning_energy_delta_eV = json_number_value<amrex::Real>(
-        text,
-        "thinning_energy_delta_eV",
-        m_thinning_energy_delta_eV);
-    m_transport_ionization_weight = json_number_value<amrex::Real>(
-        text,
-        "transport_ionization_weight",
-        m_transport_ionization_weight);
-    m_transport_low_secondary_weight = json_number_value<amrex::Real>(
-        text,
-        "transport_low_secondary_weight",
-        m_transport_low_secondary_weight);
-    m_transport_kinetic_secondary_weight = json_number_value<amrex::Real>(
-        text,
-        "transport_kinetic_secondary_weight",
-        m_transport_kinetic_secondary_weight);
-    m_transport_energy_loss_eV = json_number_value<amrex::Real>(
-        text,
-        "transport_energy_loss_eV",
-        m_transport_energy_loss_eV);
-    m_hard_moller_secondary_threshold_eV = json_number_value<amrex::Real>(
-        text,
-        "hard_moller_secondary_threshold_eV",
-        m_hard_moller_secondary_threshold_eV);
-    m_hard_moller_event_count = json_number_value<std::uint64_t>(
-        text,
-        "hard_moller_event_count",
-        m_hard_moller_event_count);
-    m_hard_moller_event_weight = json_number_value<amrex::Real>(
-        text,
-        "hard_moller_event_weight",
-        m_hard_moller_event_weight);
-    m_direct_hard_moller_electron_weight = json_number_value<amrex::Real>(
-        text,
-        "direct_hard_moller_electron_weight",
-        m_direct_hard_moller_electron_weight);
-    m_hard_moller_expected_event_weight = json_number_value<amrex::Real>(
-        text,
-        "hard_moller_expected_event_weight",
-        m_hard_moller_expected_event_weight);
-    m_hard_moller_secondary_energy_max_eV = json_number_value<amrex::Real>(
-        text,
-        "hard_moller_sampled_secondary_energy_max_eV",
-        m_hard_moller_secondary_energy_max_eV);
-    m_parent_drag_loss_eV = json_number_value<amrex::Real>(
-        text,
-        "parent_drag_loss_eV",
-        m_parent_drag_loss_eV);
-    m_ion_pair_source_loss_eV = json_number_value<amrex::Real>(
-        text,
-        "ion_pair_source_loss_eV",
-        m_ion_pair_source_loss_eV);
-    m_restricted_collision_loss_eV = json_number_value<amrex::Real>(
-        text,
-        "restricted_collision_loss_eV",
-        m_restricted_collision_loss_eV);
-    m_explicit_hard_moller_energy_loss_eV = json_number_value<amrex::Real>(
-        text,
-        "explicit_hard_moller_energy_loss_eV",
-        m_explicit_hard_moller_energy_loss_eV);
-    m_transport_photon_energy_eV = json_number_value<amrex::Real>(
-        text,
-        "transport_photon_energy_eV",
-        m_transport_photon_energy_eV);
-    m_max_transport_hard_moller_tau = json_number_value<amrex::Real>(
-        text,
-        "max_transport_hard_moller_tau",
-        m_max_transport_hard_moller_tau);
-    m_max_transport_brems_tau = json_number_value<amrex::Real>(
-        text,
-        "max_transport_brems_tau",
-        m_max_transport_brems_tau);
-    m_max_transport_photon_tau = json_number_value<amrex::Real>(
-        text,
-        "max_transport_photon_tau",
-        m_max_transport_photon_tau);
-    m_max_transport_positron_tau = json_number_value<amrex::Real>(
-        text,
-        "max_transport_positron_tau",
-        m_max_transport_positron_tau);
-    m_max_transport_subcycles = json_number_value<std::uint64_t>(
-        text,
-        "max_transport_subcycles",
-        m_max_transport_subcycles);
-    m_transport_optical_depth_violation_count = json_number_value<std::uint64_t>(
-        text,
-        "transport_optical_depth_violation_count",
-        m_transport_optical_depth_violation_count);
-    m_max_transport_electron_energy_eV = json_number_value<amrex::Real>(
-        text,
-        "max_electron_energy_eV",
-        m_max_transport_electron_energy_eV);
-    m_max_transport_photon_energy_seen_eV = json_number_value<amrex::Real>(
-        text,
-        "max_photon_energy_eV",
-        m_max_transport_photon_energy_seen_eV);
-    m_max_transport_positron_energy_eV = json_number_value<amrex::Real>(
-        text,
-        "max_positron_energy_eV",
-        m_max_transport_positron_energy_eV);
-    m_max_transport_table_energy_guard_fraction = json_number_value<amrex::Real>(
-        text,
-        "max_table_energy_guard_fraction",
-        m_max_transport_table_energy_guard_fraction);
-    m_strict_transport_abort_count = json_number_value<std::uint64_t>(
-        text,
-        "strict_transport_abort",
-        m_strict_transport_abort_count);
-    m_injection_hook_count = json_number_value<std::uint64_t>(
-        text,
-        "injection_hook_count",
-        m_injection_hook_count);
-    m_before_field_solve_count = json_number_value<std::uint64_t>(
-        text,
-        "before_field_solve_count",
-        m_before_field_solve_count);
-    m_poisson_replaced_count = json_number_value<std::uint64_t>(
-        text,
-        "poisson_replaced_count",
-        m_poisson_replaced_count);
-    m_diagnostics_write_count = json_number_value<std::uint64_t>(
-        text,
-        "diagnostics_write_count",
-        m_diagnostics_write_count);
-    m_checkpoint_write_count = json_number_value<std::uint64_t>(
-        text,
-        "checkpoint_write_count",
-        m_checkpoint_write_count);
-    m_checkpoint_read_count = json_number_value<std::uint64_t>(
-        text,
-        "checkpoint_read_count",
-        m_checkpoint_read_count);
-    m_cloud_current_closure_count = json_number_value<std::uint64_t>(
-        text,
-        "cloud_current_closure_count",
-        m_cloud_current_closure_count);
-    int const cloud_initialized = json_number_value<int>(
-        text,
-        "cloud_abs_e_initialized",
-        m_cloud_abs_e_initialized ? 1 : 0);
-    m_cloud_abs_e_initialized = cloud_initialized != 0;
-    m_cloud_abs_e_v_per_m = json_number_value<amrex::Real>(
-        text,
-        "cloud_abs_e_v_per_m",
-        m_cloud_abs_e_v_per_m);
-    m_cloud_initial_abs_e_v_per_m = json_number_value<amrex::Real>(
-        text,
-        "cloud_initial_abs_e_v_per_m",
-        m_cloud_initial_abs_e_v_per_m);
-    int const rho_initialized = json_number_value<int>(
-        text,
-        "rho_pic_old_initialized",
-        -1);
-    if (rho_initialized >= 0) {
-        for (auto& value : m_rho_pic_old_initialized) {
-            value = rho_initialized != 0 ? 1 : 0;
-        }
+    if (json_string_value(text, "case_id") != m_case_id
+        || json_string_value(text, "transport_model") != m_transport_model
+        || json_string_value(text, "interaction_table_class")
+            != m_interaction_tables.TableClass()
+        || json_number_value<int>(text, "photon_feedback_enabled", -1)
+            != (m_interaction_tables.PhotonFeedbackEnabled() ? 1 : 0)
+        || json_number_value<int>(text, "positron_transport_enabled", -1)
+            != (m_positron_transport_input_enabled ? 1 : 0)
+        || json_string_value(text, "population_ceiling_policy")
+            != m_population_ceiling_policy
+        || json_number_value<long>(text, "max_electron_macros", -1)
+            != m_max_electron_macros
+        || json_number_value<long>(text, "max_photon_macros", -1)
+            != m_max_photon_macros
+        || json_number_value<long>(text, "max_positron_macros", -1)
+            != m_max_positron_macros
+        || json_number_value<long>(
+               text, "population_target_electron_macros", -1)
+            != m_population_target_electron_macros
+        || json_number_value<long>(
+               text, "population_target_photon_macros", -1)
+            != m_population_target_photon_macros
+        || json_number_value<long>(
+               text, "population_target_positron_macros", -1)
+            != m_population_target_positron_macros
+        || json_number_value<int>(text, "population_control_interval", -1)
+            != m_population_control_interval
+        || json_number_value<amrex::Real>(
+               text, "population_split_min_weight", amrex::Real(-1.0))
+            != m_population_split_min_weight
+        || json_string_value(text, "rng_scheme") != m_rng_scheme
+        || json_number_value<std::uint64_t>(text, "rng_seed", m_rng_seed + 1)
+            != m_rng_seed
+        || json_number_value<amrex::Real>(
+               text, "low_energy_cutoff_eV", amrex::Real(-1.0))
+            != m_low_energy_cutoff_eV
+        || json_number_value<amrex::Real>(
+               text, "photon_cutoff_eV", amrex::Real(-1.0))
+            != m_photon_cutoff_eV
+        || json_number_value<amrex::Real>(
+               text, "hard_moller_secondary_threshold_eV", amrex::Real(-1.0))
+            != m_hard_moller_secondary_threshold_eV
+        || json_number_value<int>(text, "poisson_max_mg_iterations", -1)
+            != m_advance_config.poisson.max_mg_iterations
+        || json_number_value<int>(text, "poisson_max_bottom_iterations", -1)
+            != m_advance_config.poisson.max_bottom_iterations
+        || json_number_value<amrex::Real>(
+               text, "poisson_relative_tolerance", amrex::Real(-1.0))
+            != m_advance_config.poisson.relative_tolerance
+        || json_number_value<amrex::Real>(
+               text, "poisson_absolute_tolerance", amrex::Real(-1.0))
+            != m_advance_config.poisson.absolute_tolerance
+        || json_number_value<amrex::Real>(
+               text, "poisson_static_relative_tolerance", amrex::Real(-1.0))
+            != m_advance_config.poisson.static_relative_tolerance
+        || json_number_value<amrex::Real>(
+               text, "poisson_static_absolute_tolerance", amrex::Real(-1.0))
+            != m_advance_config.poisson.static_absolute_tolerance) {
+        amrex::Abort("RREA checkpoint physics configuration is incompatible");
+    }
+    std::filesystem::path const checkpoint_root =
+        std::filesystem::path(metadata).parent_path();
+    ValidateCheckpointSidecars(checkpoint_root.string(), text);
+    // No mesh field or rank-local accumulator may be restored until the I/O
+    // rank has verified every v2 sidecar and every VisMF state file.
+    amrex::ParallelDescriptor::Barrier();
+    m_pending_video_frame_write_count = json_number_value<std::uint64_t>(
+        text,
+        "video_frame_write_count",
+        std::numeric_limits<std::uint64_t>::max());
+    m_pending_video_frame_write_count_set =
+        m_pending_video_frame_write_count
+        != std::numeric_limits<std::uint64_t>::max();
+    m_pending_cd_plane_write_count = json_number_value<std::uint64_t>(
+        text,
+        "cd_plane_write_count",
+        std::numeric_limits<std::uint64_t>::max());
+    m_pending_cd_plane_write_count_set =
+        m_pending_cd_plane_write_count
+        != std::numeric_limits<std::uint64_t>::max();
+    if (!m_pending_video_frame_write_count_set
+        || !m_pending_cd_plane_write_count_set) {
+        amrex::Abort(
+            "RREA checkpoint metadata has an invalid diagnostic write count");
     }
 }
 
@@ -5486,6 +7202,218 @@ void RreaWarpXCoupling::LoadVideoFrameSchedule()
                    << "\n";
 }
 
+void RreaWarpXCoupling::MaybeWriteCdPlaneFlux(
+    int step,
+    amrex::Real time_s,
+    bool force)
+{
+    if (!m_cd_plane_flux.Due(step, time_s, force)) {
+        return;
+    }
+#if (AMREX_SPACEDIM < 2)
+    amrex::Abort("RREA C&D plane diagnostics require an RZ build");
+#else
+    if (m_level_bindings.size() != 1U
+        || m_level_bindings.front().efield_z == nullptr) {
+        amrex::Abort(
+            "RREA C&D plane diagnostics require one initialized cell-centered field level");
+    }
+    auto const& binding = m_level_bindings.front();
+    auto const& geom = binding.geom;
+    auto const& ez = *binding.efield_z;
+    auto const& planes = m_cd_plane_flux.PlaneZ();
+    std::size_t const plane_count = planes.size();
+    auto const dx = geom.CellSizeArray();
+    auto const plo = geom.ProbLoArray();
+    auto const domain = geom.Domain();
+    int const radial_lo = domain.smallEnd(0);
+    int const radial_hi = domain.bigEnd(0);
+    int const axial_lo = domain.smallEnd(1);
+    int const axial_hi = domain.bigEnd(1);
+
+    // One primitive per rule, pinned by the field-gather stencil smoke --
+    // do not re-derive the cell-center mapping or the edge clamp inline.
+    std::vector<rrea::RreaAxialPlaneInterpolation> interpolation(plane_count);
+    for (std::size_t p = 0; p < plane_count; ++p) {
+        interpolation[p] = rrea::RreaAxialPlaneInterpolationFor(
+            rrea::RreaCellCenteredGatherIndexCoordinate(
+                planes[p], plo[1], dx[1], axial_lo),
+            axial_lo, axial_hi);
+    }
+
+    std::vector<amrex::Real> core_total_sum(plane_count, amrex::Real(0.0));
+    std::vector<amrex::Real> core_ambient_sum(plane_count, amrex::Real(0.0));
+    std::vector<amrex::Real> core_area(plane_count, amrex::Real(0.0));
+    for (amrex::MFIter mfi(ez); mfi.isValid(); ++mfi) {
+        amrex::Box const& box = mfi.validbox();
+        auto const arr = ez.const_array(mfi);
+        int const i_begin = std::max(radial_lo, box.smallEnd(0));
+        int const i_end = std::min(radial_hi, box.bigEnd(0));
+#if (AMREX_SPACEDIM == 3)
+        int const k_begin = box.smallEnd(2);
+        int const k_end = box.bigEnd(2);
+#else
+        // Array4 retains a k index in an RZ/2-D build, but IntVect/Box does
+        // not have a third spatial component.  The sole logical plane is k=0.
+        int constexpr k_begin = 0;
+        int constexpr k_end = 0;
+#endif
+        for (std::size_t p = 0; p < plane_count; ++p) {
+            auto const sample_row = [&](int j, amrex::Real coefficient) {
+                if (!(coefficient > amrex::Real(0.0))
+                    || j < box.smallEnd(1) || j > box.bigEnd(1)) {
+                    return;
+                }
+                for (int i = i_begin; i <= i_end; ++i) {
+                    // pi cancels from every area-weighted mean.
+                    amrex::Real const annulus_area = rrea::RreaCoreAnnulusArea(
+                        i - radial_lo, plo[0], dx[0],
+                        m_cd_plane_core_radius_m);
+                    if (!(annulus_area > amrex::Real(0.0))) {
+                        continue;
+                    }
+                    amrex::Real const r_center =
+                        plo[0]
+                        + (static_cast<amrex::Real>(i - radial_lo)
+                              + amrex::Real(0.5))
+                            * dx[0];
+                    amrex::Real const ambient_ez =
+                        RreaFieldInitializer::EvaluateBackgroundEz(
+                            r_center, planes[p], m_advance_config.field_initializer);
+                    for (int k = k_begin; k <= k_end; ++k) {
+                        amrex::Real const weight = coefficient * annulus_area;
+                        core_total_sum[p] += weight * arr(i, j, k);
+                        core_ambient_sum[p] += weight * ambient_ez;
+                        core_area[p] += weight;
+                    }
+                }
+            };
+            auto const& location = interpolation[p];
+            if (location.lower == location.upper) {
+                sample_row(location.lower, amrex::Real(1.0));
+            } else {
+                sample_row(location.lower, amrex::Real(1.0) - location.upper_weight);
+                sample_row(location.upper, location.upper_weight);
+            }
+        }
+    }
+
+    auto global_flux = m_cd_plane_flux.Accumulator().Flatten();
+    if (global_flux.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())
+        || plane_count > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+        amrex::Abort("RREA C&D plane diagnostic reduction size overflows int");
+    }
+    amrex::ParallelDescriptor::ReduceRealSum(
+        global_flux.data(), static_cast<int>(global_flux.size()));
+    amrex::ParallelDescriptor::ReduceRealSum(
+        core_total_sum.data(), static_cast<int>(plane_count));
+    amrex::ParallelDescriptor::ReduceRealSum(
+        core_ambient_sum.data(), static_cast<int>(plane_count));
+    amrex::ParallelDescriptor::ReduceRealSum(
+        core_area.data(), static_cast<int>(plane_count));
+
+    static std::string const header =
+        "format_version,write_index,step,time_s,plane_index,altitude_m,"
+        "all_tracked_up_weight,all_tracked_down_weight,"
+        "local_runaway_up_weight,local_runaway_down_weight,"
+        "e_ge_1mev_up_weight,e_ge_1mev_down_weight,"
+        "local_runaway_up_r_weighted_m,local_runaway_down_r_weighted_m,"
+        "local_runaway_up_r2_weighted_m2,local_runaway_down_r2_weighted_m2,"
+        "core_total_ez_v_per_m,core_ambient_ez_v_per_m,"
+        "core_field_perturbation_fraction";
+    std::string const path = join_path(m_output_dir, "rrea_cd_plane_flux.csv");
+    if (!m_cd_plane_stream_initialized) {
+        collective_create_dir_all(m_output_dir);
+        if (amrex::ParallelDescriptor::IOProcessor()) {
+            bool const exists = amrex::FileExists(path);
+            if (m_cd_plane_flux.WriteCount() == 0U) {
+                if (exists && std::filesystem::file_size(path) != 0U) {
+                    amrex::Abort(
+                        "fresh RREA C&D plane stream refuses to overwrite a non-empty CSV");
+                }
+                std::ofstream fresh(path, std::ios::trunc);
+                if (!fresh) {
+                    amrex::FileOpenFailed(path);
+                }
+                fresh << header << '\n';
+                fresh.flush();
+                if (!fresh) {
+                    amrex::Abort("RREA failed initializing C&D plane CSV: " + path);
+                }
+            } else {
+                if (!exists) {
+                    amrex::Abort(
+                        "restart checkpoint records C&D plane rows but the append CSV is missing");
+                }
+                std::ifstream existing(path);
+                if (!existing) {
+                    amrex::FileOpenFailed(path);
+                }
+                std::string first_line;
+                std::getline(existing, first_line);
+                if (!first_line.empty() && first_line.back() == '\r') {
+                    first_line.pop_back();
+                }
+                if (first_line != header) {
+                    amrex::Abort("RREA C&D plane CSV header is not format v1");
+                }
+                std::uint64_t row_count = 0;
+                std::string row;
+                while (std::getline(existing, row)) {
+                    if (!row.empty() && row.back() == '\r') {
+                        row.pop_back();
+                    }
+                    if (!row.empty()) {
+                        ++row_count;
+                    }
+                }
+                std::uint64_t const expected_rows =
+                    m_cd_plane_flux.WriteCount()
+                    * static_cast<std::uint64_t>(plane_count);
+                if (row_count != expected_rows) {
+                    amrex::Abort(
+                        "RREA C&D plane CSV row count does not match checkpointed write count");
+                }
+            }
+        }
+        m_cd_plane_stream_initialized = true;
+    }
+
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        std::ofstream output(path, std::ios::app);
+        if (!output) {
+            amrex::FileOpenFailed(path);
+        }
+        for (std::size_t p = 0; p < plane_count; ++p) {
+            if (!(core_area[p] > amrex::Real(0.0))) {
+                amrex::Abort("RREA C&D plane core field average has zero area");
+            }
+            amrex::Real const total_ez = core_total_sum[p] / core_area[p];
+            amrex::Real const ambient_ez = core_ambient_sum[p] / core_area[p];
+            amrex::Real const perturbation = std::abs(total_ez - ambient_ez)
+                / std::max(std::abs(ambient_ez), amrex::Real(1.0e-30));
+            std::size_t const base = p * RreaPlaneFluxValuesPerPlane;
+            output << std::setprecision(17)
+                   << 1 << ','
+                   << m_cd_plane_flux.WriteCount() << ','
+                   << step << ',' << time_s << ',' << p << ','
+                   << ProfileAltitudeMslAtZ(planes[p]);
+            for (std::size_t value = 0; value < RreaPlaneFluxValuesPerPlane; ++value) {
+                output << ',' << global_flux[base + value];
+            }
+            output << ',' << total_ez
+                   << ',' << ambient_ez
+                   << ',' << perturbation << '\n';
+        }
+        output.flush();
+        if (!output) {
+            amrex::Abort("RREA failed appending C&D plane CSV: " + path);
+        }
+    }
+    m_cd_plane_flux.MarkWritten(step, time_s);
+#endif
+}
+
 void RreaWarpXCoupling::MaybeWriteVideoFrame(
     WarpX& warpx,
     int step,
@@ -5545,6 +7473,14 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     std::vector<amrex::Real> positive_ion_volume(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> field_volume_sum(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> field_volume(cell_count, amrex::Real(0.0));
+    // video_species_grids_2026_07 (user request): photon and positron
+    // population grids are captured per frame alongside the electron map so
+    // a species video (e-/e+/gamma) can be rendered later.  The same video
+    // energy threshold applies to the photon energy and the positron kinetic
+    // energy; disabled species leave all-zero arrays so the frame layout is
+    // uniform.
+    std::vector<amrex::Real> photon_weight_grid(cell_count, amrex::Real(0.0));
+    std::vector<amrex::Real> positron_weight_grid(cell_count, amrex::Real(0.0));
     VideoParticleMoments particle_moments;
     VideoFieldDirectionMoments field_moments;
     amrex::Real const video_dr = (r_max_m - r_min_m) / static_cast<amrex::Real>(nr);
@@ -5560,8 +7496,8 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
 
 #if defined(WARPX_DIM_RZ)
     auto& electrons = warpx.GetPartContainer().GetParticleContainerFromName(m_seed_species_name);
-    static constexpr amrex::Real electron_rest_energy_eV = 510998.95000;
-    static constexpr amrex::Real c_m_per_s = 299792458.0;
+    static constexpr amrex::Real electron_rest_energy_eV = kRreaElectronRestEnergyEv;
+    static constexpr amrex::Real c_m_per_s = kRreaSpeedOfLightMPerS;
     for (WarpXParIter pti(electrons, 0); pti.isValid(); ++pti) {
         auto& attribs = pti.GetAttribs();
         auto const* const r_data = attribs[PIdx::r].dataPtr();
@@ -5635,12 +7571,79 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
             electron_weight[static_cast<std::size_t>(iz) * nr + ir] += w_data[ip];
         }
     }
+
+    // video_species_grids_2026_07: photon / positron population grids.  Bin
+    // by macro weight exactly like the electron map; photon "energy" is the
+    // proper-velocity magnitude (stored in eV), positron kinetic energy uses
+    // the same relativistic reconstruction as the electron loop.
+    auto bin_species_weight = [&](
+        std::string const& species_name,
+        bool massless,
+        std::vector<amrex::Real>& out_grid) {
+        auto& container =
+            warpx.GetPartContainer().GetParticleContainerFromName(species_name);
+        for (WarpXParIter pti(container, 0); pti.isValid(); ++pti) {
+            auto& attribs = pti.GetAttribs();
+            auto const* const r_data = attribs[PIdx::r].dataPtr();
+            auto const* const z_data = attribs[PIdx::z].dataPtr();
+            auto const* const w_data = attribs[PIdx::w].dataPtr();
+            auto const* const ux_data = attribs[PIdx::ux].dataPtr();
+            auto const* const uy_data = attribs[PIdx::uy].dataPtr();
+            auto const* const uz_data = attribs[PIdx::uz].dataPtr();
+            long const np = pti.numParticles();
+            for (long ip = 0; ip < np; ++ip) {
+                amrex::Real const r = r_data[ip];
+                amrex::Real const z = z_data[ip];
+                if (r < r_min_m || r >= r_max_m || z < z_min_m || z >= z_max_m) {
+                    continue;
+                }
+                amrex::Real const u2 = ux_data[ip] * ux_data[ip]
+                    + uy_data[ip] * uy_data[ip]
+                    + uz_data[ip] * uz_data[ip];
+                amrex::Real energy_eV;
+                if (massless) {
+                    energy_eV = std::sqrt(u2);
+                } else {
+                    amrex::Real const gamma = std::sqrt(
+                        amrex::Real(1.0) + u2 / (c_m_per_s * c_m_per_s));
+                    energy_eV =
+                        (gamma - amrex::Real(1.0)) * electron_rest_energy_eV;
+                }
+                if (energy_eV < m_video_diag_energy_threshold_eV) {
+                    continue;
+                }
+                int const ir = std::min(
+                    nr - 1,
+                    std::max(
+                        0,
+                        static_cast<int>(
+                            std::floor((r - r_min_m) / (r_max_m - r_min_m)
+                                       * static_cast<amrex::Real>(nr)))));
+                int const iz = std::min(
+                    nz - 1,
+                    std::max(
+                        0,
+                        static_cast<int>(
+                            std::floor((z - z_min_m) / (z_max_m - z_min_m)
+                                       * static_cast<amrex::Real>(nz)))));
+                out_grid[static_cast<std::size_t>(iz) * nr + ir] += w_data[ip];
+            }
+        }
+    };
+    if (m_photon_feedback_input_enabled) {
+        bin_species_weight(m_photon_species_name, /*massless=*/true,
+                           photon_weight_grid);
+        if (m_positron_transport_input_enabled) {
+            bin_species_weight(m_positron_species_name, /*massless=*/false,
+                               positron_weight_grid);
+        }
+    }
 #else
     amrex::Abort("RREA video diagnostic currently supports WarpX RZ builds only");
 #endif
 
     auto const dx = binding.geom.CellSizeArray();
-    auto const plo = binding.geom.ProbLoArray();
+    auto const plo = cell_index_origin(binding.geom);
     auto const& positive_ion_mf = m_advance->Fluid(0).PositiveIonDensity();
     for (amrex::MFIter mfi(positive_ion_mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const bx = mfi.validbox();
@@ -5804,65 +7807,118 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                 field_moments.max_er_over_ez =
                     amrex::max(field_moments.max_er_over_ez, er_over_ez);
             }
+            // Weight by RZ overlap volume, as the positive-ion grid above does
+            // and as the field_moments block a few lines up already does.  Cell
+            // volume scales as 2*pi*r*dr*dz, so accumulating one count per cell
+            // over-weights small-radius cells relative to the volume they
+            // actually represent and biases the displayed |E| toward the axis.
             for (int iz = iz_lo; iz <= iz_hi; ++iz) {
+                amrex::Real const bin_z_lo =
+                    z_min_m + static_cast<amrex::Real>(iz) * video_dz;
+                amrex::Real const bin_z_hi = bin_z_lo + video_dz;
+                amrex::Real const overlap_z_lo = amrex::max(cell_z_lo, bin_z_lo);
+                amrex::Real const overlap_z_hi = amrex::min(cell_z_hi, bin_z_hi);
                 for (int ir = ir_lo; ir <= ir_hi; ++ir) {
+                    amrex::Real const bin_r_lo =
+                        r_min_m + static_cast<amrex::Real>(ir) * video_dr;
+                    amrex::Real const bin_r_hi = bin_r_lo + video_dr;
+                    amrex::Real const overlap_volume = rz_overlap_volume(
+                        amrex::max(cell_r_lo, bin_r_lo),
+                        amrex::min(cell_r_hi, bin_r_hi),
+                        overlap_z_lo,
+                        overlap_z_hi);
+                    if (overlap_volume <= amrex::Real(0.0)) {
+                        continue;
+                    }
                     std::size_t const out_index = static_cast<std::size_t>(iz) * nr + ir;
-                    field_volume_sum[out_index] += abs_e_kvpm;
-                    field_volume[out_index] += amrex::Real(1.0);
+                    field_volume_sum[out_index] += abs_e_kvpm * overlap_volume;
+                    field_volume[out_index] += overlap_volume;
                 }
             }
         });
     }
 
     global_vector_sum(electron_weight);
+    global_vector_sum(photon_weight_grid);
+    global_vector_sum(positron_weight_grid);
     global_vector_sum(positive_ion_density_volume_sum);
     global_vector_sum(positive_ion_volume);
     global_vector_sum(field_volume_sum);
     global_vector_sum(field_volume);
+    // batched_reductions_2026_07: batch the frame moment scalars into one
+    // array allreduce per op type instead of ~28 scalar allreduces per frame.
     particle_moments.macro_count = global_count_sum(particle_moments.macro_count);
-    particle_moments.weight = global_real_sum(particle_moments.weight);
-    particle_moments.r_sum = global_real_sum(particle_moments.r_sum);
-    particle_moments.r2_sum = global_real_sum(particle_moments.r2_sum);
-    particle_moments.z_sum = global_real_sum(particle_moments.z_sum);
-    particle_moments.z2_sum = global_real_sum(particle_moments.z2_sum);
-    particle_moments.kinetic_sum_eV = global_real_sum(particle_moments.kinetic_sum_eV);
-    particle_moments.uz_over_u_sum = global_real_sum(particle_moments.uz_over_u_sum);
-    particle_moments.radial_over_u_sum =
-        global_real_sum(particle_moments.radial_over_u_sum);
-    particle_moments.abs_ur_over_abs_uz_sum =
-        global_real_sum(particle_moments.abs_ur_over_abs_uz_sum);
-    particle_moments.positive_uz_weight =
-        global_real_sum(particle_moments.positive_uz_weight);
-    particle_moments.negative_uz_weight =
-        global_real_sum(particle_moments.negative_uz_weight);
+    {
+        std::vector<amrex::Real> moment_sums = {
+            particle_moments.weight,
+            particle_moments.r_sum,
+            particle_moments.r2_sum,
+            particle_moments.z_sum,
+            particle_moments.z2_sum,
+            particle_moments.kinetic_sum_eV,
+            particle_moments.uz_over_u_sum,
+            particle_moments.radial_over_u_sum,
+            particle_moments.abs_ur_over_abs_uz_sum,
+            particle_moments.positive_uz_weight,
+            particle_moments.negative_uz_weight,
+            field_moments.volume,
+            field_moments.abs_er_volume_sum,
+            field_moments.abs_ez_volume_sum,
+            field_moments.abs_e_volume_sum,
+            field_moments.er_over_ez_volume_sum};
+        global_vector_sum(moment_sums);
+        std::size_t moment_index = 0;
+        particle_moments.weight = moment_sums[moment_index++];
+        particle_moments.r_sum = moment_sums[moment_index++];
+        particle_moments.r2_sum = moment_sums[moment_index++];
+        particle_moments.z_sum = moment_sums[moment_index++];
+        particle_moments.z2_sum = moment_sums[moment_index++];
+        particle_moments.kinetic_sum_eV = moment_sums[moment_index++];
+        particle_moments.uz_over_u_sum = moment_sums[moment_index++];
+        particle_moments.radial_over_u_sum = moment_sums[moment_index++];
+        particle_moments.abs_ur_over_abs_uz_sum = moment_sums[moment_index++];
+        particle_moments.positive_uz_weight = moment_sums[moment_index++];
+        particle_moments.negative_uz_weight = moment_sums[moment_index++];
+        field_moments.volume = moment_sums[moment_index++];
+        field_moments.abs_er_volume_sum = moment_sums[moment_index++];
+        field_moments.abs_ez_volume_sum = moment_sums[moment_index++];
+        field_moments.abs_e_volume_sum = moment_sums[moment_index++];
+        field_moments.er_over_ez_volume_sum = moment_sums[moment_index++];
+        std::vector<amrex::Real> moment_maxes = {
+            particle_moments.max_r,
+            particle_moments.max_z,
+            field_moments.max_abs_er,
+            field_moments.max_abs_ez,
+            field_moments.max_abs_e,
+            field_moments.max_er_over_ez};
+        global_vector_max(moment_maxes);
+        particle_moments.max_r = moment_maxes[0];
+        particle_moments.max_z = moment_maxes[1];
+        field_moments.max_abs_er = moment_maxes[2];
+        field_moments.max_abs_ez = moment_maxes[3];
+        field_moments.max_abs_e = moment_maxes[4];
+        field_moments.max_er_over_ez = moment_maxes[5];
+    }
     particle_moments.min_r = global_real_min(particle_moments.min_r);
-    particle_moments.max_r = global_real_max(particle_moments.max_r);
     particle_moments.min_z = global_real_min(particle_moments.min_z);
-    particle_moments.max_z = global_real_max(particle_moments.max_z);
     if (particle_moments.weight <= amrex::Real(0.0)) {
         particle_moments.min_r = amrex::Real(0.0);
         particle_moments.max_r = amrex::Real(0.0);
         particle_moments.min_z = amrex::Real(0.0);
         particle_moments.max_z = amrex::Real(0.0);
     }
-    field_moments.volume = global_real_sum(field_moments.volume);
-    field_moments.abs_er_volume_sum =
-        global_real_sum(field_moments.abs_er_volume_sum);
-    field_moments.abs_ez_volume_sum =
-        global_real_sum(field_moments.abs_ez_volume_sum);
-    field_moments.abs_e_volume_sum = global_real_sum(field_moments.abs_e_volume_sum);
-    field_moments.er_over_ez_volume_sum =
-        global_real_sum(field_moments.er_over_ez_volume_sum);
-    field_moments.max_abs_er = global_real_max(field_moments.max_abs_er);
-    field_moments.max_abs_ez = global_real_max(field_moments.max_abs_ez);
-    field_moments.max_abs_e = global_real_max(field_moments.max_abs_e);
-    field_moments.max_er_over_ez = global_real_max(field_moments.max_er_over_ez);
 
     std::vector<amrex::Real> electron_density(cell_count, amrex::Real(0.0));
+    std::vector<amrex::Real> photon_density(cell_count, amrex::Real(0.0));
+    std::vector<amrex::Real> positron_density(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> positive_ion_density(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> abs_e_kvpm(cell_count, amrex::Real(0.0));
     amrex::Real total_energetic_weight = amrex::Real(0.0);
+    amrex::Real total_photon_weight = amrex::Real(0.0);
+    amrex::Real total_positron_weight = amrex::Real(0.0);
     amrex::Real max_density = amrex::Real(0.0);
+    amrex::Real max_photon_density = amrex::Real(0.0);
+    amrex::Real max_positron_density = amrex::Real(0.0);
     amrex::Real max_positive_ion_density = amrex::Real(0.0);
     amrex::Real min_abs_e = std::numeric_limits<amrex::Real>::infinity();
     amrex::Real max_abs_e = amrex::Real(0.0);
@@ -5873,6 +7929,9 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                 video_bin_volume_rz(ir, nr, nz, r_min_m, r_max_m, z_min_m, z_max_m);
             if (bin_volume > amrex::Real(0.0)) {
                 electron_density[index] = electron_weight[index] / bin_volume;
+                photon_density[index] = photon_weight_grid[index] / bin_volume;
+                positron_density[index] =
+                    positron_weight_grid[index] / bin_volume;
             }
             if (positive_ion_volume[index] > amrex::Real(0.0)) {
                 positive_ion_density[index] =
@@ -5882,7 +7941,13 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                 abs_e_kvpm[index] = field_volume_sum[index] / field_volume[index];
             }
             total_energetic_weight += electron_weight[index];
+            total_photon_weight += photon_weight_grid[index];
+            total_positron_weight += positron_weight_grid[index];
             max_density = amrex::max(max_density, electron_density[index]);
+            max_photon_density =
+                amrex::max(max_photon_density, photon_density[index]);
+            max_positron_density =
+                amrex::max(max_positron_density, positron_density[index]);
             max_positive_ion_density =
                 amrex::max(max_positive_ion_density, positive_ion_density[index]);
             if (abs_e_kvpm[index] > amrex::Real(0.0)) {
@@ -5898,8 +7963,28 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     while (m_next_video_frame < m_video_frames.size()
            && m_video_frames[m_next_video_frame].step == step) {
         auto const request = m_video_frames[m_next_video_frame];
+        if (!m_video_stream_initialized && m_video_frame_write_count > 0) {
+            // Restarted run: the checkpoint restored an already-advanced frame
+            // counter, so the stream files hold earlier frames.  Re-running
+            // the truncating initialization would destroy them; verify the
+            // binary stream is present and resume in append mode instead.
+            if (amrex::ParallelDescriptor::IOProcessor()) {
+                std::ifstream existing(
+                    join_path(m_video_diag_output_dir, "video_frames.bin"),
+                    std::ios::binary);
+                if (!existing) {
+                    amrex::Abort(
+                        "RREA video restart: video_frames.bin is missing from "
+                        + m_video_diag_output_dir
+                        + " although the checkpoint records "
+                        + std::to_string(m_video_frame_write_count)
+                        + " already-written frames");
+                }
+            }
+            m_video_stream_initialized = true;
+        }
         if (!m_video_stream_initialized) {
-            create_dir_all(m_video_diag_output_dir);
+            collective_create_dir_all(m_video_diag_output_dir);
             if (amrex::ParallelDescriptor::IOProcessor()) {
                 {
                     std::ofstream frames(
@@ -5923,7 +8008,11 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                         << "r_min_m,r_max_m,z_min_m,z_max_m,altitude_msl_at_z0_m,"
                         << "energy_threshold_eV,total_energetic_weight,"
                         << "max_energetic_density_m3,max_positive_ion_density_m3,"
-                        << "min_abs_E_kVpm,max_abs_E_kVpm\n";
+                        << "min_abs_E_kVpm,max_abs_E_kVpm,"
+                        << "total_photon_ge_threshold_weight,"
+                        << "max_photon_ge_threshold_density_m3,"
+                        << "total_positron_ge_threshold_weight,"
+                        << "max_positron_ge_threshold_density_m3\n";
                 }
                 {
                     std::ofstream particles(
@@ -5968,9 +8057,14 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                     }
                     summary << std::setprecision(17)
                             << "{\n"
-                            << "  \"format\": \"rrea_video_frames_binary_v2\",\n"
+                            << "  \"format\": \"rrea_video_frames_binary_v3\",\n"
                             << "  \"array_order\": \"z_major_r_minor\",\n"
-                            << "  \"arrays_per_frame\": [\"n_energetic_e_ge_threshold_m3\", \"n_positive_ion_m3\", \"abs_E_kVpm\"],\n"
+                            // video_species_grids_2026_07: photon/positron
+                            // population grids appended (append-only order so
+                            // name-based readers of the v2 arrays are
+                            // unaffected; the renderer derives its frame
+                            // stride from this list).
+                            << "  \"arrays_per_frame\": [\"n_energetic_e_ge_threshold_m3\", \"n_positive_ion_m3\", \"abs_E_kVpm\", \"n_photon_ge_threshold_m3\", \"n_positron_ge_threshold_m3\"],\n"
                             << "  \"real_size_bytes\": " << sizeof(amrex::Real) << ",\n"
                             << "  \"nr\": " << nr << ",\n"
                             << "  \"nz\": " << nz << ",\n"
@@ -5979,6 +8073,10 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                             << "  \"z_min_m\": " << z_min_m << ",\n"
                             << "  \"z_max_m\": " << z_max_m << ",\n"
                             << "  \"altitude_msl_at_z0_m\": " << m_profile_altitude_msl_at_z0_m << ",\n"
+                            << "  \"field_taper_r_start_m\": "
+                            << m_advance_config.field_initializer.taper_r_start_m << ",\n"
+                            << "  \"field_taper_r_end_m\": "
+                            << m_advance_config.field_initializer.taper_r_end_m << ",\n"
                             << "  \"energy_threshold_eV\": " << m_video_diag_energy_threshold_eV << ",\n"
                             << "  \"density_profile_path\": \""
                             << json_escape(m_density_profile_path) << "\",\n"
@@ -6009,12 +8107,6 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                             << json_escape(m_video_diag_frame_schedule_path) << "\",\n"
                              << "  \"cloud_current_closure\": "
                              << (m_cloud_current_closure ? 1 : 0) << ",\n"
-                             << "  \"cloud_current_closure_mode\": \""
-                             << json_escape(m_cloud_current_closure_mode) << "\",\n"
-                             << "  \"cloud_current_smooth_passes\": "
-                             << m_cloud_current_smooth_passes << ",\n"
-                             << "  \"cloud_current_min_carrier_volume_fraction\": "
-                             << m_cloud_current_min_carrier_volume_fraction << ",\n"
                             << "  \"case_id\": \"" << json_escape(m_case_id) << "\"\n"
                             << "}\n";
                 }
@@ -6042,6 +8134,14 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                     reinterpret_cast<char const*>(abs_e_kvpm.data()),
                     static_cast<std::streamsize>(
                         abs_e_kvpm.size() * sizeof(amrex::Real)));
+                frames.write(
+                    reinterpret_cast<char const*>(photon_density.data()),
+                    static_cast<std::streamsize>(
+                        photon_density.size() * sizeof(amrex::Real)));
+                frames.write(
+                    reinterpret_cast<char const*>(positron_density.data()),
+                    static_cast<std::streamsize>(
+                        positron_density.size() * sizeof(amrex::Real)));
             }
             {
                 std::ofstream metadata(
@@ -6069,7 +8169,11 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                          << max_density << ","
                          << max_positive_ion_density << ","
                          << min_abs_e << ","
-                         << max_abs_e << "\n";
+                         << max_abs_e << ","
+                         << total_photon_weight << ","
+                         << max_photon_density << ","
+                         << total_positron_weight << ","
+                         << max_positron_density << "\n";
             }
             {
                 amrex::Real const inv_weight =
@@ -6162,237 +8266,6 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     }
 }
 
-void RreaWarpXCoupling::MaybeWriteFluidContinuationExport(
-    int step,
-    amrex::Real time_s)
-{
-    if (!m_fluid_continuation_export_enable || m_fluid_continuation_export_written) {
-        return;
-    }
-    if (!m_initialized || !m_advance || m_level_bindings.empty()) {
-        return;
-    }
-    amrex::Real const half_dt =
-        m_last_dt_s > amrex::Real(0.0) ? amrex::Real(0.5) * m_last_dt_s : amrex::Real(0.0);
-    if (time_s + half_dt < m_fluid_continuation_export_time_s) {
-        return;
-    }
-    if (m_advance->FinestLevel() != 0 || m_level_bindings.size() != 1) {
-        amrex::Abort(
-            "rrea.fluid_continuation_export currently supports amr.max_level=0 only");
-    }
-
-    auto const& binding = m_level_bindings[0];
-    auto const& fluid = m_advance->Fluid(0);
-    auto const& ne_mf = fluid.LowElectronDensity();
-    auto const& npos_mf = fluid.PositiveIonDensity();
-    auto const& nneg_mf = fluid.NegativeIonDensity();
-    auto const& rho_fluid_mf = fluid.FluidChargeDensity();
-    auto const& sigma_mf = fluid.Conductivity();
-    auto const& tau_mf = fluid.MaxwellTime();
-    auto const& er_mf = *binding.efield_x;
-    auto const& ez_mf = *binding.efield_z;
-    auto const& phi_mf = *binding.phi;
-
-    if (!same_layout(ne_mf, npos_mf) || !same_layout(ne_mf, nneg_mf)
-        || !same_layout(ne_mf, rho_fluid_mf) || !same_layout(ne_mf, sigma_mf)
-        || !same_layout(ne_mf, tau_mf)) {
-        amrex::Abort(
-            "rrea.fluid_continuation_export requires cell-centered compatible "
-            "low-energy fluid layouts");
-    }
-
-    auto const domain = binding.geom.Domain();
-    int const i_lo = domain.smallEnd(0);
-    int const i_hi = domain.bigEnd(0);
-#if (AMREX_SPACEDIM >= 2)
-    int const j_lo = domain.smallEnd(1);
-    int const j_hi = domain.bigEnd(1);
-#else
-    int const j_lo = 0;
-    int const j_hi = 0;
-#endif
-    int const nr = i_hi - i_lo + 1;
-    int const nz = j_hi - j_lo + 1;
-    if (nr <= 0 || nz <= 0) {
-        amrex::Abort("rrea.fluid_continuation_export found an empty level-0 domain");
-    }
-    std::size_t const cell_count =
-        static_cast<std::size_t>(nr) * static_cast<std::size_t>(nz);
-    constexpr int array_count = 9;
-    std::array<std::vector<amrex::Real>, array_count> arrays;
-    for (auto& values : arrays) {
-        values.assign(cell_count, amrex::Real(0.0));
-    }
-
-    copy_multifab_to_dense_domain(ne_mf, binding.geom, arrays[0], i_lo, j_lo, nr, nz);
-    copy_multifab_to_dense_domain(npos_mf, binding.geom, arrays[1], i_lo, j_lo, nr, nz);
-    copy_multifab_to_dense_domain(nneg_mf, binding.geom, arrays[2], i_lo, j_lo, nr, nz);
-    copy_multifab_to_dense_domain(rho_fluid_mf, binding.geom, arrays[3], i_lo, j_lo, nr, nz);
-    copy_multifab_to_dense_domain(sigma_mf, binding.geom, arrays[4], i_lo, j_lo, nr, nz);
-    copy_multifab_to_dense_domain(tau_mf, binding.geom, arrays[5], i_lo, j_lo, nr, nz);
-    copy_multifab_to_dense_domain(er_mf, binding.geom, arrays[6], i_lo, j_lo, nr, nz);
-    copy_multifab_to_dense_domain(ez_mf, binding.geom, arrays[7], i_lo, j_lo, nr, nz);
-    copy_multifab_to_dense_domain(phi_mf, binding.geom, arrays[8], i_lo, j_lo, nr, nz);
-    for (auto& values : arrays) {
-        global_vector_sum(values);
-    }
-
-    auto const dx = binding.geom.CellSizeArray();
-    auto const prob_lo = binding.geom.ProbLoArray();
-    auto const prob_hi = binding.geom.ProbHiArray();
-    amrex::Real total_ne = amrex::Real(0.0);
-    amrex::Real total_npos = amrex::Real(0.0);
-    amrex::Real total_nneg = amrex::Real(0.0);
-    amrex::Real total_rho = amrex::Real(0.0);
-    amrex::Real max_sigma = amrex::Real(0.0);
-    amrex::Real max_abs_e = amrex::Real(0.0);
-    amrex::Real mean_abs_e = amrex::Real(0.0);
-    amrex::Real total_volume = amrex::Real(0.0);
-    for (int iz = 0; iz < nz; ++iz) {
-        for (int ir = 0; ir < nr; ++ir) {
-            std::size_t const index =
-                static_cast<std::size_t>(iz) * static_cast<std::size_t>(nr)
-                + static_cast<std::size_t>(ir);
-            int const i = i_lo + ir;
-            int const j = j_lo + iz;
-            amrex::Real const volume = cell_volume_rz(binding.geom, i, j);
-            amrex::Real const er = arrays[6][index];
-            amrex::Real const ez = arrays[7][index];
-            amrex::Real const abs_e = std::sqrt(er * er + ez * ez);
-            total_ne += arrays[0][index] * volume;
-            total_npos += arrays[1][index] * volume;
-            total_nneg += arrays[2][index] * volume;
-            total_rho += arrays[3][index] * volume;
-            max_sigma = amrex::max(max_sigma, arrays[4][index]);
-            max_abs_e = amrex::max(max_abs_e, abs_e);
-            mean_abs_e += abs_e * volume;
-            total_volume += volume;
-        }
-    }
-    if (total_volume > amrex::Real(0.0)) {
-        mean_abs_e /= total_volume;
-    }
-
-    create_dir_all(m_fluid_continuation_export_dir);
-    if (amrex::ParallelDescriptor::IOProcessor()) {
-        std::string const state_path =
-            join_path(m_fluid_continuation_export_dir, "fluid_continuation_state.bin");
-        {
-            std::ofstream state(state_path, std::ios::binary | std::ios::trunc);
-            if (!state) {
-                amrex::FileOpenFailed(state_path);
-            }
-            for (auto const& values : arrays) {
-                state.write(
-                    reinterpret_cast<char const*>(values.data()),
-                    static_cast<std::streamsize>(
-                        values.size() * sizeof(amrex::Real)));
-            }
-        }
-        std::string const metadata_path =
-            join_path(m_fluid_continuation_export_dir, "fluid_continuation_state.json");
-        {
-            std::ofstream metadata(metadata_path, std::ios::trunc);
-            if (!metadata) {
-                amrex::FileOpenFailed(metadata_path);
-            }
-            metadata << std::setprecision(17)
-                     << "{\n"
-                     << "  \"format\": \"rrea_full_amrex_fluid_continuation_state_v1\",\n"
-                     << "  \"handoff_source\": \"full_amrex_state\",\n"
-                     << "  \"array_order\": \"z_major_r_minor\",\n"
-                     << "  \"arrays\": [\"ne_low_m3\", \"n_positive_ion_m3\", "
-                     << "\"n_negative_ion_m3\", \"rho_fluid_C_m3\", \"sigma_S_m\", "
-                     << "\"tau_m_s\", \"Er_V_m\", \"Ez_V_m\", \"phi_V\"],\n"
-                     << "  \"real_size_bytes\": " << sizeof(amrex::Real) << ",\n"
-                     << "  \"nr\": " << nr << ",\n"
-                     << "  \"nz\": " << nz << ",\n"
-                     << "  \"r_min_m\": " << prob_lo[0] << ",\n"
-                     << "  \"r_max_m\": " << prob_hi[0] << ",\n"
-#if (AMREX_SPACEDIM >= 2)
-                     << "  \"z_min_m\": " << prob_lo[1] << ",\n"
-                     << "  \"z_max_m\": " << prob_hi[1] << ",\n"
-#else
-                     << "  \"z_min_m\": 0,\n"
-                     << "  \"z_max_m\": 1,\n"
-#endif
-                     << "  \"dr_m\": " << dx[0] << ",\n"
-#if (AMREX_SPACEDIM >= 2)
-                     << "  \"dz_m\": " << dx[1] << ",\n"
-#else
-                     << "  \"dz_m\": 1,\n"
-#endif
-                     << "  \"step\": " << step << ",\n"
-                     << "  \"time_s\": " << time_s << ",\n"
-                     << "  \"requested_export_time_s\": "
-                     << m_fluid_continuation_export_time_s << ",\n"
-                     << "  \"altitude_msl_at_z0_m\": "
-                     << m_profile_altitude_msl_at_z0_m << ",\n"
-                     << "  \"case_id\": \"" << json_escape(m_case_id) << "\",\n"
-                     << "  \"initial_field_mode\": \"" << json_escape(m_initial_field_mode) << "\",\n"
-                     << "  \"field_profile_path\": \"" << json_escape(m_field_profile_path) << "\",\n"
-                     << "  \"density_profile_path\": \"" << json_escape(m_density_profile_path) << "\",\n"
-                     << "  \"transport_density_profile_enabled\": "
-                     << (m_transport_density_profile_enabled ? 1 : 0) << ",\n"
-                     << "  \"transport_density_ratio\": " << m_transport_density_ratio << ",\n"
-                     << "  \"profile_e0_peak_v_per_m\": "
-                     << std::abs(m_advance_config.field_initializer.ez_acceleration_v_per_m) << ",\n"
-                     << "  \"interaction_table_manifest_path\": \""
-                     << json_escape(m_interaction_table_manifest_path) << "\",\n"
-                     << "  \"interaction_table_manifest_sha256\": \""
-                     << json_escape(m_interaction_tables.ManifestSha256()) << "\",\n"
-                     << "  \"seed_schedule_path\": \"" << json_escape(m_seed_schedule_path) << "\",\n"
-                     << "  \"seed_schedule_sha256\": \"" << json_escape(m_seed_schedule.Sha256()) << "\",\n"
-                     << "  \"fluid_attachment_model\": \""
-                     << json_escape(m_advance_config.fluid.attachment_model) << "\",\n"
-                     << "  \"attachment_frequency_s\": "
-                     << m_advance_config.fluid.attachment_frequency_s << ",\n"
-                     << "  \"attachment_nu2_stp_s\": "
-                     << m_advance_config.fluid.attachment_nu2_stp_s << ",\n"
-                     << "  \"attachment_nu3_stp_s\": "
-                     << m_advance_config.fluid.attachment_nu3_stp_s << ",\n"
-                     << "  \"electron_mobility_model\": \""
-                     << json_escape(m_advance_config.fluid.electron_mobility_model) << "\",\n"
-                     << "  \"electron_reduced_mobility_stp_m2_per_vs\": "
-                     << m_advance_config.fluid.electron_reduced_mobility_stp_m2_per_vs << ",\n"
-                     << "  \"ion_drift_enable\": "
-                     << (m_advance_config.fluid.ion_drift_enable ? 1 : 0) << ",\n"
-                     << "  \"ion_mobility_model_input\": \""
-                     << json_escape(m_ion_mobility_model) << "\",\n"
-                     << "  \"cxx_low_energy_mobility_model_effective\": \""
-                     << json_escape(m_advance_config.fluid.ion_mobility_model)
-                     << "\",\n"
-                     << "  \"positive_ion_mobility_m2_per_vs\": "
-                     << m_advance_config.fluid.positive_ion_mobility_m2_per_vs << ",\n"
-                     << "  \"negative_ion_mobility_m2_per_vs\": "
-                     << m_advance_config.fluid.negative_ion_mobility_m2_per_vs << ",\n"
-                     << "  \"positive_ion_reduced_mobility_stp_m2_per_vs\": "
-                     << m_positive_ion_reduced_mobility_stp_m2_per_vs << ",\n"
-                     << "  \"negative_ion_reduced_mobility_stp_m2_per_vs\": "
-                     << m_negative_ion_reduced_mobility_stp_m2_per_vs << ",\n"
-                     << "  \"ion_mobility_density_ratio_floor\": "
-                     << m_ion_mobility_density_ratio_floor << ",\n"
-                     << "  \"ion_drift_cfl\": "
-                     << m_advance_config.fluid.ion_drift_cfl << ",\n"
-                     << "  \"total_low_electrons\": " << total_ne << ",\n"
-                     << "  \"total_positive_ions\": " << total_npos << ",\n"
-                     << "  \"total_negative_ions\": " << total_nneg << ",\n"
-                     << "  \"total_fluid_charge_C\": " << total_rho << ",\n"
-                     << "  \"max_sigma_S_m\": " << max_sigma << ",\n"
-                     << "  \"mean_abs_E_V_m\": " << mean_abs_e << ",\n"
-                     << "  \"max_abs_E_V_m\": " << max_abs_e << "\n"
-                     << "}\n";
-        }
-        amrex::Print() << "RREA wrote full AMReX fluid continuation handoff to "
-                       << m_fluid_continuation_export_dir
-                       << " at step=" << step
-                       << ", time_s=" << time_s
-                       << "\n";
-    }
-    m_fluid_continuation_export_written = true;
-}
-
 void RreaWarpXCoupling::AppendReducedDiagnostics(
     std::string const& dir,
     int step,
@@ -6421,197 +8294,116 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
     amrex::Real const n_photon_real = species_weight(m_photon_species_name);
     amrex::Real const n_positron_real = species_weight(m_positron_species_name);
     amrex::Real const n_inst_e_real = n_kinetic_e_real + n_low_e_real;
-    std::uint64_t const global_kinetic_secondary_electron_count =
-        global_count_sum(m_kinetic_secondary_electron_count);
-    std::uint64_t const global_photon_created_count =
-        global_count_sum(m_photon_created_count);
-    std::uint64_t const global_photon_interaction_count =
-        global_count_sum(m_photon_interaction_count);
-    std::uint64_t const global_electron_brems_photon_count =
-        global_count_sum(m_electron_brems_photon_count);
-    std::uint64_t const global_total_brems_photon_count =
-        global_count_sum(m_total_brems_photon_count);
-    std::uint64_t const global_positron_created_count =
-        global_count_sum(m_positron_created_count);
-    std::uint64_t const global_compton_interaction_count =
-        global_count_sum(m_compton_interaction_count);
-    std::uint64_t const global_photoelectric_interaction_count =
-        global_count_sum(m_photoelectric_interaction_count);
-    std::uint64_t const global_pair_production_count =
-        global_count_sum(m_pair_production_count);
-    std::uint64_t const global_pair_nuclear_count =
-        global_count_sum(m_pair_nuclear_count);
-    std::uint64_t const global_pair_triplet_count =
-        global_count_sum(m_pair_triplet_count);
-    std::uint64_t const global_positron_thermalized_count =
-        global_count_sum(m_positron_thermalized_count);
-    std::uint64_t const global_positron_bhabha_event_count =
-        global_count_sum(m_positron_bhabha_event_count);
-    std::uint64_t const global_positron_brems_event_count =
-        global_count_sum(m_positron_brems_event_count);
-    std::uint64_t const global_positron_annihilation_count =
-        global_count_sum(m_positron_annihilation_count);
-    std::uint64_t const global_positron_annihilation_at_rest_count =
-        global_count_sum(m_positron_annihilation_at_rest_count);
-    std::uint64_t const global_positron_annihilation_in_flight_count =
-        global_count_sum(m_positron_annihilation_in_flight_count);
-    std::uint64_t const global_thinned_particle_count =
-        global_count_sum(m_thinned_particle_count);
-    std::uint64_t const global_split_particle_count =
-        global_count_sum(m_split_particle_count);
-    amrex::Real const global_kinetic_secondary_weight =
-        global_real_sum(m_kinetic_secondary_weight);
-    amrex::Real const global_photon_created_weight =
-        global_real_sum(m_photon_created_weight);
-    amrex::Real const global_photon_interaction_weight =
-        global_real_sum(m_photon_interaction_weight);
-    amrex::Real const global_electron_brems_photon_weight =
-        global_real_sum(m_electron_brems_photon_weight);
-    amrex::Real const global_electron_brems_photon_energy_eV =
-        global_real_sum(m_electron_brems_photon_energy_eV);
-    amrex::Real const global_total_brems_photon_weight =
-        global_real_sum(m_total_brems_photon_weight);
-    amrex::Real const global_total_brems_photon_energy_eV =
-        global_real_sum(m_total_brems_photon_energy_eV);
-    amrex::Real const global_transport_ionization_weight =
-        global_real_sum(m_transport_ionization_weight);
-    amrex::Real const global_transport_low_secondary_weight =
-        global_real_sum(m_transport_low_secondary_weight);
-    amrex::Real const global_transport_kinetic_secondary_weight =
-        global_real_sum(m_transport_kinetic_secondary_weight);
-    amrex::Real const global_transport_energy_loss_eV =
-        global_real_sum(m_transport_energy_loss_eV);
-    amrex::Real const global_transport_photon_energy_eV =
-        global_real_sum(m_transport_photon_energy_eV);
-    amrex::Real const global_positron_created_weight =
-        global_real_sum(m_positron_created_weight);
-    amrex::Real const global_compton_interaction_weight =
-        global_real_sum(m_compton_interaction_weight);
-    amrex::Real const global_photoelectric_interaction_weight =
-        global_real_sum(m_photoelectric_interaction_weight);
-    amrex::Real const global_pair_production_weight =
-        global_real_sum(m_pair_production_weight);
-    amrex::Real const global_pair_nuclear_weight =
-        global_real_sum(m_pair_nuclear_weight);
-    amrex::Real const global_pair_triplet_weight =
-        global_real_sum(m_pair_triplet_weight);
-    amrex::Real const global_pair_recoil_electron_energy_eV =
-        global_real_sum(m_pair_recoil_electron_energy_eV);
-    amrex::Real const global_pair_local_deposit_energy_eV =
-        global_real_sum(m_pair_local_deposit_energy_eV);
-    amrex::Real const global_photon_seeded_electron_weight =
-        global_real_sum(m_photon_seeded_electron_weight);
-    amrex::Real const global_photon_seeded_positron_weight =
-        global_real_sum(m_photon_seeded_positron_weight);
-    amrex::Real const global_photon_seeded_kinetic_electron_weight =
-        global_real_sum(m_photon_seeded_kinetic_electron_weight);
-    amrex::Real const global_photon_seeded_low_electron_weight =
-        global_real_sum(m_photon_seeded_low_electron_weight);
-    amrex::Real const global_photon_seeded_kinetic_positron_weight =
-        global_real_sum(m_photon_seeded_kinetic_positron_weight);
-    amrex::Real const global_photon_seeded_below_cutoff_positron_weight =
-        global_real_sum(m_photon_seeded_below_cutoff_positron_weight);
-    amrex::Real const global_compton_kinetic_electron_weight =
-        global_real_sum(m_compton_kinetic_electron_weight);
-    amrex::Real const global_compton_low_electron_weight =
-        global_real_sum(m_compton_low_electron_weight);
-    amrex::Real const global_photoelectric_kinetic_electron_weight =
-        global_real_sum(m_photoelectric_kinetic_electron_weight);
-    amrex::Real const global_photoelectric_low_electron_weight =
-        global_real_sum(m_photoelectric_low_electron_weight);
-    amrex::Real const global_pair_kinetic_electron_weight =
-        global_real_sum(m_pair_kinetic_electron_weight);
-    amrex::Real const global_pair_low_electron_weight =
-        global_real_sum(m_pair_low_electron_weight);
-    amrex::Real const global_pair_kinetic_positron_weight =
-        global_real_sum(m_pair_kinetic_positron_weight);
-    amrex::Real const global_pair_below_cutoff_positron_weight =
-        global_real_sum(m_pair_below_cutoff_positron_weight);
-    amrex::Real const global_pair_triplet_recoil_kinetic_electron_weight =
-        global_real_sum(m_pair_triplet_recoil_kinetic_electron_weight);
-    amrex::Real const global_pair_triplet_recoil_low_electron_weight =
-        global_real_sum(m_pair_triplet_recoil_low_electron_weight);
-    amrex::Real const global_photon_absorbed_energy_eV =
-        global_real_sum(m_photon_absorbed_energy_eV);
-    amrex::Real const global_positron_transport_energy_loss_eV =
-        global_real_sum(m_positron_transport_energy_loss_eV);
-    amrex::Real const global_positron_bhabha_event_weight =
-        global_real_sum(m_positron_bhabha_event_weight);
-    amrex::Real const global_positron_bhabha_secondary_energy_eV =
-        global_real_sum(m_positron_bhabha_secondary_energy_eV);
-    amrex::Real const global_positron_bhabha_kinetic_secondary_weight =
-        global_real_sum(m_positron_bhabha_kinetic_secondary_weight);
-    amrex::Real const global_positron_brems_event_weight =
-        global_real_sum(m_positron_brems_event_weight);
-    amrex::Real const global_positron_brems_photon_energy_eV =
-        global_real_sum(m_positron_brems_photon_energy_eV);
-    amrex::Real const global_positron_annihilation_weight =
-        global_real_sum(m_positron_annihilation_weight);
-    amrex::Real const global_positron_annihilation_photon_energy_eV =
-        global_real_sum(m_positron_annihilation_photon_energy_eV);
-    amrex::Real const global_positron_annihilation_local_deposit_eV =
-        global_real_sum(m_positron_annihilation_local_deposit_eV);
-    amrex::Real const global_thinning_weight_delta =
-        global_real_sum(m_thinning_weight_delta);
-    amrex::Real const global_thinning_energy_delta_eV =
-        global_real_sum(m_thinning_energy_delta_eV);
-    amrex::Real const global_max_transport_hard_moller_tau =
-        global_real_max(m_max_transport_hard_moller_tau);
-    amrex::Real const global_max_transport_brems_tau =
-        global_real_max(m_max_transport_brems_tau);
-    amrex::Real const global_max_transport_photon_tau =
-        global_real_max(m_max_transport_photon_tau);
-    amrex::Real const global_max_transport_positron_tau =
-        global_real_max(m_max_transport_positron_tau);
-    amrex::Real const global_max_transport_optical_depth = amrex::max(
-        amrex::max(global_max_transport_hard_moller_tau, global_max_transport_brems_tau),
-        amrex::max(global_max_transport_photon_tau, global_max_transport_positron_tau));
-    amrex::Real const global_max_transport_electron_energy_eV =
-        global_real_max(m_max_transport_electron_energy_eV);
-    amrex::Real const global_max_transport_photon_energy_seen_eV =
-        global_real_max(m_max_transport_photon_energy_seen_eV);
-    amrex::Real const global_max_transport_positron_energy_eV =
-        global_real_max(m_max_transport_positron_energy_eV);
-    amrex::Real const global_max_transport_table_energy_guard_fraction =
-        global_real_max(m_max_transport_table_energy_guard_fraction);
-    std::uint64_t const global_max_transport_subcycles =
-        static_cast<std::uint64_t>(
-            global_real_max(static_cast<amrex::Real>(m_max_transport_subcycles)));
-    std::uint64_t const global_transport_optical_depth_violation_count =
-        global_count_sum(m_transport_optical_depth_violation_count);
-    std::uint64_t const global_strict_transport_abort_count =
-        global_count_sum(m_strict_transport_abort_count);
-    std::uint64_t const global_hard_moller_event_count =
-        global_count_sum(m_hard_moller_event_count);
+    // batched_reductions_2026_07: gather all per-append scalar counters into
+    // two array allreduces (long-sum, real-sum) instead of sequential scalar
+    // allreduces.  Elementwise arithmetic is unchanged; the unpack order below
+    // matches the initializer order exactly.
+    std::vector<amrex::Long> batched_counts = {
+        static_cast<amrex::Long>(m_kinetic_secondary_electron_count),
+        static_cast<amrex::Long>(m_photon_created_count),
+        static_cast<amrex::Long>(m_photon_interaction_count),
+        static_cast<amrex::Long>(m_electron_brems_photon_count),
+        static_cast<amrex::Long>(m_positron_created_count),
+        static_cast<amrex::Long>(m_compton_interaction_count),
+        static_cast<amrex::Long>(m_photoelectric_interaction_count),
+        static_cast<amrex::Long>(m_pair_production_count),
+        static_cast<amrex::Long>(m_pair_nuclear_count),
+        static_cast<amrex::Long>(m_pair_triplet_count),
+        static_cast<amrex::Long>(m_positron_thermalized_count),
+        static_cast<amrex::Long>(m_positron_bhabha_event_count),
+        static_cast<amrex::Long>(m_positron_brems_event_count),
+        static_cast<amrex::Long>(m_positron_annihilation_count),
+        static_cast<amrex::Long>(m_positron_annihilation_at_rest_count),
+        static_cast<amrex::Long>(m_positron_annihilation_in_flight_count),
+        static_cast<amrex::Long>(m_hard_moller_event_count)};
+    global_vector_long_sum(batched_counts);
+    std::size_t batched_count_index = 0;
+    auto next_batched_count = [&]() {
+        return static_cast<std::uint64_t>(batched_counts[batched_count_index++]);
+    };
+    std::vector<amrex::Real> batched_sums = {
+        m_kinetic_secondary_weight,
+        m_photon_created_weight,
+        m_photon_interaction_weight,
+        m_total_brems_photon_energy_eV,
+        m_photon_continuous_soft_brems_energy_eV,
+        m_transport_ionization_weight,
+        m_transport_low_secondary_weight,
+        m_transport_kinetic_secondary_weight,
+        m_transport_energy_loss_eV,
+        m_positron_created_weight,
+        m_compton_interaction_weight,
+        m_photoelectric_interaction_weight,
+        m_pair_production_weight,
+        m_pair_nuclear_weight,
+        m_pair_triplet_weight,
+        m_pair_recoil_electron_energy_eV,
+        m_pair_local_deposit_energy_eV,
+        m_photon_seeded_electron_weight,
+        m_photon_seeded_positron_weight,
+        m_photon_seeded_kinetic_electron_weight,
+        m_photon_seeded_low_electron_weight,
+        m_photon_seeded_kinetic_positron_weight,
+        m_photon_seeded_below_cutoff_positron_weight,
+        m_photon_absorbed_energy_eV,
+        m_positron_transport_energy_loss_eV,
+        m_positron_annihilation_photon_energy_eV};
+    global_vector_sum(batched_sums);
+    std::size_t batched_sum_index = 0;
+    auto next_batched_sum = [&]() {
+        return batched_sums[batched_sum_index++];
+    };
+    std::uint64_t const global_kinetic_secondary_electron_count = next_batched_count();
+    std::uint64_t const global_photon_created_count = next_batched_count();
+    std::uint64_t const global_photon_interaction_count = next_batched_count();
+    std::uint64_t const global_electron_brems_photon_count = next_batched_count();
+    std::uint64_t const global_positron_created_count = next_batched_count();
+    std::uint64_t const global_compton_interaction_count = next_batched_count();
+    std::uint64_t const global_photoelectric_interaction_count = next_batched_count();
+    std::uint64_t const global_pair_production_count = next_batched_count();
+    std::uint64_t const global_pair_nuclear_count = next_batched_count();
+    std::uint64_t const global_pair_triplet_count = next_batched_count();
+    std::uint64_t const global_positron_thermalized_count = next_batched_count();
+    std::uint64_t const global_positron_bhabha_event_count = next_batched_count();
+    std::uint64_t const global_positron_brems_event_count = next_batched_count();
+    std::uint64_t const global_positron_annihilation_count = next_batched_count();
+    std::uint64_t const global_positron_annihilation_at_rest_count = next_batched_count();
+    std::uint64_t const global_positron_annihilation_in_flight_count = next_batched_count();
+    std::uint64_t const global_hard_moller_event_count = next_batched_count();
+    amrex::Real const global_kinetic_secondary_weight = next_batched_sum();
+    amrex::Real const global_photon_created_weight = next_batched_sum();
+    amrex::Real const global_photon_interaction_weight = next_batched_sum();
+    amrex::Real const global_total_brems_photon_energy_eV = next_batched_sum();
+    amrex::Real const global_photon_continuous_soft_brems_energy_eV = next_batched_sum();
+    amrex::Real const global_transport_ionization_weight = next_batched_sum();
+    amrex::Real const global_transport_low_secondary_weight = next_batched_sum();
+    amrex::Real const global_transport_kinetic_secondary_weight = next_batched_sum();
+    amrex::Real const global_transport_energy_loss_eV = next_batched_sum();
+    amrex::Real const global_positron_created_weight = next_batched_sum();
+    amrex::Real const global_compton_interaction_weight = next_batched_sum();
+    amrex::Real const global_photoelectric_interaction_weight = next_batched_sum();
+    amrex::Real const global_pair_production_weight = next_batched_sum();
+    amrex::Real const global_pair_nuclear_weight = next_batched_sum();
+    amrex::Real const global_pair_triplet_weight = next_batched_sum();
+    amrex::Real const global_pair_recoil_electron_energy_eV = next_batched_sum();
+    amrex::Real const global_pair_local_deposit_energy_eV = next_batched_sum();
+    amrex::Real const global_photon_seeded_electron_weight = next_batched_sum();
+    amrex::Real const global_photon_seeded_positron_weight = next_batched_sum();
+    amrex::Real const global_photon_seeded_kinetic_electron_weight = next_batched_sum();
+    amrex::Real const global_photon_seeded_low_electron_weight = next_batched_sum();
+    amrex::Real const global_photon_seeded_kinetic_positron_weight = next_batched_sum();
+    amrex::Real const global_photon_seeded_below_cutoff_positron_weight = next_batched_sum();
+    amrex::Real const global_photon_absorbed_energy_eV = next_batched_sum();
+    amrex::Real const global_positron_transport_energy_loss_eV = next_batched_sum();
+    amrex::Real const global_positron_annihilation_photon_energy_eV = next_batched_sum();
+    if (batched_count_index != batched_counts.size()
+        || batched_sum_index != batched_sums.size()) {
+        amrex::Abort("RREA reduced-diagnostic registry index mismatch");
+    }
     amrex::Real const n_cumulative_e_created =
         m_injected_physical_weight
         + global_transport_low_secondary_weight
         + global_transport_kinetic_secondary_weight;
-    amrex::Real const global_hard_moller_event_weight =
-        global_real_sum(m_hard_moller_event_weight);
-    amrex::Real const global_direct_hard_moller_electron_weight =
-        global_real_sum(m_direct_hard_moller_electron_weight);
-    amrex::Real const global_hard_moller_expected_event_weight =
-        global_real_sum(m_hard_moller_expected_event_weight);
-    amrex::Real const global_hard_moller_secondary_energy_weighted_sum_eV =
-        global_real_sum(m_hard_moller_secondary_energy_weighted_sum_eV);
-    amrex::Real const global_hard_moller_secondary_energy_weight_sum =
-        global_real_sum(m_hard_moller_secondary_energy_weight_sum);
-    amrex::Real const global_hard_moller_secondary_energy_max_eV =
-        global_real_max(m_hard_moller_secondary_energy_max_eV);
-    amrex::Real const global_parent_drag_loss_eV =
-        global_real_sum(m_parent_drag_loss_eV);
-    amrex::Real const global_ion_pair_source_loss_eV =
-        global_real_sum(m_ion_pair_source_loss_eV);
-    amrex::Real const global_restricted_collision_loss_eV =
-        global_real_sum(m_restricted_collision_loss_eV);
-    amrex::Real const global_explicit_hard_moller_energy_loss_eV =
-        global_real_sum(m_explicit_hard_moller_energy_loss_eV);
-    amrex::Real const global_hard_moller_secondary_energy_mean_eV =
-        global_hard_moller_secondary_energy_weight_sum > amrex::Real(0.0)
-        ? global_hard_moller_secondary_energy_weighted_sum_eV
-            / global_hard_moller_secondary_energy_weight_sum
-        : amrex::Real(0.0);
     amrex::Real const max_ne_low = max_field(fluid.LowElectronDensity());
     amrex::Real const max_sigma = max_field(fluid.Conductivity());
     amrex::Real const min_tau_m = min_field(fluid.MaxwellTime());
@@ -6635,292 +8427,157 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
         "r100m",
         "r200m",
         "r1200m"};
-    std::array<AccelerationFieldMetrics, channel_radii_m.size()> channel_field_metrics;
-    std::array<WeightedFieldMetric, channel_radii_m.size()> sigma_weighted_field_metrics;
-    std::array<WeightedFieldMetric, channel_radii_m.size()> ne_weighted_field_metrics;
-    std::array<TauVolumeMetrics, channel_radii_m.size()> tau_metrics;
-    std::array<OhmicDischargeMetrics, channel_radii_m.size()> ohmic_metrics;
-    std::array<amrex::Real, channel_radii_m.size()> actual_abs_e_decay_v_m_s;
-    actual_abs_e_decay_v_m_s.fill(std::numeric_limits<amrex::Real>::quiet_NaN());
     std::vector<std::pair<std::string, amrex::Real>> extra_metrics;
-    extra_metrics.reserve(320);
-    for (std::size_t index = 0; index < channel_radii_m.size(); ++index) {
-        amrex::Real const radius = channel_radii_m[index];
-        char const* label = channel_labels[index];
-        channel_field_metrics[index] = acceleration_field_metrics_rz(
-            *m_level_bindings[0].efield_z,
-            geom0,
-            e0_abs,
-            amrex::Real(0.0),
-            m_advance_config.field_initializer.acceleration_z_max_m,
-            radius);
-        sigma_weighted_field_metrics[index] = weighted_field_fraction_rz(
-            *m_level_bindings[0].efield_z,
-            fluid.Conductivity(),
-            geom0,
-            e0_abs,
-            amrex::Real(0.0),
-            m_advance_config.field_initializer.acceleration_z_max_m,
-            radius);
-        ne_weighted_field_metrics[index] = weighted_field_fraction_rz(
-            *m_level_bindings[0].efield_z,
-            fluid.LowElectronDensity(),
-            geom0,
-            e0_abs,
-            amrex::Real(0.0),
-            m_advance_config.field_initializer.acceleration_z_max_m,
-            radius);
-        tau_metrics[index] = tau_volume_metrics_rz(
-            fluid.MaxwellTime(),
-            fluid.LowElectronDensity(),
-            geom0,
-            amrex::Real(0.0),
-            m_advance_config.field_initializer.acceleration_z_max_m,
-            radius);
-        ohmic_metrics[index] = ohmic_discharge_metrics_rz(
+    extra_metrics.reserve(64);
+    // radio_current_moment_2026_07: global vertical current moments [A*m]
+    // for offline radio-waveform reconstruction.  The fluid conduction
+    // moment is integral sigma*Ez dV over the whole domain (sigma already
+    // sums the low-energy electron and both ion drift channels); the kinetic
+    // moments are exact per-macro sums q*w*v_z over every energy, so the
+    // >=1 MeV column directly validates the offline -e*N*<beta_z>*c
+    // approximation.  Diagnostics only; nothing feeds back into the physics.
+    {
+        static constexpr amrex::Real elementary_charge_C = amrex::Real(rrea::qe);
+        static constexpr amrex::Real electron_rest_energy_eV = kRreaElectronRestEnergyEv;
+        auto const global_ohmic = ohmic_discharge_metrics_rz(
             *m_level_bindings[0].efield_z,
             fluid.Conductivity(),
             geom0,
-            amrex::Real(0.0),
-            m_advance_config.field_initializer.acceleration_z_max_m,
-            radius);
-        if (m_prev_channel_diagnostics_initialized
-            && time_s > m_prev_channel_diagnostics_time_s) {
-            actual_abs_e_decay_v_m_s[index] =
-                (channel_field_metrics[index].mean_abs_e_v_per_m
-                 - m_prev_channel_mean_abs_e_v_per_m[index])
-                / (time_s - m_prev_channel_diagnostics_time_s);
+            geom0.ProbLo(1),
+            geom0.ProbHi(1),
+            std::numeric_limits<amrex::Real>::max());
+        extra_metrics.emplace_back(
+            "global_jz_fluid_A_m",
+            global_ohmic.mean_sigma_ez_A_per_m2 * global_ohmic.volume_m3);
+        extra_metrics.emplace_back(
+            "global_jz_kinetic_e_A_m",
+            species_current_moment_z_A_m(
+                m_seed_species_name,
+                -elementary_charge_C,
+                electron_rest_energy_eV,
+                amrex::Real(0.0)));
+        extra_metrics.emplace_back(
+            "global_jz_kinetic_e_ge_1MeV_A_m",
+            species_current_moment_z_A_m(
+                m_seed_species_name,
+                -elementary_charge_C,
+                electron_rest_energy_eV,
+                amrex::Real(1.0e6)));
+        extra_metrics.emplace_back(
+            "global_jz_positron_A_m",
+            species_current_moment_z_A_m(
+                m_positron_species_name,
+                elementary_charge_C,
+                electron_rest_energy_eV,
+                amrex::Real(0.0)));
+    }
+    // Periodic seam ownership invariant: every seam/cell sample must have
+    // exactly one valid-box owner across ranks; this aborts on the gather
+    // ownership bug class even though the sampled values are no longer
+    // reported.
+    if (geom0.isPeriodic(1) && m_gather_fab_cache_valid) {
+        auto const prob_lo = geom0.ProbLoArray();
+        auto const prob_hi = geom0.ProbHiArray();
+        auto const dx = geom0.CellSizeArray();
+        amrex::Real const audit_r_m = prob_lo[0] + amrex::Real(0.5) * dx[0];
+        std::array<amrex::Real, 4> const audit_z_m = {
+            prob_lo[1],
+            prob_hi[1],
+            prob_lo[1] + amrex::Real(0.5) * dx[1],
+            prob_hi[1] - amrex::Real(0.5) * dx[1]};
+        std::vector<amrex::Long> periodic_field_sample_owner_counts(4, 0);
+        for (std::size_t index = 0; index < audit_z_m.size(); ++index) {
+            RreaFieldSample sample;
+            if (TryGatherFieldRZOnThisRank(
+                    0,
+                    audit_r_m,
+                    audit_z_m[index],
+                    /*allow_ghost_anchor=*/false,
+                    sample)) {
+                periodic_field_sample_owner_counts[index] = 1;
+            }
         }
-        extra_metrics.emplace_back(
-            std::string("field_fraction_mean_0_400m_") + label,
-            channel_field_metrics[index].mean_fraction);
-        extra_metrics.emplace_back(
-            std::string("field_fraction_min_0_400m_") + label,
-            channel_field_metrics[index].min_fraction);
-        extra_metrics.emplace_back(
-            std::string("field_fraction_p10_0_400m_") + label,
-            channel_field_metrics[index].p10_fraction);
-        extra_metrics.emplace_back(
-            std::string("field_fraction_max_0_400m_") + label,
-            channel_field_metrics[index].max_fraction);
-        extra_metrics.emplace_back(
-            std::string("field_fraction_sigma_weighted_0_400m_") + label,
-            sigma_weighted_field_metrics[index].fraction);
-        extra_metrics.emplace_back(
-            std::string("field_fraction_ne_low_weighted_0_400m_") + label,
-            ne_weighted_field_metrics[index].fraction);
-        extra_metrics.emplace_back(
-            std::string("field_fraction_top0p1pct_sigma_0_400m_") + label,
-            top_weight_field_fraction_rz(
-                *m_level_bindings[0].efield_z,
-                fluid.Conductivity(),
-                geom0,
-                e0_abs,
-                amrex::Real(0.0),
-                m_advance_config.field_initializer.acceleration_z_max_m,
-                radius,
-                amrex::Real(0.001)));
-        extra_metrics.emplace_back(
-            std::string("field_fraction_top1pct_sigma_0_400m_") + label,
-            top_weight_field_fraction_rz(
-                *m_level_bindings[0].efield_z,
-                fluid.Conductivity(),
-                geom0,
-                e0_abs,
-                amrex::Real(0.0),
-                m_advance_config.field_initializer.acceleration_z_max_m,
-                radius,
-                amrex::Real(0.01)));
-        extra_metrics.emplace_back(
-            std::string("field_fraction_top5pct_sigma_0_400m_") + label,
-            top_weight_field_fraction_rz(
-                *m_level_bindings[0].efield_z,
-                fluid.Conductivity(),
-                geom0,
-                e0_abs,
-                amrex::Real(0.0),
-                m_advance_config.field_initializer.acceleration_z_max_m,
-                radius,
-                amrex::Real(0.05)));
-        extra_metrics.emplace_back(
-            std::string("field_fraction_top0p1pct_ne_low_0_400m_") + label,
-            top_weight_field_fraction_rz(
-                *m_level_bindings[0].efield_z,
-                fluid.LowElectronDensity(),
-                geom0,
-                e0_abs,
-                amrex::Real(0.0),
-                m_advance_config.field_initializer.acceleration_z_max_m,
-                radius,
-                amrex::Real(0.001)));
-        extra_metrics.emplace_back(
-            std::string("field_fraction_top1pct_ne_low_0_400m_") + label,
-            top_weight_field_fraction_rz(
-                *m_level_bindings[0].efield_z,
-                fluid.LowElectronDensity(),
-                geom0,
-                e0_abs,
-                amrex::Real(0.0),
-                m_advance_config.field_initializer.acceleration_z_max_m,
-                radius,
-                amrex::Real(0.01)));
-        extra_metrics.emplace_back(
-            std::string("field_fraction_top5pct_ne_low_0_400m_") + label,
-            top_weight_field_fraction_rz(
-                *m_level_bindings[0].efield_z,
-                fluid.LowElectronDensity(),
-                geom0,
-                e0_abs,
-                amrex::Real(0.0),
-                m_advance_config.field_initializer.acceleration_z_max_m,
-                radius,
-                amrex::Real(0.05)));
-        extra_metrics.emplace_back(
-            std::string("tau_m_volume_lt_0p1us_0_400m_") + label,
-            tau_metrics[index].volume_m3[0]);
-        extra_metrics.emplace_back(
-            std::string("tau_m_volume_lt_0p5us_0_400m_") + label,
-            tau_metrics[index].volume_m3[1]);
-        extra_metrics.emplace_back(
-            std::string("tau_m_volume_lt_1us_0_400m_") + label,
-            tau_metrics[index].volume_m3[2]);
-        extra_metrics.emplace_back(
-            std::string("tau_m_volume_lt_2us_0_400m_") + label,
-            tau_metrics[index].volume_m3[3]);
-        extra_metrics.emplace_back(
-            std::string("tau_m_low_electrons_lt_0p1us_0_400m_") + label,
-            tau_metrics[index].low_electron_count[0]);
-        extra_metrics.emplace_back(
-            std::string("tau_m_low_electrons_lt_0p5us_0_400m_") + label,
-            tau_metrics[index].low_electron_count[1]);
-        extra_metrics.emplace_back(
-            std::string("tau_m_low_electrons_lt_1us_0_400m_") + label,
-            tau_metrics[index].low_electron_count[2]);
-        extra_metrics.emplace_back(
-            std::string("tau_m_low_electrons_lt_2us_0_400m_") + label,
-            tau_metrics[index].low_electron_count[3]);
-        extra_metrics.emplace_back(
-            std::string("ohmic_mean_sigma_abs_e_A_m2_0_400m_") + label,
-            ohmic_metrics[index].mean_sigma_abs_e_A_per_m2);
-        extra_metrics.emplace_back(
-            std::string("ohmic_mean_sigma_ez_A_m2_0_400m_") + label,
-            ohmic_metrics[index].mean_sigma_ez_A_per_m2);
-        extra_metrics.emplace_back(
-            std::string("ohmic_current_proxy_A_0_400m_") + label,
-            ohmic_metrics[index].current_proxy_A);
-        extra_metrics.emplace_back(
-            std::string("predicted_abs_e_decay_v_m_s_0_400m_") + label,
-            ohmic_metrics[index].predicted_abs_e_decay_v_m_s);
-        extra_metrics.emplace_back(
-            std::string("actual_abs_e_decay_v_m_s_0_400m_") + label,
-            actual_abs_e_decay_v_m_s[index]);
+        global_vector_long_sum(periodic_field_sample_owner_counts);
+        if (std::any_of(
+                periodic_field_sample_owner_counts.begin(),
+                periodic_field_sample_owner_counts.end(),
+                [](amrex::Long count) { return count != 1; })) {
+            amrex::Abort(
+                "RREA periodic field-gather audit did not find exactly one valid-box "
+                "owner for every seam/cell sample");
+        }
     }
 
-    auto const profile_band_enabled =
-        [](amrex::Real z_min, amrex::Real z_max) {
-            return std::isfinite(static_cast<double>(z_min))
-                && std::isfinite(static_cast<double>(z_max))
-                && z_max > z_min;
-        };
-    auto append_profile_band_metrics =
-        [&](std::string const& prefix, amrex::Real z_min, amrex::Real z_max) {
-            if (!profile_band_enabled(z_min, z_max)) {
-                return;
-            }
-            extra_metrics.emplace_back(prefix + "_z_min_m", z_min);
-            extra_metrics.emplace_back(prefix + "_z_max_m", z_max);
-            for (std::size_t index = 0; index < channel_radii_m.size(); ++index) {
-                amrex::Real const radius = channel_radii_m[index];
-                char const* label = channel_labels[index];
-                auto const peak_metrics = acceleration_field_metrics_rz(
-                    *m_level_bindings[0].efield_z,
-                    geom0,
-                    e0_abs,
-                    z_min,
-                    z_max,
-                    radius);
-                auto const initial_metrics = acceleration_field_metrics_initial_profile_rz(
-                    *m_level_bindings[0].efield_z,
-                    geom0,
-                    m_advance_config.field_initializer,
-                    z_min,
-                    z_max,
-                    radius);
-                auto const sigma_weighted_peak = weighted_field_fraction_rz(
-                    *m_level_bindings[0].efield_z,
-                    fluid.Conductivity(),
-                    geom0,
-                    e0_abs,
-                    z_min,
-                    z_max,
-                    radius);
-                auto const ne_weighted_peak = weighted_field_fraction_rz(
+    amrex::Real const photon_alive_energy_eV = photon_species_energy(m_photon_species_name);
+    std::vector<amrex::Real> photon_ledger_flows = {
+        // External photon injection has no writer (the recorder was retired);
+        // the ledger keeps the flow slot so its closure stays explicit.
+        amrex::Real(0.0),
+        m_photon_escaped_energy_eV,
+        m_photon_to_charged_energy_eV,
+        m_photon_local_deposit_energy_eV};
+    global_vector_sum(photon_ledger_flows);
+    RreaPhotonLedgerFlows const photon_ledger{
+        m_initial_photon_alive_energy_eV,
+        photon_ledger_flows[0],
+        global_total_brems_photon_energy_eV,
+        global_positron_annihilation_photon_energy_eV,
+        photon_alive_energy_eV,
+        photon_ledger_flows[1],
+        photon_ledger_flows[2],
+        photon_ledger_flows[3]};
+    amrex::Real const photon_ledger_left_eV = photon_ledger.SourceEv();
+    amrex::Real const photon_ledger_right_eV = photon_ledger.SinkEv();
+    amrex::Real const photon_ledger_residual_eV = photon_ledger.ResidualEv();
+    amrex::Real const photon_ledger_relative_residual =
+        photon_ledger.RelativeResidual();
+    constexpr amrex::Real kPhotonLedgerRelativeResidualMax = amrex::Real(1.0e-8);
+    if (!std::isfinite(static_cast<double>(photon_ledger_relative_residual))
+        || photon_ledger_relative_residual > kPhotonLedgerRelativeResidualMax) {
+        std::ostringstream message;
+        message << std::setprecision(17)
+                << "RREA reduced-diagnostic schema-2 photon transport ledger failed "
+                << "the collective relative-residual gate at step=" << step
+                << ", time_s=" << time_s
+                << ": relative_residual=" << photon_ledger_relative_residual
+                << ", limit=" << kPhotonLedgerRelativeResidualMax
+                << ", residual_eV=" << photon_ledger_residual_eV
+                << ", source_throughput_eV=" << photon_ledger_left_eV
+                << ", sink_throughput_eV=" << photon_ledger_right_eV
+                << ", initial_alive_eV=" << m_initial_photon_alive_energy_eV
+                << ", external_injected_eV=" << photon_ledger_flows[0]
+                << ", brems_created_eV=" << global_total_brems_photon_energy_eV
+                << ", annihilation_created_eV="
+                << global_positron_annihilation_photon_energy_eV
+                << ", alive_eV=" << photon_alive_energy_eV
+                << ", escaped_eV=" << photon_ledger_flows[1]
+                << ", to_charged_eV=" << photon_ledger_flows[2]
+                << ", local_deposit_eV=" << photon_ledger_flows[3];
+        amrex::Abort(message.str());
+    }
+    extra_metrics.emplace_back(
+        "photon_continuous_soft_brems_energy_eV",
+        global_photon_continuous_soft_brems_energy_eV);
+    // profile_active ne_low-weighted |E|/E0_peak per channel radius: the
+    // optical-emissions pipeline reads the largest recorded radius as its
+    // field-screening input.
+    if (std::isfinite(static_cast<double>(m_profile_active_z_min_m))
+        && std::isfinite(static_cast<double>(m_profile_active_z_max_m))
+        && m_profile_active_z_max_m > m_profile_active_z_min_m) {
+        for (std::size_t index = 0; index < channel_radii_m.size(); ++index) {
+            extra_metrics.emplace_back(
+                std::string("profile_active_abs_e_over_e0_peak_ne_low_weighted_")
+                    + channel_labels[index],
+                weighted_field_fraction_rz(
                     *m_level_bindings[0].efield_z,
                     fluid.LowElectronDensity(),
                     geom0,
                     e0_abs,
-                    z_min,
-                    z_max,
-                    radius);
-                auto const sigma_weighted_initial = weighted_field_fraction_initial_profile_rz(
-                    *m_level_bindings[0].efield_z,
-                    fluid.Conductivity(),
-                    geom0,
-                    m_advance_config.field_initializer,
-                    z_min,
-                    z_max,
-                    radius);
-                auto const ne_weighted_initial = weighted_field_fraction_initial_profile_rz(
-                    *m_level_bindings[0].efield_z,
-                    fluid.LowElectronDensity(),
-                    geom0,
-                    m_advance_config.field_initializer,
-                    z_min,
-                    z_max,
-                    radius);
-                std::string const peak_base = prefix + "_abs_e_over_e0_peak_";
-                std::string const initial_base = prefix + "_abs_e_over_initial_";
-                extra_metrics.emplace_back(peak_base + "mean_" + label, peak_metrics.mean_fraction);
-                extra_metrics.emplace_back(peak_base + "min_" + label, peak_metrics.min_fraction);
-                extra_metrics.emplace_back(peak_base + "p10_" + label, peak_metrics.p10_fraction);
-                extra_metrics.emplace_back(peak_base + "max_" + label, peak_metrics.max_fraction);
-                extra_metrics.emplace_back(
-                    peak_base + "sigma_weighted_" + label,
-                    sigma_weighted_peak.fraction);
-                extra_metrics.emplace_back(
-                    peak_base + "ne_low_weighted_" + label,
-                    ne_weighted_peak.fraction);
-                extra_metrics.emplace_back(
-                    initial_base + "mean_" + label,
-                    initial_metrics.mean_fraction);
-                extra_metrics.emplace_back(
-                    initial_base + "min_" + label,
-                    initial_metrics.min_fraction);
-                extra_metrics.emplace_back(
-                    initial_base + "p10_" + label,
-                    initial_metrics.p10_fraction);
-                extra_metrics.emplace_back(
-                    initial_base + "max_" + label,
-                    initial_metrics.max_fraction);
-                extra_metrics.emplace_back(
-                    initial_base + "sigma_weighted_" + label,
-                    sigma_weighted_initial.fraction);
-                extra_metrics.emplace_back(
-                    initial_base + "ne_low_weighted_" + label,
-                    ne_weighted_initial.fraction);
-                extra_metrics.emplace_back(
-                    prefix + "_volume_m3_" + label,
-                    initial_metrics.volume_m3);
-            }
-        };
-    append_profile_band_metrics(
-        "profile_active",
-        m_profile_active_z_min_m,
-        m_profile_active_z_max_m);
-    append_profile_band_metrics(
-        "profile_injection",
-        m_profile_injection_z_min_m,
-        m_profile_injection_z_max_m);
+                    m_profile_active_z_min_m,
+                    m_profile_active_z_max_m,
+                    channel_radii_m[index]).fraction);
+        }
+    }
 
     amrex::Real const total_s_low_electron = sum_field(m_events->LowElectronSourceRate(0));
     amrex::Real const total_s_positive_ion = sum_field(m_events->PositiveIonSourceRate(0));
@@ -6931,373 +8588,63 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
         sum_field(m_events->EnergyLossDensityEvPerM3(0));
     amrex::Real const rho_pic_old_sum = sum_field(*m_rho_pic_old[0]);
     amrex::Real const div_j_pic_sum = sum_field(*m_div_j_pic[0]);
-    amrex::Real const source_low_integral =
-        volume_integral_rz(m_events->LowElectronSourceRate(0), geom0) * m_last_dt_s;
-    amrex::Real const source_positive_integral =
-        volume_integral_rz(m_events->PositiveIonSourceRate(0), geom0) * m_last_dt_s;
-    amrex::Real const source_direct_negative_integral =
-        volume_integral_rz(m_events->DirectNegativeIonSourceRate(0), geom0) * m_last_dt_s;
-    amrex::Real const ionization_event_integral =
-        volume_integral_rz(m_events->IonizationEventCount(0), geom0);
-    amrex::Real const expected_low_source =
-        global_real_sum(m_step_low_electron_source_weight);
-    amrex::Real const expected_positive_source =
-        global_real_sum(m_step_positive_ion_source_weight);
-    amrex::Real const expected_direct_negative_source =
-        global_real_sum(m_step_direct_negative_ion_source_weight);
-    amrex::Real const expected_ionization_event =
-        global_real_sum(m_step_ionization_event_weight);
-    amrex::Real const rho_fluid_expected_c =
-        static_cast<amrex::Real>(qe) * (n_pos_real - n_neg_real - n_low_e_real);
-    // offrank_event_deposit_fix: cumulative counts of event deposits that
-    // missed every local valid box (routed via grow cells / clamped).
-    extra_metrics.emplace_back(
-        "offrank_event_ghost_deposit_count",
-        static_cast<amrex::Real>(
-            global_count_sum(m_events->OffrankGhostDepositCount())));
-    extra_metrics.emplace_back(
-        "offrank_event_clamp_count",
-        static_cast<amrex::Real>(
-            global_count_sum(m_events->OffrankClampCount())));
-    // staggering_aware_handoff observability: PIC charge integral as the
-    // solver sees it (node->cell interpolated adapter) vs the legacy
-    // index-copy interpretation of the nodal field.  Their relative gap
-    // measures how much registration bias the interpolating handoff removed.
-    if (m_using_field_adapters && !m_rho_adapter.empty() && m_rho_adapter[0]) {
+    if (m_population_ceiling_policy == "adaptive_resample_v1") {
+        // adaptive_resample_v1 population-control ledger (global cumulative;
+        // per-round invariant killed == boost + orphan is asserted in-pass).
+        std::vector<amrex::Real> resample_reals = {
+            m_resample_killed_weight,
+            m_resample_boost_weight,
+            m_resample_orphan_weight,
+            m_resample_split_weight,
+            m_resample_killed_energy_eV,
+            m_resample_boost_energy_eV,
+            static_cast<amrex::Real>(m_resample_killed_count),
+            static_cast<amrex::Real>(m_resample_split_count)};
+        global_vector_sum(resample_reals);
+        extra_metrics.emplace_back("resample_killed_weight", resample_reals[0]);
+        extra_metrics.emplace_back("resample_boost_weight", resample_reals[1]);
+        extra_metrics.emplace_back("resample_orphan_weight", resample_reals[2]);
+        extra_metrics.emplace_back("resample_split_weight", resample_reals[3]);
         extra_metrics.emplace_back(
-            "rho_pic_integral_cell_interp_C",
-            volume_integral_rz(*m_rho_adapter[0], geom0));
+            "resample_killed_energy_eV", resample_reals[4]);
         extra_metrics.emplace_back(
-            "rho_pic_integral_nodal_as_cell_C",
-            volume_integral_rz(*m_native_rho[0], geom0));
+            "resample_boost_energy_eV", resample_reals[5]);
+        extra_metrics.emplace_back("resample_killed_count", resample_reals[6]);
+        extra_metrics.emplace_back("resample_split_count", resample_reals[7]);
+        extra_metrics.emplace_back(
+            "resample_thin_rounds",
+            static_cast<amrex::Real>(m_resample_thin_rounds));
     }
-    // electron_positron_macro_cap: cumulative roulette ledger (weight killed
-    // vs survivor boost should cancel in expectation).
-    extra_metrics.emplace_back(
-        "electron_roulette_killed_count",
-        static_cast<amrex::Real>(global_count_sum(m_electron_roulette_killed_count)));
-    extra_metrics.emplace_back(
-        "electron_roulette_killed_weight",
-        global_real_sum(m_electron_roulette_killed_weight));
-    extra_metrics.emplace_back(
-        "electron_roulette_boost_weight",
-        global_real_sum(m_electron_roulette_boost_weight));
-    extra_metrics.emplace_back(
-        "positron_roulette_killed_count",
-        static_cast<amrex::Real>(global_count_sum(m_positron_roulette_killed_count)));
-    extra_metrics.emplace_back(
-        "positron_roulette_killed_weight",
-        global_real_sum(m_positron_roulette_killed_weight));
-    extra_metrics.emplace_back(
-        "positron_roulette_boost_weight",
-        global_real_sum(m_positron_roulette_boost_weight));
-    extra_metrics.emplace_back("global_field_fraction_mean_0_400m", field_metrics.mean_fraction);
-    extra_metrics.emplace_back("global_field_fraction_min_0_400m", field_metrics.min_fraction);
-    extra_metrics.emplace_back("global_field_fraction_p10_0_400m", field_metrics.p10_fraction);
-    extra_metrics.emplace_back("global_field_fraction_max_0_400m", field_metrics.max_fraction);
-    extra_metrics.emplace_back(
-        "initial_field_mode_altitude_profile",
-        m_advance_config.field_initializer.use_altitude_profile ? 1 : 0);
-    extra_metrics.emplace_back(
-        "transport_density_profile_enabled",
-        m_transport_density_profile_enabled ? 1 : 0);
-    extra_metrics.emplace_back("profile_altitude_msl_at_z0_m", m_profile_altitude_msl_at_z0_m);
     extra_metrics.emplace_back(
         "profile_e0_peak_v_per_m",
         std::abs(m_advance_config.field_initializer.ez_acceleration_v_per_m));
-    extra_metrics.emplace_back("cloud_current_closure_enabled", m_cloud_current_closure ? 1 : 0);
-    extra_metrics.emplace_back("cloud_current_closure_count", m_cloud_current_closure_count);
-    extra_metrics.emplace_back("cloud_current_radius_m", m_cloud_current_radius_m);
-    extra_metrics.emplace_back("cloud_abs_e_v_per_m", m_cloud_abs_e_v_per_m);
-    extra_metrics.emplace_back("cloud_initial_abs_e_v_per_m", m_cloud_initial_abs_e_v_per_m);
-    extra_metrics.emplace_back(
-        "cloud_initial_active_abs_e_v_per_m",
-        m_cloud_initial_active_abs_e_v_per_m);
-    extra_metrics.emplace_back(
-        "cloud_current_closure_mode_smooth_weighted",
-        m_cloud_current_closure_mode == "smooth_weighted" ? 1 : 0);
-    extra_metrics.emplace_back(
-        "cloud_current_smooth_passes",
-        static_cast<amrex::Real>(m_cloud_current_smooth_passes));
-    extra_metrics.emplace_back(
-        "cloud_current_min_carrier_volume_fraction",
-        m_cloud_current_min_carrier_volume_fraction);
-    extra_metrics.emplace_back(
-        "cloud_current_last_mode_code",
-        static_cast<amrex::Real>(m_cloud_current_last_mode_code));
-    extra_metrics.emplace_back(
-        "cloud_current_last_carrier_code",
-        static_cast<amrex::Real>(m_cloud_current_last_carrier_code));
-    extra_metrics.emplace_back(
-        "cloud_current_last_carrier_sigma",
-        m_cloud_current_last_carrier_code == 1 ? 1 : 0);
-    extra_metrics.emplace_back(
-        "cloud_current_last_carrier_n_pos",
-        m_cloud_current_last_carrier_code == 2 ? 1 : 0);
-    extra_metrics.emplace_back(
-        "cloud_current_last_carrier_gaussian",
-        m_cloud_current_last_carrier_code == 3 ? 1 : 0);
-    extra_metrics.emplace_back(
-        "cloud_current_last_fallback_used",
-        m_cloud_current_last_fallback_used ? 1 : 0);
-    extra_metrics.emplace_back(
-        "cloud_current_last_weight_volume_m3",
-        m_cloud_current_last_weight_volume_m3);
-    extra_metrics.emplace_back(
-        "cloud_current_last_effective_weighted_volume_m3",
-        m_cloud_current_last_effective_weighted_volume_m3);
-    extra_metrics.emplace_back(
-        "cloud_current_last_weight_min",
-        m_cloud_current_last_weight_min);
-    extra_metrics.emplace_back(
-        "cloud_current_last_weight_max",
-        m_cloud_current_last_weight_max);
-    extra_metrics.emplace_back(
-        "cloud_current_last_weight_mean",
-        m_cloud_current_last_weight_mean);
-    extra_metrics.emplace_back(
-        "cloud_current_last_active_volume_m3",
-        m_cloud_current_last_active_volume_m3);
-    extra_metrics.emplace_back(
-        "cloud_current_last_mean_sigma_S_m",
-        m_cloud_current_last_mean_sigma_S_m);
-    extra_metrics.emplace_back(
-        "cloud_current_last_target_mean_fraction",
-        m_cloud_current_last_target_mean_fraction);
-    extra_metrics.emplace_back(
-        "cloud_current_last_target_apply_fraction",
-        m_cloud_current_last_target_apply_fraction);
-    extra_metrics.emplace_back(
-        "cloud_current_last_achieved_weighted_mean_fraction",
-        m_cloud_current_last_achieved_weighted_mean_fraction);
-    extra_metrics.emplace_back(
-        "cloud_current_last_achieved_unweighted_active_fraction",
-        m_cloud_current_last_achieved_unweighted_active_fraction);
-    extra_metrics.emplace_back(
-        "cloud_current_last_distribution_alpha",
-        m_cloud_current_last_distribution_alpha);
-    extra_metrics.emplace_back("cloud_abs_e_fraction", e0_abs > amrex::Real(0.0)
-        ? m_cloud_abs_e_v_per_m / e0_abs
-        : std::numeric_limits<amrex::Real>::quiet_NaN());
-    extra_metrics.emplace_back(
-        "cloud_abs_e_fraction_initial_local",
-        m_cloud_initial_abs_e_v_per_m > amrex::Real(0.0)
-            ? m_cloud_abs_e_v_per_m / m_cloud_initial_abs_e_v_per_m
-            : std::numeric_limits<amrex::Real>::quiet_NaN());
-    extra_metrics.emplace_back(
-        "cloud_charging_current_density_A_m2",
-        m_cloud_charging_current_density_A_m2);
-    auto const& ion_drift = fluid.LastIonDriftDiagnostics();
-    extra_metrics.emplace_back(
-        "fluid_attachment_model_density_scaled",
-        m_advance_config.fluid.attachment_model == "density_scaled" ? 1 : 0);
-    extra_metrics.emplace_back(
-        "attachment_nu2_stp_s", m_advance_config.fluid.attachment_nu2_stp_s);
-    extra_metrics.emplace_back(
-        "attachment_nu3_stp_s", m_advance_config.fluid.attachment_nu3_stp_s);
-    extra_metrics.emplace_back(
-        "electron_mobility_model_reduced_stp_density_scaled",
-        m_advance_config.fluid.electron_mobility_model == "reduced_stp_density_scaled"
-            ? 1 : 0);
-    extra_metrics.emplace_back(
-        "ion_drift_enable",
-        m_advance_config.fluid.ion_drift_enable ? 1 : 0);
-    extra_metrics.emplace_back(
-        "ion_mobility_model_reduced_stp_density_scaled",
-        m_advance_config.fluid.ion_mobility_model == "reduced_stp_density_scaled" ? 1 : 0);
-    extra_metrics.emplace_back(
-        "positive_ion_reduced_mobility_stp_m2_per_vs",
-        m_advance_config.fluid.positive_ion_reduced_mobility_stp_m2_per_vs);
-    extra_metrics.emplace_back(
-        "negative_ion_reduced_mobility_stp_m2_per_vs",
-        m_advance_config.fluid.negative_ion_reduced_mobility_stp_m2_per_vs);
-    extra_metrics.emplace_back(
-        "ion_mobility_density_ratio_floor",
-        m_advance_config.fluid.ion_mobility_density_ratio_floor);
-    extra_metrics.emplace_back("ion_drift_cfl", m_advance_config.fluid.ion_drift_cfl);
-    extra_metrics.emplace_back(
-        "density_ratio_at_positive_ion_center",
-        ion_drift.density_ratio_at_positive_ion_center);
-    extra_metrics.emplace_back(
-        "mu_pos_at_positive_ion_center_m2_per_vs",
-        ion_drift.mu_pos_at_positive_ion_center_m2_per_vs);
-    extra_metrics.emplace_back(
-        "positive_ion_center_r_m",
-        ion_drift.positive_ion_center_r_m);
     extra_metrics.emplace_back(
         "positive_ion_center_z_m",
-        ion_drift.positive_ion_center_z_m);
-    extra_metrics.emplace_back(
-        "positive_ion_initial_center_z_m",
-        ion_drift.positive_ion_initial_center_z_m);
-    extra_metrics.emplace_back(
-        "positive_ion_drift_distance_m",
-        ion_drift.positive_ion_drift_z_m);
-    extra_metrics.emplace_back(
-        "negative_ion_center_r_m",
-        ion_drift.negative_ion_center_r_m);
-    extra_metrics.emplace_back(
-        "negative_ion_center_z_m",
-        ion_drift.negative_ion_center_z_m);
-    extra_metrics.emplace_back(
-        "max_ion_drift_speed_m_s",
-        ion_drift.max_drift_speed_m_per_s);
-    extra_metrics.emplace_back(
-        "ion_drift_substeps",
-        static_cast<amrex::Real>(ion_drift.substeps));
-    extra_metrics.emplace_back(
-        "ion_drift_cfl_dt_s",
-        ion_drift.cfl_dt_s);
-    extra_metrics.emplace_back("debug_uniform_ne_low_m3", m_debug_uniform_ne_low_m3);
-    extra_metrics.emplace_back("debug_disable_transport_active", m_debug_disable_transport ? 1 : 0);
-    extra_metrics.emplace_back("debug_disable_diagnostics_active", m_debug_disable_diagnostics ? 1 : 0);
-    extra_metrics.emplace_back("debug_skip_poisson_solve_active", m_debug_skip_poisson_solve ? 1 : 0);
-    extra_metrics.emplace_back("debug_disable_field_copyback_active", m_debug_disable_field_copyback ? 1 : 0);
-    extra_metrics.emplace_back("debug_disable_checkpoint_active", m_debug_disable_checkpoint ? 1 : 0);
-    extra_metrics.emplace_back("force_field_adapters_active", m_force_field_adapters ? 1 : 0);
-    extra_metrics.emplace_back("cloud_current_closure_active", m_cloud_current_closure ? 1 : 0);
-    extra_metrics.emplace_back(
-        "debug_uniform_ne_low_m3_active",
-        m_debug_uniform_ne_low_m3 > amrex::Real(0.0) ? 1 : 0);
-    {
-        auto const& sensitivity = rrea::DebugTransportSensitivityOptions();
-        extra_metrics.emplace_back(
-            "debug_transport_sensitivity_active",
-            sensitivity.enable ? 1 : 0);
-        extra_metrics.emplace_back(
-            "debug_scale_electron_collision_loss",
-            sensitivity.electron_collision_loss);
-        extra_metrics.emplace_back(
-            "debug_scale_hard_moller_mfp",
-            sensitivity.hard_moller_mfp);
-        extra_metrics.emplace_back(
-            "debug_scale_hard_moller_energy_loss",
-            sensitivity.hard_moller_energy_loss);
-        extra_metrics.emplace_back(
-            "debug_scale_electron_scattering_theta",
-            sensitivity.electron_scattering_theta);
-        extra_metrics.emplace_back(
-            "debug_scale_electron_wentzel_mfp",
-            sensitivity.electron_wentzel_mfp);
-        extra_metrics.emplace_back(
-            "debug_scale_hard_moller_secondary_excess_energy",
-            sensitivity.hard_moller_secondary_excess_energy);
-    }
-    auto const& particle_debug = m_air_config.particle_interaction;
-    extra_metrics.emplace_back(
-        "debug_disable_photon_feedback_active",
-        particle_debug.debug_disable_photon_feedback ? 1 : 0);
-    extra_metrics.emplace_back(
-        "debug_photon_feedback_rate_scale",
-        particle_debug.debug_photon_feedback_rate_scale);
-    extra_metrics.emplace_back(
-        "debug_bremsstrahlung_rate_scale",
-        particle_debug.debug_bremsstrahlung_rate_scale);
-    extra_metrics.emplace_back(
-        "debug_compton_channel_scale",
-        particle_debug.debug_compton_channel_scale);
-    extra_metrics.emplace_back(
-        "debug_photoelectric_channel_scale",
-        particle_debug.debug_photoelectric_channel_scale);
-    extra_metrics.emplace_back(
-        "debug_pair_channel_scale",
-        particle_debug.debug_pair_channel_scale);
-    extra_metrics.emplace_back(
-        "debug_positron_bremsstrahlung_rate_scale",
-        particle_debug.debug_positron_bremsstrahlung_rate_scale);
-    extra_metrics.emplace_back("max_transport_optical_depth", global_max_transport_optical_depth);
-    extra_metrics.emplace_back("max_transport_hard_moller_tau", global_max_transport_hard_moller_tau);
-    extra_metrics.emplace_back(
-        "hard_moller_secondary_threshold_eV",
-        m_hard_moller_secondary_threshold_eV);
-    extra_metrics.emplace_back(
-        "hard_moller_mfp_scale",
-        m_interaction_tables.HardMollerMfpScale());
-    extra_metrics.emplace_back(
-        "electron_collision_loss_scale",
-        m_interaction_tables.ElectronCollisionLossScale());
-    extra_metrics.emplace_back(
-        "electron_scattering_theta_scale",
-        m_interaction_tables.ElectronScatteringThetaScale());
+        fluid.LastCarrierDriftDiagnostics().positive_ion_center_z_m);
     extra_metrics.emplace_back(
         "hard_moller_event_count",
         static_cast<amrex::Real>(global_hard_moller_event_count));
-    extra_metrics.emplace_back("hard_moller_event_weight", global_hard_moller_event_weight);
-    extra_metrics.emplace_back(
-        "direct_hard_moller_electron_weight",
-        global_direct_hard_moller_electron_weight);
-    extra_metrics.emplace_back(
-        "hard_moller_expected_event_weight",
-        global_hard_moller_expected_event_weight);
-    extra_metrics.emplace_back(
-        "hard_moller_sampled_secondary_energy_mean_eV",
-        global_hard_moller_secondary_energy_mean_eV);
-    extra_metrics.emplace_back(
-        "hard_moller_sampled_secondary_energy_max_eV",
-        global_hard_moller_secondary_energy_max_eV);
-    extra_metrics.emplace_back(
-        "parent_drag_loss_eV",
-        global_parent_drag_loss_eV);
-    extra_metrics.emplace_back(
-        "ion_pair_source_loss_eV",
-        global_ion_pair_source_loss_eV);
-    extra_metrics.emplace_back(
-        "restricted_collision_loss_eV",
-        global_restricted_collision_loss_eV);
-    extra_metrics.emplace_back(
-        "explicit_hard_moller_energy_loss_eV",
-        global_explicit_hard_moller_energy_loss_eV);
-    extra_metrics.emplace_back("max_transport_brems_tau", global_max_transport_brems_tau);
-    extra_metrics.emplace_back("max_transport_photon_tau", global_max_transport_photon_tau);
-    extra_metrics.emplace_back("max_transport_positron_tau", global_max_transport_positron_tau);
-    extra_metrics.emplace_back(
-        "max_transport_subcycles",
-        static_cast<amrex::Real>(global_max_transport_subcycles));
-    extra_metrics.emplace_back(
-        "transport_optical_depth_violation_count",
-        static_cast<amrex::Real>(global_transport_optical_depth_violation_count));
-    extra_metrics.emplace_back("max_electron_energy_eV", global_max_transport_electron_energy_eV);
-    extra_metrics.emplace_back("max_photon_energy_eV", global_max_transport_photon_energy_seen_eV);
     extra_metrics.emplace_back(
         "electron_brems_photon_count",
         static_cast<amrex::Real>(global_electron_brems_photon_count));
-    extra_metrics.emplace_back("electron_brems_photon_weight", global_electron_brems_photon_weight);
-    extra_metrics.emplace_back("electron_brems_photon_energy_eV", global_electron_brems_photon_energy_eV);
     extra_metrics.emplace_back(
-        "total_brems_photon_count",
-        static_cast<amrex::Real>(global_total_brems_photon_count));
-    extra_metrics.emplace_back("total_brems_photon_weight", global_total_brems_photon_weight);
-    extra_metrics.emplace_back("total_brems_photon_energy_eV", global_total_brems_photon_energy_eV);
-    extra_metrics.emplace_back("photon_seeded_kinetic_electron_weight", global_photon_seeded_kinetic_electron_weight);
-    extra_metrics.emplace_back("photon_seeded_low_electron_weight", global_photon_seeded_low_electron_weight);
-    extra_metrics.emplace_back("photon_seeded_kinetic_positron_weight", global_photon_seeded_kinetic_positron_weight);
-    extra_metrics.emplace_back("photon_seeded_below_cutoff_positron_weight", global_photon_seeded_below_cutoff_positron_weight);
-    extra_metrics.emplace_back("compton_kinetic_electron_weight", global_compton_kinetic_electron_weight);
-    extra_metrics.emplace_back("compton_low_electron_weight", global_compton_low_electron_weight);
-    extra_metrics.emplace_back("photoelectric_kinetic_electron_weight", global_photoelectric_kinetic_electron_weight);
-    extra_metrics.emplace_back("photoelectric_low_electron_weight", global_photoelectric_low_electron_weight);
-    extra_metrics.emplace_back("pair_kinetic_electron_weight", global_pair_kinetic_electron_weight);
-    extra_metrics.emplace_back("pair_low_electron_weight", global_pair_low_electron_weight);
-    extra_metrics.emplace_back("pair_kinetic_positron_weight", global_pair_kinetic_positron_weight);
-    extra_metrics.emplace_back("pair_below_cutoff_positron_weight", global_pair_below_cutoff_positron_weight);
+        "photon_seeded_kinetic_electron_weight",
+        global_photon_seeded_kinetic_electron_weight);
     extra_metrics.emplace_back(
-        "pair_triplet_recoil_kinetic_electron_weight",
-        global_pair_triplet_recoil_kinetic_electron_weight);
+        "photon_seeded_low_electron_weight",
+        global_photon_seeded_low_electron_weight);
     extra_metrics.emplace_back(
-        "pair_triplet_recoil_low_electron_weight",
-        global_pair_triplet_recoil_low_electron_weight);
-    extra_metrics.emplace_back("max_positron_energy_eV", global_max_transport_positron_energy_eV);
+        "photon_seeded_kinetic_positron_weight",
+        global_photon_seeded_kinetic_positron_weight);
+    extra_metrics.emplace_back(
+        "photon_seeded_below_cutoff_positron_weight",
+        global_photon_seeded_below_cutoff_positron_weight);
     extra_metrics.emplace_back(
         "positron_bhabha_event_count",
         static_cast<amrex::Real>(global_positron_bhabha_event_count));
-    extra_metrics.emplace_back("positron_bhabha_event_weight", global_positron_bhabha_event_weight);
-    extra_metrics.emplace_back("positron_bhabha_secondary_energy_eV", global_positron_bhabha_secondary_energy_eV);
-    extra_metrics.emplace_back("positron_bhabha_kinetic_secondary_weight", global_positron_bhabha_kinetic_secondary_weight);
     extra_metrics.emplace_back(
         "positron_brems_event_count",
         static_cast<amrex::Real>(global_positron_brems_event_count));
-    extra_metrics.emplace_back("positron_brems_event_weight", global_positron_brems_event_weight);
-    extra_metrics.emplace_back("positron_brems_photon_energy_eV", global_positron_brems_photon_energy_eV);
     extra_metrics.emplace_back(
         "positron_annihilation_count",
         static_cast<amrex::Real>(global_positron_annihilation_count));
@@ -7307,44 +8654,6 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
     extra_metrics.emplace_back(
         "positron_annihilation_in_flight_count",
         static_cast<amrex::Real>(global_positron_annihilation_in_flight_count));
-    extra_metrics.emplace_back("positron_annihilation_weight", global_positron_annihilation_weight);
-    extra_metrics.emplace_back("positron_annihilation_photon_energy_eV", global_positron_annihilation_photon_energy_eV);
-    extra_metrics.emplace_back("positron_annihilation_local_deposit_eV", global_positron_annihilation_local_deposit_eV);
-    extra_metrics.emplace_back(
-        "max_table_energy_guard_fraction",
-        global_max_transport_table_energy_guard_fraction);
-    extra_metrics.emplace_back(
-        "strict_transport_abort",
-        global_strict_transport_abort_count > 0 ? 1 : 0);
-    extra_metrics.emplace_back("debug_uniform_ne_radius_m", m_debug_uniform_ne_radius_m);
-    extra_metrics.emplace_back("source_low_electron_expected_weight", expected_low_source);
-    extra_metrics.emplace_back("source_low_electron_deposited_weight", source_low_integral);
-    extra_metrics.emplace_back(
-        "source_low_electron_relative_error",
-        relative_error(source_low_integral, expected_low_source));
-    extra_metrics.emplace_back("source_positive_ion_expected_weight", expected_positive_source);
-    extra_metrics.emplace_back("source_positive_ion_deposited_weight", source_positive_integral);
-    extra_metrics.emplace_back(
-        "source_positive_ion_relative_error",
-        relative_error(source_positive_integral, expected_positive_source));
-    extra_metrics.emplace_back(
-        "source_direct_negative_ion_expected_weight",
-        expected_direct_negative_source);
-    extra_metrics.emplace_back(
-        "source_direct_negative_ion_deposited_weight",
-        source_direct_negative_integral);
-    extra_metrics.emplace_back(
-        "source_direct_negative_ion_relative_error",
-        relative_error(source_direct_negative_integral, expected_direct_negative_source));
-    extra_metrics.emplace_back("ionization_event_expected_weight", expected_ionization_event);
-    extra_metrics.emplace_back("ionization_event_deposited_weight", ionization_event_integral);
-    extra_metrics.emplace_back(
-        "ionization_event_relative_error",
-        relative_error(ionization_event_integral, expected_ionization_event));
-    extra_metrics.emplace_back("rho_fluid_expected_C", rho_fluid_expected_c);
-    extra_metrics.emplace_back(
-        "rho_fluid_charge_balance_relative_error",
-        relative_error(rho_fluid_c, rho_fluid_expected_c));
     int const rho_pic_old_initialized = AllRhoPicOldInitialized() ? 1 : 0;
     std::string table_class = m_interaction_tables.TableClass();
     if (table_class.empty()) {
@@ -7355,67 +8664,94 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
             : "smoke_or_unknown";
     }
     int const debug_fixed_source_active = m_air_config.debug_fixed_ionization_source ? 1 : 0;
-    std::string const test_mode = m_air_config.particle_interaction.test_mode;
-    int const transport_test_mode_active =
-        (!test_mode.empty() && test_mode != "none" && test_mode != "production") ? 1 : 0;
-
-    for (std::size_t index = 0; index < channel_radii_m.size(); ++index) {
-        m_prev_channel_mean_abs_e_v_per_m[index] =
-            channel_field_metrics[index].mean_abs_e_v_per_m;
-    }
-    m_prev_channel_diagnostics_time_s = time_s;
-    m_prev_channel_diagnostics_initialized = true;
+    int constexpr transport_test_mode_active = 0;
 
     if (!amrex::ParallelDescriptor::IOProcessor()) {
         return;
     }
     std::string const path = join_path(dir, "rrea_reduced.csv");
     bool const write_header = !amrex::FileExists(path);
+    std::string const fixed_header =
+        "step,time_s,injected_macro_count,native_seed_particle_count,"
+        "injected_physical_weight,"
+        "next_seed_event,injection_hook_count,hook_call_count,"
+        "poisson_replaced_count,kinetic_secondary_electron_count,"
+        "kinetic_secondary_weight,photon_created_count,photon_created_weight,"
+        "photon_interaction_count,photon_interaction_weight,"
+        "positron_created_count,positron_created_weight,"
+        "compton_interaction_count,compton_interaction_weight,"
+        "photoelectric_interaction_count,photoelectric_interaction_weight,"
+        "pair_production_count,pair_production_weight,"
+        "pair_nuclear_count,pair_nuclear_weight,"
+        "pair_triplet_count,pair_triplet_weight,"
+        "pair_recoil_electron_energy_eV,pair_local_deposit_energy_eV,"
+        "photon_seeded_electron_weight,photon_seeded_positron_weight,"
+        "photon_absorbed_energy_eV,positron_transport_energy_loss_eV,"
+        "positron_thermalized_count,"
+        "transport_ionization_weight,transport_low_secondary_weight,"
+        "transport_kinetic_secondary_weight,transport_energy_loss_eV,"
+        "reduced_schema_version,rng_seed,table_manifest_sha256,manifest_sha256,"
+        "transport_table_class,photon_feedback_enabled,positron_transport_enabled,"
+        "debug_fixed_source_active,transport_test_mode_active,"
+        "total_ne_low,total_n_pos,total_n_neg,"
+        "N_low_e_real,N_pos_real,N_neg_real,N_kinetic_e_real,"
+        "N_kinetic_e_ge_1MeV_real,N_photon_real,N_positron_real,"
+        "N_inst_e_real,N_cumulative_e_created,rho_fluid_C,max_ne_low,"
+        "field_fraction_mean_0_400m,"
+        "field_fraction_min_0_400m,field_fraction_p10_0_400m,"
+        "field_fraction_max_0_400m,"
+        "fraction_acceleration_volume_below_half_field,"
+        "acceleration_volume_m3,"
+        "total_rho_fluid,max_sigma,min_tau_m,total_S_low_electron,"
+        "total_S_positive_ion,total_S_direct_negative_ion,"
+        "ionization_event_count,total_energy_loss_ev_m3,"
+        "rho_pic_old_sum,div_j_pic_sum,rho_pic_old_initialized";
+    std::set<std::string> reduced_column_names;
+    for (std::string const& column : split_csv_line(fixed_header)) {
+        if (column.empty() || !reduced_column_names.insert(column).second) {
+            amrex::Abort(
+                "RREA reduced-diagnostic fixed header contains an empty or duplicate column: "
+                + column);
+        }
+    }
+    for (auto const& metric : extra_metrics) {
+        if (metric.first.empty()
+            || !reduced_column_names.insert(metric.first).second) {
+            amrex::Abort(
+                "RREA reduced-diagnostic header contains an empty or duplicate column: "
+                + metric.first);
+        }
+    }
+    std::string full_header = fixed_header;
+    for (auto const& metric : extra_metrics) {
+        full_header += "," + metric.first;
+    }
+    if (!write_header) {
+        std::ifstream existing(path);
+        std::string existing_header;
+        bool const header_read = existing && static_cast<bool>(
+            std::getline(existing, existing_header));
+        // MinGW text streams can leave the CR from a prior text-mode CRLF
+        // write in the line returned by getline.  Normalize exactly one line
+        // terminator byte; all other differences remain fatal.
+        if (header_read && !existing_header.empty()
+            && existing_header.back() == '\r') {
+            existing_header.pop_back();
+        }
+        if (!header_read || existing_header != full_header) {
+            amrex::Abort(
+                "RREA reduced-diagnostic schema-2 header mismatch in existing file "
+                + path
+                + "; restart output must use the exact current schema-2 header. "
+                  "Select a new output directory or migrate the stale diagnostic file.");
+        }
+    }
     std::ofstream output(path, std::ios::app);
     if (!output) {
         amrex::FileOpenFailed(path);
     }
     if (write_header) {
-        output
-            << "step,time_s,injected_macro_count,native_seed_particle_count,"
-            << "injected_physical_weight,"
-            << "next_seed_event,injection_hook_count,hook_call_count,"
-            << "poisson_replaced_count,kinetic_secondary_electron_count,"
-            << "kinetic_secondary_weight,photon_created_count,photon_created_weight,"
-            << "photon_interaction_count,photon_interaction_weight,"
-            << "positron_created_count,positron_created_weight,"
-            << "compton_interaction_count,compton_interaction_weight,"
-            << "photoelectric_interaction_count,photoelectric_interaction_weight,"
-            << "pair_production_count,pair_production_weight,"
-            << "pair_nuclear_count,pair_nuclear_weight,"
-            << "pair_triplet_count,pair_triplet_weight,"
-            << "pair_recoil_electron_energy_eV,pair_local_deposit_energy_eV,"
-            << "photon_seeded_electron_weight,photon_seeded_positron_weight,"
-            << "photon_absorbed_energy_eV,positron_transport_energy_loss_eV,"
-            << "positron_thermalized_count,thinned_particle_count,split_particle_count,"
-            << "thinning_weight_delta,thinning_energy_delta_eV,"
-            << "transport_ionization_weight,transport_low_secondary_weight,"
-            << "transport_kinetic_secondary_weight,transport_energy_loss_eV,"
-            << "transport_photon_energy_eV,rng_seed,table_manifest_sha256,manifest_sha256,"
-            << "transport_table_class,photon_feedback_enabled,positron_transport_enabled,"
-            << "debug_fixed_source_active,transport_test_mode_active,"
-            << "total_ne_low,total_n_pos,total_n_neg,"
-            << "N_low_e_real,N_pos_real,N_neg_real,N_kinetic_e_real,"
-            << "N_kinetic_e_ge_1MeV_real,N_photon_real,N_positron_real,"
-            << "N_inst_e_real,N_cumulative_e_created,rho_fluid_C,max_ne_low,"
-            << "field_fraction_mean_0_400m,"
-            << "field_fraction_min_0_400m,field_fraction_p10_0_400m,"
-            << "field_fraction_max_0_400m,"
-            << "fraction_acceleration_volume_below_half_field,"
-            << "acceleration_volume_m3,"
-            << "total_rho_fluid,max_sigma,min_tau_m,total_S_low_electron,"
-            << "total_S_positive_ion,total_S_direct_negative_ion,"
-            << "ionization_event_count,total_energy_loss_ev_m3,"
-            << "rho_pic_old_sum,div_j_pic_sum,rho_pic_old_initialized";
-        for (auto const& metric : extra_metrics) {
-            output << "," << metric.first;
-        }
-        output << "\n";
+        output << full_header << "\n";
     }
     output << std::setprecision(17)
            << step << ","
@@ -7452,15 +8788,11 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
            << global_photon_absorbed_energy_eV << ","
            << global_positron_transport_energy_loss_eV << ","
            << global_positron_thermalized_count << ","
-           << global_thinned_particle_count << ","
-           << global_split_particle_count << ","
-           << global_thinning_weight_delta << ","
-           << global_thinning_energy_delta_eV << ","
            << global_transport_ionization_weight << ","
            << global_transport_low_secondary_weight << ","
            << global_transport_kinetic_secondary_weight << ","
            << global_transport_energy_loss_eV << ","
-           << global_transport_photon_energy_eV << ","
+           << checkpoint_reduced_diagnostic_schema_version << ","
            << m_rng_seed << ","
            << m_interaction_tables.ManifestSha256() << ","
            << m_interaction_tables.ManifestSha256() << ","
@@ -7524,7 +8856,7 @@ void RreaWarpXCoupling::WriteDiagnostics(
         || (m_mesh_diag_interval > 0 && step % m_mesh_diag_interval == 0);
     if (write_mesh_tree) {
         std::string const diag_root = join_path(dir, "rrea_diag");
-        create_dir_all(diag_root);
+        collective_create_dir_all(diag_root);
         std::string const step_root = join_path(diag_root, step_dir_name(step));
         WriteMeshFields(step_root);
         WriteMetadata(step_root);
@@ -7541,10 +8873,42 @@ void RreaWarpXCoupling::WriteCheckpoint(std::string const& dir)
     if (!m_initialized) {
         return;
     }
+    if (m_cd_plane_flux.Enabled() && m_cd_plane_last_observed_step >= 0) {
+        MaybeWriteCdPlaneFlux(
+            m_cd_plane_last_observed_step,
+            m_cd_plane_last_observed_time_s,
+            /*force=*/true);
+    }
+    // collective_batching_2026_07: the per-spawn native seed count refresh was
+    // removed; make sure the checkpointed metadata still carries the current
+    // count.
+    RefreshNativeParticleCounts(WarpX::GetInstance());
     std::string const checkpoint_root = join_path(dir, "rrea_checkpoint");
+    collective_create_dir_all(checkpoint_root);
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        for (char const* stale : {"COMPLETE", "physics_config.txt", "mesh_state.sha256"}) {
+            std::string const path = join_path(checkpoint_root, stale);
+            if (amrex::FileExists(path) && std::remove(path.c_str()) != 0) {
+                amrex::Abort("RREA checkpoint could not remove stale file: " + path);
+            }
+        }
+    }
+    amrex::ParallelDescriptor::Barrier();
     WriteMeshFields(checkpoint_root);
+    WriteCheckpointSidecars(checkpoint_root);
     ++m_checkpoint_write_count;
+    WriteRankState(checkpoint_root);
     WriteMetadata(checkpoint_root);
+    amrex::ParallelDescriptor::Barrier();
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        // COMPLETE is the atomic publication record.  Use binary output so
+        // Windows cannot translate LF to CRLF; readers require these exact
+        // bytes and reject directories, links, suffixes, and partial writes.
+        write_binary_file(
+            join_path(checkpoint_root, "COMPLETE"),
+            checkpoint_complete_marker);
+    }
+    amrex::ParallelDescriptor::Barrier();
 }
 
 void RreaWarpXCoupling::ReadCheckpoint(std::string const& dir)

@@ -1,166 +1,170 @@
 # AGENTS.md
 
-## Local Instructions
+## Repository policy
 
-- Be careful with local RAM and CPU usage for WarpX/RREA simulations.
-- Prefer running WarpX/RREA simulations locally when feasible.  Do not use the
-  remote OLIVIA cluster unless the user explicitly asks for OLIVIA/cluster
-  execution or a local run is clearly impossible and the user approves moving
-  it there.
-- The 2026-07 transport fixes replaced the calibrated transport scales: all
-  three (`hard_moller_mfp_scale`, `electron_collision_loss_scale`,
-  `electron_scattering_theta_scale`) are now `1.0` physical defaults and the
-  table loader aborts on non-unity manifest values.  Do not reintroduce
-  calibrated scale factors; sensitivity studies go through the
-  `rrea.debug_transport_sensitivity_*` inputs.  Background and validation:
-  `docs/PHYSICS_FIX_2026_07.md`.
-- The 2026-07 scattering review (`docs/SCATTERING_REVIEW_2026_07.md`) added a
-  permanent GEANT4-anchored validation harness for the discrete scattering
-  channels.  After ANY change to the interaction tables or the transport
-  scattering code, rerun:
-  `scripts/validate_rrea_scattering_vs_geant4_data.py`,
-  `scripts/validate_rrea_scattering_vs_geant4_emcalc.py` (needs the
-  `tools/geant4_reference_dump` dump CSV),
-  `scripts/validate_rrea_elastic_highland_vs_references.py`, the
-  `rrea_scattering_sampler_smoke`, and
-  `scripts/validate_rrea_channel_rates_in_run.py`.  For the schema-5
-  Goudsmit-Saunderson elastic + positron-brems upgrade (2026-07,
-  `docs/PHYSICS_UPGRADE_GS_POSITRON_BREMS_2026_07.md`) also rerun
-  `scripts/validate_rrea_gs_vs_geant4_slab.py` (GS moment identity + G4 GS
-  slab); the elastic-Highland validator becomes an audit-anchor cross-check
-  under schema 5.  The interaction tables in `rrea_transport_tables/` are the
-  frozen final set (integrity-checked by
-  `scripts/validate_rrea_full_transport_tables.py`); there is no from-scratch
-  table rebuild step.
-- The 2026-07 photon-physics review (`docs/PHOTON_PHYSICS_REVIEW_2026_07.md`)
-  records the accepted photon-model approximations.  Most important: brems
-  photons below 5 percent of the emitting lepton's energy are never created
-  (untracked continuous drag), so predicted photon spectra below ~300 keV are
-  substantially undercounted -- never compare the ~20-300 keV band to
-  observations without stating this caveat.  N(>=1 MeV) metrics are affected
-  only at the ~1 percent level.
-- The 2026-07 EM field/fluid review (`docs/EM_FIELD_FLUID_REVIEW_2026_07.md`)
-  fixed the coupled field solve: PIC charge is now actually deposited in the
-  RREA hook (it was identically ZERO in every earlier coupled run -- pre-fix
-  screening/quench results lack the kinetic head charge and must be
-  re-derived), the solver grids are genuinely cell-centered with an
-  interpolating staggering-aware handoff, and the low-energy fluid supports
-  density-scaled attachment/mobility (production capture defaults).  Golden
-  channel rates are now moller=7972 / brems=781 / bernoulli=1.0105.  Post-fix
-  builds cannot restart pre-fix checkpoints.  After ANY change to the field
-  coupling, fluid, or event accumulation, also rerun
-  `scripts/validate_rrea_maxwell_relaxation.py`,
-  `scripts/validate_rrea_single_count_field_work.py`,
-  `scripts/validate_rrea_transport_energy_ledger.py`, and
-  `scripts/validate_rrea_photon_absorption_profile.py`.
-- The 2026-07 electron/positron transport review
-  (`docs/ELECTRON_POSITRON_TRANSPORT_REVIEW_2026_07.md`) covered the transport
-  process orchestration (stepping, subcycling, cutoffs, bookkeeping) and fixed
-  the positron subcycle guard that had disabled bremsstrahlung and in-flight
-  annihilation below ~101 keV.  It also records the accepted approximations --
-  most importantly the direction-conditional demotion gate (electrons <= 100 keV
-  momentarily non-runaway are handed to the fluid), a caveat for near-threshold
-  E0 studies.  Rerun the scattering/transport battery plus
-  `tmp/ep_review_ab/run_positron_band_ab.py`-style positron-band checks after
-  changes to the positron transport loop.
-- For OLIVIA, read the local connection guides first:
-  `docs/OLIVIA_SSH_TOTP_GUIDE.md` and
-  `docs/OLIVIA_CONNECTION_AND_2FA.md`.
-  In particular, review the command notes in
-  `docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md` before running SSH, `scp`,
-  `cost`, `sbatch`, `squeue`, or `sacct` commands; they record the
-  quoting and encoding patterns that worked from this Windows/WSL workspace.
-  The second file is an older Geant4-project guide, so reuse its proven
-  SSH/TOTP workflow mechanics but adapt any project paths to this WarpX
-  workspace.
-  The sensitive note remains local in `REMOTE_OLIVIA.md`.
-- On OLIVIA, use the `cost` command to check available project quota before
-  submitting meaningful Slurm jobs.
-- On OLIVIA, use the `dusage` command to check remaining disk quota before
-  copying sources, building WarpX/AMReX, or launching jobs that may write many
-  diagnostics.  Clean old generated build directories, upload tarballs, and
-  scratchable run artifacts when disk quota is tight; keep evidence docs,
-  logs, source dependencies, installed executables, and final compact results.
-  If plain `dusage` fails because of the loaded Python environment, retry with
-  `module purge >/dev/null 2>&1; dusage` or
-  `env -u PYTHONPATH -u PYTHONHOME -u CONDA_PREFIX -u CONDA_DEFAULT_ENV -u VIRTUAL_ENV dusage`.
-- On OLIVIA, run simulations through the Slurm scheduler only, using `sbatch`,
-  `squeue`, `sacct`, and Slurm job logs.  Do not run expensive simulations as
-  long interactive foreground jobs on the login node.
-- OLIVIA single-node layout (measured 2026-07-04,
-  `docs/OLIVIA_MPI_THREAD_SCALING_2026_07.md`): production WarpX runs use
-  **32 MPI ranks x 1 OpenMP thread with `amr.max_grid_size=64`** (32 cores,
-  one node) -- these are the defaults in
-  `cluster/olivia/slurm_rrea_profiled_video_capture_v4.sbatch`, so plain
-  `sbatch` submissions are already correct.  OpenMP threads add nothing (the
-  RREA interaction loop is single-threaded per rank) and wide-thread or
-  rank-starved layouts are up to 3x slower; more than 32 cores buys <=3%.
-  Never split a run across nodes; prefer several independent 32-core jobs
-  for ensembles/sweeps.
-- Every OLIVIA Slurm script that directly runs the installed WarpX executable
-  must load the same runtime modules used for the successful build-smoke before
-  calling `warpx.rz`:
-  ```bash
-  module --force purge >/dev/null 2>&1 || true
-  module load NRIS/CPU
-  module load foss/2025a
-  ```
-  Without this, `warpx.rz` can fail immediately with a stale `libstdc++`
-  error such as missing `CXXABI_1.3.15`.
-- When a Slurm job runs from `/localscratch` or another scratch directory, pass
-  absolute paths for table manifests and profile files.  Do not rely on a
-  relative path such as `rrea_transport_tables/manifest.json` unless
-  the job explicitly `cd`s to the repository root before `srun`.
-- For long WarpX diagnostic runs, avoid copying full per-step `rrea_diag`
-  mesh directories back to the project filesystem unless they are explicitly
-  needed.  Prefer preserving compact processed outputs such as
-  `rrea_reduced.csv`, summary JSON, command JSON, small logs, and seed
-  schedules.  The 100 us profiled quench run showed that per-step diagnostics
-  can create hundreds of thousands of tiny files and make copy-back slower than
-  the actual WarpX step.
-- When rebuilding a prepared local WarpX/RREA source tree after changing
-  files under `native_amrex_rrea/warpx_overlay`, CMake/Ninja can miss that
-  the copied `Source/Rrea` files changed.  After re-running
-  `scripts/prepare_rrea_warpx_source.py`, force just the RREA
-  object/executable to rebuild by removing the stale
-  `CMakeFiles/lib_rz.dir/Source/Rrea/*.cpp.obj`, the
-  `lib/liblibwarpx.rz.*.a` archive, and the `bin/warpx.rz*` executable, then
-  run `ninja` again.
-- From this Windows/WSL setup, prefer direct `wsl -e ssh` and `wsl -e scp`
-  commands through the OLIVIA ControlMaster socket. Avoid nested
-  `wsl -e bash -lc` plus remote quoted shell pipelines for multi-step work;
-  copy a small remote script or run simple direct commands instead.
-- When copying local temporary scripts to OLIVIA from PowerShell with
-  `wsl -e scp`, convert Windows paths with `wslpath -a` first.  Passing a raw
-  path like `C:\Users\...\file.sbatch` to WSL `scp` can fail because the path is
-  not visible inside WSL.
-- When copying this repo to OLIVIA, prefer `git archive HEAD` so ignored
-  secrets, build outputs, and unrelated untracked root patch files are not
-  transferred by accident.
-- When the user asks for a code bundle with line numbers, generate it with a
-  Python script that reads the real repository files and emits numbered
-  excerpts.  Do not hand-copy code into the bundle manually.  Keep the
-  generator script with the repo when practical so the bundle can be
-  regenerated exactly for review.
-- For pushing this repository to the UIB GitLab remote, use the local GitLab
-  token from `~/.ssh/gitlab_uib_token.txt` if SSH push to `git.app.uib.no`
-  times out.  Do not print the token, commit it, or persist a token-bearing URL
-  in `.git/config`.  Prefer a temporary `GIT_ASKPASS` helper so the token stays
-  out of command output and shell history.  A PowerShell-safe one-off push
-  pattern is:
-  ```powershell
-  $askpass = Join-Path $env:TEMP "gitlab-uib-askpass.ps1"
-  @'
-  param([string]$Prompt)
-  if ($Prompt -match 'Username') { 'oauth2'; exit 0 }
-  (Get-Content -Raw -Path (Join-Path $env:USERPROFILE '.ssh\gitlab_uib_token.txt')).Trim()
-  '@ | Set-Content -Path $askpass -Encoding ascii
-  $env:GIT_ASKPASS = $askpass
-  $env:GIT_TERMINAL_PROMPT = '0'
-  git push https://git.app.uib.no/David.Sarria/rrea_warpx_amrex_rreacheck.git HEAD:main
-  Remove-Item Env:GIT_ASKPASS,Env:GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue
-  Remove-Item $askpass -ErrorAction SilentlyContinue
-  ```
-  After a one-off HTTPS push, keep `origin` free of embedded credentials.  If
-  `origin/main` still looks stale because `origin` uses SSH, remember that the
-  HTTPS push can still have succeeded.
+- Keep one current implementation. Git history is the archive; do not retain
+  old runners, versioned copies, migration plans, benchmark narratives, or
+  generated validation trees in the tracked repository.
+- Preserve unrelated user changes. The following untracked artifacts are
+  explicitly protected: `scripts/build_code_bundle.py` and
+  `rrea_transport_tables/schema6/production/`.
+- Preserve the current monolithic `RreaWarpXCoupling.cpp` unless the user
+  explicitly changes that architecture. The `rrea.cloud_current_closure` flag
+  stays fail-closed; do not reimplement a closure body behind it without
+  explicit sign-off.
+- The only simulation driver for production and engine/Coleman-Dwyer
+  comparisons is `scripts/run_rrea_profiled_video_capture.py`, launched on
+  OLIVIA by `cluster/olivia/slurm_rrea_profiled_video_capture.sbatch`.
+  Shared orchestration belongs in `scripts/rrea_run_support.py`; do not fork a
+  second driver.
+- Toy constant-density, tracer, short-path, or mono-particle engine probes are
+  forbidden for physics comparison. Offline analytic/unit tests are fine, but
+  an engine multiplier must come from the real profiled production path.
+- Keep mesh diagnostics disabled unless explicitly needed
+  (`rrea.mesh_diag_interval=0`); prefer compact CSV/JSON/checkpoint evidence.
+- Assistant sub-agents and multi-agent workflows are welcome (user decision
+  2026-07-26) and always run on the Opus 5 model, regardless of the session
+  model.
+
+## Frozen transport and physics contracts
+
+- `rrea_transport_tables/schema6/production/` is the frozen final transport
+  package. Do not rebuild, download over, tune, or replace it. Check it with
+  `scripts/verify_frozen_transport_bundle.py`, which compares every file
+  against the bundle's own `SHA256SUMS.txt` and rejects modified, missing, and
+  unlisted files. The engine re-hashes the manifest and every table it loads on
+  every run, in C++, before any physics runs.
+- `hard_moller_mfp_scale`, `electron_collision_loss_scale`, and
+  `electron_scattering_theta_scale` are physical defaults fixed at exactly
+  `1.0`. Non-unity production values are invalid. Labeled sensitivity work uses
+  only `rrea.debug_transport_sensitivity_*`.
+- The code reproduces selected Geant4 process rates and final-state
+  distributions; it is not Geant4 itself. After transport-table or scattering
+  changes, run `scripts/validate_rrea_full_transport_tables.py` (schema, the
+  three unity scales, required tables, inventory) and rebuild and run the
+  relevant native scattering, secondary-group, transport-path, RNG, work-graph,
+  and field-solver smokes.
+
+  A Geant4 comparison counts only when it reads a reference independent of the
+  frozen bundle; a check that takes expectation and measurement from the same
+  shipped file passes by construction. The live closure is the ESTAR
+  stopping-power check in
+  `native_amrex_rrea/src/RreaScatteringSamplerSmoke.cpp`.
+- Bremsstrahlung photons below 5 percent of parent lepton energy are continuous
+  drag rather than explicit photons. State the resulting substantial
+  undercount in roughly the 20--300 keV band; metrics above 1 MeV are much less
+  affected.
+- The coupled field solve must include direct WarpX PIC charge and use the same
+  physical face current for conductivity, field solve, and carrier update.
+  After field/fluid/event-deposition changes, run a short real production
+  capture and compare signed multiplication with the offline profile integral.
+- Checkpoint, executable, manifest, input, profile, and canonical-configuration
+  mismatches fail closed. Consolidate incompatible native state changes into
+  the current checkpoint epoch; do not add backward-compatibility shims for
+  unreleased or obsolete layouts.
+
+## Coleman-Dwyer campaign
+
+- Follow `docs/RREA_RERUN_GUIDE.md` and the campaign planner.
+  The campaign is the 13-point, all-physics, exactly 10 us comparison below
+  120 kV/m. Photon/positron transport, feedback-capable interactions, fluid
+  coupling, and self-consistent fields stay enabled in every scientific case.
+- Never create a feedback-off pair or disable/scale a photon process for this
+  campaign. Label results
+  `EARLY_TIME_ALL_PHYSICS_CD_COMPARISON_10US`; high-field positive deviation
+  can be physical feedback contamination.
+- Use cumulative signed local-runaway plane flux, not population peaks or
+  time-series peak/trough ratios. Both 276 and 284 predictions use the same
+  physical interval ending at the 284 kV/m density-scaled crossing.
+- A complete realization is the independent statistical unit. Confirmatory
+  cases use ten independent 100,000-unit-weight seed realizations; the planned
+  200,000-seed cohort is a fresh escalation and is never pooled with 100k.
+  Adaptive population resampling is disabled for C&D cases.
+- The observation window never extends beyond 10 us. Restarts may only recover
+  an interrupted attempt to that original target.
+
+## Local builds and checks
+
+- Be conservative with local Windows CPU and RAM. Use the local machine for
+  deterministic correctness, hashes, unit/native smokes, and short
+  non-performance captures. Do not accept or reject performance changes from
+  local timing.
+- Prepare WarpX 26.06 from a pristine source tree with
+  `scripts/prepare_rrea_warpx_source.py`; never modify the pristine checkout.
+- Third-party code lives in gitignored `external/` as a pristine SHA-pinned
+  clone, never vendored and never modified; `cloudscat_cpp` supplies the
+  optical cloud transport. Pin, build and fail-closed checks live in
+  `scripts/rrea_cloud_scattering.py`; re-run its closed-form self-test before
+  recording a new pin.
+- Optical irradiance includes cloud transport by default; free-space
+  `1/(4 pi d^2)` is a reference, not the prediction. State which one a
+  photometer claim quotes, and what fraction of the scattered fluence a
+  shared-source-time figure holds. Results are sensitive to the assumed cloud
+  top: E125 emits at 12.0-12.4 km against a 12 km default, so the source sits
+  at cloud top, not buried in it.
+- After changing `native_amrex_rrea/warpx_overlay`, CMake can miss copied-source
+  changes. Reprepare, then remove only the verified build tree's stale
+  `Source/Rrea/*.o`/dependency files, WarpX archive, and RZ executable before
+  rebuilding. Never delete an unverified or broad directory.
+- Build native tests and the RZ WarpX executable with the same supported
+  AMReX/compiler configuration. Run focused tests first, then the complete lean
+  Python suite and `git diff --check`.
+- `scripts/rrea_local_byte_gate.py` is the committed byte-identity gate for
+  refactors of live transport/gather/seed/diagnostic paths: capture a baseline
+  at the pre-change HEAD, then require `IDENTICAL` for both compared CSVs
+  after every change that must not alter physics bytes.
+- Run the Python suite under WSL/Linux before trusting a green result. On
+  Windows the four symlink and reparse-point rejection tests in
+  `scripts/test_rrea_run_support.py` skip with `WinError 1314` (no
+  `SeCreateSymbolicLinkPrivilege`), so the host silently does not verify that
+  run directories reject links. Under WSL the whole suite runs with zero skips.
+- Do not treat generated `tmp/`, `runs_rrea/`, `diags/`, checkpoints, render
+  products, or LaTeX auxiliaries as source. Keep them untracked and clean them
+  deliberately when no longer needed.
+
+## OLIVIA
+
+- Use OLIVIA as needed without asking: connect, upload, build, submit, monitor,
+  and retrieve (user decision 2026-07-24). First read both
+  `docs/OLIVIA_CONNECTION_AND_2FA.md` and
+  `docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md`.
+- ALWAYS PREFER `scripts/olivia.py` for interacting with OLIVIA: every
+  interaction goes through its subcommands, tabulated in
+  `docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md` (`olivia.py --help` is the
+  authority). Do not hand-write per-task ssh/scp commands, throwaway remote
+  scripts, or ad-hoc monitoring; reach for `olivia.py script` only when no
+  subcommand fits, and when the same need recurs, add a subcommand to
+  `olivia.py` so it works for every future run. The tool reopens the mux
+  socket automatically (automated TOTP); invoke it from a Windows-side shell,
+  never git-bash.
+- Stay reasonable with the shared allocation. Before meaningful work run
+  `olivia.py jobs` and `olivia.py quota`, and run `olivia.py quota` again
+  after submitting; size jobs from the recorded cost model rather than
+  guessing, prefer the smallest run that answers the question, and do not
+  cancel, overwrite, or restart work you did not start. Report what a job will
+  consume before launching a large one.
+- Keep every connection and authentication instruction in
+  `docs/OLIVIA_CONNECTION_AND_2FA.md`; other files only link to it.
+- Transfer a versioned `git archive` plus the frozen table package, which is
+  kept out of Git and moved separately. Do not upload untracked files, secrets,
+  or local caches.
+- Use Slurm only and never split a simulation across nodes. Every job that runs
+  WarpX, and every interactive check that loads `warpx.rz`, must load the same
+  module stack the build used; the block and its `libstdc++`/`CXXABI`
+  rationale live in `docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md`,
+  "Runtime modules".
+- The production single-node layout is one MPI rank per CPU with global
+  `OMP_NUM_THREADS=1`, sized by `leg_ntasks` in `config/rrea_defaults.json`
+  (user decision 2026-07-14: 128 ranks scale poorly). Rebenchmark under Slurm
+  before changing this default after a material cost-center change.
+- Know which layout you actually get; the three submission paths differ.
+  `submit_profiled_video_chain.sh` (the `RUN_PROFILE` path) passes
+  `leg_ntasks` from `config/rrea_defaults.json`, and the driver's rank-aware
+  rule then reduces `amr.max_grid_size` above its rank threshold.
+  `submit_rrea_cd_campaign.py` passes its own `--ntasks`/`--cpus-per-task` on
+  the command line and is the only path that sets scoped transport/fluid
+  threads above one. Submitting
+  `slurm_rrea_profiled_video_capture.sbatch` bare gets whatever its own
+  `#SBATCH` header declares. Pass the layout explicitly rather than relying on
+  the header.
+- Jobs running from scratch use absolute manifest/profile paths.

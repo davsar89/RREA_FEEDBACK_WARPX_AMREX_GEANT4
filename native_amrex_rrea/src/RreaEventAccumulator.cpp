@@ -26,7 +26,6 @@ std::unique_ptr<amrex::MultiFab> make_scalar_field(
     return std::make_unique<amrex::MultiFab>(ba, dm, 1, n_grow);
 }
 
-constexpr double kPi = 3.141592653589793238462643383279502884;
 
 }  // namespace
 
@@ -43,7 +42,10 @@ RreaEventAccumulator::RreaEventAccumulator(
     m_s_direct_negative_ion.reserve(m_levels.size());
     m_ionization_event_count.reserve(m_levels.size());
     m_energy_loss_density_ev_m3.reserve(m_levels.size());
-    for (auto const& level : m_levels) {
+    m_local_fab_routes.resize(static_cast<int>(m_levels.size()));
+    m_deferred_offbox.resize(static_cast<int>(m_levels.size()));
+    for (std::size_t lev = 0; lev < m_levels.size(); ++lev) {
+        auto const& level = m_levels[lev];
         if (level.box_array.empty()) {
             throw std::runtime_error("RreaEventAccumulator level has empty BoxArray");
         }
@@ -67,6 +69,28 @@ RreaEventAccumulator::RreaEventAccumulator(
             level.box_array,
             level.distribution_map,
             n_grow));
+        auto& reference = *m_s_low_electron.back();
+        auto same_layout = [&](amrex::MultiFab const& field) {
+            return field.boxArray() == reference.boxArray()
+                && field.DistributionMap() == reference.DistributionMap()
+                && field.nGrow() == reference.nGrow();
+        };
+        if (!same_layout(*m_s_positive_ion.back())
+            || !same_layout(*m_s_direct_negative_ion.back())
+            || !same_layout(*m_ionization_event_count.back())
+            || !same_layout(*m_energy_loss_density_ev_m3.back())) {
+            throw std::runtime_error(
+                "RreaEventAccumulator event fields must share one layout");
+        }
+        auto& routes = m_local_fab_routes[lev];
+        routes.reserve(static_cast<std::size_t>(reference.local_size()));
+        for (amrex::MFIter mfi(reference); mfi.isValid(); ++mfi) {
+            amrex::Box const valid_box = mfi.validbox();
+            routes.push_back(LocalFabRoute{
+                mfi.index(),
+                valid_box,
+                amrex::grow(valid_box, n_grow)});
+        }
     }
     ResetAll();
 }
@@ -83,6 +107,7 @@ void RreaEventAccumulator::Reset(int lev)
     m_s_direct_negative_ion.at(lev)->setVal(0.0);
     m_ionization_event_count.at(lev)->setVal(0.0);
     m_energy_loss_density_ev_m3.at(lev)->setVal(0.0);
+    m_deferred_offbox.at(lev).clear();
 }
 
 void RreaEventAccumulator::ResetAll()
@@ -98,7 +123,7 @@ void RreaEventAccumulator::AddLowElectronSource(
     double z_m,
     double weight)
 {
-    AddToField(lev, *m_s_low_electron.at(lev), r_m, z_m, weight);
+    AddToField(lev, 0, *m_s_low_electron.at(lev), r_m, z_m, weight);
 }
 
 void RreaEventAccumulator::AddPositiveIonSource(
@@ -107,7 +132,7 @@ void RreaEventAccumulator::AddPositiveIonSource(
     double z_m,
     double weight)
 {
-    AddToField(lev, *m_s_positive_ion.at(lev), r_m, z_m, weight);
+    AddToField(lev, 1, *m_s_positive_ion.at(lev), r_m, z_m, weight);
 }
 
 void RreaEventAccumulator::AddDirectNegativeIonSource(
@@ -116,7 +141,7 @@ void RreaEventAccumulator::AddDirectNegativeIonSource(
     double z_m,
     double weight)
 {
-    AddToField(lev, *m_s_direct_negative_ion.at(lev), r_m, z_m, weight);
+    AddToField(lev, 2, *m_s_direct_negative_ion.at(lev), r_m, z_m, weight);
 }
 
 void RreaEventAccumulator::AddIonizationDiagnostic(
@@ -126,23 +151,123 @@ void RreaEventAccumulator::AddIonizationDiagnostic(
     double weight,
     double energy_loss_eV)
 {
-    AddToField(lev, *m_ionization_event_count.at(lev), r_m, z_m, weight);
+    AddToField(lev, 3, *m_ionization_event_count.at(lev), r_m, z_m, weight);
     AddToField(
         lev,
+        4,
         *m_energy_loss_density_ev_m3.at(lev),
         r_m,
         z_m,
         std::max(weight, 0.0) * std::max(energy_loss_eV, 0.0));
 }
 
-void RreaEventAccumulator::NormalizeAndSync(int lev, double dt_s)
+amrex::MultiFab& RreaEventAccumulator::FieldById(int lev, int field_id)
+{
+    switch (field_id) {
+        case 0: return *m_s_low_electron.at(lev);
+        case 1: return *m_s_positive_ion.at(lev);
+        case 2: return *m_s_direct_negative_ion.at(lev);
+        case 3: return *m_ionization_event_count.at(lev);
+        case 4: return *m_energy_loss_density_ev_m3.at(lev);
+        default: break;
+    }
+    throw std::runtime_error("RreaEventAccumulator: unknown deferred field id");
+}
+
+void RreaEventAccumulator::FlushDeferredOffboxDeposits(int lev)
+{
+    auto& deferred = m_deferred_offbox.at(lev);
+    amrex::Long total = static_cast<amrex::Long>(deferred.size());
+    amrex::ParallelDescriptor::ReduceLongSum(total);
+    if (total == 0) {
+        return;
+    }
+
+    // Serialize as (field_id, i, j, value) quadruples; the integer members
+    // are far below 2^53, so the double encoding is exact.
+    std::vector<double> flat;
+    flat.reserve(deferred.size() * 4U);
+    for (auto const& entry : deferred) {
+        flat.push_back(static_cast<double>(entry.field_id));
+        flat.push_back(static_cast<double>(entry.i));
+        flat.push_back(static_cast<double>(entry.j));
+        flat.push_back(entry.value);
+    }
+    deferred.clear();
+
+    std::vector<double> global;
+#ifdef AMREX_USE_MPI
+    {
+        MPI_Comm comm = amrex::ParallelDescriptor::Communicator();
+        int const nprocs = amrex::ParallelDescriptor::NProcs();
+        int const local_n = static_cast<int>(flat.size());
+        std::vector<int> counts(nprocs, 0);
+        MPI_Allgather(&local_n, 1, MPI_INT, counts.data(), 1, MPI_INT, comm);
+        std::vector<int> displs(nprocs, 0);
+        long global_n = 0;
+        for (int rank = 0; rank < nprocs; ++rank) {
+            displs[rank] = static_cast<int>(global_n);
+            global_n += counts[rank];
+        }
+        global.resize(static_cast<std::size_t>(global_n));
+        MPI_Allgatherv(
+            flat.data(), local_n, MPI_DOUBLE,
+            global.data(), counts.data(), displs.data(), MPI_DOUBLE, comm);
+    }
+#else
+    global = std::move(flat);
+#endif
+
+    // One deterministic global order (field, cell, value) so every rank and
+    // every layout performs the identical per-cell summation sequence.
+    std::vector<DeferredOffboxDeposit> entries;
+    entries.reserve(global.size() / 4U);
+    for (std::size_t offset = 0; offset + 3U < global.size(); offset += 4U) {
+        entries.push_back(DeferredOffboxDeposit{
+            static_cast<int>(global[offset]),
+            static_cast<int>(global[offset + 1U]),
+            static_cast<int>(global[offset + 2U]),
+            global[offset + 3U]});
+    }
+    std::sort(
+        entries.begin(),
+        entries.end(),
+        [](DeferredOffboxDeposit const& a, DeferredOffboxDeposit const& b) {
+            if (a.field_id != b.field_id) { return a.field_id < b.field_id; }
+            if (a.i != b.i) { return a.i < b.i; }
+            if (a.j != b.j) { return a.j < b.j; }
+            return a.value < b.value;
+        });
+    for (auto const& entry : entries) {
+        amrex::MultiFab& field = FieldById(lev, entry.field_id);
+        amrex::IntVect const cell(AMREX_D_DECL(entry.i, entry.j, 0));
+        for (auto const& route : m_local_fab_routes.at(lev)) {
+            if (!route.valid_box.contains(cell)) {
+                continue;
+            }
+            auto const arr = field.array(route.global_index);
+            arr(cell[0], cell[1], 0) += entry.value;
+            break;
+        }
+    }
+}
+
+void RreaEventAccumulator::NormalizeAndSync(
+    int lev,
+    double dt_s,
+    bool normalize_diagnostic_fields,
+    bool fill_boundaries)
 {
     if (dt_s <= 0.0) {
         throw std::runtime_error("RreaEventAccumulator requires positive dt");
     }
+    // Route beyond-ghost deposits to their exact owning cells before any
+    // normalization; this is collective and must run on every rank.
+    FlushDeferredOffboxDeposits(lev);
     auto const& geom = m_levels.at(lev).geom;
     auto const dx = geom.CellSizeArray();
     auto const plo = geom.ProbLoArray();
+    auto const domain_lo = geom.Domain().smallEnd();
 
     auto normalize_source = [&](amrex::MultiFab& mf, bool divide_by_dt) {
         // offrank_event_deposit_fix: fold grow-cell deposits (off-rank
@@ -157,11 +282,8 @@ void RreaEventAccumulator::NormalizeAndSync(int lev, double dt_s)
                 bx,
 #if (AMREX_SPACEDIM >= 2)
                 [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                    double const r_outer = plo[0] + (static_cast<double>(i) + 1.0) * dx[0];
-                    double const r_inner = amrex::max(
-                        0.0,
-                        plo[0] + static_cast<double>(i) * dx[0]);
-                    double const volume = kPi * (r_outer * r_outer - r_inner * r_inner) * dx[1];
+                    double const volume = RreaRzShellCellVolume(
+                        plo[0], dx[0], dx[1], i, domain_lo[0]);
 #else
                 [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                     double const volume = dx[0];
@@ -170,20 +292,17 @@ void RreaEventAccumulator::NormalizeAndSync(int lev, double dt_s)
                     arr(i, j, k) = (denom > 0.0) ? arr(i, j, k) / denom : 0.0;
                 });
         }
-        mf.FillBoundary(geom.periodicity());
+        if (fill_boundaries) {
+            mf.FillBoundary(geom.periodicity());
+        }
     };
 
     normalize_source(*m_s_low_electron.at(lev), true);
     normalize_source(*m_s_positive_ion.at(lev), true);
     normalize_source(*m_s_direct_negative_ion.at(lev), true);
-    normalize_source(*m_ionization_event_count.at(lev), false);
-    normalize_source(*m_energy_loss_density_ev_m3.at(lev), false);
-}
-
-void RreaEventAccumulator::NormalizeAndSyncAll(double dt_s)
-{
-    for (int lev = 0; lev <= FinestLevel(); ++lev) {
-        NormalizeAndSync(lev, dt_s);
+    if (normalize_diagnostic_fields) {
+        normalize_source(*m_ionization_event_count.at(lev), false);
+        normalize_source(*m_energy_loss_density_ev_m3.at(lev), false);
     }
 }
 
@@ -239,6 +358,7 @@ amrex::MultiFab const& RreaEventAccumulator::EnergyLossDensityEvPerM3(int lev) c
 
 void RreaEventAccumulator::AddToField(
     int lev,
+    int field_id,
     amrex::MultiFab& field,
     double r_m,
     double z_m,
@@ -250,71 +370,171 @@ void RreaEventAccumulator::AddToField(
     auto const& geom = m_levels.at(lev).geom;
     auto const dx = geom.CellSizeArray();
     auto const plo = geom.ProbLoArray();
-    int const i = static_cast<int>(std::floor((r_m - plo[0]) / dx[0]));
+    auto const phi = geom.ProbHiArray();
+    auto const& domain = geom.Domain();
+
+    // Match AMReX particle ownership at a periodic seam: ProbHi is the same
+    // physical point as ProbLo, and positions displaced by whole domain
+    // lengths are canonicalized before WarpX deposits them.  The per-cell
+    // support below still wraps independently when a shape straddles a seam.
+    auto canonical_periodic_position = [&](double position, int dim) {
+        if (!geom.isPeriodic(dim)) {
+            return position;
+        }
+        double const length = phi[dim] - plo[dim];
+        double shifted = std::fmod(position - plo[dim], length);
+        if (shifted < 0.0) {
+            shifted += length;
+        }
+        return plo[dim] + shifted;
+    };
+    double const deposit_r_m = canonical_periodic_position(r_m, 0);
 #if (AMREX_SPACEDIM >= 2)
-    int const j = static_cast<int>(std::floor((z_m - plo[1]) / dx[1]));
+    double const deposit_z_m = canonical_periodic_position(z_m, 1);
 #else
-    int const j = 0;
+    double const deposit_z_m = z_m;
 #endif
-    amrex::IntVect const cell(AMREX_D_DECL(i, j, 0));
-    if (!geom.Domain().contains(cell)) {
+    int const i_containing = domain.smallEnd(0)
+        + static_cast<int>(std::floor((deposit_r_m - plo[0]) / dx[0]));
+#if (AMREX_SPACEDIM >= 2)
+    int const j_containing = domain.smallEnd(1)
+        + static_cast<int>(std::floor((deposit_z_m - plo[1]) / dx[1]));
+#else
+    int const j_containing = 0;
+#endif
+    amrex::IntVect const containing_cell(
+        AMREX_D_DECL(i_containing, j_containing, 0));
+    if (!domain.contains(containing_cell)) {
         return;
     }
 
-    for (amrex::MFIter mfi(field); mfi.isValid(); ++mfi) {
-        if (!mfi.validbox().contains(cell)) {
+    // WarpX 26.06 order-1 charge deposition evaluates the linear shape at
+    // x_cell = (x-ProbLo)/dx + domain_lo - 1/2 for a cell-centered target.
+    // Reproduce that stencil before the common RZ cell-volume normalization.
+    // std::floor is intentional: WarpX evaluates its local coordinate after
+    // growing the particle tile, so the equivalent global left index is the
+    // mathematical floor even for support immediately below the RZ axis.
+    double const r_cell = (deposit_r_m - plo[0]) / dx[0]
+        + static_cast<double>(domain.smallEnd(0)) - 0.5;
+    int const i0 = static_cast<int>(std::floor(r_cell));
+    double const wr1 = r_cell - static_cast<double>(i0);
+    double const wr0 = 1.0 - wr1;
+#if (AMREX_SPACEDIM >= 2)
+    double const z_cell = (deposit_z_m - plo[1]) / dx[1]
+        + static_cast<double>(domain.smallEnd(1)) - 0.5;
+    int const j0 = static_cast<int>(std::floor(z_cell));
+    double const wz1 = z_cell - static_cast<double>(j0);
+    double const wz0 = 1.0 - wz1;
+#else
+    int const j0 = 0;
+    double const wz0 = 1.0;
+    double const wz1 = 0.0;
+#endif
+
+    auto wrap_periodic = [&](int index, int dim) {
+        int const lo = domain.smallEnd(dim);
+        int const length = domain.length(dim);
+        int shifted = (index - lo) % length;
+        if (shifted < 0) {
+            shifted += length;
+        }
+        return lo + shifted;
+    };
+
+    for (int rz = 0; rz < 2; ++rz) {
+        double const wz = rz == 0 ? wz0 : wz1;
+        if (wz == 0.0) {
             continue;
         }
-        auto const arr = field.array(mfi);
+        int recipient_j = j0 + rz;
+#if (AMREX_SPACEDIM >= 2)
+        if (recipient_j < domain.smallEnd(1)
+            || recipient_j > domain.bigEnd(1)) {
+            if (geom.isPeriodic(1)) {
+                recipient_j = wrap_periodic(recipient_j, 1);
+            } else {
+                // WarpX leaves this support in a physical ghost cell; it is
+                // not folded into the valid domain at an absorbing boundary.
+                continue;
+            }
+        }
+#endif
+        for (int rr = 0; rr < 2; ++rr) {
+            double const wr = rr == 0 ? wr0 : wr1;
+            double const recipient_value = value * wr * wz;
+            if (recipient_value == 0.0) {
+                continue;
+            }
+            int recipient_i = i0 + rr;
+            if (recipient_i < domain.smallEnd(0)
+                || recipient_i > domain.bigEnd(0)) {
+                if (geom.isPeriodic(0)) {
+                    recipient_i = wrap_periodic(recipient_i, 0);
+                } else if (recipient_i == domain.smallEnd(0) - 1
+                    && plo[0] == 0.0) {
+                    // WarpX's RZ inverse-volume pass folds the mode-0 radial
+                    // ghost contribution across the axis with positive sign.
+                    recipient_i = domain.smallEnd(0);
+                } else {
+                    continue;
+                }
+            }
+            AddToRecipientCell(
+                lev,
+                field_id,
+                field,
+                recipient_i,
+                recipient_j,
+                recipient_value);
+        }
+    }
+}
+
+void RreaEventAccumulator::AddToRecipientCell(
+    int lev,
+    int field_id,
+    amrex::MultiFab& field,
+    int i,
+    int j,
+    double value)
+{
+    if (!std::isfinite(value) || value == 0.0) {
+        return;
+    }
+    amrex::IntVect const cell(AMREX_D_DECL(i, j, 0));
+    auto const& routes = m_local_fab_routes.at(lev);
+
+    for (auto const& route : routes) {
+        if (!route.valid_box.contains(cell)) {
+            continue;
+        }
+        auto const arr = field.array(route.global_index);
         amrex::HostDevice::Atomic::Add(&arr(cell[0], cell[1], 0), value);
         return;
     }
 
-    // offrank_event_deposit_fix (EM/fluid review 2026-07): backtracked photon
-    // interaction points (FIX-4A) can land up to c*dt behind the end-of-step
-    // particle position, i.e. in a NEIGHBOR rank's valid box.  Silently
-    // dropping the deposit here leaked charge (the paired kinetic secondary
-    // still spawned via the collective AddNParticles path).  Deposit into the
-    // grow cells of the first local box that reaches the cell; the
-    // SumBoundary in NormalizeAndSync then routes it to the owning rank.
-    int const n_grow = field.nGrow();
-    for (amrex::MFIter mfi(field); mfi.isValid(); ++mfi) {
-        if (!amrex::grow(mfi.validbox(), n_grow).contains(cell)) {
+    // Backtracked interaction points can land on another rank.  Deposit each
+    // order-1 recipient into a reachable grow cell so SumBoundary routes it to
+    // the owner; otherwise defer the exact recipient index collectively.
+    for (auto const& route : routes) {
+        if (!route.grown_box.contains(cell)) {
             continue;
         }
-        auto const arr = field.array(mfi);
+        auto const arr = field.array(route.global_index);
         amrex::HostDevice::Atomic::Add(&arr(cell[0], cell[1], 0), value);
         ++m_offrank_ghost_deposit_count;
         return;
     }
 
-    // Last resort (a deck whose c*dt exceeds n_grow cells): clamp to the
-    // nearest cell of the first local box rather than lose the weight.
-    for (amrex::MFIter mfi(field); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.validbox();
-        amrex::IntVect clamped = cell;
-        for (int dim = 0; dim < AMREX_SPACEDIM; ++dim) {
-            clamped[dim] = std::min(std::max(clamped[dim], bx.smallEnd(dim)), bx.bigEnd(dim));
-        }
-        auto const arr = field.array(mfi);
-        amrex::HostDevice::Atomic::Add(&arr(clamped[0], clamped[1], 0), value);
-        ++m_offrank_clamp_count;
-        return;
-    }
-}
-
-double RreaEventAccumulator::CellVolumeRZ(amrex::Geometry const& geom, int i, int j)
-{
-    auto const dx = geom.CellSizeArray();
-    auto const plo = geom.ProbLoArray();
-    double const r_outer = plo[0] + (static_cast<double>(i) + 1.0) * dx[0];
-    double const r_inner = std::max(0.0, plo[0] + static_cast<double>(i) * dx[0]);
-#if (AMREX_SPACEDIM >= 2)
-    double const dz = dx[1];
-#else
-    double const dz = 1.0;
-#endif
-    return kPi * (r_outer * r_outer - r_inner * r_inner) * dz;
+    // Beyond even the grown boxes (single-step chords in certification beams,
+    // or a deck whose c*dt exceeds n_grow cells): NEVER clamp the deposit
+    // into a wrong local cell -- that silently moved charge/energy and made
+    // results decomposition-dependent (external review 2026-07-10, item 2).
+    // Defer instead; FlushDeferredOffboxDeposits routes it exactly to the
+    // owning cell during NormalizeAndSync via one deterministic global order.
+    m_deferred_offbox.at(lev).push_back(DeferredOffboxDeposit{
+        field_id, cell[0], cell[1], value});
+    ++m_offrank_clamp_count;
 }
 
 }  // namespace rrea

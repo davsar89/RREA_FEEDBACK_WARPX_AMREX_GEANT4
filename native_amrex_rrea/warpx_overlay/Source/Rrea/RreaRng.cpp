@@ -33,9 +33,18 @@ std::uint64_t RreaRng::Counter(RreaRngKey key) noexcept
 
 double RreaRng::Uniform01(RreaRngKey key) noexcept
 {
-    constexpr double denom =
-        static_cast<double>(std::numeric_limits<std::uint64_t>::max());
-    return (static_cast<double>(Counter(key)) + 0.5) / (denom + 1.0);
+    // Midpoint sampling on the top 52 bits with exact double arithmetic.
+    // The original (counter + 0.5) / 2^64 form rounded counters near 2^64 up
+    // during the uint64->double cast and could return exactly 1.0, violating
+    // the open interval at CDF/optical-depth endpoints.  A first fix used the
+    // top 53 bits, but (2^53 - 1) + 0.5 is itself not representable and
+    // rounds ties-to-even up to 2^53, which again produced exactly 1.0 for
+    // an all-ones counter (caught by rrea_rng_endpoint_smoke, 2026-07-11).
+    // With 52 bits every c + 0.5 is representable (spacing at most 0.5 below
+    // 2^52), so each operation is exact and the result lies in
+    // [2^-53, 1 - 2^-53].
+    constexpr double scale = 0x1.0p-52;
+    return (static_cast<double>(Counter(key) >> 12U) + 0.5) * scale;
 }
 
 }  // namespace rrea::warpx

@@ -32,9 +32,6 @@ RreaDebugTransportSensitivityOptions const& DebugTransportSensitivityOptions()
             value.electron_collision_loss);
         pp.query("debug_scale_hard_moller_mfp", value.hard_moller_mfp);
         pp.query(
-            "debug_scale_hard_moller_energy_loss",
-            value.hard_moller_energy_loss);
-        pp.query(
             "debug_scale_electron_scattering_theta",
             value.electron_scattering_theta);
         pp.query("debug_scale_electron_wentzel_mfp", value.electron_wentzel_mfp);
@@ -50,9 +47,6 @@ RreaDebugTransportSensitivityOptions const& DebugTransportSensitivityOptions()
         require_positive_finite(
             value.hard_moller_mfp,
             "debug_scale_hard_moller_mfp");
-        require_positive_finite(
-            value.hard_moller_energy_loss,
-            "debug_scale_hard_moller_energy_loss");
         require_positive_finite(
             value.electron_scattering_theta,
             "debug_scale_electron_scattering_theta");

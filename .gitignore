@@ -15,8 +15,9 @@ env/
 external/
 
 # Secrets and remote access notes
-REMOVE_OLIVIA.md
+OLIVIA_SECRETS.enc
 REMOTE_OLIVIA.md
+.olivia_known_hosts
 QR_olivia_ssh.jpg
 olivia.env
 .olivia.env
@@ -26,14 +27,36 @@ gitlab_uib_token.txt
 *totp*
 *otp*
 *secret*
+# Credential-shaped names the wildcards above miss.  Both cases are listed
+# because gitignore matching is case-sensitive wherever core.ignorecase=false
+# (the Linux default), so lowercase-only patterns silently stop protecting
+# anything once the repo is cloned off Windows.
+*token*
+*TOKEN*
+*password*
+*PASSWORD*
+*credential*
+*CREDENTIAL*
+*SECRET*
+*TOTP*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ecdsa*
+id_ed25519*
+.netrc
 
 # Large/copyrighted local references
 *.pdf
 *.png
 EFIELD_profile/*.png
 
-# Large generated payloads; keep builder scripts and metadata tracked.
-cases/rrea/seed_schedules/rate_*_seed_schedule.csv
+# Frozen external inputs and local review helpers. These are provisioned
+# separately and must not enter a source archive.
+/rrea_transport_tables/schema6/production/
+/scripts/build_code_bundle.py
 
 # WarpX/openPMD/generated simulation outputs
 runs*/
@@ -76,3 +99,8 @@ Backtrace.*
 Thumbs.db
 .vscode/
 .idea/
+
+# LaTeX build artifacts
+docs/*.aux
+docs/*.toc
+docs/*.synctex.gz

@@ -7,9 +7,9 @@
 namespace rrea {
 
 // Deterministic uniform expansion for rejection samplers (2026-07 Geant4 photon
-// migration, RNG policy).  The schema-4 samplers receive a fixed number of
-// pre-drawn RreaRng uniforms as arguments; Khan/Sauter-Gavrila rejection
-// loops need an unbounded number.  This stream is seeded from the IEEE-754 bit
+// migration, RNG policy). Some samplers receive a fixed number of pre-drawn
+// RreaRng uniforms as arguments; a rejection loop needs an
+// unbounded number.  This stream is seeded from the IEEE-754 bit
 // patterns of the two pre-drawn uniforms (via std::memcpy -- portable, no
 // std::bit_cast), so results are bit-reproducible for a fixed
 // (seed, particle, step, subcycle) key across compilers/platforms.

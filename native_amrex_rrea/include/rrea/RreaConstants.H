@@ -5,12 +5,9 @@ namespace rrea {
 
 inline constexpr double qe = 1.602176634e-19;
 inline constexpr double eps0 = 8.8541878128e-12;
-inline constexpr double default_ez_v_per_m = -400000.0;
-inline constexpr double default_acceleration_z_max_m = 400.0;
-inline constexpr double default_domain_radius_m = 1200.0;
-inline constexpr double default_domain_height_m = 3000.0;
-inline constexpr double density_floor_m3 = 1.0;
-inline constexpr double minimum_beta = eps0;
+inline constexpr double pi = 3.141592653589793238462643383279502884;
+inline constexpr double me_c2_eV = 510998.95000;
+inline constexpr double c_m_per_s = 299792458.0;
 
 }  // namespace rrea
 
