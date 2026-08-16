@@ -180,6 +180,28 @@ int run_invalid_face_layout_case(bool invalid_sigma_layout, char const* label)
     return 0;
 }
 
+void fill_charged_cylinder(
+    amrex::MultiFab& rho,
+    amrex::Geometry const& geom,
+    double a_m,
+    double rho0)
+{
+    auto const dx = geom.CellSizeArray();
+    auto const plo = geom.ProbLoArray();
+    auto const index_domain = geom.Domain();
+    for (amrex::MFIter mfi(rho, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto const bx = mfi.tilebox();
+        auto const arr = rho.array(mfi);
+        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
+            amrex::ignore_unused(j, k);
+            double const r_center = plo[0]
+                + (static_cast<double>(i - index_domain.smallEnd(0)) + 0.5)
+                    * dx[0];
+            arr(i, j, k) = (r_center < a_m) ? rho0 : 0.0;
+        });
+    }
+}
+
 int run_case(int coord, char const* label, int index_offset = 0)
 {
     constexpr int nr = 128;
@@ -208,17 +230,7 @@ int run_case(int coord, char const* label, int index_offset = 0)
     auto const dx = dom.geom.CellSizeArray();
     auto const plo = dom.geom.ProbLoArray();
     auto const index_domain = dom.geom.Domain();
-    for (amrex::MFIter mfi(rho, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.tilebox();
-        auto const arr = rho.array(mfi);
-        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-            amrex::ignore_unused(j, k);
-            double const r_center = plo[0]
-                + (static_cast<double>(i - index_domain.smallEnd(0)) + 0.5)
-                    * dx[0];
-            arr(i, j, k) = (r_center < a_m) ? rho0 : 0.0;
-        });
-    }
+    fill_charged_cylinder(rho, dom.geom, a_m, rho0);
 
     rrea::ConductivityPoissonState state;
     state.geoms = {dom.geom};
@@ -308,6 +320,119 @@ int run_case(int coord, char const* label, int index_offset = 0)
     return 0;
 }
 
+// beta_assembly_2026_07: with uniform sigma and fixed rho the implicit
+// operator -div((eps0 + dt*sigma) grad phi) = rho scales the vacuum solution
+// by exactly eps0/(eps0 + dt*sigma); at sigma = eps0/dt the factor is 1/2.
+// This pins the beta ASSEMBLY only -- Maxwell relaxation is a coupled-loop
+// property (rho advanced by the fluid current) and is not observable in a
+// single solve.  The reference is the dt=0 solve of the SAME fixture, not
+// the analytic curve: ComputeBeta's setBndry(eps0) leaves the outermost
+// faces at 1.5*eps0, so the exact 1/2 holds only away from the boundary --
+// the comparison uses the same masked region as run_case.  div_j is zeroed
+// (BuildRhs subtracts dt*div_j whenever present; the static case's NaN
+// sentinel would poison the RHS here).
+int run_beta_assembly_case(int coord, char const* label)
+{
+    constexpr int nr = 128;
+    constexpr int nz = 1600;
+    constexpr double r_max = 128.0;
+    constexpr double z_max = 1600.0;
+    constexpr double a_m = 32.0;
+    constexpr double rho0 = 1.0e-9;  // C/m^3
+    constexpr double big_dt_s = 1.0e-9;
+
+    TestDomain dom = make_domain(nr, nz, r_max, z_max, coord);
+
+    amrex::MultiFab rho(dom.ba, dom.dm, 1, 0);
+    amrex::MultiFab sigma(dom.ba, dom.dm, 1, 1);
+    amrex::MultiFab div_j(dom.ba, dom.dm, 1, 0);
+    amrex::MultiFab phi(dom.ba, dom.dm, 1, 1);
+    amrex::MultiFab er(dom.ba, dom.dm, 1, 0);
+    amrex::MultiFab er_static(dom.ba, dom.dm, 1, 0);
+    amrex::MultiFab ez(dom.ba, dom.dm, 1, 0);
+    sigma.setVal(rrea::eps0 / big_dt_s);
+    div_j.setVal(0.0);
+    phi.setVal(0.0);
+    er.setVal(0.0);
+    ez.setVal(0.0);
+    fill_charged_cylinder(rho, dom.geom, a_m, rho0);
+
+    rrea::ConductivityPoissonState state;
+    state.geoms = {dom.geom};
+    state.box_arrays = {dom.ba};
+    state.distribution_maps = {dom.dm};
+    state.phi = {&phi};
+    state.rho_c_per_m3 = {&rho};
+    state.div_j_pic_c_per_m3_s = {&div_j};
+    state.sigma_s_per_m = {&sigma};
+    state.efield_x = {&er};
+    state.efield_z = {&ez};
+
+    rrea::ConductivityPoissonConfig config;
+    config.dt_s = big_dt_s;
+    config.relative_tolerance = 1.0e-11;
+    config.absolute_tolerance = 0.0;
+    config.max_mg_iterations = 200;
+    config.verbose = 0;
+
+    rrea::ConductivityPoissonSolver solver;
+    solver.SolveStatic(state, config);
+    amrex::MultiFab::Copy(er_static, er, 0, 0, 1, 0);
+    phi.setVal(0.0);
+    er.setVal(0.0);
+    ez.setVal(0.0);
+    solver.Solve(state, config);
+    auto const& solve_diag = solver.LastSolveDiagnostics();
+    if (solve_diag.static_solve || solve_diag.dt_s != big_dt_s
+        || !std::isfinite(solve_diag.normalized_final_residual)
+        || solve_diag.normalized_final_residual > 1.0e-8) {
+        amrex::Print() << "ConductivityPoissonSolverSmoke[" << label
+                       << "]: FAIL (implicit solve diagnostics invalid)\n";
+        return 1;
+    }
+
+    auto const dx = dom.geom.CellSizeArray();
+    auto const plo = dom.geom.ProbLoArray();
+    auto const index_domain = dom.geom.Domain();
+    int const j_mid = index_domain.smallEnd(1) + nz / 2;
+    double max_rel_error = 0.0;
+    for (amrex::MFIter mfi(er, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto const bx = mfi.tilebox();
+        auto const arr = er.const_array(mfi);
+        auto const ref = er_static.const_array(mfi);
+        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
+            if (j != j_mid) {
+                return;
+            }
+            double const r_center = plo[0]
+                + (static_cast<double>(i - index_domain.smallEnd(0)) + 0.5)
+                    * dx[0];
+            if (i == index_domain.smallEnd(0)
+                || std::abs(r_center - a_m) < 2.0 * dx[0]
+                || r_center > 0.9 * r_max) {
+                return;
+            }
+            double const want = 0.5 * ref(i, j, k);
+            if (want == 0.0) {
+                return;
+            }
+            double const rel = std::abs(arr(i, j, k) - want) / std::abs(want);
+            max_rel_error = std::max(max_rel_error, rel);
+        });
+    }
+    amrex::ParallelDescriptor::ReduceRealMax(max_rel_error);
+    amrex::Print() << "ConductivityPoissonSolverSmoke[" << label << "]: "
+                   << "max |E_dt - 0.5 E_0| relative error = "
+                   << max_rel_error << "\n";
+    if (max_rel_error > 0.02) {
+        amrex::Print() << "ConductivityPoissonSolverSmoke[" << label
+                       << "]: FAIL (beta = eps0 + dt*sigma assembly wrong)\n";
+        return 1;
+    }
+    amrex::Print() << "ConductivityPoissonSolverSmoke[" << label << "]: PASS\n";
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
@@ -324,6 +449,7 @@ int main(int argc, char* argv[])
             false, "wrong_efield_face_layout");
         // Cartesian geometry mirrors the WarpX-coupled path (coord_sys = 0).
         failures += run_case(0, "cartesian_geom_nonzero_index_domain", 7);
+        failures += run_beta_assembly_case(0, "beta_assembly_uniform_sigma");
 #if (AMREX_SPACEDIM == 2)
         // RZ geometry mirrors the standalone driver; with the solver's manual
         // metric and setMetricTerm(false) both must agree.

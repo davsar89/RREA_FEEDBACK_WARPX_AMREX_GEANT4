@@ -745,16 +745,6 @@ struct TransportSideEffects {
         group_open = false;
     }
 
-    void MarkCurrentGroupRemovesParent(bool parent_still_valid_at_preflight = true)
-    {
-        if (!group_open) {
-            amrex::Abort("RREA secondary transaction marked removal without an open group");
-        }
-        current_group.remove_parent = true;
-        current_group.parent_still_valid_at_preflight =
-            parent_still_valid_at_preflight;
-    }
-
     [[nodiscard]] bool CurrentGroupRemovesParent() const
     {
         if (!group_open) {
@@ -1093,7 +1083,7 @@ struct TransportSideEffects {
         amrex::Real positron_tau, std::uint64_t subcycles,
         amrex::Real electron_energy_eV, amrex::Real photon_energy_eV,
         amrex::Real positron_energy_eV, amrex::Real table_energy_guard_fraction,
-        bool optical_depth_violation, bool strict_abort)
+        bool optical_depth_violation)
     {
         Op op;
         op.kind = OpKind::RecordTransportGuardMetrics;
@@ -1103,7 +1093,6 @@ struct TransportSideEffects {
         op.electron_total_competing_tau = electron_total_competing_tau;
         op.u0 = subcycles;
         op.b0 = optical_depth_violation;
-        op.b1 = strict_abort;
         AppendOp(std::move(op));
     }
     void RecordPhotonInteraction(amrex::Real event_weight, amrex::Real photon_energy_eV)
@@ -1248,7 +1237,7 @@ struct TransportSideEffects {
                 coupling.RecordTransportGuardMetrics(
                     op.a[0], op.a[1], op.electron_total_competing_tau,
                     op.a[2], op.a[3], op.u0,
-                    op.a[4], op.a[5], op.a[6], op.guard_fraction, op.b0, op.b1);
+                    op.a[4], op.a[5], op.a[6], op.guard_fraction, op.b0);
                 break;
             case OpKind::RecordPhotonInteraction:
                 coupling.RecordPhotonInteraction(op.a[0], op.a[1]);
@@ -1296,11 +1285,11 @@ amrex::Real electron_continuous_stopping_ev_per_m(
         return amrex::Real(0.0);
     }
     // Total drag, which is what "is this electron gaining energy?" needs.
-    // schema-6 ships only the RESTRICTED eIoni column (Tcut = 100 keV), so the
-    // energy above the cut has to come back from the discrete channel's mean
-    // drag; at the 1.2 MeV minimum that is 180.5 + 18.9 = 199.4 kV/m, and
-    // omitting the second term made this criterion fire about 10 percent too
-    // easily.
+    // schema-6 ships only the RESTRICTED eIoni column (Tcut = the manifest
+    // hard-secondary threshold), so the energy above the cut has to come back
+    // from the discrete channel's mean drag; at the 1.2 MeV minimum that is
+    // 180.5 + 18.9 = 199.4 kV/m, and omitting the second term made this
+    // criterion fire about 10 percent too easily.
     //
     // The term is added only when discrete Moller is actually enabled: with
     // rrea.debug_disable_hard_moller_secondaries the parent never loses that
@@ -1560,75 +1549,6 @@ void apply_gs_elastic_scatter(
             RreaRng::Uniform01(gs_key(channels.angle, 0)));
         deflect(cos_t, RreaRng::Uniform01(gs_key(channels.azimuth, 0)));
     }
-}
-
-struct RreaTransportDebugOptions {
-    bool energy_ledger = false;
-    int energy_ledger_step_interval = 1;
-    int energy_ledger_particle_mod = 1000;
-};
-
-RreaTransportDebugOptions const& transport_debug_options()
-{
-    static RreaTransportDebugOptions const options = []() {
-        RreaTransportDebugOptions value;
-        amrex::ParmParse pp("rrea");
-        pp.query("debug_transport_energy_ledger", value.energy_ledger);
-        pp.query("debug_transport_energy_ledger_step_interval", value.energy_ledger_step_interval);
-        pp.query("debug_transport_energy_ledger_particle_mod", value.energy_ledger_particle_mod);
-        value.energy_ledger_step_interval = std::max(1, value.energy_ledger_step_interval);
-        value.energy_ledger_particle_mod = std::max(1, value.energy_ledger_particle_mod);
-        return value;
-    }();
-    return options;
-}
-
-void maybe_print_transport_energy_ledger(
-    int step,
-    std::uint64_t rng_particle_id,
-    amrex::Real particle_weight,
-    amrex::Real r_particle_m,
-    amrex::Real z_particle_m,
-    amrex::Real density_ratio,
-    amrex::Real kinetic_before_continuous_eV,
-    amrex::Real kinetic_after_continuous_eV,
-    amrex::Real kinetic_final_eV,
-    amrex::Real field_work_eV,
-    amrex::Real drag_loss_eV,
-    amrex::Real restricted_collision_loss_eV,
-    amrex::Real hard_moller_table_loss_eV,
-    amrex::Real hard_moller_expected_weight,
-    int hard_moller_event_count,
-    amrex::Real hard_moller_secondary_energy_eV,
-    amrex::Real e_parallel_final_v_per_m,
-    amrex::Real threshold_final_v_per_m)
-{
-    auto const& debug = transport_debug_options();
-    if (!debug.energy_ledger) {
-        return;
-    }
-    if (step >= 0 && (step % debug.energy_ledger_step_interval) != 0) {
-        return;
-    }
-    if ((rng_particle_id % static_cast<std::uint64_t>(debug.energy_ledger_particle_mod)) != 0) {
-        return;
-    }
-
-    // The ledger validator certifies the continuous-loss closure to 64 eps
-    // from the PARSED row values, so every real must round-trip exactly:
-    // the default stream precision quantizes ~1 MeV energies at the 1e-4 eV
-    // level and manufactures false closure errors.
-    amrex::Print()
-        << std::setprecision(17)
-        << "RREA_TRANSPORT_ENERGY_LEDGER,"
-        << step << ',' << rng_particle_id << ',' << particle_weight << ','
-        << r_particle_m << ',' << z_particle_m << ',' << density_ratio << ','
-        << kinetic_before_continuous_eV << ',' << kinetic_after_continuous_eV << ','
-        << kinetic_final_eV << ',' << field_work_eV << ',' << drag_loss_eV << ','
-        << restricted_collision_loss_eV << ',' << hard_moller_table_loss_eV << ','
-        << hard_moller_expected_weight << ',' << hard_moller_event_count << ','
-        << hard_moller_secondary_energy_eV << ','
-        << e_parallel_final_v_per_m << ',' << threshold_final_v_per_m << '\n';
 }
 
 // photon_transport_fix_2026_07/cleanup: TwoGammaAnnihilationFinalState and
@@ -2032,8 +1952,6 @@ void RreaParticleInteraction::Apply(
                     static_cast<amrex::Real>(previous_z_data[ip]);
                 // Pre-transport branches book at the pre-push point: they fire
                 // before RREA transports anything, and RREA discards WarpX's kick.
-                amrex::Real const x_particle = run_x;
-                amrex::Real const y_particle = run_y;
                 amrex::Real const z_particle = run_z;
                 amrex::Real const r_particle = seed_r_m;
 
@@ -2331,10 +2249,6 @@ void RreaParticleInteraction::Apply(
                     v3_table_guard_fraction(
                         kinetic_energy_eV, amrex::Real(0.0), amrex::Real(0.0),
                         electron_guard_max_eV, photon_guard_max_eV, positron_guard_max_eV);
-                bool const strict_abort =
-                    m_config.strict_transport_guards
-                    && (optical_depth_cap_violation
-                        || table_guard_fraction > amrex::Real(1.0));
                 fx.RecordTransportGuardMetrics(
                     max_hard_tau,
                     max_brems_tau,
@@ -2346,17 +2260,11 @@ void RreaParticleInteraction::Apply(
                     amrex::Real(0.0),
                     amrex::Real(0.0),
                     table_guard_fraction,
-                    optical_depth_cap_violation,
-                    strict_abort);
+                    optical_depth_cap_violation);
                 abort_if_strict_guard_failed(
                     m_config,
                     optical_depth_cap_violation,
                     table_guard_fraction);
-
-                amrex::Real const kinetic_energy_before_continuous_eV = kinetic_energy_eV;
-                amrex::Real drag_loss_eV = amrex::Real(0.0);
-                amrex::Real collision_loss_eV = amrex::Real(0.0);
-                amrex::Real hard_moller_table_loss_eV = amrex::Real(0.0);
 
                 // Apply one continuous stopping segment at a frozen incident
                 // energy.  The caller splits the chord exactly at a sampled
@@ -2378,9 +2286,9 @@ void RreaParticleInteraction::Apply(
                     amrex::Real const kinetic_energy_before_segment_eV =
                         kinetic_energy_eV;
 
-                    // Restricted eIoni column (Tcut = 100 keV); see
-                    // electron_continuous_stopping_ev_per_m for why this is not
-                    // conditioned on hard_moller_discrete_enabled.
+                    // Restricted eIoni column (Tcut = the manifest threshold);
+                    // see electron_continuous_stopping_ev_per_m for why this is
+                    // not conditioned on hard_moller_discrete_enabled.
                     auto restricted_collision_stopping =
                         [&](amrex::Real local_density_ratio) {
                             return tables.ElectronCollisionLoss(
@@ -2464,8 +2372,6 @@ void RreaParticleInteraction::Apply(
                         hard_moller_discrete_enabled
                         ? amrex::min(hard_transfer_integral_eV, available_loss_eV)
                         : amrex::Real(0.0);
-                    amrex::Real const segment_hard_table_loss_eV = amrex::min(
-                        hard_transfer_integral_eV, available_loss_eV);
 
                     fx.RecordContinuousSoftBrems(
                         particle_weight, segment_soft_radiative_loss_eV);
@@ -2532,9 +2438,6 @@ void RreaParticleInteraction::Apply(
                     if (segment_limit.reaches_cutoff) {
                         kinetic_energy_eV = coupling.LowEnergyCutoffEv();
                     }
-                    drag_loss_eV += segment_drag_loss_eV;
-                    collision_loss_eV += segment_collision_loss_eV;
-                    hard_moller_table_loss_eV += segment_hard_table_loss_eV;
                     return segment_limit;
                 };
 
@@ -2547,9 +2450,6 @@ void RreaParticleInteraction::Apply(
                 // particle's own stored cpu() (stable under redistribution), NOT
                 // ParallelDescriptor::MyProc().
                 std::uint64_t const rng_particle_id = transaction_parent_key;
-                amrex::Real hard_moller_expected_weight = amrex::Real(0.0);
-                int hard_moller_event_count = 0;
-                amrex::Real hard_moller_secondary_energy_eV = amrex::Real(0.0);
                 // subcycle_fraction_bounds is deliberately gone: it sliced ONE
                 // frozen chord into N windows.  Each rebuilt microchord now IS one
                 // subcycle.  Keeping the lambda would still compile and would
@@ -2588,7 +2488,6 @@ void RreaParticleInteraction::Apply(
                 // machinery, unchanged) -> GS elastic -> half field impulse,
                 // with a mid-chord termination when the running energy falls
                 // below the tracked cutoff strictly inside the chord.
-                amrex::Real applied_field_work_eV = amrex::Real(0.0);
                 bool terminated_mid_chord = false;
                 amrex::Real mid_chord_r_m = r_particle;
                 amrex::Real mid_chord_z_m = z_particle;
@@ -2624,9 +2523,9 @@ void RreaParticleInteraction::Apply(
                 auto apply_field_half_kick = [&](
                     PathFieldSubRange const& field_range,
                     amrex::Real half_dt_s) {
-                    applied_field_work_eV += apply_charged_field_half_kick(
+                    static_cast<void>(apply_charged_field_half_kick(
                         field_range, half_dt_s, amrex::Real(-1.0),
-                        kinetic_energy_eV, dir_x, dir_y, dir_z);
+                        kinetic_energy_eV, dir_x, dir_y, dir_z));
                 };
                 auto apply_electron_gs_scatter = [&](
                     amrex::Real begin_fraction,
@@ -2682,7 +2581,7 @@ void RreaParticleInteraction::Apply(
                     coupling.LowEnergyCutoffEv(),
                     completed_substeps,
                     exited_domain,
-                    [&](std::uint64_t subcycle,
+                    [&](std::uint64_t,
                         amrex::Real& subcycle_begin,
                         amrex::Real& subcycle_end) {
                         // Rebuild the chord the electron will actually fly over this
@@ -2829,7 +2728,6 @@ void RreaParticleInteraction::Apply(
                                 ? total_probability * hard_tau / total_tau
                                 : amrex::Real(0.0);
                             fx.RecordHardMollerExpectation(particle_weight * hard_probability);
-                            hard_moller_expected_weight += particle_weight * hard_probability;
                             return std::array<amrex::Real, 3>{
                                 hard_tau, brems_tau, amrex::Real(0.0)};
                         },
@@ -2968,58 +2866,32 @@ void RreaParticleInteraction::Apply(
                         dir_z = parent_dir_after_z;
                         fx.BeginGroup(RreaSecondaryProcess::HardMoller);
                         fx.RecordHardMollerEvent(particle_weight, secondary_energy_eV);
-                        ++hard_moller_event_count;
-                        hard_moller_secondary_energy_eV += secondary_energy_eV;
-                        if (secondary_energy_eV >= coupling.LowEnergyCutoffEv()) {
-                            fx.AddElectron(KineticElectronSpawn{
-                                event_x,
-                                event_y,
-                                event_z,
-                                secondary_dir_x,
-                                secondary_dir_y,
-                                secondary_dir_z,
-                                particle_weight,
-                                secondary_energy_eV,
-                                elapsed_fraction_at(event_fraction)});
-                            fx.AccumulateIonizationEvent(
-                                0,
-                                event_r,
-                                event_z,
-                                particle_weight,
-                                secondary_energy_eV,
-                                secondary_energy_eV);
-                            fx.RecordTransportIonization(
-                                particle_weight,
-                                secondary_energy_eV,
-                                false,
-                                true);
-                        } else {
-                            // Dead while hard_moller_secondary_threshold_eV (100 keV)
-                            // > low_energy_cutoff_eV (1 keV): sampled secondaries are
-                            // >= threshold, so a sub-cutoff secondary cannot occur.
-                            // Kept convention-correct (subcutoff_secondary_yield,
-                            // e-/e+ transport review 2026-07 B3): primary pair with
-                            // diagnostic energy 0, then the E/W_air thermalization
-                            // cascade for the secondary's kinetic energy.
-                            fx.AccumulateIonizationEvent(
-                                0,
-                                event_r,
-                                event_z,
-                                particle_weight,
-                                secondary_energy_eV,
-                                amrex::Real(0.0));
-                            deposit_local_energy_as_ion_pairs(
-                                fx,
-                                event_r,
-                                event_z,
-                                particle_weight,
-                                secondary_energy_eV);
-                            fx.RecordTransportIonization(
-                                particle_weight,
-                                secondary_energy_eV,
-                                true,
-                                false);
-                        }
+                        // Sampled secondaries are >= the hard-secondary threshold,
+                        // which ReadParameters now aborts unless it exceeds
+                        // low_energy_cutoff_eV, so a sub-cutoff secondary cannot
+                        // occur and needs no branch.
+                        fx.AddElectron(KineticElectronSpawn{
+                            event_x,
+                            event_y,
+                            event_z,
+                            secondary_dir_x,
+                            secondary_dir_y,
+                            secondary_dir_z,
+                            particle_weight,
+                            secondary_energy_eV,
+                            elapsed_fraction_at(event_fraction)});
+                        fx.AccumulateIonizationEvent(
+                            0,
+                            event_r,
+                            event_z,
+                            particle_weight,
+                            secondary_energy_eV,
+                            secondary_energy_eV);
+                        fx.RecordTransportIonization(
+                            particle_weight,
+                            secondary_energy_eV,
+                            false,
+                            true);
                         fx.SetInteractionConservationClosure(
                             particle_weight,
                             primary_before_moller_eV,
@@ -3184,25 +3056,15 @@ void RreaParticleInteraction::Apply(
                 amrex::Real const endpoint_r_m = std::hypot(run_x, run_y);
                 RreaFieldSample const endpoint_field =
                     coupling.GatherFieldRZ(0, endpoint_r_m, run_z);
-                amrex::Real const endpoint_radial_cos =
-                    endpoint_r_m > amrex::Real(0.0)
-                    ? run_x / endpoint_r_m
-                    : amrex::Real(1.0);
-                amrex::Real const endpoint_radial_sin =
-                    endpoint_r_m > amrex::Real(0.0)
-                    ? run_y / endpoint_r_m
-                    : amrex::Real(0.0);
-                amrex::Real const e_parallel_final_v_per_m =
-                    -(endpoint_field.er_v_per_m
-                        * (dir_x * endpoint_radial_cos
-                           + dir_y * endpoint_radial_sin)
-                      + endpoint_field.ez_v_per_m * dir_z);
+                // The gate only sees K <= the manifest hard-Moller threshold
+                // (50 keV) and drag stays above 284 kV/m until 205 keV, so a
+                // 284 kV/m floor was unreachable dead code -- and anchored to
+                // the wrong reference density besides (284 is quoted at
+                // 1.293 kg/m^3, this ratio at 1.20479).
                 amrex::Real const threshold_v_per_m =
-                    amrex::max(
-                        tables.RunawayThresholdField(particle_density_ratio),
-                        tables.ElectronEffectiveDrag(
-                            amrex::max(kinetic_energy_eV, coupling.LowEnergyCutoffEv()),
-                            particle_density_ratio));
+                    tables.ElectronEffectiveDrag(
+                        amrex::max(kinetic_energy_eV, coupling.LowEnergyCutoffEv()),
+                        particle_density_ratio);
                 bool const below_transport_cutoff =
                     kinetic_energy_eV < coupling.LowEnergyCutoffEv();
                 // dt_fix_2026_07 (P0): the gate is direction-free and
@@ -3218,38 +3080,6 @@ void RreaParticleInteraction::Apply(
                             endpoint_field.er_v_per_m,
                             endpoint_field.ez_v_per_m),
                         threshold_v_per_m);
-                // This diagnostic column historically represented the energy
-                // after all continuous loss but before discrete transfers.  The
-                // operators are now causally interleaved, so retain the same
-                // ledger identity as initial kinetic energy minus the summed
-                // continuous loss while kinetic_energy_eV is the true final state.
-                amrex::Real const kinetic_energy_after_continuous_eV = amrex::max(
-                    amrex::Real(0.0),
-                    kinetic_energy_before_continuous_eV - drag_loss_eV);
-                maybe_print_transport_energy_ledger(
-                    step,
-                    rng_particle_id,
-                    particle_weight,
-                    // The point the electron actually reached; the pre-push
-                    // point would pair a stale position with endpoint fields.
-                    endpoint_r_m,
-                    run_z,
-                    particle_density_ratio,
-                    kinetic_energy_before_continuous_eV,
-                    kinetic_energy_after_continuous_eV,
-                    kinetic_energy_eV,
-                    // The ledger carries the field work actually APPLIED to
-                    // the running state (sum of the Strang halves).
-                    applied_field_work_eV,
-                    drag_loss_eV,
-                    collision_loss_eV,
-                    hard_moller_table_loss_eV,
-                    hard_moller_expected_weight,
-                    hard_moller_event_count,
-                    hard_moller_secondary_energy_eV,
-                    e_parallel_final_v_per_m,
-                    threshold_v_per_m);
-
                 // Escape wins.  A mid-chord termination only overrides the
                 // resolver when the electron never actually left: escape is now a
                 // FACT (a microchord left the domain) rather than the driver
@@ -3283,10 +3113,10 @@ void RreaParticleInteraction::Apply(
                 if (terminal_disposition
                     == RreaChargedTerminalDisposition::ElectronDemotion) {
                     // demoted_energy_deposit_fix: a demoted electron can carry
-                    // up to the hard-Moller threshold (~100 keV) of kinetic
-                    // energy; physically it ionizes ~K/W_air pairs within a
-                    // sub-metre range before thermalizing.  Deposit that
-                    // energy locally instead of dropping it;
+                    // up to the hard-Moller threshold of kinetic energy;
+                    // physically it ionizes ~K/W_air pairs within a sub-metre
+                    // range before thermalizing.  Deposit that energy locally
+                    // instead of dropping it;
                     // energy 0 in the mesh diagnostic avoids double counting.
                     // dt_fix_2026_07: a mid-chord termination deposits at the
                     // true in-domain stopping position, not the far endpoint.
@@ -3569,32 +3399,27 @@ void RreaParticleInteraction::Apply(
                     // the currently remaining chord.  A surviving Compton
                     // state rebuilds its rates and returns through this loop;
                     // terminal photoelectric/pair states never do.
-                    bool const optical_depth_cap_violation = false;
-                    std::uint64_t const subcycles = 1;
                     amrex::Real const table_guard_fraction =
                         v3_table_guard_fraction(
                             amrex::Real(0.0), photon_energy_eV, amrex::Real(0.0),
                             electron_guard_max_eV, photon_guard_max_eV, positron_guard_max_eV);
-                    bool const strict_abort =
-                        m_config.strict_transport_guards
-                        && (optical_depth_cap_violation
-                        || table_guard_fraction > amrex::Real(1.0));
                     fx.RecordTransportGuardMetrics(
                         amrex::Real(0.0),
                         amrex::Real(0.0),
                         amrex::Real(0.0),
-                        photon_tau / static_cast<amrex::Real>(subcycles),
+                        photon_tau,
                         amrex::Real(0.0),
-                        subcycles,
+                        // Photon subcycling is retired: one exact exponential
+                        // optical depth is sampled per pass.
+                        1U,
                         amrex::Real(0.0),
                         photon_energy_eV,
                         amrex::Real(0.0),
                         table_guard_fraction,
-                        optical_depth_cap_violation,
-                        strict_abort);
+                        false);
                     abort_if_strict_guard_failed(
                         m_config,
-                        optical_depth_cap_violation,
+                        false,
                         table_guard_fraction);
                     // Sample one exponential optical depth over the complete
                     // clipped chord.  This is independent of the diagnostic
@@ -4503,7 +4328,7 @@ void RreaParticleInteraction::Apply(
                         }
                         continue;
                     }
-                    if (ds_m > amrex::Real(0.0) && driver_intervals.empty()) {
+                    if (driver_intervals.empty()) {
                         amrex::Abort(
                             "RREA positron path has positive length but no material segments");
                     }
@@ -4652,10 +4477,6 @@ void RreaParticleInteraction::Apply(
                         v3_table_guard_fraction(
                             amrex::Real(0.0), amrex::Real(0.0), kinetic_energy_eV,
                             electron_guard_max_eV, photon_guard_max_eV, positron_guard_max_eV);
-                    bool const strict_abort =
-                        m_config.strict_transport_guards
-                        && (optical_depth_cap_violation
-                        || table_guard_fraction > amrex::Real(1.0));
                     fx.RecordTransportGuardMetrics(
                         amrex::Real(0.0),
                         amrex::Real(0.0),
@@ -4667,8 +4488,7 @@ void RreaParticleInteraction::Apply(
                         amrex::Real(0.0),
                         kinetic_energy_eV,
                         table_guard_fraction,
-                        optical_depth_cap_violation,
-                        strict_abort);
+                        optical_depth_cap_violation);
                     abort_if_strict_guard_failed(
                         m_config,
                         optical_depth_cap_violation,
@@ -4823,10 +4643,6 @@ void RreaParticleInteraction::Apply(
                     // of the electron loop; a positron that stops strictly
                     // inside the chord annihilates AT REST at the substep
                     // position through the existing certified branch).
-                    // Accumulated for symmetry with the electron loop; the
-                    // positron path has no energy-ledger print (yet).
-                    amrex::Real applied_field_work_eV = amrex::Real(0.0);
-                    amrex::ignore_unused(applied_field_work_eV);
                     bool exited_domain = false;
                     std::uint64_t completed_substeps = 0;
                     // Fractions are now LOCAL to one microchord.  Anything that is
@@ -4894,9 +4710,9 @@ void RreaParticleInteraction::Apply(
                     auto apply_field_half_kick = [&](
                         PathFieldSubRange const& field_range,
                         amrex::Real half_dt_s) {
-                        applied_field_work_eV += apply_charged_field_half_kick(
+                        static_cast<void>(apply_charged_field_half_kick(
                             field_range, half_dt_s, amrex::Real(1.0),
-                            kinetic_energy_eV, dir_x, dir_y, dir_z);
+                            kinetic_energy_eV, dir_x, dir_y, dir_z));
                     };
                     auto apply_positron_gs_scatter = [&](
                         amrex::Real begin_fraction,
@@ -4956,7 +4772,7 @@ void RreaParticleInteraction::Apply(
                         coupling.LowEnergyCutoffEv(),
                         completed_substeps,
                         exited_domain,
-                        [&](std::uint64_t subcycle,
+                        [&](std::uint64_t,
                             amrex::Real& subcycle_begin,
                             amrex::Real& subcycle_end) {
                             // Rebuild the chord the positron will actually fly over this
@@ -5240,58 +5056,35 @@ void RreaParticleInteraction::Apply(
                                 dir_x = positron_dir_after_x;
                                 dir_y = positron_dir_after_y;
                                 dir_z = positron_dir_after_z;
-                                bool const kinetic_secondary =
-                                    secondary_energy_eV >= coupling.LowEnergyCutoffEv();
-                                if (kinetic_secondary) {
-                                    fx.AddElectron(KineticElectronSpawn{
-                                        event_x,
-                                        event_y,
-                                        event_z,
-                                        bhabha_secondary_dir_x,
-                                        bhabha_secondary_dir_y,
-                                        bhabha_secondary_dir_z,
-                                        particle_weight,
-                                        secondary_energy_eV,
-                                        elapsed_fraction_at(event_fraction)});
-                                    fx.AccumulatePositiveIonSourceOnly(
-                                        0,
-                                        event_r,
-                                        event_z,
-                                        particle_weight,
-                                        secondary_energy_eV);
-                                    fx.RecordTransportIonization(
-                                        particle_weight,
-                                        secondary_energy_eV,
-                                        false,
-                                        true);
-                                } else {
-                                    // Dead while the Bhabha secondary threshold
-                                    // (100 keV) > low_energy_cutoff_eV (1 keV); kept
-                                    // convention-correct like the Moller branch
-                                    // (subcutoff_secondary_yield, review 2026-07 B3).
-                                    fx.AccumulateIonizationEvent(
-                                        0,
-                                        event_r,
-                                        event_z,
-                                        particle_weight,
-                                        secondary_energy_eV,
-                                        amrex::Real(0.0));
-                                    deposit_local_energy_as_ion_pairs(
-                                        fx,
-                                        event_r,
-                                        event_z,
-                                        particle_weight,
-                                        secondary_energy_eV);
-                                    fx.RecordTransportIonization(
-                                        particle_weight,
-                                        secondary_energy_eV,
-                                        true,
-                                        false);
-                                }
+                                // Sampled Bhabha secondaries are >= the hard-
+                                // secondary threshold, which ReadParameters now
+                                // aborts unless it exceeds low_energy_cutoff_eV,
+                                // so the secondary is always kinetic.
+                                fx.AddElectron(KineticElectronSpawn{
+                                    event_x,
+                                    event_y,
+                                    event_z,
+                                    bhabha_secondary_dir_x,
+                                    bhabha_secondary_dir_y,
+                                    bhabha_secondary_dir_z,
+                                    particle_weight,
+                                    secondary_energy_eV,
+                                    elapsed_fraction_at(event_fraction)});
+                                fx.AccumulatePositiveIonSourceOnly(
+                                    0,
+                                    event_r,
+                                    event_z,
+                                    particle_weight,
+                                    secondary_energy_eV);
+                                fx.RecordTransportIonization(
+                                    particle_weight,
+                                    secondary_energy_eV,
+                                    false,
+                                    true);
                                 fx.RecordPositronBhabhaEvent(
                                     particle_weight,
                                     secondary_energy_eV,
-                                    kinetic_secondary);
+                                    true);
                                 fx.SetInteractionConservationClosure(
                                     particle_weight,
                                     positron_before_bhabha_eV,
@@ -5917,15 +5710,6 @@ void RreaParticleInteraction::Apply(
             amrex::Real const residual_fraction =
                 RreaNewbornResidualFraction(p.birth_elapsed_step_fraction);
             amrex::Real kinetic_energy_eV = p.kinetic_or_photon_energy_eV;
-            if (p.transient_lineage >= kRreaTransientLineageCapacity) {
-                // 14-bit fields; production decks run
-                // rrea.transport_max_subcycles=8192 and the per-parent
-                // transient lineage and birth segment are both 14-bit fields;
-                // any actual overflow rejects the uncommitted work graph.
-                amrex::Abort(
-                    "RREA newborn residual-advance RNG packing overflow "
-                    "(lineage > 16383)");
-            }
             if (!RreaCartesianPositionInHalfOpenRzDomain(
                     p.x_m, p.y_m, p.z_m,
                     geom.ProbLo(0), geom.ProbHi(0),
@@ -6105,7 +5889,7 @@ void RreaParticleInteraction::Apply(
                     impulse_scale_eV));
             std::uint64_t const substeps = std::min(
                 required_substeps, m_config.max_subcycles);
-            if (substeps == 0U || substeps >= kRreaTransientSegmentCapacity) {
+            if (substeps >= kRreaTransientSegmentCapacity) {
                 amrex::Abort(
                     "RREA newborn charged substep count is outside its "
                     "14-bit transient RNG budget");
@@ -7582,29 +7366,10 @@ void RreaParticleInteraction::Apply(
                 return false;
             }
         };
+        // Payloads are already certified by the collective final_survivor scan
+        // below, which uses a strictly stronger predicate.  A rank-local abort
+        // here would deadlock the ReduceLongSum that scan performs.
         auto append_surviving_particle = [&](RreaSecondaryParticle const& particle) {
-            bool const finite =
-                std::isfinite(static_cast<double>(particle.x_m))
-                && std::isfinite(static_cast<double>(particle.y_m))
-                && std::isfinite(static_cast<double>(particle.z_m))
-                && std::isfinite(static_cast<double>(particle.dir_x))
-                && std::isfinite(static_cast<double>(particle.dir_y))
-                && std::isfinite(static_cast<double>(particle.dir_z))
-                && std::isfinite(static_cast<double>(particle.weight))
-                && std::isfinite(static_cast<double>(particle.kinetic_or_photon_energy_eV))
-                && std::isfinite(static_cast<double>(
-                    particle.birth_elapsed_step_fraction));
-            bool const valid_energy =
-                particle.species == RreaSecondarySpecies::Photon
-                ? particle.kinetic_or_photon_energy_eV > amrex::Real(0.0)
-                : particle.kinetic_or_photon_energy_eV >= amrex::Real(0.0);
-            bool const valid_fraction =
-                particle.birth_elapsed_step_fraction >= amrex::Real(0.0)
-                && particle.birth_elapsed_step_fraction <= amrex::Real(1.0);
-            if (!finite || particle.weight <= amrex::Real(0.0) || !valid_energy
-                || !valid_fraction) {
-                amrex::Abort("RREA secondary transaction contains an invalid particle payload");
-            }
             switch (particle.species) {
             case RreaSecondarySpecies::Electron:
                 spawn_x.push_back(particle.x_m); spawn_y.push_back(particle.y_m);
@@ -7627,9 +7392,6 @@ void RreaParticleInteraction::Apply(
                 positron_weight.push_back(particle.weight);
                 positron_energy.push_back(particle.kinetic_or_photon_energy_eV);
                 break;
-            default:
-                amrex::Abort(
-                    "RREA secondary transaction contains an unknown particle species");
             }
         };
         // Build and exhaust a deterministic per-root FIFO before population
@@ -7694,12 +7456,6 @@ void RreaParticleInteraction::Apply(
         std::unordered_map<std::uint64_t, std::array<std::uint64_t, 3>>
             next_lineage_by_root;
         for (auto const& particle : transient_work) {
-            if (particle.transient_lineage
-                >= kRreaTransientLineageCapacity) {
-                amrex::Abort(
-                    "RREA initial transient lineage exceeds 14 bits; the "
-                    "uncommitted transaction is rejected");
-            }
             auto& next = next_lineage_by_root[particle.root_rng_particle_id]
                 [species_index(particle.root_species)];
             next = std::max(next, particle.transient_lineage + 1U);

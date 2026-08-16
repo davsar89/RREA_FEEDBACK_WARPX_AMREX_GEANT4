@@ -238,8 +238,10 @@ env -u PYTHONPATH -u PYTHONHOME dusage 2>/dev/null | grep nn9526k || true
 
 # Restart legs (PROFILED_VIDEO_RESTART_FROM = 'auto' or a chkNNNNNN path)
 # resume the SAME scratch run dir; the driver trims the capture to the
-# checkpoint step and the engine appends. Rank count/physics flags must be
-# identical to the original leg (checkpoint-v2 strict match).
+# checkpoint step and the engine appends. Physics flags must be identical to
+# the original leg (checkpoint-v2 strict match); the executable and the MPI
+# rank count are also strict-matched UNLESS the leg carries the explicit
+# restart-epoch escalation below (restart_epoch_2026_08).
 if [[ -n "${PROFILED_VIDEO_RESTART_FROM:-}" ]]; then
     if [[ -z "${PROFILED_VIDEO_SCRATCH_OUT:-}" ]]; then
         echo "PROFILED_VIDEO_RESTART_FROM requires PROFILED_VIDEO_SCRATCH_OUT (the existing run dir)" >&2
@@ -360,11 +362,9 @@ append_if_set --n-cell-z "${PROFILED_VIDEO_N_CELL_Z:-}"
 append_if_set --domain-radius-m "${PROFILED_VIDEO_DOMAIN_RADIUS_M:-}"
 append_if_set --video-nr "${PROFILED_VIDEO_NR:-}"
 append_if_set --video-nz "${PROFILED_VIDEO_NZ:-}"
-append_if_set --video-r-min-m "${PROFILED_VIDEO_R_MIN_M:-}"
-append_if_set --video-r-max-m "${PROFILED_VIDEO_R_MAX_M:-}"
-append_if_set --video-z-min-m "${PROFILED_VIDEO_Z_MIN_M:-}"
-append_if_set --video-z-max-m "${PROFILED_VIDEO_Z_MAX_M:-}"
-append_if_set --energy-threshold-eV "${PROFILED_VIDEO_ENERGY_THRESHOLD_EV:-}"
+# No video-extent or energy-threshold flags: the capture grid always
+# spans the full domain (full-info mandate) and the threshold is the
+# frozen video-contract constant; crop at render time only.
 append_if_set --dt-s "${PROFILED_VIDEO_DT_S:-}"
 append_if_set --stop-time-s "${PROFILED_VIDEO_STOP_TIME_S:-}"
 append_if_set --early-stop-s "${PROFILED_VIDEO_EARLY_STOP_S:-}"
@@ -376,6 +376,12 @@ append_if_set --positive-ion-reduced-mobility-stp-m2-per-vs "${PROFILED_POS_ION_
 append_if_set --negative-ion-reduced-mobility-stp-m2-per-vs "${PROFILED_NEG_ION_K0:-}"
 append_if_set --ion-mobility-density-ratio-floor "${PROFILED_ION_DENSITY_RATIO_FLOOR:-}"
 append_if_set --ion-drift-cfl "${PROFILED_ION_DRIFT_CFL:-}"
+append_if_set --electron-reduced-mobility-stp-m2-per-vs "${PROFILED_ELECTRON_K0:-}"
+append_if_set --attachment-nu3-stp-s "${PROFILED_ATTACHMENT_NU3:-}"
+# Unset means the deck owns the transport cutoff.  Set it only to run a
+# cutoff A/B on one executable and one bundle: the tables are general across
+# cutoffs, so the flag is the sole difference between the two legs.
+append_if_set --low-energy-cutoff-eV "${PROFILED_VIDEO_LOW_ENERGY_CUTOFF_EV:-}"
 append_if_set --early-frames "${PROFILED_VIDEO_EARLY_FRAMES:-}"
 append_if_set --late-frames "${PROFILED_VIDEO_LATE_FRAMES:-}"
 if [[ -n "${PROFILED_VIDEO_CAPTURE_FINAL_TIME_S:-}" ]]; then
@@ -465,7 +471,9 @@ if [[ -n "${PROFILED_VIDEO_LOAD_BALANCE_INTERVALS:-}" ]]; then
 fi
 # WarpX checkpoints for multi-day safety (restart leg: amr.restart <chk dir>;
 # checkpoint-v2 restore aborts unless executable, physics configuration,
-# manifest SHA, mesh, and MPI rank count match; checkpoint v1 is unsupported).
+# manifest SHA, mesh, and MPI rank count match -- executable and rank count
+# relaxable ONLY via the restart-epoch escalation; checkpoint v1 is
+# unsupported).
 if [[ -n "${PROFILED_VIDEO_CHECKPOINT_INT:-}" ]]; then
     CAPTURE_ARGS+=(--checkpoint-interval "${PROFILED_VIDEO_CHECKPOINT_INT}")
     CAPTURE_ARGS+=(--checkpoint-prefix "${OUT}/chk")
@@ -477,6 +485,23 @@ if [[ -n "${PROFILED_VIDEO_EXTRA_WARPX_ARGS:-}" ]]; then
 fi
 if [[ -n "${PROFILED_VIDEO_RESTART_FROM:-}" ]]; then
     CAPTURE_ARGS+=(--restart-checkpoint "${PROFILED_VIDEO_RESTART_FROM}")
+fi
+# restart_epoch_2026_08: continuation-epoch escalation.  Setting the REASON
+# arms a BREAK leg (engine rebuild and/or MPI rank-count change: engine and
+# driver tolerate and RECORD the metadata deviations instead of aborting).
+# ACK=1 alone is the standing driver-side acknowledgment every later leg of
+# an epoch-broken run needs: leg-1 command.json (ranks / executable sha /
+# canonical sbatch sha) is write-once, so those provenance comparisons stay
+# mismatched forever after a break.  Cannot ride EXTRA_WARPX_ARGS -- rrea.*
+# is a protected prefix there.
+if [[ -n "${PROFILED_VIDEO_RESTART_EPOCH_REASON:-}" ]]; then
+    CAPTURE_ARGS+=(
+        --restart-epoch-break
+        --restart-epoch-reason "${PROFILED_VIDEO_RESTART_EPOCH_REASON}"
+    )
+fi
+if [[ "${PROFILED_VIDEO_RESTART_EPOCH_ACK:-0}" == "1" ]]; then
+    CAPTURE_ARGS+=(--restart-epoch-acknowledged)
 fi
 # adaptive_resample_v1 population control.  The target comes from the
 # SINGLE source config/rrea_defaults.json; do not override it here except

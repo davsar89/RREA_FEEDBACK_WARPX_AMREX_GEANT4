@@ -23,21 +23,46 @@
 - Keep mesh diagnostics disabled unless explicitly needed
   (`rrea.mesh_diag_interval=0`); prefer compact CSV/JSON/checkpoint evidence.
 - Assistant sub-agents and multi-agent workflows are welcome (user decision
-  2026-07-26) and always run on the Opus 5 model, regardless of the session
-  model.
+  2026-07-26). Default them to the Opus 5 model regardless of the session
+  model; the user may direct otherwise, as on 2026-08-02 when a doc audit was
+  run as a mixed Fable 5 / Opus 5 fan-out.
+- Cap a TURN at **8 agents total**: the main loop plus at most **7
+  sub-agents**, counting every nested stage. It is a per-turn budget, not a
+  concurrency limit -- on 2026-08-02 a 7-agent fan-out on top of the main loop
+  exhausted the limit and lost all seven. Bound NESTED
+  stages before launching -- a per-finding verify or judge fan-out inside a
+  `pipeline`/`parallel` multiplies by the item count, which is how a 5-axis
+  audit blew the cap on 2026-08-03 and was stopped mid-run. Prefer a few
+  well-briefed
+  agents over a wide sweep -- on this repo the expensive failure is a
+  confidently wrong deletion, not a slow one. Shape work as adversarial
+  verification (skeptics who default to refusing), then a single sequential
+  implementer when the targets share files, then review under distinct
+  lenses.
 
 ## Frozen transport and physics contracts
 
-- `rrea_transport_tables/schema6/production/` is the frozen final transport
-  package. Do not rebuild, download over, tune, or replace it. Check it with
-  `scripts/verify_frozen_transport_bundle.py`, which compares every file
-  against the bundle's own `SHA256SUMS.txt` and rejects modified, missing, and
-  unlisted files. The engine re-hashes the manifest and every table it loads on
-  every run, in C++, before any physics runs.
+- `rrea_transport_tables/schema6/production/` is the installed transport
+  package. Do not tune or hand-edit it: regenerate it with the Geant4
+  toolchain, which assembles `manifest.json` so every cutoff is derived from
+  the bundle's own sidecars rather than transcribed.
+  `manifest.json` is the sole inventory -- it declares every artifact's
+  sha256, and `scripts/validate_rrea_full_transport_tables.py` verifies those
+  digests against the bytes on disk. The engine re-hashes the manifest and every
+  table it loads on every run, in C++, before any physics runs.
 - `hard_moller_mfp_scale`, `electron_collision_loss_scale`, and
   `electron_scattering_theta_scale` are physical defaults fixed at exactly
   `1.0`. Non-unity production values are invalid. Labeled sensitivity work uses
-  only `rrea.debug_transport_sensitivity_*`.
+  only `rrea.debug_transport_sensitivity_*`. No C++ site multiplies by these
+  fields, so the engine does not guard them -- but do NOT conclude the check
+  lives in one place and may be consolidated. Python enforces unity at three
+  independent layers: `require_schema6_manifest` in
+  `scripts/rrea_run_support.py` (called on EVERY capture, so a run is guarded
+  whether or not the validator was run), the campaign planner in
+  `cluster/olivia/submit_rrea_cd_campaign.py`, and
+  `scripts/rrea_cd_contract.py`, which rejects the deck-side keys by PRESENCE
+  at any value. `scripts/validate_rrea_full_transport_tables.py` is the
+  bundle-side check, not the only one.
 - The code reproduces selected Geant4 process rates and final-state
   distributions; it is not Geant4 itself. After transport-table or scattering
   changes, run `scripts/validate_rrea_full_transport_tables.py` (schema, the
@@ -47,13 +72,23 @@
 
   A Geant4 comparison counts only when it reads a reference independent of the
   frozen bundle; a check that takes expectation and measurement from the same
-  shipped file passes by construction. The live closure is the ESTAR
-  stopping-power check in
-  `native_amrex_rrea/src/RreaScatteringSamplerSmoke.cpp`.
-- Bremsstrahlung photons below 5 percent of parent lepton energy are continuous
-  drag rather than explicit photons. State the resulting substantial
-  undercount in roughly the 20--300 keV band; metrics above 1 MeV are much less
-  affected.
+  shipped file passes by construction. The live closure is
+  `native_amrex_rrea/src/RreaScatteringSamplerSmoke.cpp`. It evaluates each
+  sampler on a deterministic u-grid and checks it two independent ways:
+  against closed forms computed in the smoke itself (Moller CDF, full Bhabha
+  DCS, Heitler spectrum, Klein-Nishina moments, Sauter-Gavrila quadrature),
+  and -- for bremsstrahlung -- against a Geant4 HOLDOUT split that was never
+  used to fit the shipped quantiles. Both are independent of the bundle; the
+  holdout is independent by train/test split rather than by derivation.
+  Its `GOLD_*` constants are NOT part of this: they came from the code under
+  test and lock determinism only, as the file itself states. Never cite them
+  as the closure. Do not call any of this "ESTAR" either -- that name is in no
+  source file and sends readers hunting a NIST stopping-power check that does
+  not exist.
+- The manifest is the single owner of the tracked-brems cut and the
+  hard-secondary threshold; the engine binds to those fields and pins no value.
+  Quote the cut from the loaded manifest and state the resulting undercount
+  below it.
 - The coupled field solve must include direct WarpX PIC charge and use the same
   physical face current for conductivity, field solve, and carrier update.
   After field/fluid/event-deposition changes, run a short real production
@@ -70,12 +105,9 @@
   120 kV/m. Photon/positron transport, feedback-capable interactions, fluid
   coupling, and self-consistent fields stay enabled in every scientific case.
 - Never create a feedback-off pair or disable/scale a photon process for this
-  campaign. Label results
-  `EARLY_TIME_ALL_PHYSICS_CD_COMPARISON_10US`; high-field positive deviation
-  can be physical feedback contamination.
+  campaign. Label results `EARLY_TIME_ALL_PHYSICS_CD_COMPARISON_10US`.
 - Use cumulative signed local-runaway plane flux, not population peaks or
-  time-series peak/trough ratios. Both 276 and 284 predictions use the same
-  physical interval ending at the 284 kV/m density-scaled crossing.
+  time-series peak/trough ratios.
 - A complete realization is the independent statistical unit. Confirmatory
   cases use ten independent 100,000-unit-weight seed realizations; the planned
   200,000-seed cohort is a fresh escalation and is never pooled with 100k.
@@ -88,7 +120,17 @@
 - Be conservative with local Windows CPU and RAM. Use the local machine for
   deterministic correctness, hashes, unit/native smokes, and short
   non-performance captures. Do not accept or reject performance changes from
-  local timing.
+  local timing -- that rule stands even where local captures are allowed
+  below: a machine this uncontended flatters wall-clock and tells you nothing
+  about the production layout.
+- **Local production captures are ALLOWED (user 2026-08-14), OLIVIA still the
+  default.** Cores are the limit, not memory: one MPI rank per CPU at
+  `OMP_NUM_THREADS=1` caps the local box at 12 real ranks against OLIVIA's 32.
+  Reach for it when the ALLOCATION binds rather than wall-clock. Everything
+  else is unchanged -- same driver, same profiled path, no toy probes, never
+  split one simulation across machines. **Run local captures at the default
+  nice 0 (user 2026-08-15); never renice one.** Treat any local rate as a noisy
+  lower bound regardless.
 - Prepare WarpX 26.06 from a pristine source tree with
   `scripts/prepare_rrea_warpx_source.py`; never modify the pristine checkout.
 - Third-party code lives in gitignored `external/` as a pristine SHA-pinned
@@ -99,9 +141,10 @@
 - Optical irradiance includes cloud transport by default; free-space
   `1/(4 pi d^2)` is a reference, not the prediction. State which one a
   photometer claim quotes, and what fraction of the scattered fluence a
-  shared-source-time figure holds. Results are sensitive to the assumed cloud
-  top: E125 emits at 12.0-12.4 km against a 12 km default, so the source sits
-  at cloud top, not buried in it.
+  shared-source-time figure holds. The assumed cloud top is the DOMINANT
+  optical uncertainty: every numerical optical claim must state it, and
+  `--cloud-top-km` carries it on every figure title. The architecture guide
+  owns the default and its measured consequences.
 - After changing `native_amrex_rrea/warpx_overlay`, CMake can miss copied-source
   changes. Reprepare, then remove only the verified build tree's stale
   `Source/Rrea/*.o`/dependency files, WarpX archive, and RZ executable before
@@ -134,9 +177,7 @@
   authority). Do not hand-write per-task ssh/scp commands, throwaway remote
   scripts, or ad-hoc monitoring; reach for `olivia.py script` only when no
   subcommand fits, and when the same need recurs, add a subcommand to
-  `olivia.py` so it works for every future run. The tool reopens the mux
-  socket automatically (automated TOTP); invoke it from a Windows-side shell,
-  never git-bash.
+  `olivia.py` so it works for every future run.
 - Stay reasonable with the shared allocation. Before meaningful work run
   `olivia.py jobs` and `olivia.py quota`, and run `olivia.py quota` again
   after submitting; size jobs from the recorded cost model rather than
@@ -145,9 +186,16 @@
   consume before launching a large one.
 - Keep every connection and authentication instruction in
   `docs/OLIVIA_CONNECTION_AND_2FA.md`; other files only link to it.
-- Transfer a versioned `git archive` plus the frozen table package, which is
-  kept out of Git and moved separately. Do not upload untracked files, secrets,
-  or local caches.
+- Transfer a versioned `git archive` (`olivia.py sync`) plus the frozen table
+  package (`olivia.py push-tables`), which is kept out of Git and moved
+  separately. `sync` extracts over tracked files only and leaves the untracked
+  bundle in place, so the cluster silently kept a stale bundle for an unknown
+  span before 2026-07-30. `olivia.py` now fails closed on that: `build` and any
+  `script` submission pinning `PROFILED_INTERACTION_MANIFEST_SHA256` refuse
+  while the cluster manifest digest differs from this checkout's. Pass that key
+  as `=auto` rather than a copied digest -- a hand-copied one proves only that
+  the cluster agrees with itself. Do not upload untracked files, secrets, or
+  local caches.
 - Use Slurm only and never split a simulation across nodes. Every job that runs
   WarpX, and every interactive check that loads `warpx.rz`, must load the same
   module stack the build used; the block and its `libstdc++`/`CXXABI`
@@ -155,16 +203,72 @@
   "Runtime modules".
 - The production single-node layout is one MPI rank per CPU with global
   `OMP_NUM_THREADS=1`, sized by `leg_ntasks` in `config/rrea_defaults.json`
-  (user decision 2026-07-14: 128 ranks scale poorly). Rebenchmark under Slurm
+  (128 ranks scale poorly, user 2026-07-14). Rebenchmark under Slurm
   before changing this default after a material cost-center change.
+- Production captures default to **12 h legs on 32 ranks on the ORDINARY
+  QoS** (user 2026-08-03, superseding the 2026-08-01 `devel` default;
+  walltime must stay <= 12 h) continued with
+  `PROFILED_VIDEO_RESTART_FROM=auto`. The whole
+  shape lives in the profile (`legs`, `leg_walltime`, `leg_ntasks`,
+  `leg_qos`, the last deliberately EMPTY so no `--qos` is passed); pass
+  nothing at the command line to get it, and see that profile's `_purpose`
+  for the measured scheduling and checkpoint-cadence rationale.
+- **`afterany` dependency chains are ALLOWED (user 2026-08-13, lifting the
+  2026-08-01 ban, whose reason was `devel`'s MaxJobsPU 2 -- so `LEG_QOS=devel`
+  still takes `LEGS=1` and nothing else).** Prefer a chain for any multi-leg
+  capture: hand resubmission depends on the operator's machine staying online
+  and idled the v14 run for 3 h 35 m, 14 h 03 m and 3 h 15 m when it did not.
+  Chaining costs nothing in scheduling -- a dependency-held job becomes
+  backfill-eligible the instant its predecessor ends, which is the earliest a
+  hand submission could have been entered, and our age never accrues either
+  way. `CHAIN_AFTER=<jobid>` arms a chain behind a leg that is already queued
+  or running, for a capture already under way. Over-queue the tail rather than
+  under-queue it: legs that start past `stop_time` drain as verified no-ops.
+- `devel` is now the FALLBACK, not the default: reach for it when backfill
+  is slow, via `LEG_QOS=devel LEG_WALLTIME=02:00:00`. It outprioritizes
+  every ordinary pending job but caps `MaxWall` at 02:00:00 with
+  `DenyOnLimit`, so a longer `leg_walltime` under it is REJECTED outright.
+  WALLTIME, not the QoS, was what blocked ordinary-QoS jobs: we can never
+  win on priority (age never accrues), so we start ONLY by backfill, which
+  walltime gates first. The profile's `_purpose` owns the numbers.
 - Know which layout you actually get; the three submission paths differ.
   `submit_profiled_video_chain.sh` (the `RUN_PROFILE` path) passes
   `leg_ntasks` from `config/rrea_defaults.json`, and the driver's rank-aware
   rule then reduces `amr.max_grid_size` above its rank threshold.
   `submit_rrea_cd_campaign.py` passes its own `--ntasks`/`--cpus-per-task` on
   the command line and is the only path that sets scoped transport/fluid
-  threads above one. Submitting
-  `slurm_rrea_profiled_video_capture.sbatch` bare gets whatever its own
-  `#SBATCH` header declares. Pass the layout explicitly rather than relying on
-  the header.
+  threads above one. NEVER submit `slurm_rrea_profiled_video_capture.sbatch`
+  bare: its own `#SBATCH` header is frozen by the restart hash and is no longer
+  the production shape. Pass the layout explicitly, or go through the chain
+  script.
 - Jobs running from scratch use absolute manifest/profile paths.
+
+## Deliverable outputs
+
+- Exactly two delivery folders exist; `docs/README.md` names them. Nothing else
+  is a delivery location -- do not leave a deliverable in `tmp/`, in a capture
+  directory, or in a scratchpad and call it delivered.
+- FINAL products overwrite in place under those two folders. Mid-run previews
+  must carry a distinct name (e.g. `..._PREVIEW_...`) so they cannot clobber a
+  FINAL: pre-v8 FINALs are stale-annotated and irreplaceable because their
+  captures were deleted.
+- A video is ONE file, with the late part at fps/3 and no frame interpolation.
+- Radio figures always carry the frozen multiband layout -- photometer and
+  ER-2 irradiance panels included, on the same timeline. The row order and
+  count are owned by the `PANEL_*` block in
+  `scripts/plot_rrea_radio_multiband.py`; do not transcribe a count here.
+- Frames never leave the cluster. Render with
+  `cluster/olivia/slurm_rrea_profiled_video_render.sbatch` (submitted by hand)
+  and download only the `.mp4`.
+- Cloud-scattering transport is ALWAYS on for figures. For video it is derived
+  by the renderer -- on for a final render of a complete capture, off for a
+  mid-run preview -- so let it derive rather than forcing `RENDER_EXTRA_ARGS`.
+- Reduce on the capture host BEFORE pulling. The slab lightcurves (the
+  figure's slab panels and the video's strip) come from side-car CSVs that
+  `scripts/extract_rrea_band_series.py` writes there, because the frame
+  stream never leaves the cluster. The render sbatch re-reduces first; a pull
+  without a render does not.
+  The command sequence is one ordered procedure in
+  `docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md`, "Capture to deliverable"; the
+  method and the two rules for reading a slab curve are in the architecture
+  guide. Neither is restated here.

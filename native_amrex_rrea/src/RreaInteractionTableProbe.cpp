@@ -131,7 +131,6 @@ int main(int argc, char** argv)
         std::string const mode = argv[arg++];
         rrea::RreaInteractionTables tables;
         tables.Load(manifest);
-        tables.RequireProductionSchema6();
 
         std::cout << std::setprecision(17);
         if (mode == "table") {

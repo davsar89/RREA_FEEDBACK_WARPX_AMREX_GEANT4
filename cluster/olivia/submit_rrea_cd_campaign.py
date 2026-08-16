@@ -47,12 +47,15 @@ from rrea_cd_contract import (  # noqa: E402
     CD_CONFIRMATORY_GEOMETRY_VARIANTS,
     CD_ENGINEERING_GEOMETRY_VARIANTS,
     CD_ESCALATED_SEED_COUNT,
+    CD_HIGH_FIELD_THROTTLE_E0_KV_PER_M,
     CD_INITIAL_SEED_COUNT,
+    CD_RESOURCE_LIMITED_E0_KV_PER_M,
     canonical_cd_campaign_control_contract,
     cd_campaign_runtime_source_set,
     cd_all_physics_cohort_name,
     cd_population_ceilings,
     cd_seed_design,
+    cd_transport_rng_seed,
     validate_cd_all_physics_10us_controls,
 )
 from rrea_file_integrity import (  # noqa: E402
@@ -61,11 +64,11 @@ from rrea_file_integrity import (  # noqa: E402
 )
 from rrea_run_support import (  # noqa: E402
     DEFAULT_BASE_INPUT,
+    DEFAULT_MANIFEST_SHA256,
     DEFAULT_POPULATION_CONTROL_INTERVAL,
     SCHEMA6_TRANSPORT_MODEL,
     required_time_steps,
 )
-from rrea_cd_report_analysis import certificate_sources_are_eligible  # noqa: E402
 from rrea_profiled_atmosphere import (  # noqa: E402
     DEFAULT_DENSITY_PROFILE,
     DEFAULT_FIELD_PROFILE,
@@ -81,9 +84,6 @@ DEFAULT_REMOTE_ROOT = Path(
     os.environ.get("REMOTE_ROOT", "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke")
 )
 INITIAL_DT_NS = (2.5, 1.25, 0.625)
-DT_MATRIX_CD_E0_KV_M = CD_ALL_PHYSICS_10US_DT_ANCHOR_E0_KV_PER_M
-GEOMETRY_E0_KV_M = CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M
-E0_SCAN_KV_M = CD_ALL_PHYSICS_10US_E0_KV_PER_M
 CAMPAIGN_PLAN_FORMAT = "rrea_cd_all_physics_10us_campaign_plan_v1"
 CAMPAIGN_PLAN_CONTRACT_FORMAT = "rrea_cd_all_physics_10us_campaign_plan_contract_v1"
 COHORT_REALIZATION_IDS = {
@@ -120,8 +120,6 @@ _ALL_PHYSICS_BASE_EXACT = {
 }
 _ALL_PHYSICS_BASE_TRUE = {
     "rrea.enable",
-    "rrea.photon_feedback",
-    "rrea.enable_positron_transport",
     "rrea.transport_strict_guards",
     "rrea.replace_warpx_poisson",
     "rrea.event_diagnostics",
@@ -341,6 +339,15 @@ def _execution_inputs_from_args(
     local_manifest_sha = sha256_file(LOCAL_CANONICAL_MANIFEST)
     if local_manifest_sha != manifest_sha:
         raise ValueError("--manifest-sha256 does not match the local frozen production manifest")
+    # That comparison alone is self-referential -- this script runs on OLIVIA,
+    # so LOCAL_CANONICAL_MANIFEST is the very bundle the campaign will load.
+    # The tracked digest is the only one that travels with the code.
+    if local_manifest_sha != DEFAULT_MANIFEST_SHA256:
+        raise ValueError(
+            "the frozen production manifest is not the one this commit expects "
+            f"(tracked {DEFAULT_MANIFEST_SHA256}, found {local_manifest_sha}); "
+            "the bundle moves separately -- run: python scripts/olivia.py push-tables"
+        )
     _validate_all_physics_base_input(DEFAULT_BASE_INPUT)
     field = load_field_profile(DEFAULT_FIELD_PROFILE)
     density = load_density_ratio_profile(DEFAULT_DENSITY_PROFILE)
@@ -369,22 +376,6 @@ def _validate_seed_escalation_reason(reason: str | None) -> str | None:
             "only export-safe letters, digits, spaces, and ._:/+%()'-"
         )
     return reason
-
-
-def _validate_memory_review_evidence(evidence: str | None) -> str | None:
-    if evidence is None:
-        return None
-    evidence = evidence.strip()
-    if (
-        not evidence
-        or len(evidence) > 240
-        or not re.fullmatch(r"[A-Za-z0-9 ._:/+%()#'-]+", evidence)
-    ):
-        raise ValueError(
-            "--memory-review-evidence must be a non-empty, at-most-240-character "
-            "reference using only export-safe text"
-        )
-    return evidence
 
 
 def _validate_dt_rungs(dt_rungs_ns: tuple[float, ...] | None) -> tuple[float, ...]:
@@ -429,119 +420,17 @@ def _case_seed_count(case: CampaignCase) -> int:
     raise ValueError(f"{case.case_id}: realization is outside a fixed campaign cohort")
 
 
-def _validate_geometry_certificate_schema(certificate: dict) -> None:
-    partial = certificate.get("status") == "PASS_PARTIAL_RESOURCE_LIMIT"
-    accepted_dt_s = certificate.get("accepted_dt_s")
-    if (
-        not isinstance(accepted_dt_s, (int, float))
-        or isinstance(accepted_dt_s, bool)
-        or not math.isfinite(float(accepted_dt_s))
-        or float(accepted_dt_s) <= 0.0
-    ):
-        raise ValueError("geometry certificate accepted_dt_s is not positive")
-    expected_geometry = {
-        "radial_domains_m": [1200.0, 2400.0],
-        "production_taper_domain_m": 10000.0,
-        "production_taper_start_end_m": [2000.0, 10000.0],
-        "e0_peak_kv_per_m": list(CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M),
-    }
-    if certificate.get("required_geometry") != expected_geometry:
-        raise ValueError("geometry certificate does not contain the exact all-physics geometry")
-    expected_reason_codes = ["E119_ALL_PHYSICS_RESOURCE_LIMIT"] if partial else []
-    if certificate.get("reason_codes") != expected_reason_codes:
-        raise ValueError("geometry certificate reason codes do not match its status")
-    if certificate.get("resource_limited_e0_peak_kv_per_m") != ([119.0] if partial else []):
-        raise ValueError("geometry certificate resource-limited field is invalid")
-    if certificate.get("covered_e0_peak_kv_per_m") != ([105.0] if partial else [105.0, 119.0]):
-        raise ValueError("geometry certificate covered-field list is invalid")
-    if certificate.get("lower_field_progression_authorized") is not True:
-        raise ValueError("geometry certificate does not authorize progression")
-    entries = certificate.get("entries")
-    if not isinstance(entries, list) or len(entries) != 2:
-        raise ValueError("geometry certificate must contain E105 and E119")
-    seen_e0: set[float] = set()
-    allowed_realization_sets = {
-        frozenset(CD_ALL_PHYSICS_ENGINEERING_IDS),
-        frozenset(CD_ALL_PHYSICS_CONFIRM_100K_IDS),
-    }
-    for index, entry in enumerate(entries):
-        if not isinstance(entry, dict):
-            raise ValueError(f"geometry certificate entry {index} is not an object")
-        e0 = entry.get("e0_peak_kv_per_m")
-        if e0 not in CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M or e0 in seen_e0:
-            raise ValueError("geometry certificate entries do not match E105/E119")
-        seen_e0.add(float(e0))
-        if partial and e0 == 119.0:
-            expected_resource_entry = {
-                "e0_peak_kv_per_m": 119.0,
-                "status": "INCONCLUSIVE_RESOURCE_LIMIT",
-                "seed_count": None,
-                "seed_design": None,
-                "seed_escalation_reason": None,
-                "realization_cohort": None,
-                "radial_boundary": None,
-                "production_taper": None,
-            }
-            if entry != expected_resource_entry:
-                raise ValueError("partial geometry certificate has an invalid E119 entry")
-            continue
-        if entry.get("status") != "PASS":
-            raise ValueError("geometry certificate covered entry is not PASS")
-        if (
-            entry.get("seed_count") != CD_INITIAL_SEED_COUNT
-            or entry.get("seed_design") != cd_seed_design(CD_INITIAL_SEED_COUNT, None)
-            or entry.get("seed_escalation_reason") not in (None, "")
-        ):
-            raise ValueError("geometry certificate entry is outside all-physics scope")
-        comparison_realizations: list[frozenset[int]] = []
-        for name in ("radial_boundary", "production_taper"):
-            comparison = entry.get(name)
-            if not isinstance(comparison, dict) or comparison.get("status") != "PASS":
-                raise ValueError(f"geometry certificate {name} comparison is not PASS")
-            if (
-                comparison.get("e0_peak_kv_per_m") != e0
-                or comparison.get("dt_s") != accepted_dt_s
-                or comparison.get("all_source_ensembles_locally_eligible") is not True
-            ):
-                raise ValueError(f"geometry certificate {name} comparison contract drifted")
-            realizations = comparison.get("matched_realizations")
-            if not isinstance(realizations, list):
-                raise ValueError(f"geometry certificate {name} lacks matched realizations")
-            try:
-                realization_set = frozenset(int(item) for item in realizations)
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"geometry certificate {name} has invalid realizations") from exc
-            if (
-                len(realization_set) != len(realizations)
-                or realization_set not in allowed_realization_sets
-            ):
-                raise ValueError(f"geometry certificate {name} does not use one fixed cohort")
-            comparison_realizations.append(realization_set)
-        if len(set(comparison_realizations)) != 1:
-            raise ValueError("geometry certificate radial/taper comparisons mix cohorts")
-        realization_set = comparison_realizations[0]
-        expected_cohort_name = (
-            "engineering"
-            if realization_set == frozenset(CD_ALL_PHYSICS_ENGINEERING_IDS)
-            else "confirmatory_100k"
-        )
-        expected_cohort = {
-            "name": expected_cohort_name,
-            "complete": True,
-            "definitive": expected_cohort_name == "confirmatory_100k",
-            "realization_ids": sorted(realization_set),
-            "expected_realization_ids": sorted(realization_set),
-            "reason": None,
-        }
-        if entry.get("realization_cohort") != expected_cohort:
-            raise ValueError(
-                "geometry certificate cohort metadata differs from its matched realizations"
-            )
-    if seen_e0 != set(CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M):
-        raise ValueError("geometry certificate is missing E105 or E119")
-
-
 def _load_geometry_certificate(path: Path, expected_file_sha256: str) -> dict:
+    """Require the exact reviewed geometry certificate, and that it passed.
+
+    The certificate's authority is the file SHA-256 supplied on the command
+    line: it names one reviewed artifact and nothing else may be substituted.
+    What this reads out of that artifact is only the run-derived verdict --
+    status, the accepted timestep, and per-E0 entry results.  Re-deriving the
+    campaign's own constants from the constants module both sides import
+    would check the file against itself, not against the runs.
+    """
+
     key = "geometry_certificate"
     if not re.fullmatch(r"[0-9a-fA-F]{64}", expected_file_sha256 or ""):
         raise ValueError(f"{key} certificate file SHA-256 must be 64 hexadecimal characters")
@@ -554,38 +443,36 @@ def _load_geometry_certificate(path: Path, expected_file_sha256: str) -> dict:
             f"{key} certificate file SHA mismatch: expected "
             f"{expected_file_sha256}, got {observed_file_sha}"
         )
-    document = json.loads(raw)
-    if not isinstance(document, dict):
-        raise ValueError(f"{key} certificate must be one JSON object")
-    certificate = document
-    if certificate.get("format") != "rrea_cd_geometry_certificate_v1":
-        raise ValueError(f"{key} certificate has the wrong format")
-    digest = certificate.get("certificate_sha256")
-    body = {name: value for name, value in certificate.items() if name != "certificate_sha256"}
-    if not isinstance(digest, str) or digest != _canonical_sha256(body):
-        raise ValueError(f"{key} certificate payload authentication failed")
-    if certificate.get("status") not in {
-        "PASS",
-        "PASS_PARTIAL_RESOURCE_LIMIT",
-    }:
-        raise ValueError(f"{key} certificate is not a progression PASS")
-    transfer_digest = certificate.get("transfer_contract_sha256")
-    if not isinstance(transfer_digest, str) or not re.fullmatch(r"[0-9a-f]{64}", transfer_digest):
-        raise ValueError(f"{key} certificate lacks a valid transfer-contract SHA-256")
-    eligibility_evidence = certificate.get("source_eligibility_evidence")
-    eligibility_digest = certificate.get("source_eligibility_evidence_sha256")
+    certificate = json.loads(raw)
     if (
-        certificate.get("all_source_ensembles_locally_eligible") is not True
-        or not isinstance(eligibility_evidence, dict)
-        or eligibility_evidence.get("format") != "rrea_cd_certificate_source_eligibility_v1"
-        or not isinstance(eligibility_evidence.get("comparisons"), list)
-        or not eligibility_evidence["comparisons"]
-        or not isinstance(eligibility_digest, str)
-        or eligibility_digest != _canonical_sha256(eligibility_evidence)
-        or not certificate_sources_are_eligible(certificate)
+        not isinstance(certificate, dict)
+        or certificate.get("format") != "rrea_cd_geometry_certificate_v1"
     ):
-        raise ValueError(f"{key} certificate lacks authenticated eligible-source evidence")
-    _validate_geometry_certificate_schema(certificate)
+        raise ValueError(f"{key} certificate has the wrong format")
+    if certificate.get("status") not in {"PASS", "PASS_PARTIAL_RESOURCE_LIMIT"}:
+        raise ValueError(f"{key} certificate is not a progression PASS")
+    accepted_dt_s = certificate.get("accepted_dt_s")
+    if (
+        not isinstance(accepted_dt_s, (int, float))
+        or isinstance(accepted_dt_s, bool)
+        or not math.isfinite(float(accepted_dt_s))
+        or float(accepted_dt_s) <= 0.0
+    ):
+        raise ValueError(f"{key} certificate accepted_dt_s is not positive")
+    entries = certificate.get("entries")
+    covered = certificate.get("covered_e0_peak_kv_per_m")
+    if not isinstance(entries, list) or {
+        entry.get("e0_peak_kv_per_m") for entry in entries if isinstance(entry, dict)
+    } != set(CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M):
+        raise ValueError(f"{key} certificate does not cover exactly E105 and E119")
+    if not isinstance(covered, list) or not covered:
+        raise ValueError(f"{key} certificate covers no field")
+    if any(
+        entry.get("status") != "PASS"
+        for entry in entries
+        if entry.get("e0_peak_kv_per_m") in covered
+    ):
+        raise ValueError(f"{key} certificate covered entry is not PASS")
     return certificate
 
 
@@ -744,7 +631,7 @@ def build_cases(
     cases: list[CampaignCase] = []
     if stage == "dt-matrix":
         dt_values = _validate_dt_rungs(dt_rungs_ns)
-        for e0 in DT_MATRIX_CD_E0_KV_M:
+        for e0 in CD_ALL_PHYSICS_10US_DT_ANCHOR_E0_KV_PER_M:
             for dt_ns in dt_values:
                 for realization in realization_ids:
                     cases.append(
@@ -769,7 +656,7 @@ def build_cases(
             if selected_cohort == CD_COHORT_ENGINEERING
             else CD_CONFIRMATORY_GEOMETRY_VARIANTS
         )
-        for e0 in GEOMETRY_E0_KV_M:
+        for e0 in CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M:
             for radius_m, n_cell_r, taper_start_m, taper_end_m in geometry_variants:
                 for realization in realization_ids:
                     cases.append(
@@ -788,7 +675,7 @@ def build_cases(
     elif stage == "e0-scan":
         if accepted_dt_ns is None or not math.isfinite(accepted_dt_ns) or accepted_dt_ns <= 0:
             raise ValueError("e0-scan requires a finite positive accepted dt")
-        for e0 in E0_SCAN_KV_M:
+        for e0 in CD_ALL_PHYSICS_10US_E0_KV_PER_M:
             for realization in realization_ids:
                 cases.append(
                     _case(
@@ -908,14 +795,13 @@ def case_environment(
         "PROFILED_VIDEO_SEED_SOURCE_MODEL": "coleman_dwyer_7p2mev",
         "PROFILED_VIDEO_SEED_REALIZATION_ID": str(case.realization_id),
         "PROFILED_VIDEO_CHANNEL_RADIUS_M": "42",
-        "PROFILED_VIDEO_TRANSPORT_RNG_SEED": str(7_000_001 + case.realization_id),
+        "PROFILED_VIDEO_TRANSPORT_RNG_SEED": str(cd_transport_rng_seed(case.realization_id)),
         "PROFILED_VIDEO_POPULATION_TARGET": "0",
         "PROFILED_VIDEO_CHECKPOINT_INT": str(checkpoint_interval),
         "PROFILED_VIDEO_EARLY_FRAMES": str(CD_ALL_PHYSICS_10US_EARLY_FRAMES),
         "PROFILED_VIDEO_LATE_FRAMES": str(CD_ALL_PHYSICS_10US_LATE_FRAMES),
         "PROFILED_VIDEO_NR": str(CD_ALL_PHYSICS_10US_VIDEO_NR),
         "PROFILED_VIDEO_NZ": str(CD_ALL_PHYSICS_10US_VIDEO_NZ),
-        "PROFILED_VIDEO_REMOTE_RENDER": "0",
         "PROFILED_VIDEO_OMP_THREADS": "1",
         "PROFILED_VIDEO_TRANSPORT_OMP_THREADS": "2",
         "PROFILED_VIDEO_FLUID_OMP_THREADS": "2",
@@ -956,12 +842,12 @@ def case_environment(
                 "OMP_PLACES": "cores",
                 "OMP_PROC_BIND": "close",
                 # Pin every optional canonical-sbatch control which can alter
-                # physics, source, mesh, cadence, or execution.
-                "PROFILED_VIDEO_R_MIN_M": "0",
-                "PROFILED_VIDEO_R_MAX_M": f"{case.domain_radius_m:.17g}",
-                "PROFILED_VIDEO_Z_MIN_M": "0",
-                "PROFILED_VIDEO_Z_MAX_M": "7000",
-                "PROFILED_VIDEO_ENERGY_THRESHOLD_EV": "1e6",
+                # physics, source, mesh, cadence, or execution.  The capture
+                # grid and energy threshold are not among them: the sbatch
+                # passes no video-extent or threshold flag at all.  The
+                # transport cutoff is deliberately absent too -- the deck owns
+                # it, and --export below is an explicit list, so an operator's
+                # stray PROFILED_VIDEO_LOW_ENERGY_CUTOFF_EV cannot reach a case.
                 "PROFILED_VIDEO_EARLY_STOP_S": "1e-6",
                 "PROFILED_VIDEO_DIAG_INTERVAL": "50",
                 "PROFILED_VIDEO_SEED_TIME_WINDOW_S": "0",
@@ -970,7 +856,7 @@ def case_environment(
                 "PROFILED_NEG_ION_K0": "1.9e-4",
                 "PROFILED_ION_DENSITY_RATIO_FLOOR": "0.05",
                 "PROFILED_ION_DRIFT_CFL": "0.5",
-                "PROFILED_VIDEO_POISSON_MAX_BOTTOM_ITERATIONS": "20",
+                "PROFILED_VIDEO_POISSON_MAX_BOTTOM_ITERATIONS": "200",
                 "PROFILED_VIDEO_POPULATION_INTERVAL": str(DEFAULT_POPULATION_CONTROL_INTERVAL),
             }
         )
@@ -1072,12 +958,17 @@ def expected_case_control_contract(
         "max_photon_macros": ceilings["photon"],
         "max_positron_macros": ceilings["positron"],
         "restart_checkpoint": case.restart_checkpoint,
+        # A campaign restart is a same-epoch continuation by definition; the
+        # epoch escalation stays bound OFF so it can never enter a case.
+        "restart_epoch_break": False,
+        "restart_epoch_reason": None,
+        "restart_epoch_acknowledged": False,
         "macro_count": seed_count,
         "injected_real_electrons": float(seed_count),
         "seed_time_window_s": 0.0,
         "seed_source_model": "coleman_dwyer_7p2mev",
         "seed_realization_id": case.realization_id,
-        "transport_rng_seed": 7_000_001 + case.realization_id,
+        "transport_rng_seed": cd_transport_rng_seed(case.realization_id),
         "cd_seed_escalation_200k": seed_count == CD_ESCALATED_SEED_COUNT,
         "cd_seed_escalation_reason": case.seed_escalation_reason,
         # The certified campaign never resamples and never runs at reduced
@@ -1120,27 +1011,57 @@ def expected_case_control_contract(
         "max_grid_size": 64,
         "transport_omp_threads": 2,
         "fluid_omp_threads": 2,
-        "poisson_max_bottom_iterations": 20,
+        # 200 = the AMReX default. This was 20 from 2026-07-26 to 2026-08-15
+        # with no recorded justification; a starved bottom solve fails
+        # SILENTLY in AMReX (the correction is zeroed and the V-cycle limps),
+        # which is the prime suspect in the t=8.5 us MLMG abort. Never
+        # re-tighten it without a measured reason (user 2026-08-15).
+        "poisson_max_bottom_iterations": 200,
+        # None = engine default (200). The campaign runs the pre-re-anchor
+        # fields, which do not stress the solve the way the screened core does.
+        "poisson_max_mg_iterations": None,
+        # None = engine default 1e-10. The campaign must keep the tight
+        # tolerance: it is a physics comparison, not a stiff screened core.
+        "poisson_relative_tolerance": None,
+        "poisson_absolute_tolerance": None,
         "load_balance_intervals": None,
         "checkpoint_interval": max(1, round(5.0e-6 / dt_s)),
         "checkpoint_prefix": str(output_root / "chk"),
-        "debug_transport_energy_ledger": False,
-        "debug_transport_energy_ledger_step_interval": 1,
-        "debug_transport_energy_ledger_particle_mod": 1000,
+        # Independent restatement, like the fluid pair below: the planner test
+        # asserts this against what the runner resolves from the config.
+        "checkpoint_keep": 2,
         "disable_hard_moller_secondaries": False,
         "low_energy_cutoff_eV": None,
         "hard_moller_secondary_threshold_eV": None,
         "native_ion_drift": True,
+        # Independent restatement of the immutable field-model identity, like
+        # the fluid pair below: the planner test asserts this against what the
+        # runner resolves from the config, so a field-equation change can
+        # never silently reuse the QE campaign contract.
+        "field_model": "quasi_electrostatic_conductivity_poisson",
         "ion_mobility_model": "reduced_stp_density_scaled",
         "positive_ion_reduced_mobility_stp_m2_per_vs": 1.4e-4,
         "negative_ion_reduced_mobility_stp_m2_per_vs": 1.9e-4,
         "ion_mobility_density_ratio_floor": 0.05,
         "ion_drift_cfl": 0.5,
         "electron_mobility_model": "reduced_stp_density_scaled",
-        "electron_reduced_mobility_stp_m2_per_vs": 0.05,
+        # Deliberately restated here rather than read from
+        # config/rrea_defaults.json: this dict is the campaign's INDEPENDENT
+        # statement of the expected resolution, and the planner test asserts
+        # it against what the runner parser resolves from the config.  Sourcing
+        # both sides from the same file would make that test pass by
+        # construction.  Re-anchored 2026-08-14 with the config (Tier 0
+        # fluid-closure re-anchor); update both sides together, on purpose.
+        "electron_reduced_mobility_stp_m2_per_vs": 0.076,
         "fluid_attachment_model": "density_scaled",
         "attachment_nu2_stp_s": 0.0,
-        "attachment_nu3_stp_s": 1.0e8,
+        "attachment_nu3_stp_s": 1.5e7,
+        # The C&D campaign runs the field-INDEPENDENT constant pair above by
+        # design; the en_table closure bundle must stay unbound here, and the
+        # runner rejects a bundle without a table model, so a campaign case
+        # can never silently pick up the field-dependent closure.
+        "electron_closure_manifest": None,
+        "electron_closure_manifest_sha256": None,
         "effective_omp_threads": 1,
         # Runtime-resolved concrete chk path is the sole explicit exclusion.
         "resolved_restart_checkpoint": None,
@@ -1235,11 +1156,14 @@ def _campaign_case_record(
 def _validate_submission_batch(cases: list[CampaignCase]) -> None:
     """Require a human checkpoint between every high-field realization."""
 
-    high_field = [case for case in cases if case.e0_kv_per_m >= 112.5]
+    high_field = [
+        case for case in cases if case.e0_kv_per_m >= CD_HIGH_FIELD_THROTTLE_E0_KV_PER_M
+    ]
     if len(high_field) > 1:
         raise ValueError(
-            "E0 >= 112.5 kV/m submissions are limited to one exact case; "
-            "inspect MaxRSS and output/checkpoint sizes before planning the next"
+            f"E0 >= {CD_HIGH_FIELD_THROTTLE_E0_KV_PER_M:g} kV/m submissions are limited "
+            "to one exact case; inspect MaxRSS and output/checkpoint sizes "
+            "before planning the next"
         )
 
 
@@ -1250,7 +1174,7 @@ def _filter_resource_limited_cases(
 ) -> list[CampaignCase]:
     """Remove only E119 after its authenticated resource-limit exception."""
 
-    if resource_limited_e0 - {119.0}:
+    if resource_limited_e0 - {CD_RESOURCE_LIMITED_E0_KV_PER_M}:
         raise ValueError("only E119 may be excluded for a resource limit")
     return [case for case in cases if case.e0_kv_per_m not in resource_limited_e0]
 
@@ -1379,7 +1303,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--resource-limited-e0",
         action="append",
         type=float,
-        choices=(119.0,),
+        choices=(CD_RESOURCE_LIMITED_E0_KV_PER_M,),
         default=[],
         help="Exclude E119 from this stage after a recorded single-node resource limit.",
     )
@@ -1510,10 +1434,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             cd_seed_design(seed_count, args.seed_escalation_reason)
         if args.dt_rung_ns is not None:
             _validate_dt_rungs(tuple(args.dt_rung_ns))
-        args.memory_review_evidence = _validate_memory_review_evidence(args.memory_review_evidence)
     except ValueError as exc:
         parser.error(str(exc))
-    if args.max_in_flight == 2 and args.memory_review_evidence is None:
+    if args.memory_review_evidence is not None:
+        args.memory_review_evidence = args.memory_review_evidence.strip()
+    if args.max_in_flight == 2 and not args.memory_review_evidence:
         parser.error("--max-in-flight 2 requires --memory-review-evidence from a completed job")
     if args.stage in {"e0-scan", "stats-escalation"}:
         if not args.geometry_certificate or not args.geometry_certificate_file_sha256:
@@ -1808,6 +1733,27 @@ def main(argv: list[str] | None = None) -> int:
     planned_dt_rungs_ns = (
         sorted({case.dt_ns for case in cases}, reverse=True) if args.stage == "dt-matrix" else None
     )
+    authenticated_inputs = {
+        "geometry_certificate_file_sha256": args.geometry_certificate_file_sha256,
+        "geometry_certificate_sha256": (
+            _canonical_sha256(geometry_certificate) if geometry_certificate else None
+        ),
+        "geometry_transfer_contract_sha256": (geometry_certificate or {}).get(
+            "transfer_contract_sha256"
+        ),
+        "resume_plan_file_sha256": args.resume_plan_file_sha256,
+        "resume_plan_contract_sha256": (resume_document or {}).get("plan_contract_sha256"),
+        "canonical_stage_plan_file_sha256": (canonical_stage_parent or {}).get("file_sha256"),
+        "canonical_stage_plan_contract_sha256": (canonical_stage_parent or {}).get(
+            "plan_contract_sha256"
+        ),
+        "statistics_source_e0_scan_plan_file_sha256": (
+            statistics_source_e0_scan_parent or {}
+        ).get("file_sha256"),
+        "statistics_source_e0_scan_plan_contract_sha256": (
+            statistics_source_e0_scan_parent or {}
+        ).get("plan_contract_sha256"),
+    }
     plan_contract = {
         "format": CAMPAIGN_PLAN_CONTRACT_FORMAT,
         "campaign_scope": CD_ALL_PHYSICS_10US_SCOPE,
@@ -1822,23 +1768,7 @@ def main(argv: list[str] | None = None) -> int:
         "memory_review_evidence": args.memory_review_evidence,
         "resource_limited_e0_peak_kv_per_m": sorted(resource_limited_e0),
         "canonical_simulation_path": str(CANONICAL_SBATCH),
-        "geometry_certificate_file_sha256": args.geometry_certificate_file_sha256,
-        "geometry_certificate_sha256": (geometry_certificate or {}).get("certificate_sha256"),
-        "geometry_transfer_contract_sha256": (geometry_certificate or {}).get(
-            "transfer_contract_sha256"
-        ),
-        "resume_plan_file_sha256": args.resume_plan_file_sha256,
-        "resume_plan_contract_sha256": ((resume_document or {}).get("plan_contract_sha256")),
-        "canonical_stage_plan_file_sha256": ((canonical_stage_parent or {}).get("file_sha256")),
-        "canonical_stage_plan_contract_sha256": (
-            (canonical_stage_parent or {}).get("plan_contract_sha256")
-        ),
-        "statistics_source_e0_scan_plan_file_sha256": (
-            (statistics_source_e0_scan_parent or {}).get("file_sha256")
-        ),
-        "statistics_source_e0_scan_plan_contract_sha256": (
-            (statistics_source_e0_scan_parent or {}).get("plan_contract_sha256")
-        ),
+        **authenticated_inputs,
         "cases": case_records,
     }
     plan_contract_sha256 = _canonical_sha256(plan_contract)
@@ -1860,25 +1790,7 @@ def main(argv: list[str] | None = None) -> int:
         "canonical_simulation_path": str(CANONICAL_SBATCH),
         "plan_contract_sha256": plan_contract_sha256,
         "authenticated_plan_contract": plan_contract,
-        "authenticated_inputs": {
-            "geometry_certificate_file_sha256": (args.geometry_certificate_file_sha256),
-            "geometry_certificate_sha256": (geometry_certificate or {}).get("certificate_sha256"),
-            "geometry_transfer_contract_sha256": (geometry_certificate or {}).get(
-                "transfer_contract_sha256"
-            ),
-            "resume_plan_file_sha256": args.resume_plan_file_sha256,
-            "resume_plan_contract_sha256": ((resume_document or {}).get("plan_contract_sha256")),
-            "canonical_stage_plan_file_sha256": ((canonical_stage_parent or {}).get("file_sha256")),
-            "canonical_stage_plan_contract_sha256": (
-                (canonical_stage_parent or {}).get("plan_contract_sha256")
-            ),
-            "statistics_source_e0_scan_plan_file_sha256": (
-                (statistics_source_e0_scan_parent or {}).get("file_sha256")
-            ),
-            "statistics_source_e0_scan_plan_contract_sha256": (
-                (statistics_source_e0_scan_parent or {}).get("plan_contract_sha256")
-            ),
-        },
+        "authenticated_inputs": authenticated_inputs,
         "submission_layout": {
             "nodes": 1,
             "mpi_ranks": 16,

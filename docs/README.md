@@ -8,28 +8,40 @@ reviews, migration plans, benchmark narratives, and superseded runbooks.
 
 - `RREA_WARPX_AMREX_ARCHITECTURE_GUIDE.tex`: current physics/software
   architecture, including its source-defined data-flow diagram.
-- `RREA_RERUN_GUIDE.md`: the current local validation and all-physics
-  Coleman-Dwyer campaign workflow.
+- `rrea_pic_explainer.tex`: narrative explainer of how RREA with feedback is
+  simulated in the RZ particle-in-cell code and how the radio and optical
+  signals are extracted from it. Shares the architecture guide's colour
+  grammar; it explains, it does not define — the guide stays authoritative.
+- `RREA_RERUN_GUIDE.md`: the current local validation, restart contract,
+  OLIVIA capture submission, and all-physics Coleman-Dwyer campaign
+  workflow.
 - `OLIVIA_CONNECTION_AND_2FA.md`: the single OLIVIA connection and
   authentication procedure.
 - `OLIVIA_COMMAND_WORKFLOW_NOTES.md`: source transfer, Slurm build/run,
-  monitoring, quota, and retrieval procedures.
+  monitoring, quota, retrieval, and the ordered capture-to-deliverable
+  procedure (reduce on the host, render, pull, draw).
 
 Generated LaTeX files and rendered PDFs are local artifacts, not additional
 sources of truth.
 
-## Deliverable output folders (fixed, no exceptions)
+## Literature
 
-- Every "radio" figure PNG lands in `C:\Users\david\Desktop\e125_radio` —
-  ALWAYS that folder, never a side folder, never a renamed variant. These
-  are really multi-wavelength figures (radio/EFCM panels plus the 337/777 nm
-  photometer and ER-2 irradiance panels on one timeline); "radio" is the
-  historical name and stays.
-- Every rendered video MP4 lands in `C:\Users\david\Desktop\e125_videos`.
-- Outdated products are cleaned up or overwritten in place in those folders —
-  overwriting old files is fine and preferred over letting them accumulate.
-  Mid-run (partial) products carry a `PREFINAL_t<NNN>us` marker in the
-  filename; `FINAL` is reserved for completed runs. Location never varies.
+`docs/papers/` holds the cited source papers and is the only place they live.
+It is tracked (private remote), via a `!docs/papers/` exception to the blanket
+`*.pdf` ignore, and `*.pdf binary` in `.gitattributes` keeps the bytes exact.
+Compiled PDFs of the `.tex` documents above stay untracked: they are build
+products, not sources. When code or a doc cites a paper, cite the repo path.
+
+## Deliverable output folders
+
+Two folders, both in the repo root and both gitignored (products, not sources):
+`e125_radio` for figure PNGs and their companion CSVs, `e125_videos` for the
+MP4s. They moved here from the Desktop on 2026-08-15; captures now run locally,
+so keeping products beside the repo that made them beats a path outside it.
+
+The rules that govern what goes in them -- overwrite in place, FINAL naming,
+one file per video, the frozen figure layout -- are policy in `AGENTS.md`,
+"Deliverable outputs".
 
 ## External dependency: cloudscat
 
@@ -53,8 +65,8 @@ closed-form check reproduces `sum(Q)/(4 pi d^2)` to machine precision.
 The frozen transport package, the exactly-1.0 physical scales, the all-physics
 10 us Coleman-Dwyer contract and its label, the cumulative signed
 local-runaway plane-flux observable, the shared 276/284 interval, realization
-statistics, feedback contamination, the sub-5-percent bremsstrahlung drag
-undercount, the Geant4-anchored (not Geant4) status, and fail-closed
+statistics, feedback contamination, the manifest-owned tracked-bremsstrahlung cut and its
+undercount caveat, the Geant4-anchored (not Geant4) status, and fail-closed
 checkpoint/configuration epochs are all specified in `AGENTS.md`. They are not
 restated here, so there is one place to change them.
 

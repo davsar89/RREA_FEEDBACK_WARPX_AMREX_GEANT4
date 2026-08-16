@@ -68,6 +68,10 @@ CD_ALL_PHYSICS_10US_E0_KV_PER_M = (
 CD_ALL_PHYSICS_10US_DT_ANCHOR_E0_KV_PER_M = (90.0, 105.0, 119.0)
 CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M = (105.0, 119.0)
 CD_ALL_PHYSICS_10US_ENDPOINT_MAX_E0_KV_PER_M = 100.0
+# The single field a recorded single-node resource limit may leave uncovered,
+# and the single field above which one case may be submitted at a time.
+CD_RESOURCE_LIMITED_E0_KV_PER_M = 119.0
+CD_HIGH_FIELD_THROTTLE_E0_KV_PER_M = 112.5
 CD_COHORT_ENGINEERING = "engineering"
 CD_COHORT_CONFIRMATORY_100K = "confirmatory_100k"
 CD_COHORT_CONFIRMATORY_200K = "confirmatory_200k"
@@ -112,6 +116,11 @@ CD_ALL_PHYSICS_10US_VIDEO_NZ = 128
 CD_ALL_PHYSICS_10US_EARLY_FRAMES = 2
 CD_ALL_PHYSICS_10US_LATE_FRAMES = 2
 CD_RETIRED_WARPX_PHYSICS_CONTROLS = (
+    # Retired 2026-07-30: photon feedback and positron transport are
+    # physical and unconditional.  Rejected by PRESENCE at any value --
+    # the engine does the same, so a deck cannot appear to disable them.
+    "rrea.photon_feedback",
+    "rrea.enable_positron_transport",
     "rrea.debug_disable_photon_feedback",
     "rrea.hard_moller_mfp_scale",
     "rrea.electron_collision_loss_scale",
@@ -200,6 +209,12 @@ def cd_all_physics_cohort_name(realization_id: int, seed_count: int) -> str:
             f"{expected_seed_count} unit-weight seeds"
         )
     return cohort
+
+
+def cd_transport_rng_seed(realization_id: int) -> int:
+    """The one campaign rule mapping a realization id to its transport seed."""
+
+    return 7_000_001 + int(realization_id)
 
 
 def cd_all_physics_result_class(e0_kv_per_m: float) -> str:
@@ -298,7 +313,7 @@ def validate_cd_all_physics_10us_controls(
     cohort = cd_all_physics_cohort_name(realization_id, seed_count)
     if injected_electrons != float(seed_count):
         raise ValueError("all-physics C&D seeds must have unit physical weight")
-    if transport_rng_seed != 7_000_001 + realization_id:
+    if transport_rng_seed != cd_transport_rng_seed(realization_id):
         raise ValueError("transport RNG seed must equal 7000001 + seed realization id")
     escalated = seed_count == CD_ESCALATED_SEED_COUNT
     if _bool_value(resolved_driver_arguments["cd_seed_escalation_200k"]) is not escalated:
@@ -361,10 +376,6 @@ def validate_cd_all_physics_10us_controls(
                 f"{key} is a sensitivity control and is forbidden in {CD_ALL_PHYSICS_10US_SCOPE}"
             )
 
-    required_true_if_present = (
-        "rrea.photon_feedback",
-        "rrea.enable_positron_transport",
-    )
     required_false_if_present = (
         "rrea.debug_disable_hard_moller_secondaries",
         "rrea.debug_disable_transport",
@@ -372,9 +383,6 @@ def validate_cd_all_physics_10us_controls(
         "rrea.debug_disable_field_copyback",
         "rrea.debug_fixed_ionization_source",
     )
-    for key in required_true_if_present:
-        if key in extra and _bool_value(extra[key]) is not True:
-            raise ValueError(f"{key} may not disable production physics")
     for key in required_false_if_present:
         if key in extra and _bool_value(extra[key]) is not False:
             raise ValueError(f"{key} may not disable production physics")
@@ -463,6 +471,9 @@ CD_CAMPAIGN_DRIVER_ARGUMENT_KEYS = (
     "max_photon_macros",
     "max_positron_macros",
     "restart_checkpoint",
+    "restart_epoch_break",
+    "restart_epoch_reason",
+    "restart_epoch_acknowledged",
     "macro_count",
     "injected_real_electrons",
     "seed_time_window_s",
@@ -513,13 +524,18 @@ CD_CAMPAIGN_DRIVER_ARGUMENT_KEYS = (
     "load_balance_intervals",
     "checkpoint_interval",
     "checkpoint_prefix",
-    "debug_transport_energy_ledger",
-    "debug_transport_energy_ledger_step_interval",
-    "debug_transport_energy_ledger_particle_mod",
+    "checkpoint_keep",
+    "poisson_max_mg_iterations",
+    "poisson_relative_tolerance",
+    "poisson_absolute_tolerance",
     "disable_hard_moller_secondaries",
     "low_energy_cutoff_eV",
     "hard_moller_secondary_threshold_eV",
     "native_ion_drift",
+    # Immutable field-model identity (QE model-scope containment 2026-08):
+    # the campaign binds the field equation like every other physics control,
+    # so a Maxwell-branch runner cannot silently reuse a QE contract.
+    "field_model",
     "ion_mobility_model",
     "positive_ion_reduced_mobility_stp_m2_per_vs",
     "negative_ion_reduced_mobility_stp_m2_per_vs",
@@ -530,6 +546,8 @@ CD_CAMPAIGN_DRIVER_ARGUMENT_KEYS = (
     "fluid_attachment_model",
     "attachment_nu2_stp_s",
     "attachment_nu3_stp_s",
+    "electron_closure_manifest",
+    "electron_closure_manifest_sha256",
     "effective_omp_threads",
     "resolved_restart_checkpoint",
 )

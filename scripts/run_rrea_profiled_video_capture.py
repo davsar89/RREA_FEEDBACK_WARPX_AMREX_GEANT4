@@ -42,6 +42,7 @@ from rrea_cd_contract import (
     cd_population_ceilings,
     cd_diagnostic_seed_design,
     cd_seed_design,
+    cd_transport_rng_seed,
     require_exact_cd_population_ceilings,
     validate_cd_plane_flux_diagnostics,
 )
@@ -50,15 +51,21 @@ from rrea_video_contract import (
     estimate_video_stream_bytes,
     parse_warp_control_points,
     warp_rate_us_per_s_at,
+    ENERGY_THRESHOLD_EV,
     VIDEO_V3_ARRAYS_PER_FRAME as V3_ARRAYS_PER_FRAME,
+    VIDEO_V3_FORMAT,
 )
 from rrea_run_support import (
     CAPTURE_DEFAULTS,
+    CELL_SIZE_M,
+    EARLY_DENSE_WINDOW_S,
+    TAPER_START_DOMAIN_FRACTION,
     DEFAULT_BASE_INPUT,
     DEFAULT_POPULATION_CONTROL_INTERVAL,
     DEFAULT_POPULATION_TARGET_ELECTRON_MACROS,
     DEFAULT_SEED_MACRO_COUNT,
     SCHEMA6_TRANSPORT_MODEL,
+    SUPPORTED_FIELD_MODELS,
     profiled_overrides,
     prepare_fresh_output_directory,
     required_time_steps,
@@ -391,10 +398,10 @@ def video_v3_bytes_per_frame(meta_json: Path, *, context: str) -> int:
             raise SystemExit(
                 f"{context}: {meta_json} is missing required key {key!r}"
             )
-    if capture_meta.get("format") != "rrea_video_frames_binary_v3":
+    if capture_meta.get("format") != VIDEO_V3_FORMAT:
         raise SystemExit(
             f"{context}: {meta_json} has unexpected format "
-            f"{capture_meta.get('format')!r} (want rrea_video_frames_binary_v3)"
+            f"{capture_meta.get('format')!r} (want {VIDEO_V3_FORMAT})"
         )
     arrays = capture_meta.get("arrays_per_frame")
     if arrays != list(V3_ARRAYS_PER_FRAME):
@@ -423,7 +430,9 @@ def video_v3_bytes_per_frame(meta_json: Path, *, context: str) -> int:
     return len(arrays) * nr * nz * real_size
 
 
-def validate_restart_capture(output_dir: Path, chk_step: int) -> int:
+def validate_restart_capture(
+    output_dir: Path, chk_step: int, *, reduced_schema_migration: bool = False
+) -> int:
     """Non-mutating fail-closed presence/consistency checks for a restart
     leg; returns bytes_per_frame.  MUST run (and every other compatibility
     check, e.g. the schedule byte-verification) BEFORE trim_restart_capture
@@ -436,8 +445,25 @@ def validate_restart_capture(output_dir: Path, chk_step: int) -> int:
     """
     video_dir = output_dir / "rrea_video"
     meta_json = video_dir / "video_capture_metadata.json"
+    reduced_csv = output_dir / "rrea_reduced.csv"
+    # A reduced-CSV SCHEMA change is the one sanctioned reason for this stream
+    # to be absent on restart: the engine refuses to append to a stale header
+    # and writes a fresh schema-correct file when none exists, so the
+    # procedure is archive-the-old-file-then-restart. That is only legal on an
+    # epoch break (the escalation that already means "the writer changed"),
+    # and only for this stream -- the frame streams have no schema gate and a
+    # missing one is still corruption (2026-07-18 review fix stands).
+    reduced_absent_ok = reduced_schema_migration and not reduced_csv.exists()
+    if reduced_absent_ok:
+        print(
+            "RESTART DEVIATION (epoch break): rrea_reduced.csv is absent -- "
+            "treating as an archived pre-schema-change stream; the engine "
+            "starts a fresh schema-correct file and this leg's CSV will not "
+            "stitch to the archived one.",
+            flush=True,
+        )
     required_files = (
-        output_dir / "rrea_reduced.csv",
+        *(() if reduced_absent_ok else (reduced_csv,)),
         video_dir / "video_frames.bin",
         meta_json,
         video_dir / "video_frame_metadata.csv",
@@ -452,10 +478,8 @@ def validate_restart_capture(output_dir: Path, chk_step: int) -> int:
     # Content checks (review fix 2026-07-18): existence alone accepted
     # empty/header-only/malformed streams, which the engine would silently
     # extend into an unusable stitched capture.
-    if len(
-        read_csv_step_sequence(
-            output_dir / "rrea_reduced.csv", context="restart"
-        )
+    if not reduced_absent_ok and len(
+        read_csv_step_sequence(reduced_csv, context="restart")
     ) < 1:
         raise SystemExit(
             "restart: rrea_reduced.csv has no data rows; the previous leg "
@@ -538,7 +562,54 @@ _RESTART_COMMAND_MUTABLE_KEYS = {
     "stop_time",
     "amr.restart",
     "my_constants.final_time_s",
+    # chk.intervals is I/O cadence, not physics: args.checkpoint_interval feeds
+    # this token and nothing else -- no seed schedule, no frame schedule, no
+    # physics_config, no rank state -- and writing a checkpoint does not perturb
+    # the state it writes.  It was pinned only because this contract is
+    # deny-by-default.  Keeping it pinned means the cadence can never be
+    # retuned on an in-flight run, which is exactly when you find out you need
+    # to: v14 leg 3 was killed at walltime 143 steps past its last checkpoint
+    # and the 200->80 fix could not be applied without discarding the run.
+    "chk.intervals",
+    # The epoch-break escalation rides exactly one leg and is dropped again on
+    # the next, so both the set and the drop would trip the pinned contract.
+    # Neither token is physics: they only downgrade the engine's restart
+    # identity gates to recorded deviations for that single restore.
+    "rrea.allow_restart_epoch_change",
+    "rrea.restart_epoch_change_reason",
+    # Diagnostic cadences: I/O frequency, same standing as chk.intervals.
+    "rrea.diag_interval",
+    "rrea.mesh_diag_interval",
+    # Box decomposition: layout granularity for the MLMG hierarchy, not
+    # physics (the discretization amr.n_cell IS physics and stays pinned).
+    # The engine's mesh-layout digest still records the change as a deviation
+    # under --restart-epoch-break; this layer just stops refusing first.
+    "amr.max_grid_size",
+    # rrea.field_model IS physics identity -- but the v2 ENGINE owns it (it
+    # sits in the canonical digest, where a change is a hard abort with no
+    # escape), and the v1 engine does not read it at all. Pinning it here too
+    # only deadlocks v1-checkpoint continuations: the merged driver emits the
+    # token, the pre-merge command lacked it, and the strict contract refused
+    # every restart of the live Phase 4 baseline (2026-08-16). Same doctrine
+    # as the poisson family: the engine is the authority, this layer must not
+    # refuse first.
+    "rrea.field_model",
 }
+
+# TECHNICAL vs PHYSICAL (user rule, 2026-08-15): a key is technical if it is
+# not a physical parameter, and every technical key must be retunable from a
+# checkpoint. The whole rrea.poisson_* family is technical -- tolerances,
+# iteration budgets, bottom-solver choice, verbosity -- and NONE of it remains
+# in the engine's CanonicalPhysicsConfiguration (test_poisson_iteration_budget
+# enforces that), so the engine accepts a change and only this contract could
+# refuse one. Enumerating keys here is how rrea.poisson_absolute_tolerance
+# shipped plumbed-but-still-pinned for half a day, so the family is matched by
+# PREFIX. Everything not matched above or here is treated as physical and stays
+# pinned -- deny by default is unchanged.
+# NOTE the accepted trade (user 2026-08-15, "keep in mind"): a tolerance change
+# on restart is recorded only in command_attempts/argv provenance, not as an
+# epoch deviation -- a mixed-accuracy run carries no marker in its own CSV.
+_RESTART_COMMAND_MUTABLE_PREFIXES = ("rrea.poisson_",)
 
 
 def _restart_command_contract(command: list[str]) -> dict[str, str]:
@@ -547,7 +618,9 @@ def _restart_command_contract(command: list[str]) -> dict[str, str]:
         if "=" not in token:
             continue
         key, value = token.split("=", maxsplit=1)
-        if key in _RESTART_COMMAND_MUTABLE_KEYS:
+        if key in _RESTART_COMMAND_MUTABLE_KEYS or key.startswith(
+            _RESTART_COMMAND_MUTABLE_PREFIXES
+        ):
             continue
         if key in contract:
             raise SystemExit(f"restart command contains duplicate override {key!r}")
@@ -626,14 +699,46 @@ def validate_restart_fingerprints(
             if prior_provenance.get(key) != expected
         }
     )
+    # The epoch escalation TOLERATES a mismatch on exactly these keys -- it
+    # never expects one, so carrying the flag through an unchanged leg is a
+    # no-op.  --restart-epoch-break relaxes what the checkpoint WRITER stamped
+    # (rank count, engine build); --restart-epoch-acknowledged (implied by
+    # break) relaxes the write-once leg-1 command.json, which keeps
+    # disagreeing on every later leg of an epoch-broken run.
+    epoch_relaxed = (
+        {"writer_nprocs", "executable_sha256"}
+        if args.restart_epoch_break
+        else set()
+    ) | (
+        {
+            "command.json:ranks",
+            "command.json:warpx_executable_sha256",
+            "command.json:canonical_sbatch_sha256",
+        }
+        if args.restart_epoch_acknowledged
+        else set()
+    )
+    deviations = {
+        key: mismatches.pop(key) for key in sorted(epoch_relaxed & mismatches.keys())
+    }
+    for key, values in deviations.items():
+        print(f"RESTART EPOCH: tolerated deviation {key}: {values}", flush=True)
     if mismatches:
         raise SystemExit(
             "restart: executable/input/profile/rank/manifest/source "
             "fingerprint mismatch: "
             f"{mismatches}; refusing to trim"
         )
-    if checkpoint_metadata.get("physics_config_format") != (
-        "rrea_physics_configuration_v1"
+    # v1 = the pre-2026-08-16 engine (no rrea.field_model in the canonical
+    # identity), v2 = the merged engine. BOTH are valid here: this layer only
+    # needs a format it knows, because the engine's own physics-digest gate is
+    # the authority on compatibility, and it aborts a v1-checkpoint/v2-binary
+    # mix on its own. Pinning v2 alone deadlocked the live Phase 4 baseline on
+    # 2026-08-16: its checkpoints are v1, and the standing no-rebuild rule
+    # forbids producing a v2 engine until that leg completes.
+    if checkpoint_metadata.get("physics_config_format") not in (
+        "rrea_physics_configuration_v1",
+        "rrea_physics_configuration_v2",
     ):
         raise SystemExit("restart: checkpoint physics configuration format is invalid")
     expected_physics_sha = checkpoint_metadata.get("physics_config_sha256")
@@ -667,6 +772,7 @@ def validate_restart_fingerprints(
     return {
         "checkpoint_physics_config_sha256": expected_physics_sha,
         "checkpoint_rank_state_sha256": expected_rank_state_sha,
+        "restart_epoch_deviations": deviations,
         "normalized_command_contract_sha256": hashlib.sha256(
             json.dumps(
                 current_contract, sort_keys=True, separators=(",", ":")
@@ -739,11 +845,17 @@ def trim_restart_capture(
     # aborts after the commit remain possible but harmless: a capture
     # trimmed exactly to the checkpoint step is itself a valid restart
     # state, and this trim is idempotent (re-running drops 0 rows).
+    reduced_csv = output_dir / "rrea_reduced.csv"
     plans = {
-        "rrea_reduced_rows_dropped": (
-            output_dir / "rrea_reduced.csv",
-            plan_csv_trim(output_dir / "rrea_reduced.csv", step),
-        ),
+        # Absent only on a sanctioned schema migration (validated upstream by
+        # validate_restart_capture under --restart-epoch-break): nothing to
+        # trim, the engine writes a fresh schema-correct file.
+        **({} if not reduced_csv.exists() else {
+            "rrea_reduced_rows_dropped": (
+                reduced_csv,
+                plan_csv_trim(reduced_csv, step),
+            ),
+        }),
         "video_frame_metadata_rows_dropped": (
             frame_meta,
             plan_csv_trim(frame_meta, step),
@@ -825,7 +937,7 @@ def trim_restart_capture(
     write_json(output_dir / "restart_trim_log.json", trim_log)
     print(
         f"restart from {chk_dir.name} (step {step}): kept {n_frames} frames, "
-        f"dropped rows reduced={trim_log['rrea_reduced_rows_dropped']} "
+        f"dropped rows reduced={trim_log.get('rrea_reduced_rows_dropped', 'ABSENT(schema migration)')} "
         f"frame_meta={trim_log['video_frame_metadata_rows_dropped']} "
         f"moments={trim_log['particle_moments_rows_dropped']} "
         f"dir_moments={trim_log['field_direction_moments_rows_dropped']}, "
@@ -836,15 +948,33 @@ def trim_restart_capture(
     return trim_log
 
 
-def require_identical_file(fresh_path: Path, existing_path: Path, what: str) -> None:
+def require_identical_file(
+    fresh_path: Path, existing_path: Path, what: str, *, allow_append: bool = False
+) -> bool:
     """Restart legs must regenerate schedules byte-identically (the engine
     strict-matches the seed schedule by SHA256; the frame schedule shapes
-    the video stream)."""
-    if fresh_path.read_bytes() != existing_path.read_bytes():
-        raise SystemExit(
-            f"restart: regenerated {what} differs from the previous leg's "
-            f"({existing_path}); the restart leg must use IDENTICAL flags"
-        )
+    the video stream).
+
+    ``allow_append`` additionally accepts the existing file being an exact byte
+    PREFIX of the regenerated one, and is how a finished run is continued past
+    its original stop_time (200 -> 500 us) instead of being redone from step 0.
+    A prefix is the whole safety argument: capture rows are emitted in step
+    order, so it PROVES every already-captured frame kept both its step and its
+    capture_index -- the index the engine uses to position frames inside
+    video_frames.bin -- and that the longer schedule only appends later ones.
+    Anything else (a moved frame, a changed early window) still fails closed.
+    Returns True when the regenerated file is strictly longer."""
+    fresh = fresh_path.read_bytes()
+    existing = existing_path.read_bytes()
+    if fresh == existing:
+        return False
+    if allow_append and fresh.startswith(existing):
+        return True
+    raise SystemExit(
+        f"restart: regenerated {what} differs from the previous leg's "
+        f"({existing_path}); the restart leg must use IDENTICAL flags"
+        + (", or flags that only APPEND later frames" if allow_append else "")
+    )
 
 
 def linspace(start: float, stop: float, count: int) -> list[float]:
@@ -863,9 +993,14 @@ def build_frame_schedule(
     warp_capture_points: list[tuple[float, float]] | None = None,
     warp_capture_fps: float = 12.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    # Window-neutral segment names: the boundary follows early_stop_s, so
+    # names must not encode times (the old early_0_1us/late_1_100us keys
+    # were wrong for every non-default window).  The renderer is fully
+    # map-driven -- it takes titles and output names from the values, never
+    # from these keys.
     targets = {
-        "early_0_1us": linspace(0.0, early_stop_s, early_frames),
-        "late_1_100us": linspace(early_stop_s, final_time_s, late_frames),
+        "early_dense": linspace(0.0, early_stop_s, early_frames),
+        "late": linspace(early_stop_s, final_time_s, late_frames),
     }
     by_step: dict[int, dict[str, Any]] = {}
     render_segments: dict[str, list[dict[str, Any]]] = {}
@@ -939,14 +1074,14 @@ def build_frame_schedule(
     render_map = {
         "fps": 24,
         "segments": {
-            "early_0_1us": {
+            "early_dense": {
                 "title": f"0 to {early_us:g} us",
-                "frames": render_segments["early_0_1us"],
+                "frames": render_segments["early_dense"],
                 "output": f"profiled_rrea_0_{early_us:g}us_24fps.mp4",
             },
-            "late_1_100us": {
+            "late": {
                 "title": f"{early_us:g} to {final_us:g} us",
-                "frames": render_segments["late_1_100us"],
+                "frames": render_segments["late"],
                 "output": f"profiled_rrea_{early_us:g}_{final_us:g}us_24fps.mp4",
             },
         },
@@ -1051,15 +1186,10 @@ def capture_feature_overrides(
             if args.native_ion_drift
             else []
         ),
-        *(
-            [
-                "rrea.debug_transport_energy_ledger=1",
-                f"rrea.debug_transport_energy_ledger_step_interval={args.debug_transport_energy_ledger_step_interval}",
-                f"rrea.debug_transport_energy_ledger_particle_mod={args.debug_transport_energy_ledger_particle_mod}",
-            ]
-            if args.debug_transport_energy_ledger
-            else []
-        ),
+        # Immutable field-model identity: the engine validates the spelling
+        # and folds it into physics_config v2, so a checkpoint can never be
+        # continued under a different field equation.
+        f"rrea.field_model={args.field_model}",
         # The low-energy fluid electron mobility and attachment scale with the
         # local air density by default (reduced STP mobility / nu2*rho +
         # nu3*rho^2 attachment). Explicit constant/absolute models remain
@@ -1069,6 +1199,16 @@ def capture_feature_overrides(
         f"rrea.fluid_attachment_model={args.fluid_attachment_model}",
         f"rrea.attachment_nu2_stp_s={args.attachment_nu2_stp_s:.17g}",
         f"rrea.attachment_nu3_stp_s={args.attachment_nu3_stp_s:.17g}",
+        # en_table closure models bind their authenticated bundle; the engine
+        # re-hashes the manifest and the table against this pin on every run.
+        *(
+            [
+                f"rrea.electron_closure_manifest={args.electron_closure_manifest}",
+                f"rrea.electron_closure_manifest_sha256={args.electron_closure_manifest_sha256}",
+            ]
+            if getattr(args, "electron_closure_manifest", None) is not None
+            else []
+        ),
         f"amr.max_grid_size={args.max_grid_size}",
         *(
             [f"rrea.transport_omp_threads={args.transport_omp_threads}"]
@@ -1081,8 +1221,43 @@ def capture_feature_overrides(
             else []
         ),
         *(
+            [
+                "rrea.allow_restart_epoch_change=1",
+                f"rrea.restart_epoch_change_reason={args.restart_epoch_reason}",
+            ]
+            if args.restart_epoch_break
+            else []
+        ),
+        *(
             [f"rrea.poisson_max_bottom_iterations={args.poisson_max_bottom_iterations}"]
             if args.poisson_max_bottom_iterations is not None
+            else []
+        ),
+        # The V-cycle budget. The re-anchored closure screens the core to
+        # ~1e-12 of ambient, and that conductivity contrast made MLMG miss its
+        # 1e-10 relative tolerance inside the stock 200 iterations, aborting a
+        # capture at t=8.5 us. Raising the budget keeps the tolerance -- and so
+        # the field accuracy -- untouched, unlike loosening the tolerance.
+        *(
+            [f"rrea.poisson_max_mg_iterations={args.poisson_max_mg_iterations}"]
+            if args.poisson_max_mg_iterations is not None
+            else []
+        ),
+        # Unlike the budget above, this CHANGES THE ANSWER, so it stays in the
+        # engine's canonical configuration and a run that sets it cannot be
+        # restarted from a checkpoint written without it.
+        *(
+            [f"rrea.poisson_relative_tolerance={args.poisson_relative_tolerance:.17g}"]
+            if args.poisson_relative_tolerance is not None
+            else []
+        ),
+        # MLMG stops at max(rtol * |rhs|, atol), so when the RHS itself is
+        # small -- a screened core is exactly that -- the absolute floor is
+        # what the solve is actually chasing, and the relative knob alone
+        # cannot help it.
+        *(
+            [f"rrea.poisson_absolute_tolerance={args.poisson_absolute_tolerance:.17g}"]
+            if args.poisson_absolute_tolerance is not None
             else []
         ),
         *(
@@ -1179,7 +1354,8 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             ),
         )
         restart_bytes_per_frame = validate_restart_capture(
-            args.output_dir, int(restart_chk.name[3:])
+            args.output_dir, int(restart_chk.name[3:]),
+            reduced_schema_migration=bool(args.restart_epoch_break),
         )
         require_restart_video_config_match(args.output_dir, args)
     # Fresh runs defer the (destructive) output-dir wipe until AFTER all the
@@ -1362,16 +1538,21 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         flush=True,
     )
     frame_schedule = args.output_dir / "video_capture_steps.csv"
+    extends_schedule = False
     if restart_chk is not None:
         validate_capture_mutation_paths(args.output_dir, (frame_schedule,))
         with tempfile.TemporaryDirectory(prefix="rrea_restart_frame_probe_") as scratch:
             probe = Path(scratch) / "video_capture_steps.csv"
             write_capture_schedule(probe, capture_rows)
-            require_identical_file(probe, frame_schedule, "frame schedule")
-    else:
+            extends_schedule = require_identical_file(
+                probe, frame_schedule, "frame schedule", allow_append=True
+            )
+    if restart_chk is None or extends_schedule:
         write_capture_schedule(frame_schedule, capture_rows)
     video_dir = args.output_dir / "rrea_video"
-    if restart_chk is None:
+    # The render map must follow an extended schedule too, or the appended
+    # frames are captured into the stream and then never rendered.
+    if restart_chk is None or extends_schedule:
         write_json(args.output_dir / "video_render_map.json", render_map)
 
     max_step = resolve_max_step(args.max_step, args.stop_time_s, args.dt_s)
@@ -1487,6 +1668,14 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             "cd_diagnostic_seed_count": args.cd_diagnostic_seed_count,
             "cd_diagnostic_reason": args.cd_diagnostic_reason,
             "cd_population_resampled": bool(args.cd_allow_population_resampling),
+            "restart_epoch_break": bool(args.restart_epoch_break),
+            "restart_epoch_reason": args.restart_epoch_reason,
+            "restart_epoch_acknowledged": bool(args.restart_epoch_acknowledged),
+            "restart_epoch_deviations": (
+                None
+                if restart_fingerprint_audit is None
+                else restart_fingerprint_audit["restart_epoch_deviations"]
+            ),
             "cd_seed_permutation": (
                 "splitmix64_fisher_yates_v1"
                 if args.seed_source_model == "coleman_dwyer_7p2mev"
@@ -1499,6 +1688,12 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         completion_artifacts_to_invalidate=(
             "profiled_video_capture_summary.json",
             "run_finalized.json",
+        ),
+        checkpoint_rotation=(
+            (args.checkpoint_prefix, args.checkpoint_keep)
+            if args.checkpoint_interval is not None
+            and args.checkpoint_prefix is not None
+            else None
         ),
     )
     video_frame_count = validate_completed_video_capture(
@@ -1542,6 +1737,14 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         # The report must be able to tell either apart from a certified run.
         "cd_population_resampled": bool(args.cd_allow_population_resampling),
         "cd_reduced_statistics_diagnostic": args.cd_diagnostic_seed_count is not None,
+        "restart_epoch_break": bool(args.restart_epoch_break),
+        "restart_epoch_reason": args.restart_epoch_reason,
+        "restart_epoch_acknowledged": bool(args.restart_epoch_acknowledged),
+        "restart_epoch_deviations": (
+            None
+            if restart_fingerprint_audit is None
+            else restart_fingerprint_audit["restart_epoch_deviations"]
+        ),
         "cd_seed_permutation": (
             "splitmix64_fisher_yates_v1"
             if args.seed_source_model == "coleman_dwyer_7p2mev"
@@ -1616,11 +1819,18 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         "negative_ion_reduced_mobility_stp_m2_per_vs": args.negative_ion_reduced_mobility_stp_m2_per_vs,
         "ion_mobility_density_ratio_floor": args.ion_mobility_density_ratio_floor,
         "ion_drift_cfl": args.ion_drift_cfl,
+        "field_model": args.field_model,
         "electron_mobility_model": args.electron_mobility_model,
         "electron_reduced_mobility_stp_m2_per_vs": args.electron_reduced_mobility_stp_m2_per_vs,
         "fluid_attachment_model": args.fluid_attachment_model,
         "attachment_nu2_stp_s": args.attachment_nu2_stp_s,
         "attachment_nu3_stp_s": args.attachment_nu3_stp_s,
+        "electron_closure_manifest": (
+            str(args.electron_closure_manifest)
+            if args.electron_closure_manifest is not None
+            else None
+        ),
+        "electron_closure_manifest_sha256": args.electron_closure_manifest_sha256,
         "frame_schedule": str(frame_schedule),
         "render_map": str(args.output_dir / "video_render_map.json"),
         "final_reduced_row": reduced_rows[-1] if reduced_rows else None,
@@ -1754,6 +1964,31 @@ def parse_args() -> argparse.Namespace:
         "--cd-population-resampling-reason",
         help="Required reason for permitting C&D population resampling (provenance).",
     )
+    parser.add_argument(
+        "--restart-epoch-break",
+        action="store_true",
+        help=(
+            "Continue this restart across a rank-count change and/or an engine "
+            "rebuild: the checkpoint's writer_nprocs and executable "
+            "fingerprints become loudly recorded deviations instead of fatal "
+            "mismatches, here and engine-side. Tolerates a mismatch, never "
+            "expects one. Implies --restart-epoch-acknowledged."
+        ),
+    )
+    parser.add_argument(
+        "--restart-epoch-reason",
+        help="Required reason for --restart-epoch-break (engine token + provenance).",
+    )
+    parser.add_argument(
+        "--restart-epoch-acknowledged",
+        action="store_true",
+        help=(
+            "Acknowledge an earlier epoch break or a canonical-sbatch edit: "
+            "leg-1 command.json is write-once, so its ranks/executable/sbatch "
+            "fingerprints keep disagreeing on every later leg of the run. "
+            "Driver-only; engine gates stay at full strength."
+        ),
+    )
     parser.add_argument("--cd-plane-diagnostics", action="store_true")
     parser.add_argument(
         "--cd-plane-output-interval-s", type=finite_float, default=1.0e-8
@@ -1820,11 +2055,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--diag-interval", type=int, default=None)
     parser.add_argument("--video-nr", type=int, default=None)
     parser.add_argument("--video-nz", type=int, default=None)
-    parser.add_argument("--video-r-min-m", type=finite_float, default=None)
-    parser.add_argument("--video-r-max-m", type=finite_float, default=None)
-    parser.add_argument("--video-z-min-m", type=finite_float, default=None)
-    parser.add_argument("--video-z-max-m", type=finite_float, default=None)
-    parser.add_argument("--energy-threshold-eV", type=finite_float, default=None)
     parser.add_argument("--early-stop-s", type=finite_float, default=None)
     parser.add_argument("--early-frames", type=int, default=None)
     parser.add_argument("--late-frames", type=int, default=None)
@@ -1853,16 +2083,47 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--transport-omp-threads", type=int)
     parser.add_argument("--fluid-omp-threads", type=int)
     parser.add_argument("--poisson-max-bottom-iterations", type=int)
+    parser.add_argument(
+        "--poisson-max-mg-iterations",
+        type=int,
+        default=None,
+        help=(
+            "MLMG V-cycle budget (engine default 200). Raise it when a stiff "
+            "conductivity contrast makes the solve miss its tolerance; that "
+            "keeps the tolerance, and so the field accuracy, unchanged."
+        ),
+    )
+    parser.add_argument(
+        "--poisson-relative-tolerance",
+        type=finite_float,
+        default=None,
+        help=(
+            "MLMG relative tolerance (engine default 1e-10). Loosening this "
+            "trades field accuracy for convergence on a stiff operator. "
+            "Technical, restart-mutable; the change is recorded only in argv "
+            "provenance."
+        ),
+    )
+    parser.add_argument(
+        "--poisson-absolute-tolerance",
+        type=finite_float,
+        default=None,
+        help=(
+            "MLMG absolute tolerance (engine default 1e-12). The target is "
+            "max(rtol * max(|rhs|, |initial residual|), atol); which term "
+            "binds is a runtime number the solver logs as rhs_norm_inf / "
+            "initial_residual_norm_inf -- read those before turning this."
+        ),
+    )
     parser.add_argument("--load-balance-intervals")
     parser.add_argument("--checkpoint-interval", type=int)
     parser.add_argument("--checkpoint-prefix", type=Path)
     parser.add_argument(
-        "--debug-transport-energy-ledger",
-        action="store_true",
-        help="Emit sparse RREA_TRANSPORT_ENERGY_LEDGER rows from the C++ transport loop.",
+        "--checkpoint-keep",
+        type=int,
+        default=None,
+        help="COMPLETE checkpoints to retain while running (config default).",
     )
-    parser.add_argument("--debug-transport-energy-ledger-step-interval", type=int, default=1)
-    parser.add_argument("--debug-transport-energy-ledger-particle-mod", type=int, default=1000)
     parser.add_argument(
         "--disable-hard-moller-secondaries",
         action="store_true",
@@ -1887,48 +2148,145 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--negative-ion-reduced-mobility-stp-m2-per-vs", type=finite_float, default=None)
     parser.add_argument("--ion-mobility-density-ratio-floor", type=finite_float, default=None)
     parser.add_argument("--ion-drift-cfl", type=finite_float, default=None)
-    # Production defaults use density-scaled low-energy electron-fluid
-    # coefficients. Reduced STP mobility 0.05 m2/Vs (Morrow & Lowke 1997
-    # weak-field range); attachment nu3(STP) ~ 1.0e8 1/s from three-body
-    # e + O2 + M with k3 ~ 2.5e-42 m6/s (O2 third body, Kossyi et al. 1992);
-    # the field-dependent two-body dissociative channel is small at
-    # post-screening E/N and defaults to 0 (documented approximation).
+    # Density-scaled low-energy electron-fluid coefficients, RE-ANCHORED
+    # 2026-08-14 at the operating band (the old pair sat at ~0 Td and
+    # ~49-103 Td, both pushing conductivity DOWN).  Derived from de Urquijo
+    # 2024 eta/N^2 times Dutton 1975 drift velocity; in measured FLUX terms
+    # the pair equals the de Urquijo 10 Td dry-air row (the 2024 paper was
+    # misattributed to "Dujko et al." until 2026-08-16, and its own flux
+    # drift velocities reach 3 Td).  The derivation and cross-checks are
+    # re-run from the shipped config by
+    # scripts/verify_fluid_closure_anchors.py.  Deliberately
+    # field-INDEPENDENT, so the ~3 Td screened core stays under-attached and
+    # under-mobile -- the en_table closure models below resolve that.  nu2
+    # stays 0: two-body takes over at 35-40 Td, well above this run.
+    # Immutable field-model identity (QE model-scope containment 2026-08).
+    # The engine puts the name in its canonical physics configuration
+    # (physics_config v2), so cross-mode restart fails closed; choices only
+    # lists the implemented model, and the reserved
+    # maxwell_rz_yee_material_coupled spelling is rejected here AND by the
+    # engine until that branch exists and passes its promotion gates.
+    parser.add_argument(
+        "--field-model",
+        choices=sorted(SUPPORTED_FIELD_MODELS),
+        default=None,
+    )
     parser.add_argument(
         "--electron-mobility-model",
-        choices=["absolute", "reduced_stp_density_scaled"],
+        choices=["absolute", "reduced_stp_density_scaled", "en_table_flux_v1"],
         default=None,
     )
     parser.add_argument("--electron-reduced-mobility-stp-m2-per-vs", type=finite_float, default=None)
     parser.add_argument(
         "--fluid-attachment-model",
-        choices=["constant", "density_scaled"],
+        choices=["constant", "density_scaled", "en_table_attachment_v1"],
         default=None,
     )
     parser.add_argument("--attachment-nu2-stp-s", type=finite_float, default=None)
     parser.add_argument("--attachment-nu3-stp-s", type=finite_float, default=None)
+    # en_table closure bundle: required together with a table model above,
+    # forbidden without one.  The digest is re-verified here fail-fast and
+    # again independently by the engine on every start.
+    parser.add_argument("--electron-closure-manifest", type=Path, default=None)
+    parser.add_argument("--electron-closure-manifest-sha256", default=None)
     args = parser.parse_args()
     # Late resolution from the single source (config/rrea_defaults.json):
     # these argparse defaults are None on purpose so the json value fills
     # every launch path identically and never bakes into provenance.
     for key in (
-        "dt_s", "stop_time_s", "early_stop_s",
-        "domain_radius_m", "n_cell_r", "n_cell_z",
-        "energy_threshold_eV", "channel_radius_m", "channel_length_m",
+        "dt_s", "stop_time_s",
+        "domain_radius_m", "n_cell_z",
+        "channel_radius_m", "channel_length_m",
         "seed_time_window_s", "diag_interval",
-        "video_nr", "video_nz",
-        "video_r_min_m", "video_r_max_m", "video_z_min_m", "video_z_max_m",
         "early_frames", "late_frames", "warp_capture_fps",
         "ion_mobility_model",
         "positive_ion_reduced_mobility_stp_m2_per_vs",
         "negative_ion_reduced_mobility_stp_m2_per_vs",
         "ion_mobility_density_ratio_floor", "ion_drift_cfl",
+        "field_model",
         "electron_mobility_model", "electron_reduced_mobility_stp_m2_per_vs",
         "fluid_attachment_model",
         "attachment_nu2_stp_s", "attachment_nu3_stp_s",
-        "poisson_max_bottom_iterations",
+        "poisson_max_bottom_iterations", "checkpoint_keep",
     ):
         if getattr(args, key) is None:
             setattr(args, key, CAPTURE_DEFAULTS[key])
+    # One-sane-value parameters are DERIVED, not defaulted (2026-07-27
+    # audit); the flags remain for deliberate one-off studies only.
+    if args.n_cell_r is None:
+        args.n_cell_r = round(args.domain_radius_m / CELL_SIZE_M)
+    if args.early_stop_s is None:
+        # Absolute window (see EARLY_DENSE_WINDOW_S), clamped so a run shorter
+        # than the window still splits into two segments instead of tripping
+        # the stop_time_s > early_stop_s check below.
+        args.early_stop_s = min(EARLY_DENSE_WINDOW_S, args.stop_time_s / 2.0)
+    # The taper is ALWAYS on for production captures (see
+    # TAPER_START_DOMAIN_FRACTION).  The C&D campaign path (the
+    # coleman_dwyer seed source) is exempt: it compares against the
+    # analytic Coleman-Dwyer model under a strict plan contract, and its
+    # per-case field -- including deliberately taper-less cohorts -- is
+    # pinned there.
+    if (
+        args.seed_source_model != "coleman_dwyer_7p2mev"
+        and args.field_taper_r_start_m is None
+        and args.field_taper_r_end_m is None
+    ):
+        args.field_taper_r_start_m = (
+            TAPER_START_DOMAIN_FRACTION * args.domain_radius_m
+        )
+        args.field_taper_r_end_m = args.domain_radius_m
+    # FULL-INFO MANDATE (see VIDEO_DISPLAY_DOMAIN_FRACTION for the history):
+    # the capture grid ALWAYS spans the whole domain -- there is no
+    # capture-extent knob at all, so any display window stays renderable
+    # from saved frames; crop at render time only.  Pixel counts default
+    # to native simulation resolution and may be overridden (the C&D
+    # campaign pins a thumbnail grid).
+    args.video_r_min_m = 0.0
+    args.video_r_max_m = args.domain_radius_m
+    args.video_z_min_m = 0.0
+    args.video_z_max_m = CAPTURE_DEFAULTS["domain_height_m"]
+    args.energy_threshold_eV = ENERGY_THRESHOLD_EV
+    if args.video_nr is None:
+        args.video_nr = args.n_cell_r
+    if args.video_nz is None:
+        args.video_nz = args.n_cell_z
+    # Epoch escalation: flag and reason are paired in both directions (the
+    # C&D escalations below set the shape), and both flags only mean
+    # something on a restart leg -- there is no epoch to break or
+    # acknowledge on leg 1.
+    if args.restart_epoch_break and not args.restart_epoch_reason:
+        raise SystemExit("--restart-epoch-break requires --restart-epoch-reason")
+    if args.restart_epoch_reason and not args.restart_epoch_break:
+        raise SystemExit("--restart-epoch-reason requires --restart-epoch-break")
+    if (
+        args.restart_epoch_break or args.restart_epoch_acknowledged
+    ) and args.restart_checkpoint is None:
+        raise SystemExit(
+            "--restart-epoch-break/--restart-epoch-acknowledged require "
+            "--restart-checkpoint: epoch flags only mean something on a "
+            "restart leg"
+        )
+    # The reason rides an engine ParmParse token; AMReX re-tokenizes argv on
+    # whitespace, so an embedded space would silently truncate the recorded
+    # reason and leave a stray garbage token.
+    if args.restart_epoch_reason and any(
+        ch.isspace() for ch in args.restart_epoch_reason
+    ):
+        raise SystemExit(
+            "--restart-epoch-reason must be a single whitespace-free token "
+            "(e.g. exe_rebuild_and_64rank_scaling_test)"
+        )
+    if args.restart_epoch_break:
+        # The epoch-break leg is itself a leg whose write-once leg-1
+        # command.json no longer matches: a break IS an acknowledgement.
+        args.restart_epoch_acknowledged = True
+    if args.restart_epoch_break and args.ranks >= 64 and args.max_grid_size is None:
+        raise SystemExit(
+            "an epoch-break leg at >= 64 ranks must pass --max-grid-size "
+            "explicitly (in practice 64, matching the original run): the "
+            "rank-aware default would flip amr.max_grid_size 64->32, "
+            "changing the pinned command token AND the restart BoxArray"
+        )
     if args.max_grid_size is None:
         # Rank-aware default (previously sbatch-only logic): the seed
         # channel load-imbalances large boxes at high rank counts.
@@ -1938,7 +2296,7 @@ def parse_args() -> argparse.Namespace:
             else CAPTURE_DEFAULTS["max_grid_size"]
         )
     if args.seed_source_model == "coleman_dwyer_7p2mev":
-        expected_transport_seed = 7_000_001 + args.seed_realization_id
+        expected_transport_seed = cd_transport_rng_seed(args.seed_realization_id)
         if (
             args.transport_rng_seed is not None
             and args.transport_rng_seed != expected_transport_seed
@@ -2073,10 +2431,6 @@ def parse_args() -> argparse.Namespace:
             raise SystemExit("set all three positive strict macro ceilings together")
         if args.population_target_electron_macros > 0:
             raise SystemExit("explicit strict macro ceilings require population resampling disabled")
-    if args.debug_transport_energy_ledger_step_interval <= 0:
-        raise SystemExit("--debug-transport-energy-ledger-step-interval must be positive")
-    if args.debug_transport_energy_ledger_particle_mod <= 0:
-        raise SystemExit("--debug-transport-energy-ledger-particle-mod must be positive")
     if args.ranks <= 0 or args.cpus_per_rank <= 0:
         raise SystemExit("--ranks and --cpus-per-rank must be positive")
     if args.omp_threads is not None and args.omp_threads <= 0:
@@ -2092,12 +2446,29 @@ def parse_args() -> argparse.Namespace:
         and args.poisson_max_bottom_iterations <= 0
     ):
         raise SystemExit("--poisson-max-bottom-iterations must be positive")
+    if (
+        args.poisson_max_mg_iterations is not None
+        and args.poisson_max_mg_iterations <= 0
+    ):
+        raise SystemExit("--poisson-max-mg-iterations must be positive")
+    if (
+        args.poisson_relative_tolerance is not None
+        and not 0.0 < args.poisson_relative_tolerance < 1.0
+    ):
+        raise SystemExit("--poisson-relative-tolerance must lie in (0, 1)")
+    if (
+        args.poisson_absolute_tolerance is not None
+        and args.poisson_absolute_tolerance < 0.0
+    ):
+        raise SystemExit("--poisson-absolute-tolerance must be non-negative")
     if args.checkpoint_interval is not None and args.checkpoint_interval <= 0:
         raise SystemExit("--checkpoint-interval must be positive")
     if args.checkpoint_prefix is not None and args.checkpoint_interval is None:
         raise SystemExit("--checkpoint-prefix requires --checkpoint-interval")
     if args.checkpoint_interval is not None and args.checkpoint_prefix is None:
         args.checkpoint_prefix = args.output_dir.parent / "chk"
+    if args.checkpoint_keep is not None and args.checkpoint_keep < 1:
+        raise SystemExit("--checkpoint-keep must be >= 1")
     if args.injected_real_electrons is None:
         args.injected_real_electrons = float(
             CAPTURE_DEFAULTS["injected_real_electrons"]
@@ -2114,15 +2485,8 @@ def parse_args() -> argparse.Namespace:
         raise SystemExit("--n-cell-r and --n-cell-z must be positive")
     if args.video_nr <= 0 or args.video_nz <= 0:
         raise SystemExit("video grid dimensions must be positive")
-    if args.video_r_max_m <= args.video_r_min_m or args.video_z_max_m <= args.video_z_min_m:
-        raise SystemExit("video capture extents must have positive radial and vertical size")
     if args.domain_radius_m <= 0.0:
         raise SystemExit("--domain-radius-m must be positive")
-    if args.video_r_max_m > args.domain_radius_m:
-        raise SystemExit(
-            f"video capture radius ({args.video_r_max_m} m) exceeds the "
-            f"simulation domain radius ({args.domain_radius_m} m)"
-        )
     # Ambient-field radial taper is off unless both radii are given. The fade
     # must be wide enough to keep its circulation-mandated fringe field safe,
     # so both radii are explicit per-run choices.
@@ -2168,6 +2532,48 @@ def parse_args() -> argparse.Namespace:
         raise SystemExit("--ion-mobility-density-ratio-floor must be positive")
     if args.ion_drift_cfl <= 0.0 or args.ion_drift_cfl > 1.0:
         raise SystemExit("--ion-drift-cfl must be in (0, 1]")
+    uses_closure_table = (
+        args.electron_mobility_model == "en_table_flux_v1"
+        or args.fluid_attachment_model == "en_table_attachment_v1"
+    )
+    if uses_closure_table:
+        if args.electron_closure_manifest is None:
+            raise SystemExit(
+                "--electron-closure-manifest is required for en_table closure "
+                "models"
+            )
+        if not args.electron_closure_manifest_sha256:
+            raise SystemExit(
+                "--electron-closure-manifest-sha256 is required for en_table "
+                "closure models"
+            )
+        digest = args.electron_closure_manifest_sha256.lower()
+        if len(digest) != 64 or any(
+            character not in "0123456789abcdef" for character in digest
+        ):
+            raise SystemExit(
+                "--electron-closure-manifest-sha256 must be a 64-hex SHA-256"
+            )
+        args.electron_closure_manifest = args.electron_closure_manifest.resolve()
+        if not args.electron_closure_manifest.is_file():
+            raise SystemExit(
+                f"closure manifest not found: {args.electron_closure_manifest}"
+            )
+        observed = sha256_file(args.electron_closure_manifest)
+        if observed != digest:
+            raise SystemExit(
+                "closure manifest digest mismatch: expected "
+                f"{digest} got {observed} (the engine re-verifies this "
+                "independently; fix the pin, never the bundle)"
+            )
+        args.electron_closure_manifest_sha256 = digest
+    elif (
+        args.electron_closure_manifest is not None
+        or args.electron_closure_manifest_sha256
+    ):
+        raise SystemExit(
+            "closure manifest supplied but no en_table closure model selected"
+        )
     if args.population_control_interval <= 0:
         raise SystemExit("--population-control-interval must be positive")
     if (

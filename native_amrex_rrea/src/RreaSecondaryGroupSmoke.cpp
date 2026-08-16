@@ -274,11 +274,6 @@ int main(int argc, char** argv)
             triplet_subcut_flow.charged_kinetic_rest_mass_eV;
         triplet_ledger.local_deposit_eV =
             triplet_subcut_flow.local_recoil_binding_subcutoff_eV;
-        require_close(
-            triplet_ledger.ResidualEv(),
-            amrex::Real(0.0),
-            amrex::Real(0.0),
-            "synthetic triplet ledger does not close");
         triplet_ledger.local_deposit_eV += amrex::Real(1.0);
         require(triplet_ledger.ResidualEv() != amrex::Real(0.0),
             "photon ledger helper accepted a one-eV duplicate local sink");

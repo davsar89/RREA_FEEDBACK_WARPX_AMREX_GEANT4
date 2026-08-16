@@ -31,6 +31,7 @@ from rrea_profiled_atmosphere import (  # noqa: E402
     write_seed_schedule,
 )
 from rrea_run_support import (  # noqa: E402
+    DEFAULT_BASE_INPUT,
     DEFAULT_POPULATION_CONTROL_INTERVAL,
     DEFAULT_SEED_MACRO_COUNT,
     RUN_DIRECTORY_MARKER,
@@ -48,14 +49,17 @@ from rrea_run_support import (  # noqa: E402
     validate_user_warpx_overrides,
 )
 from run_rrea_profiled_video_capture import (  # noqa: E402
+    _restart_command_contract,
     build_cd_plane_z_m,
     build_frame_schedule,
     estimate_video_stream_bytes,
     parse_args,
     plan_cd_plane_flux_trim,
     require_exact_cd_population_ceilings,
+    require_identical_file,
     resolve_max_step,
     run_capture,
+    write_capture_schedule,
     validate_completed_video_capture,
     validate_restart_capture,
     validate_restart_fingerprints,
@@ -69,16 +73,33 @@ def test_global_defaults_are_loaded_from_json():
 
 
 def test_capture_defaults_pin_the_dual_source_resolution():
-    # These five parameters had DISAGREEING defaults between the capture
+    # These parameters had DISAGREEING defaults between the capture
     # sbatch fallback and the driver argparse literal until 2026-07-26.
     # The sbatch value won (it is what production actually ran); these
-    # literal pins are the permanent record of that resolution.
+    # literal pins are the permanent record of that resolution -- EXCEPT
+    # the video grid, where that rule restored a 600 m capture the user
+    # had deliberately widened, silently cropping a 22h production frame
+    # stream (user 2026-07-27).  FULL-INFO MANDATE since then: the video
+    # grid is derived (full domain radius, native pixel counts), its keys
+    # are banned from the json; see the derivation tests below.
     capture = rrea_run_support.CAPTURE_DEFAULTS
-    assert capture["video_nr"] == 600
-    assert capture["video_nz"] == 1000
-    assert capture["video_r_max_m"] == 600.0
+    for banned in (
+        "video_r_max_m", "video_nr", "video_nz",
+        "video_r_min_m", "video_z_min_m", "video_z_max_m",
+        "n_cell_r", "early_stop_s", "energy_threshold_eV",
+    ):
+        assert banned not in capture
     assert capture["diag_interval"] == 50
-    assert capture["injected_real_electrons"] == 1.0e14
+    # The generic default MUST equal the production profile's value. They
+    # differed 100x (default 1e14, profile 1e12) until 2026-08-16, and the
+    # silent fallback is a demonstrated failure mode, not a hypothetical:
+    # hand-built local commands omitted the override, ran 100x-heavy seeds,
+    # and their collapse timelines had to be discarded (screening is
+    # nonlinear in the seed). Never let these drift apart again.
+    assert capture["injected_real_electrons"] == 1.0e12
+    assert (capture["injected_real_electrons"]
+            == rrea_run_support.RUN_PROFILES["e125_200us_10km"][
+                "injected_real_electrons"])
     # Production time/geometry: single-sourced here, mirrored nowhere.
     assert capture["dt_s"] == 2.5e-9
     assert capture["stop_time_s"] == 1.0e-4
@@ -89,18 +110,42 @@ def test_capture_defaults_pin_the_dual_source_resolution():
     assert capture["max_grid_size_at_64_ranks"] == 32
 
 
-def test_run_profile_e125_1ms_10km_is_machine_readable():
-    profile = rrea_run_support.RUN_PROFILES["e125_1ms_10km"]
+def test_run_profile_e125_200us_10km_is_machine_readable():
+    profile = rrea_run_support.RUN_PROFILES["e125_200us_10km"]
     assert profile["e0_kv_per_m"] == 125.0
-    assert profile["stop_time_s"] == 1.0e-3
-    # Dense-frame window covers the multiplication peak, not just the ramp.
-    assert profile["early_stop_s"] == 1.0e-5
+    assert profile["stop_time_s"] == 2.0e-4
     assert profile["domain_radius_m"] == 10000.0
-    assert profile["n_cell_r"] == 2000
     assert profile["injected_real_electrons"] == 1.0e12
-    assert profile["checkpoint_interval"] == 2000
-    assert profile["legs"] == 4
-    assert profile["leg_ntasks"] == 64
+    # 40 steps = 0.1 us at dt 2.5 ns.  A leg killed at walltime loses only the
+    # sim time since the last checkpoint, and WarpX 26.06 has no
+    # checkpoint-on-signal to fall back on.  Both sides of the trade are
+    # MEASURED on v14, not assumed: the saturated rate is ~0.4 us/h (so a
+    # 0.5 us cadence was one checkpoint per HOUR of a 2 h leg), and a
+    # checkpoint write stalls the loop ~2.0 s on a ~22 s step -- 0.23%
+    # overhead to halve the worst-case loss to ~14 min.
+    assert profile["checkpoint_interval"] == 40
+    # Submission shape (user 2026-08-03): 12 h legs on 32 ranks on the
+    # ORDINARY QoS.  legs stays 1 because that is the right default for a
+    # FRESH capture, whose length nobody knows yet -- NOT a ban on chaining,
+    # which the user allowed 2026-08-13.  A chain is armed once the rate is
+    # measured, by passing LEGS (and CHAIN_AFTER) explicitly.
+    assert profile["legs"] == 1
+    assert profile["leg_ntasks"] == 32
+    # An EMPTY leg_qos is the whole point, not an oversight:
+    # submit_profiled_video_chain.sh adds --qos only when it is non-empty, so
+    # any truthy value here silently reintroduces a QoS override.  Naming
+    # "devel" would also cap MaxWall at 02:00:00 under DenyOnLimit, and sbatch
+    # REJECTS a longer walltime rather than clamping it -- so these two fields
+    # are one decision, and the walltime bound is asserted as a bound.
+    assert not profile["leg_qos"]
+    assert profile["leg_walltime"] == "12:00:00"
+    hours, minutes, seconds = (int(p) for p in profile["leg_walltime"].split(":"))
+    assert hours * 3600 + minutes * 60 + seconds <= 12 * 3600
+    # n_cell_r and early_stop_s are DERIVED by the driver (native cell
+    # size; the absolute EARLY_DENSE_WINDOW_S) -- the profile no longer
+    # pins them.
+    assert "n_cell_r" not in profile
+    assert "early_stop_s" not in profile
 
 
 def _parse_capture_args(monkeypatch, extra=()):
@@ -125,23 +170,32 @@ def test_driver_resolves_capture_defaults_from_the_single_source(monkeypatch):
     args = _parse_capture_args(monkeypatch)
     assert args.dt_s == 2.5e-9
     assert args.stop_time_s == 1.0e-4
-    assert args.early_stop_s == 1.0e-6
+    assert args.early_stop_s == 1.0e-5
     assert args.domain_radius_m == 1200.0
     assert args.n_cell_r == 240
     assert args.n_cell_z == 1000
     assert args.channel_radius_m == 42.0
     assert args.energy_threshold_eV == 1.0e6
     assert args.diag_interval == 50
-    assert args.video_nr == 600
-    assert args.video_nz == 1000
-    assert args.video_r_max_m == 600.0
+    # FULL-INFO MANDATE: full domain radius, native pixel counts -- all
+    # derived, never stored defaults.
+    assert args.video_r_max_m == args.domain_radius_m
+    assert args.video_nr == args.n_cell_r
+    assert args.video_nz == args.n_cell_z
     assert args.video_z_max_m == 7000.0
-    assert args.early_frames == 240
+    assert args.early_frames == 120
     assert args.late_frames == 1600
-    assert args.injected_real_electrons == 1.0e14
-    assert args.poisson_max_bottom_iterations == 20
+    assert args.injected_real_electrons == 1.0e12
+    # 200 = the AMReX default; 20 (2026-07-26..08-15) starved the bottom
+    # solve, whose failures AMReX swallows silently -- prime suspect in the
+    # t=8.5 us MLMG abort. Never re-tighten without a measured reason.
+    assert args.poisson_max_bottom_iterations == 200
     assert args.macro_count == 1000
-    assert args.population_target_electron_macros == 200000
+    # The population target is deliberately NOT pinned as a literal: it is
+    # a user-tuned sizing knob and changing it must touch ONLY the json
+    # (user 2026-07-28).  This asserts the plumbing, not the value.
+    assert args.population_target_electron_macros == (
+        rrea_run_support.DEFAULT_POPULATION_TARGET_ELECTRON_MACROS)
     # Rank-aware grid sizing, previously sbatch-only logic.
     assert args.max_grid_size == 64
     assert _parse_capture_args(
@@ -151,29 +205,131 @@ def test_driver_resolves_capture_defaults_from_the_single_source(monkeypatch):
     ).max_grid_size == 16
 
 
-def test_driver_resolution_matches_the_v6_submission(monkeypatch):
-    # The exact e125_1ms_10km submission (v6 lineage): explicit profile
+def test_driver_resolution_matches_the_production_submission(monkeypatch):
+    # The exact e125_200us_10km submission (v10 lineage): explicit profile
     # values win, everything else comes from capture_defaults, and the
-    # resolved numbers equal the values recorded in the v6 command.json.
+    # resolved numbers equal the values recorded in the run's command.json.
     args = _parse_capture_args(monkeypatch, (
-        "--stop-time-s", "1.0e-3",
+        "--stop-time-s", "2.0e-4",
         "--domain-radius-m", "10000",
         "--n-cell-r", "2000",
         "--injected-real-electrons", "1e12",
-        "--checkpoint-interval", "2000",
+        "--checkpoint-interval", "40",
         "--ranks", "64",
     ))
-    assert args.stop_time_s == 1.0e-3
+    assert args.stop_time_s == 2.0e-4
+    # The dense video window is the absolute 10 us that spans the
+    # multiplication peak, NOT a fraction of this 200 us stop.  Nothing
+    # asserted this before, which is how the window silently regressed to
+    # 2 us when the profile's stop moved from 1 ms to 200 us.
+    assert args.early_stop_s == 1.0e-5
     assert args.domain_radius_m == 10000.0
     assert args.n_cell_r == 2000
     assert args.injected_real_electrons == 1.0e12
-    assert args.checkpoint_interval == 2000
+    assert args.checkpoint_interval == 40
     assert args.max_grid_size == 32
     assert args.dt_s == 2.5e-9
-    assert args.video_nr == 600
-    assert args.video_nz == 1000
     assert args.diag_interval == 50
-    assert args.population_target_electron_macros == 200000
+    assert args.population_target_electron_macros == (
+        rrea_run_support.DEFAULT_POPULATION_TARGET_ELECTRON_MACROS)
+    # FULL-INFO MANDATE on the 10 km domain: frames span all 10 km at the
+    # native 2000-column resolution -- there is no capture-radius knob, so
+    # any display radius stays renderable later (user 2026-07-27).
+    assert args.video_r_max_m == 10000.0
+    assert args.video_nr == 2000
+    assert args.video_nz == 1000
+    # Deliberate pixel-count override (the C&D campaign thumbnail grid).
+    assert _parse_capture_args(monkeypatch, (
+        "--video-nr", "64", "--video-nz", "128",
+    )).video_nr == 64
+
+
+def test_defaults_reject_a_profile_pinning_the_dense_window(tmp_path):
+    # The dense window is ALWAYS the absolute EARLY_DENSE_WINDOW_S for
+    # production.  A profile that pins early_stop_s is exactly how it drifted
+    # from 10 us to 2 us, so the loader refuses the key outright rather than
+    # letting a profile quietly win over the constant.
+    path = _defaults_with_extra_key(
+        tmp_path,
+        lambda p: p["run_profiles"]["e125_200us_10km"].__setitem__(
+            "early_stop_s", 2.0e-6),
+    )
+    with pytest.raises(SystemExit, match="early_stop_s"):
+        rrea_run_support.load_rrea_defaults(path)
+
+
+def test_field_model_identity_is_pinned_and_fail_closed(tmp_path, monkeypatch):
+    # The field MODEL is immutable physics identity (physics_config v2 in the
+    # engine); a run-derived QE-ordering status never enters any config.  The
+    # default is and stays the QE conductivity-Poisson model until the
+    # finite-speed branch passes its promotion gates.
+    assert rrea_run_support.CAPTURE_DEFAULTS["field_model"] == (
+        rrea_run_support.FIELD_MODEL_QE
+    )
+    assert rrea_run_support.SUPPORTED_FIELD_MODELS == frozenset(
+        (rrea_run_support.FIELD_MODEL_QE,)
+    )
+    # The reserved Maxwell spelling is rejected at load, not deferred to the
+    # engine: a defaults edit cannot pre-enable the unimplemented branch.
+    path = _defaults_with_extra_key(
+        tmp_path,
+        lambda p: p["capture_defaults"].__setitem__(
+            "field_model", rrea_run_support.FIELD_MODEL_MAXWELL_RESERVED),
+    )
+    with pytest.raises(SystemExit, match="not implemented"):
+        rrea_run_support.load_rrea_defaults(path)
+    # The driver resolves the model from the single source and passes it as
+    # a protected rrea.* deck key, so --extra-warpx-arg cannot override it.
+    args = _parse_capture_args(monkeypatch, ())
+    assert args.field_model == rrea_run_support.FIELD_MODEL_QE
+    with pytest.raises(SystemExit, match="protected"):
+        rrea_run_support.validate_user_warpx_overrides(
+            ["rrea.field_model=maxwell_rz_yee_material_coupled"]
+        )
+
+
+def test_defaults_reject_video_grid_keys_in_json(tmp_path):
+    for banned in (
+        "video_r_max_m", "video_nr", "video_nz",
+        "video_r_min_m", "video_z_min_m", "video_z_max_m",
+    ):
+        path = _defaults_with_extra_key(
+            tmp_path,
+            lambda p, k=banned: p["capture_defaults"].__setitem__(k, 600),
+        )
+        with pytest.raises(SystemExit, match="FULL-INFO MANDATE"):
+            rrea_run_support.load_rrea_defaults(path)
+
+
+def test_derived_capture_parameters(monkeypatch):
+    # One-sane-value knobs are derived, and the flags still allow a
+    # deliberate study override.
+    args = _parse_capture_args(monkeypatch, ("--domain-radius-m", "10000"))
+    assert args.n_cell_r == 2000                      # native 5 m cells
+    assert args.early_stop_s == 1.0e-5                # absolute 10 us window
+    assert args.energy_threshold_eV == 1.0e6          # frozen contract
+    assert args.video_z_max_m == 7000.0               # = domain_height_m
+    assert args.video_r_min_m == 0.0 and args.video_z_min_m == 0.0
+    # The ambient-field taper is ALWAYS on: 0.2 x domain -> domain edge
+    # (the v6-v8 chains silently ran laterally uniform; never again).
+    assert args.field_taper_r_start_m == 2000.0
+    assert args.field_taper_r_end_m == 10000.0
+    # The dense window is ABSOLUTE: the same 10 us whether the run stops at
+    # 100 us, 200 us or 1 ms.  It used to be stop_time_s/100, which silently
+    # shrank the window to 2 us when the production profile moved from a 1 ms
+    # to a 200 us stop -- the v13 capture is scheduled with that 2 us window.
+    args = _parse_capture_args(monkeypatch, (
+        "--stop-time-s", "1e-3", "--n-cell-r", "1000",
+    ))
+    assert args.early_stop_s == 1.0e-5
+    assert args.n_cell_r == 1000
+    # Shorter than the window: split in half rather than abort on the
+    # stop_time_s > early_stop_s check.
+    assert _parse_capture_args(
+        monkeypatch, ("--stop-time-s", "4e-6")).early_stop_s == 2.0e-6
+    # An explicit study override still wins over the derivation.
+    assert _parse_capture_args(
+        monkeypatch, ("--early-stop-s", "3e-6")).early_stop_s == 3.0e-6
 
 
 def _defaults_with_extra_key(tmp_path, mutate):
@@ -200,7 +356,7 @@ def test_defaults_reject_unknown_keys_everywhere(tmp_path):
     with pytest.raises(SystemExit, match="stop_tim"):
         rrea_run_support.load_rrea_defaults(_defaults_with_extra_key(
             tmp_path,
-            lambda p: p["run_profiles"]["e125_1ms_10km"].update(
+            lambda p: p["run_profiles"]["e125_200us_10km"].update(
                 {"stop_tim": 1.0})))
 
 
@@ -222,7 +378,8 @@ def test_resolved_driver_argument_snapshot_is_json_safe_and_filters_secrets(tmp_
 
 
 def test_video_v3_size_uses_all_five_arrays():
-    assert estimate_video_stream_bytes(2, 3, 4) == 2 * 5 * 3 * 4 * 8
+    # 2 frames x 5 v3 arrays x 3 x 4 cells x 8 bytes, computed by hand.
+    assert estimate_video_stream_bytes(2, 3, 4) == 960
 
 
 def test_minimal_video_schedule_has_three_physical_frames_for_four_views():
@@ -237,11 +394,11 @@ def test_minimal_video_schedule_has_three_physical_frames_for_four_views():
     segments = render_map["segments"]
     assert [
         frame["capture_index"]
-        for frame in segments["early_0_1us"]["frames"]
+        for frame in segments["early_dense"]["frames"]
     ] == [0, 1]
     assert [
         frame["capture_index"]
-        for frame in segments["late_1_100us"]["frames"]
+        for frame in segments["late"]["frames"]
     ] == [1, 2]
     assert sum(len(segment["frames"]) for segment in segments.values()) == 4
 
@@ -620,10 +777,13 @@ def test_manifest_validation_rehashes_artifacts_on_every_call(tmp_path):
         encoding="utf-8",
     )
 
-    assert require_schema6_manifest(manifest, manifest_sha) == manifest_sha
+    # A synthetic bundle is by definition not the installed one; this test is
+    # about artifact re-hashing, not deployment identity.
+    assert require_schema6_manifest(
+        manifest, manifest_sha, allow_foreign_bundle=True) == manifest_sha
     (tables / "artifact_00.dat").write_bytes(b"mutated after validation\n")
     with pytest.raises(SystemExit, match="artifact SHA mismatch"):
-        require_schema6_manifest(manifest, manifest_sha)
+        require_schema6_manifest(manifest, manifest_sha, allow_foreign_bundle=True)
 
 
 def test_run_command_records_resolved_launch_environment_and_per_attempt_exits(tmp_path):
@@ -1035,6 +1195,106 @@ def test_cd_plane_restart_rejects_inconsistent_field_and_selection_invariants(
         )
 
 
+def _restart_fingerprint_case(tmp_path):
+    """A checkpoint/capture pair whose every restart fingerprint agrees.
+
+    Each test mutates the STORED side (the metadata/provenance dicts) so
+    exactly the targeted comparison disagrees, then runs the validator via
+    _validate_restart_fingerprint_case, which writes the dicts to disk.
+    """
+    output = tmp_path / "capture"
+    checkpoint = tmp_path / "chk000010"
+    state = checkpoint / "rrea_checkpoint"
+    output.mkdir()
+    state.mkdir(parents=True)
+    base = tmp_path / "inputs"
+    base.write_text("warpx.const_dt = 1e-9\n", encoding="utf-8")
+    physics = state / "physics_config.txt"
+    rank_state = state / "rank_state.bin"
+    physics.write_text("rrea.test=1\n", encoding="utf-8")
+    rank_state.write_bytes(b"rank-state")
+    shas = {
+        "executable": "1" * 64,
+        "manifest": "2" * 64,
+        "schedule": "3" * 64,
+        "field": "4" * 64,
+        "density": "5" * 64,
+        "threshold": "6" * 64,
+    }
+    metadata = {
+        "schema": "rrea_checkpoint_v2",
+        "executable_sha256": shas["executable"],
+        "expected_interaction_table_manifest_sha256": shas["manifest"],
+        "interaction_table_manifest_sha256": shas["manifest"],
+        "seed_schedule_sha256": shas["schedule"],
+        "writer_nprocs": 4,
+        "physics_config_format": "rrea_physics_configuration_v2",
+        "physics_config_sha256": sha256_file(physics),
+        "rank_state_sha256": sha256_file(rank_state),
+    }
+    provenance = {
+        "warpx_executable_sha256": shas["executable"],
+        "base_input_sha256": sha256_file(base),
+        "field_profile_sha256": shas["field"],
+        "density_profile_sha256": shas["density"],
+        "threshold_profile_sha256": shas["threshold"],
+        "manifest_sha256": shas["manifest"],
+        "seed_schedule_sha256": shas["schedule"],
+        "ranks": 4,
+    }
+    return output, checkpoint, base, metadata, provenance, shas
+
+
+def _validate_restart_fingerprint_case(
+    output,
+    checkpoint,
+    base,
+    metadata,
+    provenance,
+    shas,
+    *,
+    ranks=4,
+    epoch_break=False,
+    epoch_acknowledged=False,
+):
+    (checkpoint / "rrea_checkpoint" / "metadata.json").write_text(
+        json.dumps(metadata), encoding="utf-8"
+    )
+    (output / "command.json").write_text(
+        json.dumps(
+            {
+                "command": ["warpx.rz", str(base), "rrea.test=1"],
+                "metadata": provenance,
+            }
+        ),
+        encoding="utf-8",
+    )
+    return validate_restart_fingerprints(
+        output_dir=output,
+        checkpoint=checkpoint,
+        current_command=[
+            "warpx.rz",
+            str(base),
+            "rrea.test=1",
+            f"amr.restart={checkpoint}",
+        ],
+        # break implies acknowledged at parse time; this namespace mirrors the
+        # post-validation state the validator actually receives.
+        args=argparse.Namespace(
+            ranks=ranks,
+            base_input=base,
+            restart_epoch_break=epoch_break,
+            restart_epoch_acknowledged=epoch_acknowledged or epoch_break,
+        ),
+        manifest_sha256=shas["manifest"],
+        seed_schedule_sha256=shas["schedule"],
+        executable_sha256=shas["executable"],
+        field_profile_sha256=shas["field"],
+        density_profile_sha256=shas["density"],
+        threshold_profile_sha256=shas["threshold"],
+    )
+
+
 @pytest.mark.parametrize(
     "mismatch_key",
     [
@@ -1047,80 +1307,301 @@ def test_cd_plane_restart_rejects_inconsistent_field_and_selection_invariants(
 def test_restart_fingerprint_rejects_changed_input_or_profile_before_trim(
     tmp_path, mismatch_key
 ):
-    output = tmp_path / "capture"
-    checkpoint = tmp_path / "chk000010"
-    checkpoint_state = checkpoint / "rrea_checkpoint"
-    output.mkdir()
-    checkpoint_state.mkdir(parents=True)
-    old_base = tmp_path / "inputs.old"
-    new_base = tmp_path / "inputs.new"
-    old_base.write_text("warpx.const_dt = 1e-9\n", encoding="utf-8")
-    new_base.write_text("warpx.const_dt = 2e-9\n", encoding="utf-8")
-    physics = checkpoint_state / "physics_config.txt"
-    rank_state = checkpoint_state / "rank_state.bin"
-    physics.write_text("rrea.test=1\n", encoding="utf-8")
-    rank_state.write_bytes(b"rank-state")
-    executable_sha = "1" * 64
-    manifest_sha = "2" * 64
-    schedule_sha = "3" * 64
-    field_sha = "4" * 64
-    density_sha = "5" * 64
-    threshold_sha = "6" * 64
-    (checkpoint_state / "metadata.json").write_text(
-        json.dumps(
-            {
-                "schema": "rrea_checkpoint_v2",
-                "executable_sha256": executable_sha,
-                "expected_interaction_table_manifest_sha256": manifest_sha,
-                "interaction_table_manifest_sha256": manifest_sha,
-                "seed_schedule_sha256": schedule_sha,
-                "writer_nprocs": 4,
-                "physics_config_format": "rrea_physics_configuration_v1",
-                "physics_config_sha256": sha256_file(physics),
-                "rank_state_sha256": sha256_file(rank_state),
-            }
-        ),
-        encoding="utf-8",
-    )
-    prior_command = ["warpx.rz", str(old_base), "rrea.test=1"]
-    prior_provenance = {
-        "warpx_executable_sha256": executable_sha,
-        "base_input_sha256": sha256_file(old_base),
-        "field_profile_sha256": field_sha,
-        "density_profile_sha256": density_sha,
-        "threshold_profile_sha256": threshold_sha,
-        "manifest_sha256": manifest_sha,
-        "seed_schedule_sha256": schedule_sha,
-        "ranks": 4,
+    case = _restart_fingerprint_case(tmp_path)
+    _, _, _, _, provenance, _ = case
+    provenance[mismatch_key] = "9" * 64
+    with pytest.raises(SystemExit, match=f"command.json:{mismatch_key}"):
+        _validate_restart_fingerprint_case(*case)
+
+
+@pytest.mark.parametrize(
+    ("scope", "key"),
+    [
+        ("metadata", "writer_nprocs"),
+        ("metadata", "executable_sha256"),
+        ("command.json", "ranks"),
+        ("command.json", "warpx_executable_sha256"),
+        ("command.json", "canonical_sbatch_sha256"),
+    ],
+)
+def test_restart_fingerprint_rejects_rank_exe_and_sbatch_drift_without_escalation(
+    tmp_path, scope, key
+):
+    case = _restart_fingerprint_case(tmp_path)
+    _, _, _, metadata, provenance, _ = case
+    target = metadata if scope == "metadata" else provenance
+    target[key] = 8 if key in ("writer_nprocs", "ranks") else "9" * 64
+    expected = key if scope == "metadata" else f"command.json:{key}"
+    with pytest.raises(SystemExit, match=expected):
+        _validate_restart_fingerprint_case(*case)
+
+
+def test_epoch_break_tolerates_and_records_checkpoint_writer_deviations(tmp_path):
+    case = _restart_fingerprint_case(tmp_path)
+    _, _, _, metadata, _, shas = case
+    metadata["writer_nprocs"] = 8
+    metadata["executable_sha256"] = "9" * 64
+    audit = _validate_restart_fingerprint_case(*case, epoch_break=True)
+    assert audit["restart_epoch_deviations"] == {
+        "writer_nprocs": {"checkpoint": 8, "current": 4},
+        "executable_sha256": {
+            "checkpoint": "9" * 64,
+            "current": shas["executable"],
+        },
     }
-    current_base = new_base if mismatch_key == "base_input_sha256" else old_base
-    if mismatch_key != "base_input_sha256":
-        prior_provenance[mismatch_key] = "9" * 64
-    (output / "command.json").write_text(
-        json.dumps(
-            {
-                "command": prior_command,
-                "metadata": prior_provenance,
-            }
+
+
+def test_epoch_break_still_rejects_a_non_relaxed_fingerprint(tmp_path):
+    case = _restart_fingerprint_case(tmp_path)
+    _, _, _, metadata, provenance, _ = case
+    metadata["writer_nprocs"] = 8
+    provenance["field_profile_sha256"] = "9" * 64
+    with pytest.raises(SystemExit, match="command.json:field_profile_sha256"):
+        _validate_restart_fingerprint_case(*case, epoch_break=True)
+
+
+def test_epoch_acknowledged_tolerates_writeonce_leg1_provenance_drift(tmp_path):
+    case = _restart_fingerprint_case(tmp_path)
+    _, _, _, _, provenance, _ = case
+    provenance["ranks"] = 8
+    provenance["warpx_executable_sha256"] = "8" * 64
+    provenance["canonical_sbatch_sha256"] = "9" * 64
+    audit = _validate_restart_fingerprint_case(*case, epoch_acknowledged=True)
+    assert set(audit["restart_epoch_deviations"]) == {
+        "command.json:ranks",
+        "command.json:warpx_executable_sha256",
+        "command.json:canonical_sbatch_sha256",
+    }
+
+
+def test_epoch_acknowledged_still_rejects_checkpoint_writer_nprocs_drift(tmp_path):
+    # ack relaxes only the write-once leg-1 record; the checkpoint METADATA
+    # rank count stays an engine-strength comparison.
+    case = _restart_fingerprint_case(tmp_path)
+    _, _, _, _, provenance, _ = case
+    provenance["ranks"] = 8
+    with pytest.raises(SystemExit, match="writer_nprocs"):
+        _validate_restart_fingerprint_case(*case, ranks=8, epoch_acknowledged=True)
+
+
+def test_restart_contract_frees_checkpoint_cadence_but_still_pins_physics():
+    """Cadence must be retunable mid-run; everything else must not be.
+
+    v14 leg 3 died at walltime 143 steps past its last checkpoint, and the
+    200->80 interval fix was unappliable: chk.intervals sat in the contract
+    only because it is deny-by-default, so the guard refused the restart.
+    A cadence change rewrites no state -- but the exemption must stay a
+    single key, hence the negative half of this test.
+    """
+    base = ["warpx.rz", "inputs", "rrea.test=1", "chk.intervals=200"]
+    retuned = ["warpx.rz", "inputs", "rrea.test=1", "chk.intervals=80"]
+    assert _restart_command_contract(base) == _restart_command_contract(retuned)
+    # ... and the same edit to a real physics knob is still caught.
+    drifted = ["warpx.rz", "inputs", "rrea.test=2", "chk.intervals=200"]
+    assert _restart_command_contract(base) != _restart_command_contract(drifted)
+
+
+def test_restart_contract_frees_epoch_tokens_but_still_pins_neighbors():
+    """The two escalation tokens ride exactly one leg and are dropped again,
+    so neither the set nor the drop may read as command drift."""
+    base = ["warpx.rz", "inputs", "rrea.test=1"]
+    epoch = [
+        *base,
+        "rrea.allow_restart_epoch_change=1",
+        "rrea.restart_epoch_change_reason=exe_rebuild_and_64rank_scaling_test",
+    ]
+    assert _restart_command_contract(base) == _restart_command_contract(epoch)
+    # ... while an adjacent non-mutable token still trips the contract.
+    drifted = ["warpx.rz", "inputs", "rrea.test=2"]
+    assert _restart_command_contract(base) != _restart_command_contract(drifted)
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (("--restart-epoch-break",), "requires --restart-epoch-reason"),
+        (("--restart-epoch-reason", "why"), "requires --restart-epoch-break"),
+        (
+            ("--restart-epoch-break", "--restart-epoch-reason", "why"),
+            "require --restart-checkpoint",
         ),
-        encoding="utf-8",
+        (("--restart-epoch-acknowledged",), "require --restart-checkpoint"),
+        (
+            (
+                "--restart-checkpoint",
+                "auto",
+                "--restart-epoch-break",
+                "--restart-epoch-reason",
+                "two words",
+            ),
+            "whitespace-free",
+        ),
+    ],
+)
+def test_epoch_flags_are_restart_only_and_pair_flag_with_reason(
+    monkeypatch, extra, message
+):
+    with pytest.raises(SystemExit, match=message):
+        _parse_capture_args(monkeypatch, extra=extra)
+
+
+def test_epoch_break_implies_acknowledged_on_a_restart_leg(monkeypatch):
+    args = _parse_capture_args(
+        monkeypatch,
+        extra=(
+            "--restart-checkpoint",
+            "auto",
+            "--restart-epoch-break",
+            "--restart-epoch-reason",
+            "exe_rebuild_and_64rank_scaling_test",
+        ),
+    )
+    assert args.restart_epoch_acknowledged is True
+
+
+def test_epoch_break_at_64_ranks_demands_an_explicit_max_grid_size(monkeypatch):
+    # The rank-aware default would flip amr.max_grid_size 64->32 across the
+    # epoch, changing the pinned command token AND the restart BoxArray.
+    extra = (
+        "--restart-checkpoint",
+        "auto",
+        "--restart-epoch-break",
+        "--restart-epoch-reason",
+        "exe_rebuild_and_64rank_scaling_test",
+        "--ranks",
+        "64",
+    )
+    with pytest.raises(SystemExit, match="must pass --max-grid-size"):
+        _parse_capture_args(monkeypatch, extra=extra)
+    args = _parse_capture_args(monkeypatch, extra=(*extra, "--max-grid-size", "64"))
+    assert args.max_grid_size == 64
+
+
+def test_frame_schedule_extends_by_append_so_a_run_can_outgrow_its_stop_time(
+    tmp_path,
+):
+    """A finished run must be continuable past its stop_time, not redone.
+
+    The engine positions frames inside video_frames.bin by capture_index, so
+    the only safe extension is one that leaves every captured frame's step AND
+    index untouched and appends after them -- exactly what a byte prefix
+    proves.  The late segment is linspace(early_stop_s, final_time_s,
+    late_frames), so the extension has to land on the SAME grid: keeping the
+    spacing (200-10)/1599 us and adding nodes puts 500.03 us at 4125 late
+    frames.  This test is the executable form of that arithmetic; without it
+    the 200 us capture (~10,000 billing hours) could only be extended by
+    rerunning from step 0.
+    """
+    common = dict(dt_s=2.5e-9, early_frames=120, early_stop_s=10.0e-6)
+    base_late, base_final = 1600, 200.0e-6
+    spacing = (base_final - common["early_stop_s"]) / (base_late - 1)
+    grown_late = 4125
+    grown_final = common["early_stop_s"] + spacing * (grown_late - 1)
+    assert grown_final == pytest.approx(500.03e-6, rel=1e-4)
+
+    base_rows, _ = build_frame_schedule(
+        late_frames=base_late, final_time_s=base_final, **common
+    )
+    grown_rows, _ = build_frame_schedule(
+        late_frames=grown_late, final_time_s=grown_final, **common
+    )
+    # The prefix is a claim about steps AND capture indices, so check the rows
+    # themselves, not only the bytes the driver compares.
+    assert grown_rows[: len(base_rows)] == base_rows
+    assert len(grown_rows) > len(base_rows)
+
+    stored = tmp_path / "video_capture_steps.csv"
+    grown = tmp_path / "grown.csv"
+    write_capture_schedule(stored, base_rows)
+    write_capture_schedule(grown, grown_rows)
+    assert require_identical_file(grown, stored, "frame schedule", allow_append=True)
+    assert not require_identical_file(stored, stored, "frame schedule", allow_append=True)
+
+    # The seed schedule shares this helper and must stay strictly identical.
+    with pytest.raises(SystemExit):
+        require_identical_file(grown, stored, "seed schedule")
+
+    # A schedule that MOVES an existing frame is still refused: shifting the
+    # dense window rewrites frames the stream already holds.
+    moved, _ = build_frame_schedule(
+        dt_s=2.5e-9,
+        early_frames=120,
+        early_stop_s=9.0e-6,
+        late_frames=grown_late,
+        final_time_s=grown_final,
+    )
+    write_capture_schedule(grown, moved)
+    with pytest.raises(SystemExit, match="frame schedule"):
+        require_identical_file(grown, stored, "frame schedule", allow_append=True)
+
+
+def test_production_cutoff_stays_below_the_installed_hard_secondary_threshold():
+    """The engine aborts on this; check it without a build.
+
+    Hard secondaries are sampled only at or above the manifest's threshold,
+    while restricted dE/dx already carries everything below it as continuous
+    drag.  If the deck's transport cutoff reached the threshold that energy
+    would be counted once as drag and once as a born-then-dropped particle.
+    The threshold is manifest-owned and the deck does not set it, so either
+    side can move independently -- a bundle at a different Tcut inverts the
+    invariant with the deck untouched.
+    """
+    deck = dict(
+        (key.strip(), value.strip())
+        for key, _, value in (
+            line.partition("=")
+            for line in DEFAULT_BASE_INPUT.read_text(encoding="utf-8").splitlines()
+            if "=" in line and not line.lstrip().startswith("#")
+        )
+    )
+    cutoff_eV = float(deck["rrea.low_energy_cutoff_eV"])
+    manifest = json.loads(
+        (
+            Path(__file__).resolve().parent.parent
+            / "rrea_transport_tables/schema6/production/manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    threshold_eV = float(manifest["hard_moller_secondary_threshold_eV"])
+    assert cutoff_eV < threshold_eV, (
+        f"rrea.low_energy_cutoff_eV={cutoff_eV:.17g} must stay strictly below the "
+        f"installed hard_moller_secondary_threshold_eV={threshold_eV:.17g}"
     )
 
-    with pytest.raises(SystemExit, match=f"command.json:{mismatch_key}"):
-        validate_restart_fingerprints(
-            output_dir=output,
-            checkpoint=checkpoint,
-            current_command=[
-                "warpx.rz",
-                str(current_base),
-                "rrea.test=1",
-                f"amr.restart={checkpoint}",
-            ],
-            args=argparse.Namespace(ranks=4, base_input=current_base),
-            manifest_sha256=manifest_sha,
-            seed_schedule_sha256=schedule_sha,
-            executable_sha256=executable_sha,
-            field_profile_sha256=field_sha,
-            density_profile_sha256=density_sha,
-            threshold_profile_sha256=threshold_sha,
-        )
+
+def test_manifest_verification_rejects_a_bundle_this_commit_does_not_expect(tmp_path):
+    """The operator digest alone is self-referential; the tracked pin is not.
+
+    A digest copied off the cluster proves only that the cluster agrees with
+    itself, which is exactly how OLIVIA ran a stale bundle undetected. Every
+    run path funnels through require_schema6_manifest, so the cross-check
+    against DEFAULT_MANIFEST_SHA256 is what makes a stale bundle unrunnable.
+    """
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps({
+            "schema_version": 6,
+            "transport_model": rrea_run_support.SCHEMA6_TRANSPORT_MODEL,
+            "hard_moller_mfp_scale": 1.0,
+            "electron_collision_loss_scale": 1.0,
+            "electron_scattering_theta_scale": 1.0,
+            "tables": [],
+        }, sort_keys=True),
+        encoding="utf-8",
+    )
+    # Internally consistent and the operator's digest is correct for the file:
+    # every self-referential check passes. Only the tracked pin disagrees.
+    self_consistent = sha256_file(manifest)
+    assert self_consistent != rrea_run_support.DEFAULT_MANIFEST_SHA256
+    with pytest.raises(SystemExit, match="not the one this commit expects"):
+        require_schema6_manifest(manifest, self_consistent)
+
+
+def test_the_installed_bundle_matches_the_tracked_digest():
+    # If this fails, the checkout and the installed bundle have diverged and
+    # every run would refuse to start -- update the pin in the commit that
+    # installs a bundle.
+    installed = (
+        Path(__file__).resolve().parent.parent
+        / "rrea_transport_tables/schema6/production/manifest.json"
+    )
+    assert sha256_file(installed) == rrea_run_support.DEFAULT_MANIFEST_SHA256

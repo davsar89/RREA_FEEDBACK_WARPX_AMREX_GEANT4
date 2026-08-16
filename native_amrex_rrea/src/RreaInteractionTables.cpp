@@ -20,7 +20,6 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
-#include <tuple>
 #include <utility>
 #include <vector>
 #include <filesystem>
@@ -35,15 +34,10 @@ constexpr amrex::Real kElectronRestEnergyEv = amrex::Real(rrea::me_c2_eV);
 constexpr amrex::Real kPairNuclearThresholdEv = amrex::Real(2.0) * kElectronRestEnergyEv;
 constexpr amrex::Real kPairTripletThresholdEv = amrex::Real(4.0) * kElectronRestEnergyEv;
 constexpr amrex::Real kTwoPi = amrex::Real(6.283185307179586476925286766559);
-constexpr amrex::Real kOption4GsWentzelTransitionEv = amrex::Real(1.0e8);
-constexpr amrex::Real kGsFewCollisionThresholdN = amrex::Real(10.0);
-constexpr amrex::Real kGsIsotropicAboveN = amrex::Real(1.0e5);
 constexpr char kOption4GsBranch[] = "goudsmit_saunderson_option4";
 constexpr char kOption4GsModel[] = "G4GoudsmitSaundersonMscModel";
 constexpr char kOption4WentzelBranch[] = "wentzel_vi_option4";
 constexpr char kOption4WentzelModel[] = "G4WentzelVIModel";
-constexpr char kOption4TransitionPolicy[] =
-    "goudsmit_saunderson_at_or_below_transition_wentzel_vi_above";
 
 amrex::Real clamp_unit(amrex::Real value)
 {
@@ -51,11 +45,6 @@ amrex::Real clamp_unit(amrex::Real value)
         return amrex::Real(0.5);
     }
     return std::max(amrex::Real(0.0), std::min(amrex::Real(1.0), value));
-}
-
-amrex::Real clamp_unit_interval(amrex::Real value)
-{
-    return clamp_unit(value);
 }
 
 amrex::Real wrap_unit_interval(amrex::Real value)
@@ -101,7 +90,7 @@ amrex::Real sample_annihilation_photon_energy_fraction(
         (gamma - amrex::Real(1.0)) / (gamma + amrex::Real(1.0))));
     amrex::Real const eps_min = amrex::Real(0.5) * (amrex::Real(1.0) - beta_cm);
     amrex::Real const eps_max = amrex::Real(0.5) * (amrex::Real(1.0) + beta_cm);
-    amrex::Real const u = clamp_unit_interval(draw_energy);
+    amrex::Real const u = clamp_unit(draw_energy);
     amrex::Real const gp1 = gamma + amrex::Real(1.0);
     amrex::Real const a = amrex::Real(1.0) + amrex::Real(2.0) * gamma / (gp1 * gp1);
     auto antiderivative = [a, gp1](amrex::Real e) {
@@ -203,18 +192,6 @@ void normalize_local_direction(amrex::Real& x, amrex::Real& y, amrex::Real& z)
     y /= norm;
     z /= norm;
 }
-
-std::array<char const*, 9> const kForbiddenRuntimeProxyFiles = {
-    "compton_recoil_energy_cdf_air.csv",
-    "compton_scatter_angle_cdf_air.csv",
-    "pair_energy_share_cdf_air.csv",
-    "pair_angle_cdf_air.csv",
-    "photoelectric_electron_energy_air.csv",
-    "electron_elastic_transport_mfp_air.csv",
-    "positron_elastic_transport_mfp_air.csv",
-    "electron_wentzel_large_angle_mfp_air.csv",
-    "positron_wentzel_large_angle_mfp_air.csv",
-};
 
 std::string trim(std::string value)
 {
@@ -455,39 +432,6 @@ std::array<amrex::Real, 2> json_number_pair(
     return result;
 }
 
-amrex::Vector<amrex::Real> json_number_array(
-    std::string const& object,
-    std::string const& key)
-{
-    std::string const quoted_key = "\"" + key + "\"";
-    std::size_t pos = object.find(quoted_key);
-    if (pos == std::string::npos) {
-        throw std::runtime_error("Missing manifest numeric-array key: " + key);
-    }
-    pos = object.find(':', pos + quoted_key.size());
-    std::size_t const begin = pos == std::string::npos
-        ? std::string::npos : object.find('[', pos);
-    std::size_t const end = begin == std::string::npos
-        ? std::string::npos : object.find(']', begin + 1);
-    if (begin == std::string::npos || end == std::string::npos) {
-        throw std::runtime_error("Malformed manifest numeric-array value: " + key);
-    }
-    auto const cells = split_csv_line(object.substr(begin + 1, end - begin - 1));
-    if (cells.empty() || (cells.size() == 1U && cells.front().empty())) {
-        throw std::runtime_error("Manifest numeric array is empty: " + key);
-    }
-    amrex::Vector<amrex::Real> result;
-    result.reserve(cells.size());
-    for (std::string const& cell : cells) {
-        amrex::Real const value = parse_number<amrex::Real>(cell, key);
-        if (!std::isfinite(static_cast<double>(value))) {
-            throw std::runtime_error("Manifest numeric array is non-finite: " + key);
-        }
-        result.push_back(value);
-    }
-    return result;
-}
-
 std::string json_object_or_empty(std::string const& object, std::string const& key)
 {
     std::string const quoted_key = "\"" + key + "\"";
@@ -637,12 +581,6 @@ amrex::Vector<std::string> table_objects(std::string const& text)
 std::uint32_t rotr(std::uint32_t value, int bits)
 {
     return (value >> bits) | (value << (32 - bits));
-}
-
-bool file_exists(std::filesystem::path const& path)
-{
-    std::error_code ec;
-    return std::filesystem::exists(path, ec);
 }
 
 RreaInteractionTable load_table(
@@ -1453,18 +1391,6 @@ double read_f64_le(std::string const& bytes, std::size_t offset)
     return value;
 }
 
-std::string bytes_to_hex(std::string const& bytes)
-{
-    static constexpr char digits[] = "0123456789abcdef";
-    std::string result;
-    result.reserve(bytes.size() * 2U);
-    for (unsigned char value : bytes) {
-        result.push_back(digits[value >> 4U]);
-        result.push_back(digits[value & 0x0fU]);
-    }
-    return result;
-}
-
 RreaPhotonChannel parse_pair_channel(std::string const& value)
 {
     if (value == "nuclear") {
@@ -1474,302 +1400,6 @@ RreaPhotonChannel parse_pair_channel(std::string const& value)
         return RreaPhotonChannel::PairTriplet;
     }
     throw std::runtime_error("unknown pair final-state index channel: " + value);
-}
-
-// The threshold entries are the system-wide canonical decimal literals
-// (source_contract.json threshold_eV 1021997.9/2043995.8, the table
-// builder's PAIR_*_NODES_MEV, and the campaign postprocess all pin these
-// exact doubles).  They MUST NOT be derived as kPair*ThresholdEv/1e6: that
-// division rounds one ulp HIGH (1.0219979000000001) and the certified-grid
-// identity check then rejects the real campaign index (v8 bundle 1550728).
-// In eV no such issue exists -- 2.0*510998.95 IS exactly the double
-// 1021997.9 -- so the physics thresholds above stay as they are.
-constexpr std::array<amrex::Real, 19> kPairNuclearNodesMeV{{
-    amrex::Real(1.0219979),
-    amrex::Real(1.025), amrex::Real(1.03), amrex::Real(1.05),
-    amrex::Real(1.1), amrex::Real(1.2), amrex::Real(1.5),
-    amrex::Real(2.0), amrex::Real(3.0), amrex::Real(5.0),
-    amrex::Real(10.0), amrex::Real(30.0), amrex::Real(100.0),
-    amrex::Real(300.0), amrex::Real(1.0e3), amrex::Real(3.0e3),
-    amrex::Real(1.0e4), amrex::Real(3.0e4), amrex::Real(1.0e5)}};
-
-constexpr std::array<amrex::Real, 16> kPairTripletNodesMeV{{
-    amrex::Real(2.0439958),
-    amrex::Real(2.05), amrex::Real(2.1), amrex::Real(2.2),
-    amrex::Real(2.5), amrex::Real(3.0), amrex::Real(5.0),
-    amrex::Real(10.0), amrex::Real(30.0), amrex::Real(100.0),
-    amrex::Real(300.0), amrex::Real(1.0e3), amrex::Real(3.0e3),
-    amrex::Real(1.0e4), amrex::Real(3.0e4), amrex::Real(1.0e5)}};
-
-bool is_lowercase_sha256(std::string const& value)
-{
-    return value.size() == 64U
-        && std::all_of(
-            value.begin(), value.end(),
-            [](unsigned char c) {
-                return (c >= static_cast<unsigned char>('0')
-                        && c <= static_cast<unsigned char>('9'))
-                    || (c >= static_cast<unsigned char>('a')
-                        && c <= static_cast<unsigned char>('f'));
-            });
-}
-
-template <std::size_t N>
-void require_exact_pair_nodes(
-    amrex::Vector<amrex::Real> const& actual,
-    std::array<amrex::Real, N> const& expected,
-    std::string const& key)
-{
-    if (actual.size() != expected.size()) {
-        throw std::runtime_error(
-            "pair final-state schema-2 " + key + " has the wrong node count");
-    }
-    for (std::size_t i = 0; i < expected.size(); ++i) {
-        // The producer serializes the locked binary64 nodes with %.17g.  A
-        // parsed value must therefore recover the exact source bit pattern;
-        // accepting even a one-ULP grid mutation would weaken the manifest
-        // identity and can change log-block selection at an edge.
-        if (actual[i] != expected[i]) {
-            throw std::runtime_error(
-                "pair final-state schema-2 " + key + " does not match the certified grid");
-        }
-    }
-}
-
-void validate_pair_empirical_index_contract(
-    std::string const& index_json,
-    std::uint64_t binary_record_count,
-    std::string const& binary_sha256,
-    std::string const& payload_sha256)
-{
-    constexpr std::uint64_t records_per_split = 4096U;
-    constexpr std::uint64_t active_node_count =
-        (kPairNuclearNodesMeV.size() - 1U) + (kPairTripletNodesMeV.size() - 1U);
-    constexpr std::uint64_t expected_record_count =
-        active_node_count * 2U * records_per_split;
-
-    if (json_string_or_number(index_json, "schema_version") != "2") {
-        throw std::runtime_error(
-            "pair final-state index schema_version must be 2 for production schema 6");
-    }
-    if (json_string(index_json, "binary_magic") != "RREAPAIR"
-        || json_string_or_number(index_json, "binary_version") != "1"
-        || json_string(index_json, "endian") != "little"
-        || parse_number<std::uint64_t>(
-               json_string_or_number(index_json, "endian_marker"), "endian_marker")
-            != 0x01020304U
-        || parse_number<std::uint64_t>(
-               json_string_or_number(index_json, "header_bytes"), "header_bytes")
-            != 64U
-        || parse_number<std::uint64_t>(
-               json_string_or_number(index_json, "record_bytes"), "record_bytes")
-            != 144U) {
-        throw std::runtime_error(
-            "pair final-state index binary layout is not the schema-2 RREAPAIR v1 contract");
-    }
-
-    std::uint64_t const index_record_count = parse_number<std::uint64_t>(
-        json_string_or_number(index_json, "record_count"), "record_count");
-    if (binary_record_count != expected_record_count
-        || index_record_count != binary_record_count) {
-        throw std::runtime_error(
-            "pair final-state schema-2 record count is not the complete certified matrix");
-    }
-    if (!is_lowercase_sha256(binary_sha256) || !is_lowercase_sha256(payload_sha256)
-        || json_string(index_json, "binary_sha256") != binary_sha256
-        || json_string(index_json, "payload_sha256") != payload_sha256) {
-        throw std::runtime_error("pair final-state schema-2 binary/payload SHA256 mismatch");
-    }
-    if (parse_number<std::uint64_t>(
-            json_string_or_number(index_json, "training_records_per_node"),
-            "training_records_per_node") != records_per_split
-        || parse_number<std::uint64_t>(
-               json_string_or_number(index_json, "holdout_records_per_node"),
-               "holdout_records_per_node") != records_per_split
-        || json_string(index_json, "threshold_policy")
-            != "analytic zero-phase-space endpoint; no empirical record"
-        || json_string(index_json, "sampling_mode") != "pair_conditional"
-        || !json_bool_or_default(index_json, "promotion_eligible", false)) {
-        throw std::runtime_error(
-            "pair final-state schema-2 statistics/threshold/promotion contract is invalid");
-    }
-    if (parse_number<std::uint64_t>(
-            json_string_or_number(index_json, "target_z_resolved_records"),
-            "target_z_resolved_records") != binary_record_count
-        || parse_number<std::uint64_t>(
-               json_string_or_number(index_json, "target_z_unresolved_records"),
-               "target_z_unresolved_records") != 0U) {
-        throw std::runtime_error(
-            "pair final-state schema-2 index contains unresolved target elements");
-    }
-
-    require_exact_pair_nodes(
-        json_number_array(index_json, "nuclear_nodes_MeV"),
-        kPairNuclearNodesMeV, "nuclear_nodes_MeV");
-    require_exact_pair_nodes(
-        json_number_array(index_json, "triplet_nodes_MeV"),
-        kPairTripletNodesMeV, "triplet_nodes_MeV");
-
-    std::string const final_state_models =
-        json_object_or_empty(index_json, "final_state_models");
-    if (final_state_models.empty()
-        || json_string(final_state_models, "nuclear")
-            != "option4_G4BetheHeitler5DModel_conversion_type_1"
-        || json_string(final_state_models, "triplet")
-            != "option4_G4BetheHeitler5DModel_conversion_type_2_extension") {
-        throw std::runtime_error(
-            "pair final-state schema-2 Geant4 model identities are invalid");
-    }
-
-    std::string const rate_authorities =
-        json_object_or_empty(index_json, "rate_authorities");
-    if (rate_authorities.empty()
-        || json_string(rate_authorities, "nuclear")
-            != "canonical-air number density times option4 G4GammaConversion/"
-               "G4BetheHeitler5DModel total per-atom cross section minus "
-               "G4BoldyshevTripletModel per-atom cross section"
-        || json_string(rate_authorities, "triplet")
-            != "canonical-air number density times G4BoldyshevTripletModel per-atom "
-               "cross section with G4EMLOW7.13 livermore/tripdata") {
-        throw std::runtime_error(
-            "pair final-state schema-2 rate authorities are invalid");
-    }
-
-    std::string const selector =
-        json_object_or_empty(index_json, "target_selector_contract");
-    if (selector.empty()
-        || json_string_or_number(selector, "schema_version") != "1"
-        || json_string(selector, "policy")
-            != "channel_specific_external_target_z_v1"
-        || json_string(selector, "probability_definition")
-            != "normalize the four channel-specific C/N/O/Ar rate weights once per "
-               "energy/topology task, then draw one target with G4UniformRand"
-        || json_string(selector, "forced_target_validation")
-            != "single_element_couple_then_GetCurrentElement_Z_match_v1"
-        || json_string(selector, "rng")
-            != "HepJamesRandom_seed_reset_target_draw_then_BH5D_v1"
-        || json_string(selector, "statistics")
-            != "per_task_abs_count_le_max_10_6sigma_0p5pct_v1"
-        || json_string(selector, "statistics_tolerance_definition")
-            != "for every task and Z, abs(observed - N*p) <= max(10, "
-               "6*sqrt(N*p*(1-p)), 0.005*N)"
-        || json_string(selector, "rejected_legacy_policy")
-            != "drawing target Z from the unsplit option4 total-conversion rate for "
-               "both conditional channels") {
-        throw std::runtime_error(
-            "pair final-state schema-2 target-selector contract is invalid");
-    }
-    amrex::Vector<amrex::Real> const selector_atomic_numbers =
-        json_number_array(selector, "atomic_numbers_in_canonical_air_order");
-    if (selector_atomic_numbers != amrex::Vector<amrex::Real>{
-            amrex::Real(6.0), amrex::Real(7.0), amrex::Real(8.0), amrex::Real(18.0)}) {
-        throw std::runtime_error(
-            "pair final-state schema-2 target-selector elements are not C/N/O/Ar");
-    }
-    std::string const selector_authorities =
-        json_object_or_empty(selector, "rate_authorities");
-    if (selector_authorities.empty()
-        || json_string(selector_authorities, "nuclear")
-            != "canonical-air number density times max(option4 per-atom total conversion "
-               "cross section - G4BoldyshevTripletModel per-atom cross section, 0)"
-        || json_string(selector_authorities, "triplet")
-            != "canonical-air number density times G4BoldyshevTripletModel per-atom "
-               "cross section") {
-        throw std::runtime_error(
-            "pair final-state schema-2 target-selector rate authorities are invalid");
-    }
-    if (json_object_or_empty(index_json, "source_energy_contract").empty()
-        || json_object_or_empty(index_json, "source_energy_audit").empty()) {
-        throw std::runtime_error(
-            "pair final-state schema-2 source-energy contract/audit is missing");
-    }
-
-    auto const source_inputs = json_array_objects(index_json, "source_inputs");
-    auto const selector_audits =
-        json_array_objects(index_json, "target_selector_audits");
-    if (source_inputs.size() != selector_audits.size()) {
-        throw std::runtime_error(
-            "pair final-state schema-2 source/target-selector audit cardinality mismatch");
-    }
-    for (std::string const& audit : selector_audits) {
-        if (!json_bool_or_default(audit, "passed", false)) {
-            throw std::runtime_error(
-                "pair final-state schema-2 target-selector audit did not pass");
-        }
-    }
-
-    std::set<std::tuple<int, std::size_t, std::string>> seen_blocks;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
-    auto const blocks = json_array_objects(index_json, "blocks");
-    for (std::string const& block : blocks) {
-        RreaPhotonChannel const channel =
-            parse_pair_channel(json_string(block, "channel"));
-        int const expected_code =
-            channel == RreaPhotonChannel::PairNuclear ? 1 : 2;
-        if (parse_number<int>(
-                json_string_or_number(block, "channel_code"), "channel_code")
-            != expected_code) {
-            throw std::runtime_error(
-                "pair final-state schema-2 block channel code is invalid");
-        }
-        std::string const split = json_string(block, "split");
-        if (split != "training" && split != "holdout") {
-            throw std::runtime_error(
-                "pair final-state schema-2 block split is invalid");
-        }
-        std::uint64_t const count = parse_number<std::uint64_t>(
-            json_string_or_number(block, "count"), "count");
-        std::uint64_t const record_offset = parse_number<std::uint64_t>(
-            json_string_or_number(block, "record_offset"), "record_offset");
-        std::uint64_t const byte_offset = parse_number<std::uint64_t>(
-            json_string_or_number(block, "byte_offset"), "byte_offset");
-        if (count != records_per_split
-            || record_offset > binary_record_count
-            || count > binary_record_count - record_offset
-            || byte_offset != 64U + record_offset * 144U) {
-            throw std::runtime_error(
-                "pair final-state schema-2 block offset/count is invalid");
-        }
-
-        amrex::Real const energy_eV =
-            json_number_or_default(block, "primary_energy_eV", amrex::Real(-1.0));
-        std::size_t node_index = std::numeric_limits<std::size_t>::max();
-        auto const find_node = [&](auto const& nodes) {
-            for (std::size_t i = 1U; i < nodes.size(); ++i) {
-                amrex::Real const expected_eV = nodes[i] * amrex::Real(1.0e6);
-                if (energy_eV == expected_eV) {
-                    return i;
-                }
-            }
-            return std::numeric_limits<std::size_t>::max();
-        };
-        node_index = channel == RreaPhotonChannel::PairNuclear
-            ? find_node(kPairNuclearNodesMeV)
-            : find_node(kPairTripletNodesMeV);
-        if (node_index == std::numeric_limits<std::size_t>::max()
-            || !seen_blocks.emplace(expected_code, node_index, split).second) {
-            throw std::runtime_error(
-                "pair final-state schema-2 block matrix has an unknown/duplicate node");
-        }
-        ranges.emplace_back(record_offset, record_offset + count);
-    }
-    if (seen_blocks.size() != active_node_count * 2U) {
-        throw std::runtime_error(
-            "pair final-state schema-2 block matrix is incomplete");
-    }
-    std::sort(ranges.begin(), ranges.end());
-    std::uint64_t next_record = 0U;
-    for (auto const& range : ranges) {
-        if (range.first != next_record) {
-            throw std::runtime_error(
-                "pair final-state schema-2 blocks overlap or leave a record gap");
-        }
-        next_record = range.second;
-    }
-    if (next_record != binary_record_count) {
-        throw std::runtime_error(
-            "pair final-state schema-2 blocks do not cover the binary payload");
-    }
 }
 
 void validate_pair_empirical_record_contract(
@@ -1855,16 +1485,15 @@ amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
         || bytes.size() != 64U + static_cast<std::size_t>(record_count) * 144U) {
         throw std::runtime_error("pair final-state binary record_count/size mismatch");
     }
-    std::string const header_payload_hash = bytes_to_hex(bytes.substr(32U, 32U));
-    std::string const actual_payload_hash = rrea_sha256_bytes(bytes.substr(64U));
-    if (header_payload_hash != actual_payload_hash) {
-        throw std::runtime_error("pair final-state binary payload SHA256 mismatch");
-    }
-
+    // No payload re-hash here: Load() SHA256s this whole file against the
+    // manifest before calling us, so the header's self-declared payload digest
+    // would only buy a second pass over 39 MB plus a copy of it.
     std::string const index_text = file_text(index_path.string());
-    validate_pair_empirical_index_contract(
-        index_text, record_count, RreaSha256File(binary_path.string()),
-        actual_payload_hash);
+    // The producer's own failure ledger: the one index field that can report a
+    // real problem instead of restating the schema.
+    if (!json_array_objects(index_text, "failures", false).empty()) {
+        throw std::runtime_error("pair final-state index reports producer failures");
+    }
 
     amrex::Vector<RreaPairEmpiricalBlock> blocks;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> occupied_record_ranges;
@@ -1886,13 +1515,7 @@ amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
             throw std::runtime_error("pair final-state index block has invalid offset/count");
         }
         if (count > 0U) {
-            std::uint64_t const range_end = record_offset + count;
-            for (auto const& range : occupied_record_ranges) {
-                if (record_offset < range.second && range.first < range_end) {
-                    throw std::runtime_error("pair final-state index blocks overlap");
-                }
-            }
-            occupied_record_ranges.emplace_back(record_offset, range_end);
+            occupied_record_ranges.emplace_back(record_offset, record_offset + count);
         }
         if (split != "training") {
             if (split != "holdout") {
@@ -1929,18 +1552,6 @@ amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
             record.channel = channel_code == 1U
                 ? RreaPhotonChannel::PairNuclear
                 : RreaPhotonChannel::PairTriplet;
-            int const expected_count = channel == RreaPhotonChannel::PairTriplet ? 3 : 2;
-            if (record.target_Z <= 0 || (flags & 1U) == 0U || (flags & ~3U) != 0U
-                || record.channel != channel || record.lepton_count != expected_count
-                || !std::isfinite(static_cast<double>(record.primary_energy_eV))
-                || !std::isfinite(static_cast<double>(record.local_recoil_fraction))
-                || std::abs(record.primary_energy_eV - primary_energy_eV)
-                    > amrex::Real(1.0e-12) * primary_energy_eV
-                || record.local_recoil_fraction < amrex::Real(0.0)
-                || record.local_recoil_fraction > amrex::Real(1.0)) {
-                throw std::runtime_error("pair final-state record metadata is invalid");
-            }
-            amrex::Real fraction_sum = record.local_recoil_fraction;
             std::array<std::uint32_t, 3> reserved_words{};
             for (int slot = 0; slot < 3; ++slot) {
                 std::size_t const slot_base = base + 24U
@@ -1956,41 +1567,29 @@ amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
                 record.particles[slot].dir_x = read_f64_le(bytes, slot_base + 16U);
                 record.particles[slot].dir_y = read_f64_le(bytes, slot_base + 24U);
                 record.particles[slot].dir_z = read_f64_le(bytes, slot_base + 32U);
-                if (slot < expected_count) {
-                    auto const& particle = record.particles[slot];
-                    amrex::Real const norm = std::sqrt(
-                        particle.dir_x * particle.dir_x
-                        + particle.dir_y * particle.dir_y
-                        + particle.dir_z * particle.dir_z);
-                    if (particle.kinetic_fraction < amrex::Real(0.0)
-                        || std::abs(norm - amrex::Real(1.0)) > amrex::Real(1.0e-8)) {
-                        throw std::runtime_error("pair final-state particle record is invalid");
-                    }
-                    fraction_sum += particle.kinetic_fraction;
-                } else if (record.particles[slot].pdg != 0
-                           || record.particles[slot].kinetic_fraction != amrex::Real(0.0)
-                           || record.particles[slot].dir_x != amrex::Real(0.0)
-                           || record.particles[slot].dir_y != amrex::Real(0.0)
-                           || record.particles[slot].dir_z != amrex::Real(0.0)) {
-                    throw std::runtime_error("pair final-state unused slot is not zero");
-                }
-            }
-            int electron_count = 0;
-            int positron_count = 0;
-            for (int slot = 0; slot < expected_count; ++slot) {
-                electron_count += record.particles[slot].pdg == 11 ? 1 : 0;
-                positron_count += record.particles[slot].pdg == -11 ? 1 : 0;
-            }
-            if (electron_count != (expected_count - 1) || positron_count != 1
-                || std::abs(fraction_sum - amrex::Real(1.0))
-                    > amrex::Real(64.0) * std::numeric_limits<amrex::Real>::epsilon()) {
-                throw std::runtime_error("pair final-state record topology/energy closure is invalid");
             }
             validate_pair_empirical_record_contract(
                 record, channel, primary_energy_eV, flags, reserved_words);
             block.training_records.push_back(record);
         }
         blocks.push_back(std::move(block));
+    }
+    // Index vs binary, two separate files: the index's blocks must tile the
+    // payload the binary header declares -- contiguous, no overlap, no gap, and
+    // ending exactly on record_count.  A short or double-counted campaign fails
+    // here, which the per-block offset arithmetic above cannot see.
+    std::sort(occupied_record_ranges.begin(), occupied_record_ranges.end());
+    std::uint64_t next_record = 0U;
+    for (auto const& range : occupied_record_ranges) {
+        if (range.first != next_record) {
+            throw std::runtime_error(
+                "pair final-state index blocks overlap or leave a record gap");
+        }
+        next_record = range.second;
+    }
+    if (next_record != record_count) {
+        throw std::runtime_error(
+            "pair final-state index blocks do not cover the binary payload");
     }
     std::sort(
         blocks.begin(), blocks.end(),
@@ -2023,25 +1622,6 @@ amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
 
 }  // namespace
 
-void ValidateRreaPhysicalTransportScales(std::string const& manifest_text)
-{
-    for (char const* name : {
-             "hard_moller_mfp_scale",
-             "electron_collision_loss_scale",
-             "electron_scattering_theta_scale"}) {
-        amrex::Real const value = json_number_or_default(
-            manifest_text,
-            name,
-            std::numeric_limits<amrex::Real>::quiet_NaN());
-        if (!std::isfinite(static_cast<double>(value))
-            || value != amrex::Real(1.0)) {
-            throw std::runtime_error(
-                std::string("manifest ") + name
-                + " is required and must be exactly 1.0");
-        }
-    }
-}
-
 void ValidateRreaPairEmpiricalRecordContract(
     RreaPairEmpiricalRecord const& record,
     RreaPhotonChannel expected_channel,
@@ -2051,16 +1631,6 @@ void ValidateRreaPairEmpiricalRecordContract(
 {
     validate_pair_empirical_record_contract(
         record, expected_channel, expected_primary_energy_eV, flags, reserved_words);
-}
-
-void ValidateRreaPairEmpiricalIndexContract(
-    std::string const& index_json,
-    std::uint64_t binary_record_count,
-    std::string const& binary_sha256,
-    std::string const& payload_sha256)
-{
-    validate_pair_empirical_index_contract(
-        index_json, binary_record_count, binary_sha256, payload_sha256);
 }
 
 bool RreaPairChannelHasPhaseSpace(
@@ -2448,8 +2018,6 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
     amrex::Real gs_wentzel_transition_energy_eV = amrex::Real(0.0);
     amrex::Real schema6_gs_few_collision_threshold = amrex::Real(0.0);
     amrex::Real schema6_gs_isotropic_above_n = amrex::Real(0.0);
-    std::string gs_low_energy_model;
-    std::string wentzel_high_energy_model;
     std::string const scattering =
         json_object_or_empty(text, "elastic_scattering_model");
     if (scattering.empty()) {
@@ -2462,33 +2030,16 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
         scattering, "few_collision_threshold_n", amrex::Real(-1.0));
     schema6_gs_isotropic_above_n = json_number_or_default(
         scattering, "isotropic_above_path_n", amrex::Real(-1.0));
-    std::string const transition_policy =
-        json_string_or_empty(scattering, "transition_policy");
-    std::string const low_branch =
-        json_string_or_empty(scattering, "low_energy_branch");
-    std::string const high_branch =
-        json_string_or_empty(scattering, "high_energy_branch");
-    gs_low_energy_model = json_string_or_empty(scattering, "low_energy_model");
-    wentzel_high_energy_model =
-        json_string_or_empty(scattering, "high_energy_model");
-    if (gs_wentzel_transition_energy_eV != kOption4GsWentzelTransitionEv
-        || transition_policy != kOption4TransitionPolicy
-        || low_branch != kOption4GsBranch
-        || high_branch != kOption4WentzelBranch
-        || gs_low_energy_model != kOption4GsModel
-        || wentzel_high_energy_model != kOption4WentzelModel
-        || schema6_gs_few_collision_threshold != kGsFewCollisionThresholdN
-        || schema6_gs_isotropic_above_n != kGsIsotropicAboveN) {
+    // The manifest owns the GS/WentzelVI split energy; the engine binds to it
+    // (branch selection, and the per-table coverage bounds below) and requires
+    // only that it is usable.  The per-table branch/model contract enforced by
+    // require_scattering_table_contract is what ties each loaded angle table to
+    // the model that produced it.
+    if (!std::isfinite(static_cast<double>(gs_wentzel_transition_energy_eV))
+        || !(gs_wentzel_transition_energy_eV > amrex::Real(0.0))) {
         throw std::runtime_error(
-            "schema-6 elastic_scattering_model does not match the pinned "
-            "option4 GS<=100 MeV / WentzelVI>100 MeV contract");
-    }
-    for (char const* forbidden : kForbiddenRuntimeProxyFiles) {
-        if (file_exists(manifest_dir / "mc_tables" / forbidden)) {
-            throw std::runtime_error(
-                std::string("schema-6 manifest refuses obsolete proxy table: ")
-                + forbidden);
-        }
+            "schema-6 elastic_scattering_model must declare a positive "
+            "transition_energy_eV");
     }
 
     std::map<std::string, RreaInteractionTable> tables;
@@ -2728,29 +2279,6 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
             "schema-6 transport_model must be "
             "rrea_mc_pic_v6_geant4_10_7_4p04, got '" + m_transport_model + "'");
     }
-    if (
-            !json_bool_or_default(
-                text, "manifest_path_and_sha_required_before_state_mutation", false)
-            || !json_bool_or_default(
-                text, "physics_off_only_with_explicit_sensitivity", false)
-            || !json_bool_or_default(
-                text,
-                "hard_moller_secondary_suppression_only_with_explicit_sensitivity",
-                false)
-            || json_number_or_default(
-                text, "live_probe_evidence_schema_version", amrex::Real(0.0))
-                != amrex::Real(2.0)
-            || json_string_or_empty(text, "production_model")
-                != "rrea_mc_pic_v6_geant4_10_7_4p04"
-            || json_string_or_empty(text, "validation_model")
-                != "rrea_schema6_validation_debug"
-            || json_string_or_empty(text, "transport_test_mode_policy")
-                != (
-                    "only_none_production_or_three_validation_only_correlated_ceiling_"
-                    "fixtures_v1")) {
-        throw std::runtime_error(
-            "schema-6 manifest runtime production policy is missing or stale");
-    }
     if (!json_bool_or_default(text, "photon_feedback_enabled", false)
         || !json_bool_or_default(text, "positron_transport_enabled", false)) {
         throw std::runtime_error(
@@ -2764,8 +2292,6 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
         json_number_or_default(text, "w_air_eV_per_ion_pair", amrex::Real(33.97));
     m_hard_moller_secondary_threshold_eV =
         json_number_or_default(text, "hard_moller_secondary_threshold_eV", amrex::Real(0.0));
-    m_brems_photon_cutoff_fraction =
-        json_number_or_default(text, "brems_photon_cutoff_fraction", amrex::Real(0.0));
     m_brems_absolute_cutoff_eV =
         json_number_or_default(text, "brems_absolute_cutoff_eV", amrex::Real(0.0));
     // Required, not defaulted: every rate below is linear in density_ratio, so
@@ -2781,18 +2307,17 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
             "schema-6 manifest must declare a finite positive "
             "reference_density_kg_m3");
     }
+    // The manifest owns both cuts; the engine requires only that they are
+    // usable, never given values.  Both are flat energies -- there is no
+    // parent-dependent fraction -- so there is nothing else to validate.
     if (!(m_hard_moller_secondary_threshold_eV > amrex::Real(0.0))
-        || !std::isfinite(static_cast<double>(m_hard_moller_secondary_threshold_eV))) {
+        || !std::isfinite(static_cast<double>(m_hard_moller_secondary_threshold_eV))
+        || !(m_brems_absolute_cutoff_eV > amrex::Real(0.0))
+        || !std::isfinite(static_cast<double>(m_brems_absolute_cutoff_eV))) {
         throw std::runtime_error(
-            "schema-6 hard_moller_secondary_threshold_eV must be finite and positive");
+            "schema-6 hard-secondary threshold and tracked-brems cutoff must be "
+            "finite and positive");
     }
-    if (m_brems_photon_cutoff_fraction != amrex::Real(0.05)
-        || m_brems_absolute_cutoff_eV != amrex::Real(1000.0)) {
-        throw std::runtime_error(
-            "schema-6 brems production contract requires cutoff fraction 0.05 "
-            "and absolute cutoff 1000 eV");
-    }
-    ValidateRreaPhysicalTransportScales(text);
     m_manifest_sha256 = RreaSha256File(manifest_path);
     m_tables = std::move(tables);
     m_table_sha256s = std::move(table_sha256s);
@@ -2816,45 +2341,14 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
         throw std::runtime_error(
             "elastic scattering path thresholds must be finite, positive, and increasing");
     }
+    // The manifest owns the certified windows.  json_number_pair already
+    // rejects a non-finite, non-positive, or non-increasing pair, and
+    // require_coverage below proves the shipped CSV grids actually span what is
+    // declared -- the cross-file half of this check.
     auto const charged_range = json_number_pair(text, "charged_energy_range_eV");
-        auto const photon_range = json_number_pair(text, "photon_energy_range_eV");
-        auto const charged_child_range =
-            json_number_pair(text, "charged_transport_range_eV");
-        auto const photon_primary_range =
-            json_number_pair(text, "photon_primary_transport_range_eV");
-        if (charged_range[0] != amrex::Real(1.0e3)
-            || charged_range[1] != amrex::Real(1.0e10)
-            || photon_range[0] != amrex::Real(1.0e3)
-            || photon_range[1] != amrex::Real(1.0e11)) {
-            throw std::runtime_error(
-                "schema-6 manifest certified ranges must be exactly 1 keV..10 GeV "
-                "for charged particles and 1 keV..100 GeV for photons");
-        }
-        if (
-            charged_child_range != charged_range
-            || photon_primary_range != photon_range
-            || !json_bool_or_default(text, "no_clamping_or_extrapolation", false)
-            || json_string_or_empty(text, "atomic_precommit_policy")
-                != (
-                    "collective_abort_before_any_particle_source_ledger_or_rng_state_commit_"
-                    "if_a_tracked_photon_generated_charged_product_is_nonfinite_negative_"
-                    "or_above_10GeV")
-            || json_string_or_empty(text, "cascade_continuation_claim")
-                != (
-                    "photon_process_rates_and_primary_transport_are_certified_through_100GeV;_"
-                    "coupled_charged_cascade_continuation_is_not_certified_when_any_generated_"
-                    "charged_product_exceeds_10GeV")
-            || json_string_or_empty(text, "subfloor_electron_policy")
-                != (
-                    "demote_full_weight_to_low_energy_electron_fluid_and_deposit_only_"
-                    "strictly_positive_kinetic_energy")) {
-            throw std::runtime_error(
-                "schema-6 manifest photon/charged-secondary range policy is missing or stale; "
-                "charged products above 10 GeV must abort atomically without clamping");
-        }
-        m_electron_certified_range = {charged_range[0], charged_range[1]};
-        m_positron_certified_range = m_electron_certified_range;
-        m_photon_certified_range = {photon_range[0], photon_range[1]};
+    auto const photon_range = json_number_pair(text, "photon_energy_range_eV");
+    m_charged_certified_range = {charged_range[0], charged_range[1]};
+    m_photon_certified_range = {photon_range[0], photon_range[1]};
         auto require_coverage = [this](
             char const* table_name,
             RreaCertifiedEnergyRange const& range,
@@ -2876,7 +2370,7 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
                  "electron_hard_moller_inverse_length_air",
                  "electron_tracked_brems_inverse_length_air",
                  "electron_elastic_transport_inverse_length_air"}) {
-            require_coverage(name, m_electron_certified_range, "electron");
+            require_coverage(name, m_charged_certified_range, "electron");
         }
         for (char const* name : {
                  "positron_collision_stopping_air",
@@ -2885,7 +2379,7 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
                  "positron_tracked_brems_inverse_length_air",
                  "positron_elastic_transport_inverse_length_air",
                  "positron_annihilation_inverse_length_air"}) {
-            require_coverage(name, m_positron_certified_range, "positron");
+            require_coverage(name, m_charged_certified_range, "positron");
         }
         for (char const* name : {
                  "photon_compton_inverse_length_air",
@@ -2937,7 +2431,7 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
                  "brems_photon_energy_cdf_air",
                  "positron_hard_bhabha_secondary_cdf_air",
                  "positron_brems_photon_energy_cdf_air"}) {
-            require_group_coverage(name, m_electron_certified_range);
+            require_group_coverage(name, m_charged_certified_range);
         }
         auto require_elastic_coverage = [](RreaElasticMfpTable const& table) {
             return !table.energy_eV.empty()
@@ -2988,11 +2482,11 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
             "positron_elastic_transport_inverse_length_air");
         if (!require_angle_coverage(
                 m_electron_gs_angle,
-                m_electron_certified_range.min_eV,
+                m_charged_certified_range.min_eV,
                 m_gs_wentzel_transition_energy_eV)
             || !require_angle_coverage(
                 m_positron_gs_angle,
-                m_positron_certified_range.min_eV,
+                m_charged_certified_range.min_eV,
                 m_gs_wentzel_transition_energy_eV)) {
             throw std::runtime_error(
                 "schema-6 option4 GS angle tables must exactly cover 1 keV "
@@ -3001,11 +2495,11 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
         if (!require_angle_coverage(
                 m_electron_wentzel_angle,
                 m_gs_wentzel_transition_energy_eV,
-                m_electron_certified_range.max_eV)
+                m_charged_certified_range.max_eV)
             || !require_angle_coverage(
                 m_positron_wentzel_angle,
                 m_gs_wentzel_transition_energy_eV,
-                m_positron_certified_range.max_eV)) {
+                m_charged_certified_range.max_eV)) {
             throw std::runtime_error(
                 "schema-6 option4 WentzelVI angle tables must exactly cover the "
                 "100 MeV transition through 10 GeV and the certified path range");
@@ -3025,17 +2519,26 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
     {
         auto const& rate = Require("electron_hard_moller_inverse_length_air");
         m_hard_moller_mean_secondary_eV.assign(rate.energy_eV.size(), amrex::Real(0.0));
-        amrex::Real const open_above_eV =
-            amrex::Real(2.0) * m_hard_moller_secondary_threshold_eV;
         int const samples = 4096;
         for (std::size_t i = 0; i < rate.energy_eV.size(); ++i) {
             amrex::Real const energy_eV = rate.energy_eV[i];
-            // Below twice the cut there is no phase space, and the CDF is not
-            // defined outside its own tabulated primary range.
-            if (!(energy_eV > open_above_eV) || m_moller_cdf.empty()
+            // A node with no hard-Moller rate carries no events, so a zero mean
+            // is the right answer there.  Key on the rate itself rather than on
+            // twice the secondary threshold: that 2x kinematic factor is already
+            // owned by the rate table's own onset, and restating it here differs
+            // from the CDF's bisected onset node by ULPs.
+            if (!(rate.values[i] > amrex::Real(0.0))) {
+                continue;
+            }
+            // A node that HAS rate must lie inside the CDF's tabulated range --
+            // require_group_coverage guarantees it.  Falling through to a zero
+            // mean instead would silently delete the hard-Moller drag.
+            if (m_moller_cdf.empty()
                 || energy_eV < m_moller_cdf.front().primary_energy_eV
                 || energy_eV > m_moller_cdf.back().primary_energy_eV) {
-                continue;
+                throw std::runtime_error(
+                    "electron_hard_moller_inverse_length_air has a positive rate "
+                    "outside the tabulated Moller secondary CDF primary range");
             }
             double mean = 0.0;
             for (int s = 0; s < samples; ++s) {
@@ -3048,13 +2551,6 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
         }
     }
     m_loaded = true;
-}
-
-void RreaInteractionTables::RequireProductionSchema6() const
-{
-    if (!m_loaded) {
-        amrex::Abort("RREA production transport requires loaded interaction tables");
-    }
 }
 
 RreaInteractionTable const& RreaInteractionTables::Require(std::string const& name) const
@@ -3130,12 +2626,12 @@ RreaElectronTransportCoefficients RreaInteractionTables::ElectronTransportCoeffi
         || density_ratio <= amrex::Real(0.0)) {
         amrex::Abort("ElectronTransportCoefficients density_ratio must be finite and positive");
     }
-    if (!m_electron_certified_range.Contains(energy_eV)) {
+    if (!m_charged_certified_range.Contains(energy_eV)) {
         std::ostringstream message;
         message << "schema-6 electron energy " << std::setprecision(17)
                 << energy_eV << " eV is outside the certified inclusive range ["
-                << m_electron_certified_range.min_eV << ", "
-                << m_electron_certified_range.max_eV << "] eV";
+                << m_charged_certified_range.min_eV << ", "
+                << m_charged_certified_range.max_eV << "] eV";
         amrex::Abort(message.str());
     }
     return RreaElectronTransportCoefficients{
@@ -3158,12 +2654,12 @@ RreaPositronTransportCoefficients RreaInteractionTables::PositronTransportCoeffi
         || density_ratio <= amrex::Real(0.0)) {
         amrex::Abort("PositronTransportCoefficients density_ratio must be finite and positive");
     }
-    if (!m_positron_certified_range.Contains(energy_eV)) {
+    if (!m_charged_certified_range.Contains(energy_eV)) {
         std::ostringstream message;
         message << "schema-6 positron energy " << std::setprecision(17)
                 << energy_eV << " eV is outside the certified inclusive range ["
-                << m_positron_certified_range.min_eV << ", "
-                << m_positron_certified_range.max_eV << "] eV";
+                << m_charged_certified_range.min_eV << ", "
+                << m_charged_certified_range.max_eV << "] eV";
         amrex::Abort(message.str());
     }
     return RreaPositronTransportCoefficients{
@@ -3355,13 +2851,10 @@ amrex::Real RreaInteractionTables::ScreeningEta(bool is_positron, amrex::Real en
 amrex::Real RreaInteractionTables::SampleGsCosTheta(
     bool is_positron, amrex::Real energy_eV, amrex::Real path_n, amrex::Real cdf_u) const
 {
-    auto const& certified = is_positron
-        ? m_positron_certified_range
-        : m_electron_certified_range;
     RequireSchema6SamplerEnergy(
         "SampleGsCosTheta",
         is_positron ? "positron" : "electron",
-        certified,
+        m_charged_certified_range,
         energy_eV);
     if (!std::isfinite(static_cast<double>(cdf_u))
         || cdf_u < amrex::Real(0.0)
@@ -3403,7 +2896,7 @@ amrex::Real RreaInteractionTables::SampleSingleElasticCosTheta(
     RequireSchema6SamplerEnergy(
         "SampleSingleElasticCosTheta",
         is_positron ? "positron" : "electron",
-        is_positron ? m_positron_certified_range : m_electron_certified_range,
+        m_charged_certified_range,
         energy_eV);
     // Analytic screened-Rutherford inverse-CDF draw.
     amrex::Real const eta = ScreeningEta(is_positron, energy_eV);
@@ -3419,24 +2912,13 @@ amrex::Real RreaInteractionTables::SamplePositronBremsstrahlungPhotonEnergy(
     RequireSchema6SamplerEnergy(
         "SamplePositronBremsstrahlungPhotonEnergy",
         "positron",
-        m_positron_certified_range,
+        m_charged_certified_range,
         primary_energy_eV);
     auto const it = m_conditional_cdfs.find("positron_brems_photon_energy_cdf_air");
     if (it == m_conditional_cdfs.end()) {
         amrex::Abort("SamplePositronBremsstrahlungPhotonEnergy: positron brems CDF not loaded");
     }
     return sample_conditional_cdf(it->second, primary_energy_eV, cdf_u, /*log_interp=*/true);
-}
-
-amrex::Real RreaInteractionTables::RunawayThresholdField(amrex::Real density_ratio) const
-{
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    if (m_tables.find("electron_runaway_threshold_air") == m_tables.end()) {
-        return amrex::Real(284000.0) * density_ratio;
-    }
-    return Require("electron_runaway_threshold_air").Interpolate(density_ratio);
 }
 
 amrex::Real RreaInteractionTables::SampleMollerSecondaryEnergy(
@@ -3446,7 +2928,7 @@ amrex::Real RreaInteractionTables::SampleMollerSecondaryEnergy(
     RequireSchema6SamplerEnergy(
         "SampleMollerSecondaryEnergy",
         "electron",
-        m_electron_certified_range,
+        m_charged_certified_range,
         primary_energy_eV);
     if (m_moller_cdf.empty()) {
         amrex::Abort("Moller CDF table is not loaded");
@@ -3542,7 +3024,7 @@ amrex::Real RreaInteractionTables::SampleBremsstrahlungPhotonEnergy(
     RequireSchema6SamplerEnergy(
         "SampleBremsstrahlungPhotonEnergy",
         "electron",
-        m_electron_certified_range,
+        m_charged_certified_range,
         primary_energy_eV);
     auto const it = m_conditional_cdfs.find("brems_photon_energy_cdf_air");
     if (it == m_conditional_cdfs.end()) {
@@ -3558,7 +3040,7 @@ amrex::Real RreaInteractionTables::SampleBremsstrahlungCosTheta(
     RequireSchema6SamplerEnergy(
         "SampleBremsstrahlungCosTheta",
         "charged-lepton",
-        m_electron_certified_range,
+        m_charged_certified_range,
         primary_energy_eV);
     // Geant4/Tsai two-component contract (brems_tsai_angle_sampler_fix,
     // audit F8).  The table contract is
@@ -3666,6 +3148,14 @@ RreaComptonFinalState RreaInteractionTables::SampleComptonKleinNishinaFinalState
     // events keep today's RNG provenance) and the accept draw plus every later
     // round pull from a shared deterministic stream seeded from them (RNG
     // policy) -- the call-site RNG-stream layout is preserved exactly.
+    //
+    // Deliberate rate/final-state mismatch: photon_compton_inverse_length_air
+    // carries GEANT4's incoherent scattering function (-4.4% vs free KN at
+    // 50 keV) while this final state does not, so MFP, channel split, photon
+    // count and per-event energy stay binding-correct and only the
+    // differential is free-electron (+0.030 in <cos theta> at the 50 keV
+    // floor, +0.0003 at 1 MeV).  Bind it to the rate model only if the photon
+    // cutoff ever drops below ~50 keV.
     draw_mu = std::max(amrex::Real(0.0), std::min(amrex::Real(1.0), draw_mu));
     draw_accept = std::max(amrex::Real(0.0), std::min(amrex::Real(1.0), draw_accept));
     RreaUniformStream stream(static_cast<double>(draw_mu), static_cast<double>(draw_accept));
@@ -3785,7 +3275,7 @@ amrex::Real RreaInteractionTables::SamplePhotoelectronCosTheta(
     RequireSchema6SamplerEnergy(
         "SamplePhotoelectronCosTheta",
         "electron",
-        m_electron_certified_range,
+        m_charged_certified_range,
         photoelectron_energy_eV,
         /*allow_exact_zero=*/true);
     // sauter_gavrila_photoelectron_angle_2026_07:
@@ -4025,7 +3515,7 @@ amrex::Real RreaInteractionTables::SamplePositronBhabhaSecondaryEnergy(
     RequireSchema6SamplerEnergy(
         "SamplePositronBhabhaSecondaryEnergy",
         "positron",
-        m_positron_certified_range,
+        m_charged_certified_range,
         primary_energy_eV);
     auto const it = m_conditional_cdfs.find("positron_hard_bhabha_secondary_cdf_air");
     if (it == m_conditional_cdfs.end()) {
@@ -4055,7 +3545,7 @@ RreaPositronAnnihilationFinalState RreaInteractionTables::SamplePositronAnnihila
     RequireSchema6SamplerEnergy(
         "SamplePositronAnnihilationFinalState",
         "positron",
-        m_positron_certified_range,
+        m_charged_certified_range,
         positron_kinetic_energy_eV,
         /*allow_exact_zero=*/true);
     RreaPositronAnnihilationFinalState state;
@@ -4066,7 +3556,7 @@ RreaPositronAnnihilationFinalState RreaInteractionTables::SamplePositronAnnihila
     if (gamma <= amrex::Real(1.0 + 1.0e-10)) {
         state.photon1_energy_eV = kElectronRestEnergyEv;
         state.photon2_energy_eV = kElectronRestEnergyEv;
-        state.photon1_cos_theta = amrex::Real(2.0) * clamp_unit_interval(draw_energy) - amrex::Real(1.0);
+        state.photon1_cos_theta = amrex::Real(2.0) * clamp_unit(draw_energy) - amrex::Real(1.0);
         state.photon1_azimuth_u = wrap_unit_interval(draw_azimuth);
         state.valid = true;
         state.at_rest = true;
@@ -4114,6 +3604,262 @@ amrex::Real RreaInteractionTables::PositronElasticTransportMeanFreePath(
         amrex::Abort("density_ratio must be positive");
     }
     return PositronTransportMeanFreePath(energy_eV, density_ratio);
+}
+
+LowEnergyElectronClosure LowEnergyElectronClosure::Load(
+    std::string const& manifest_path,
+    std::string const& expected_manifest_sha256)
+{
+    auto lower_hex = [](std::string value) {
+        for (char& c : value) {
+            c = static_cast<char>(
+                std::tolower(static_cast<unsigned char>(c)));
+        }
+        return value;
+    };
+    std::string const expected = lower_hex(expected_manifest_sha256);
+    if (expected.size() != 64U
+        || !std::all_of(expected.begin(), expected.end(), [](char c) {
+               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+           })) {
+        throw std::runtime_error(
+            "electron closure requires a 64-hex expected manifest sha256");
+    }
+    std::string const actual = lower_hex(RreaSha256File(manifest_path));
+    if (actual != expected) {
+        throw std::runtime_error(
+            "electron closure manifest digest mismatch for " + manifest_path
+            + ": expected " + expected + " got " + actual);
+    }
+
+    std::string const text = file_text(manifest_path);
+    if (json_number_or_default(text, "schema_version", amrex::Real(-1.0))
+        != amrex::Real(1.0)) {
+        throw std::runtime_error(
+            "electron closure manifest schema_version must be 1");
+    }
+    LowEnergyElectronClosure closure;
+    closure.m_manifest_sha256 = actual;
+    closure.m_model_id = json_string(text, "model_id");
+    if (closure.m_model_id.empty()) {
+        throw std::runtime_error(
+            "electron closure manifest model_id must be nonempty");
+    }
+    double const reference_density = static_cast<double>(
+        json_number_or_default(
+            text, "reference_number_density_m3", amrex::Real(0.0)));
+    if (std::abs(reference_density - n_loschmidt_m3)
+        > 1.0e-9 * n_loschmidt_m3) {
+        throw std::runtime_error(
+            "electron closure reference density must be the Loschmidt "
+            "density the fluid density ratio is relative to");
+    }
+    auto const certified_range =
+        json_number_pair(text, "en_certified_range_td");
+    std::string const interpolation =
+        json_object_or_empty(text, "interpolation");
+    if (interpolation.empty()) {
+        throw std::runtime_error(
+            "electron closure manifest is missing its interpolation block");
+    }
+    closure.m_interpolation_id = "piecewise_log_linear_positive";
+    for (char const* key : {"mobility", "three_body_frequency"}) {
+        if (json_string(interpolation, key) != closure.m_interpolation_id) {
+            throw std::runtime_error(
+                std::string("electron closure interpolation.") + key
+                + " must be " + closure.m_interpolation_id);
+        }
+    }
+    if (json_string(interpolation, "below_range_policy")
+        != "hold_lowest_node") {
+        throw std::runtime_error(
+            "electron closure below_range_policy must be hold_lowest_node");
+    }
+    if (json_string(interpolation, "above_range_policy") != "forbidden") {
+        throw std::runtime_error(
+            "electron closure above_range_policy must be forbidden");
+    }
+
+    constexpr char const* csv_name =
+        "electron_flux_mobility_and_attachment.csv";
+    std::filesystem::path const manifest_dir =
+        std::filesystem::path(manifest_path).parent_path();
+    std::string csv_path;
+    for (auto const& artifact : json_array_objects(text, "artifacts")) {
+        if (json_string(artifact, "path") != csv_name) {
+            continue;
+        }
+        csv_path = (manifest_dir / csv_name).string();
+        std::string const csv_expected =
+            lower_hex(json_string(artifact, "sha256"));
+        std::string const csv_actual = lower_hex(RreaSha256File(csv_path));
+        if (csv_actual != csv_expected) {
+            throw std::runtime_error(
+                "electron closure table digest mismatch for " + csv_path
+                + ": expected " + csv_expected + " got " + csv_actual);
+        }
+    }
+    if (csv_path.empty()) {
+        throw std::runtime_error(
+            std::string("electron closure manifest artifacts must include ")
+            + csv_name);
+    }
+
+    constexpr char const* expected_header =
+        "en_td,flux_drift_velocity_m_per_s,"
+        "reduced_flux_mobility_ref_m2_per_v_s,eta_over_n2_cm5,"
+        "three_body_rate_cm6_per_s,three_body_frequency_ref_s,"
+        "two_body_frequency_ref_s,relative_uncertainty_mobility,"
+        "relative_uncertainty_three_body,source_row";
+    std::istringstream csv(file_text(csv_path));
+    std::string line;
+    if (!std::getline(csv, line) || trim(line) != expected_header) {
+        throw std::runtime_error(
+            "electron closure table header must exactly match the v1 schema");
+    }
+    double const n0_cm3 = n_loschmidt_m3 * 1.0e-6;
+    while (std::getline(csv, line)) {
+        if (trim(line).empty()) {
+            continue;
+        }
+        auto const cells = split_csv_line(line);
+        if (cells.size() != 10U) {
+            throw std::runtime_error(
+                "electron closure table row must have exactly 10 columns");
+        }
+        double const en_td = parse_number<double>(cells[0], "en_td");
+        double const w_m_s = parse_number<double>(
+            cells[1], "flux_drift_velocity_m_per_s");
+        double const k0 = parse_number<double>(
+            cells[2], "reduced_flux_mobility_ref_m2_per_v_s");
+        double const eta_cm5 =
+            parse_number<double>(cells[3], "eta_over_n2_cm5");
+        double const k3 = parse_number<double>(
+            cells[4], "three_body_rate_cm6_per_s");
+        double const nu3_ref = parse_number<double>(
+            cells[5], "three_body_frequency_ref_s");
+        double const nu2_ref = parse_number<double>(
+            cells[6], "two_body_frequency_ref_s");
+        for (double value : {en_td, w_m_s, k0, eta_cm5, k3, nu3_ref}) {
+            if (!std::isfinite(value) || !(value > 0.0)) {
+                throw std::runtime_error(
+                    "electron closure table values must be finite and "
+                    "positive: " + line);
+            }
+        }
+        if (nu2_ref != 0.0) {
+            throw std::runtime_error(
+                "the v1 electron closure data product declares a zero "
+                "two-body channel; two_body_frequency_ref_s must be 0");
+        }
+        if (!closure.m_en_td.empty() && !(en_td > closure.m_en_td.back())) {
+            throw std::runtime_error(
+                "electron closure E/N nodes must be strictly increasing");
+        }
+        if (cells[9].empty()) {
+            throw std::runtime_error(
+                "electron closure table rows must carry a source_row id");
+        }
+        // Re-derive the physics chain so a hand-edited coefficient cannot
+        // load: k3 = W_F*eta/N^2 (paper definition), nu3_ref = k3*N0^2,
+        // K0 = W_F/(E/N * N0).
+        double const k3_expected = (w_m_s * 100.0) * eta_cm5;
+        double const nu3_expected = k3_expected * n0_cm3 * n0_cm3;
+        double const k0_expected =
+            w_m_s / (en_td * townsend_v_m2 * n_loschmidt_m3);
+        if (std::abs(k3 - k3_expected) > 1.0e-9 * k3_expected
+            || std::abs(nu3_ref - nu3_expected) > 1.0e-9 * nu3_expected
+            || std::abs(k0 - k0_expected) > 1.0e-9 * k0_expected) {
+            throw std::runtime_error(
+                "electron closure row fails its derivation identity "
+                "(k3 = W_F*eta/N^2, nu3_ref = k3*N0^2, K0 = W_F/(E/N*N0)): "
+                + line);
+        }
+        closure.m_en_td.push_back(en_td);
+        closure.m_log_en_td.push_back(std::log(en_td));
+        closure.m_k0_flux_ref.push_back(k0);
+        closure.m_log_k0_flux_ref.push_back(std::log(k0));
+        closure.m_nu3_ref.push_back(nu3_ref);
+        closure.m_log_nu3_ref.push_back(std::log(nu3_ref));
+    }
+    if (closure.m_en_td.size() < 2U) {
+        throw std::runtime_error(
+            "electron closure table needs at least two E/N nodes");
+    }
+    if (closure.m_en_td.front() != static_cast<double>(certified_range[0])
+        || closure.m_en_td.back() != static_cast<double>(certified_range[1])) {
+        throw std::runtime_error(
+            "electron closure en_certified_range_td must equal the table "
+            "endpoints");
+    }
+    return closure;
+}
+
+RreaElectronClosureCoefficients LowEnergyElectronClosure::Evaluate(
+    double en_td, RreaClosureRangeStatus& status) const noexcept
+{
+    RreaElectronClosureCoefficients out;
+    if (m_en_td.empty() || !std::isfinite(en_td) || en_td < 0.0) {
+        status = RreaClosureRangeStatus::Invalid;
+        return out;
+    }
+    std::size_t node = m_en_td.size();
+    if (en_td <= m_en_td.front()) {
+        status = en_td < m_en_td.front()
+            ? RreaClosureRangeStatus::HeldBelow
+            : RreaClosureRangeStatus::InRange;
+        node = 0;
+    } else if (en_td >= m_en_td.back()) {
+        status = en_td > m_en_td.back()
+            ? RreaClosureRangeStatus::AboveRange
+            : RreaClosureRangeStatus::InRange;
+        node = m_en_td.size() - 1U;
+    }
+    if (node < m_en_td.size()) {
+        out.k0_flux_ref_m2_per_vs =
+            static_cast<amrex::Real>(m_k0_flux_ref[node]);
+        out.nu3_ref_per_s = static_cast<amrex::Real>(m_nu3_ref[node]);
+        return out;
+    }
+    status = RreaClosureRangeStatus::InRange;
+    std::size_t const hi = static_cast<std::size_t>(
+        std::upper_bound(m_en_td.begin(), m_en_td.end(), en_td)
+        - m_en_td.begin());
+    std::size_t const lo = hi - 1U;
+    if (en_td == m_en_td[lo]) {
+        // Exact interior node: return the stored value, not exp(log(value)).
+        out.k0_flux_ref_m2_per_vs =
+            static_cast<amrex::Real>(m_k0_flux_ref[lo]);
+        out.nu3_ref_per_s = static_cast<amrex::Real>(m_nu3_ref[lo]);
+        return out;
+    }
+    double const f = (std::log(en_td) - m_log_en_td[lo])
+        / (m_log_en_td[hi] - m_log_en_td[lo]);
+    out.k0_flux_ref_m2_per_vs = static_cast<amrex::Real>(std::exp(
+        m_log_k0_flux_ref[lo]
+        + f * (m_log_k0_flux_ref[hi] - m_log_k0_flux_ref[lo])));
+    out.nu3_ref_per_s = static_cast<amrex::Real>(std::exp(
+        m_log_nu3_ref[lo] + f * (m_log_nu3_ref[hi] - m_log_nu3_ref[lo])));
+    return out;
+}
+
+RreaElectronClosureCoefficients LowEnergyElectronClosure::EvaluateHost(
+    double en_td) const
+{
+    RreaClosureRangeStatus status = RreaClosureRangeStatus::Invalid;
+    auto const out = Evaluate(en_td, status);
+    if (status == RreaClosureRangeStatus::AboveRange) {
+        std::ostringstream message;
+        message << std::setprecision(17)
+                << "electron closure evaluated above its certified range: "
+                << en_td << " Td > " << MaxEnTd() << " Td";
+        throw std::runtime_error(message.str());
+    }
+    if (status == RreaClosureRangeStatus::Invalid) {
+        throw std::runtime_error(
+            "electron closure evaluated on an invalid E/N input");
+    }
+    return out;
 }
 
 }  // namespace rrea

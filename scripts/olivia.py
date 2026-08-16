@@ -18,6 +18,7 @@ stream because the link is slow.
     python scripts/olivia.py cancel 1635398 ...   # scancel + remaining queue
     python scripts/olivia.py quota                # cost + dusage (clean env)
     python scripts/olivia.py sync                 # repo_amrex_latest <- HEAD
+    python scripts/olivia.py push-tables          # the bundle, which sync omits
     python scripts/olivia.py build [--watch]      # archive HEAD -> sbatch
 
 Chained production captures submit through the versioned remote-side script
@@ -34,6 +35,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import io
 import os
 import shlex
 import subprocess
@@ -44,7 +46,12 @@ from pathlib import Path
 
 SOCKET = "/tmp/codex_olivia_dsarria_mux"
 LOGIN = "dsarria@olivia.sigma2.no"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rrea_run_support  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
 BASE = "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke"
+TABLE_BUNDLE = "rrea_transport_tables/schema6/production"
 WARPX_SRC = f"{BASE}/upstream_git/WarpX-26.06-8f3ee117692d"
 AMREX_SRC = f"{BASE}/upstream_git/AMReX-26.06-bf15fdce5209"
 SOCKET_HELP = (
@@ -114,9 +121,36 @@ def cmd_run(args: argparse.Namespace) -> None:
     print(text(["bash", "-c", args.command]))
 
 
+MANIFEST_SHA_KEY = "PROFILED_INTERACTION_MANIFEST_SHA256"
+
+
 def cmd_script(args: argparse.Namespace) -> None:
+    # Every capture and campaign submission comes through here and must pin the
+    # manifest digest, so this is the one choke point where a stale bundle can
+    # be refused while it is still free to refuse.  `=auto` resolves to the
+    # verified digest, so nobody hand-copies 64 hex characters from a stale
+    # source and thereby proves only that the cluster agrees with itself.
+    forwarded = []
+    for arg in args.args:
+        key, sep, value = arg.partition("=")
+        if sep and key == MANIFEST_SHA_KEY:
+            current = require_current_tables()
+            if value not in (current, "auto"):
+                raise SystemExit(
+                    f"{MANIFEST_SHA_KEY}={value} is not the current bundle "
+                    f"({current}); pass =auto instead of a copied digest")
+            arg = f"{key}={current}"
+        forwarded.append(arg)
     with open(args.file, "rb") as handle:
-        print(text(["bash", "-s", "--", *args.args], stdin=handle.read()))
+        # Strip CR before piping: remote bash reads this on stdin, so a CRLF
+        # working copy makes `set -euo pipefail` arrive as `pipefail\r` and
+        # die with "invalid option name" -- 20 lines before anything runs.
+        # .gitattributes pins the tree to eol=lf and git normalises on commit,
+        # so the committed script and the synced cluster copy are always fine;
+        # only a locally rewritten file on Windows can carry CRs here, and it
+        # looks CLEAN to `git status` because text=auto normalises on read.
+        script = handle.read().replace(b"\r\n", b"\n")
+    print(text(["bash", "-s", "--", *forwarded], stdin=script))
 
 
 def cmd_jobs(args: argparse.Namespace) -> None:
@@ -151,16 +185,30 @@ CAPTURE_ANALYSIS_FILES = (
     "rrea_video/particle_moments.csv",
     "rrea_video/video_capture_metadata.json",
 )
+# Side-cars the FIGURES read that not every capture has: current_profile.csv
+# is absent from pre-B3 runs, and photon_band_series.csv exists only after
+# extract_rrea_band_series.py has been run on the capture host.  They
+# were left out because a missing file fails the remote tar outright, so both
+# had to be fetched by hand with `pull` -- a step easy to forget, and the
+# figure then silently draws a panel's worth of nothing.  Probe, then fetch
+# whichever exist.
+CAPTURE_OPTIONAL_FILES = (
+    "rrea_video/current_profile.csv",
+    "rrea_video/photon_band_series.csv",
+    "rrea_video/electron_band_series.csv",
+)
 
 
 def cmd_pull_capture(args: argparse.Namespace) -> None:
     """Pull captures' compact analysis files so figures redraw without a rerun.
 
-    Only these three small files per capture are read by the plotting
+    Only these few small files per capture are read by the plotting
     scripts; the large per-step mesh trees are never touched.  One remote
     tar stream per capture, gzipped on the remote side (rrea_reduced.csv is
     tens of MB of text and compresses ~10x on this slow link).  Fixed remote
-    argument list: capture names cannot be interpolated into a shell command.
+    argument list: capture names cannot be interpolated into a shell command,
+    and the optional side-cars are selected by probing, not by letting a
+    shell glob decide.
     """
     if args.list:
         print(ssh(["ls", f"{BASE}/runs"]).stdout.decode("utf-8", "replace"))
@@ -180,8 +228,27 @@ def cmd_pull_capture(args: argparse.Namespace) -> None:
             raise SystemExit(
                 f"no rrea_reduced.csv under {BASE}/runs/{capture} (or its "
                 f"capture/ subdirectory); check the name with --list")
+        # `test -f` answers 1 for "absent"; ssh itself answers 255 when the
+        # transport fails (dropped mux socket, unreachable host).  Treating
+        # every nonzero code as "absent" would let a transient network fault
+        # quietly produce a capture with no side-cars and a figure drawing a
+        # panel's worth of nothing -- the exact failure this block prevents.
+        present = []
+        for name in CAPTURE_OPTIONAL_FILES:
+            probe = ssh(["test", "-f", f"{remote_dir}/{name}"], check=False)
+            if probe.returncode == 0:
+                present.append(name)
+            elif probe.returncode != 1:
+                raise SystemExit(
+                    f"{capture}: probing {name} failed with ssh exit "
+                    f"{probe.returncode} (not a missing file); refusing to "
+                    "pull a capture whose side-cars are unknown")
+        for name in CAPTURE_OPTIONAL_FILES:
+            if name not in present:
+                print(f"{capture}: no {name} (not fetched)")
         result = ssh(
-            ["tar", "czf", "-", "-C", remote_dir, *CAPTURE_ANALYSIS_FILES],
+            ["tar", "czf", "-", "-C", remote_dir,
+             *CAPTURE_ANALYSIS_FILES, *present],
             check=False)
         if result.returncode != 0:
             raise SystemExit(
@@ -350,9 +417,103 @@ cat {repo}/CODEX_SOURCE_COMMIT"""
     if marker != commit:
         raise SystemExit(f"sync marker mismatch: {marker} != {commit}")
     print(f"repo_amrex_latest -> {commit}")
+    # sync is exactly where the illusion of freshness forms: it replaces the
+    # tracked tree and leaves the untracked bundle alone, silently.  Say so.
+    if remote_manifest_sha256() != local_manifest_sha256():
+        print("cluster transport bundle is STALE and sync does not carry it; "
+              "run: python scripts/olivia.py push-tables", file=sys.stderr)
+
+
+def local_manifest_sha256() -> str:
+    """This checkout's bundle digest, refused unless it is the tracked one.
+
+    Comparing the laptop's bundle to the cluster's would only prove the two
+    agree -- the same self-referential shape one layer up.  The tracked
+    constant is the authority everywhere, so a local bundle that drifted from
+    it never gets uploaded, never resolves `=auto`, and never satisfies a
+    pre-submit gate.
+    """
+    digest = hashlib.sha256(
+        (ROOT / TABLE_BUNDLE / "manifest.json").read_bytes()).hexdigest()
+    if digest != rrea_run_support.DEFAULT_MANIFEST_SHA256:
+        raise SystemExit(
+            "this checkout's transport bundle is not the one it expects:\n"
+            f"  tracked  {rrea_run_support.DEFAULT_MANIFEST_SHA256}\n"
+            f"  on disk  {digest}\n"
+            "install the matching bundle, or update DEFAULT_MANIFEST_SHA256 in "
+            "scripts/rrea_run_support.py in the commit that installs a new one.")
+    return digest
+
+
+def remote_manifest_sha256() -> str:
+    """The digest of the bundle the cluster would actually load, or 'missing'."""
+    out = text(["bash", "-c",
+                f"sha256sum {BASE}/repo_amrex_latest/{TABLE_BUNDLE}/manifest.json"
+                f" 2>/dev/null || echo missing"])
+    return out.split()[0] if out.split() else "missing"
+
+
+def require_current_tables() -> str:
+    """Refuse to submit anything while the cluster bundle is not this one.
+
+    The bundle is untracked, and `sync` extracts a git archive over tracked
+    files only -- so the cluster keeps whatever bundle it has across any
+    number of commits, and did exactly that for an unknown span before
+    2026-07-30.  Nothing downstream notices in time.  The native smokes
+    validate whichever bundle they load, so a build against a stale one
+    reports NATIVE_SMOKES_PASSED and means nothing; a capture pins a digest
+    but only discovers the mismatch after it has been queued and charged.
+    Both failures are recoverable only by spending again, so refuse here,
+    before anything is submitted.
+    """
+    local = local_manifest_sha256()
+    remote = remote_manifest_sha256()
+    if remote != local:
+        raise SystemExit(
+            "cluster transport bundle is not this checkout's:\n"
+            f"  local  {local}\n"
+            f"  remote {remote}\n"
+            "run: python scripts/olivia.py push-tables")
+    return local
+
+
+def cmd_push_tables(args: argparse.Namespace) -> None:
+    """Upload the frozen table bundle, which git deliberately does not carry.
+
+    `sync` extracts over tracked files only, so a regenerated bundle never
+    reaches the cluster with it and the cluster silently keeps running the
+    previous one.  Replace rather than extract-over: a bundle that dropped
+    artifacts would otherwise keep the old ones beside the new manifest, and
+    manifest.json being the sole inventory is the whole point.  The swap is
+    gated on the manifest digest, so a truncated transfer leaves the working
+    bundle untouched.
+    """
+    local = ROOT / TABLE_BUNDLE
+    digest = local_manifest_sha256()
+    if remote_manifest_sha256() == digest:
+        print(f"cluster bundle already current: {digest}")
+        return
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        archive.add(local, arcname=".")
+    payload = gzip.compress(buffer.getvalue(), 6)
+    dest = f"{BASE}/repo_amrex_latest/{TABLE_BUNDLE}"
+    print(f"{local}: {buffer.tell() / 1e6:.0f} MB -> {len(payload) / 1e6:.0f} MB gzipped")
+    script = f"""set -euo pipefail
+staging={dest}.incoming
+rm -rf "$staging" && mkdir -p "$staging"
+gzip -dc | tar -xf - -C "$staging"
+echo "{digest}  $staging/manifest.json" | sha256sum -c - >&2
+rm -rf {dest} && mv "$staging" {dest}
+du -sh {dest}"""
+    print(text(["bash", "-c", script], stdin=payload).strip())
+    print(f"manifest.json {digest}")
 
 
 def cmd_build(args: argparse.Namespace) -> None:
+    # The build's smokes load RREA_SMOKE_TABLE_MANIFEST from the persistent
+    # repo_amrex_latest copy, which sync never replaces.  Gate before submit.
+    require_current_tables()
     commit, tar, digest = head_archive()
     up = f"{BASE}/uploads/{commit}"
     src = f"{BASE}/sources/rrea_cd_{commit}"
@@ -414,7 +575,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("captures", nargs="*", help="capture directory names")
     p.add_argument(
         "--dest", type=Path,
-        default=Path(__file__).resolve().parent.parent / "tmp" / "olivia_captures")
+        default=ROOT / "tmp" / "olivia_captures")
     p.add_argument("--list", action="store_true",
                    help="list the available captures and exit")
     p.set_defaults(fn=cmd_pull_capture)
@@ -450,6 +611,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser(
         "sync", help="update the cluster repo copy to committed HEAD")
     p.set_defaults(fn=cmd_sync)
+
+    p = sub.add_parser(
+        "push-tables",
+        help="upload the frozen table bundle; sync does not carry it")
+    p.set_defaults(fn=cmd_push_tables)
 
     p = sub.add_parser("build", help="archive HEAD, upload, submit the build")
     p.add_argument("--watch", action="store_true")

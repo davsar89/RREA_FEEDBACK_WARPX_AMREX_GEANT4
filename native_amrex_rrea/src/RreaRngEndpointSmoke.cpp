@@ -85,6 +85,26 @@ void exercise_adaptive_resample_roulette()
         first.kill == reweighted.kill,
         "roulette kill decision depended on the weight");
 
+    // Golden pins on the kill BIT itself.  The ensemble kill-rate bound
+    // below resolves ~0.8% at N=1e5, so a drifted threshold constant
+    // (u < 0.505, say) would pass it forever while compounding a per-round
+    // weight bias through every capped production run.  These particle ids
+    // (seed 9001, step 7, round 1, channel 111) were searched for uniforms
+    // 5.4e-9 BELOW and 4.9e-9 ABOVE 0.5, so any threshold drift beyond
+    // ~5e-9 -- or any change to the stream underneath -- flips one of them
+    // deterministically.  Values derived independently from the documented
+    // counter_splitmix64_v1 definition, like kGoldenPins.
+    require(
+        RreaAdaptiveResampleRouletteOutcome(9001, 2514508, 7, 1, 1.0).kill,
+        "golden roulette pin: u=0.5-5.4e-9 must kill (threshold drifted?)");
+    require(
+        !RreaAdaptiveResampleRouletteOutcome(9001, 18832886, 7, 1, 1.0).kill,
+        "golden roulette pin: u=0.5+4.9e-9 must survive (threshold drifted?)");
+    require(
+        RreaAdaptiveResampleRouletteOutcome(9001, 2, 7, 1, 1.0).kill
+            && !RreaAdaptiveResampleRouletteOutcome(9001, 0, 7, 1, 1.0).kill,
+        "golden roulette pins: frozen far-from-threshold outcomes changed");
+
     // Ensemble invariants over heterogeneous weights.  Per particle the
     // boosted weight is 0 or exactly 2w, so:
     //   - E[w'] = w  (Horvitz-Thompson unbiasedness),  Var[w'] = w^2;

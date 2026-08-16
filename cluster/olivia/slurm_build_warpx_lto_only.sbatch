@@ -3,8 +3,43 @@
 #SBATCH --account=nn9526k
 #SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=16
-#SBATCH --mem=64G
+# Sized to SCHEDULE, not to finish fastest: the small partition runs with
+# nearly every node in "mix" state, and a 16-CPU/64G single-node request
+# waits on memory fragmentation far longer than the build itself takes
+# (2026-07-29: job 1670887 sat in Reason=Resources while 3-5 min builds
+# were the norm).  PARALLEL follows SLURM_CPUS_PER_TASK below.
+#
+# The peak is the LTO LINK, and it scales with CPUs.  Two OOM failures
+# on 551a999 proved it: 8 CPUs/12G died at 6.5 min (7 oom_kills), then
+# 4 CPUs/12G died at 14 min (9 oom_kills) -- fewer cores, MORE kills.
+# Both reached "[100%] Linking bin/warpx.rz...", every compile having
+# succeeded, and died as "g++: fatal error: Killed signal terminated
+# program lto1" across ltrans partitions 30..126.  Multiple kills are
+# inherent to LTO (gcc splits into ~128 ltrans partitions and runs lto1
+# on them concurrently), so a high kill count is NOT evidence of a wide
+# compile front -- an earlier revision of this comment drew exactly that
+# wrong conclusion and cutting CPUs made things worse.
+#
+# cmake --parallel does not govern that phase: gcc's lto-wrapper picks
+# its own job count, which is why cutting cpus-per-task could not control
+# the peak.  Pinning it with -flto=${PARALLEL} at link time (below) is
+# the fix that worked: job 1674978 COMPLETED in 12:41 with a measured
+# peak of 5.2 GiB, against the same link that overflowed 12G unpinned.
+# So the pin, not the memory, is load-bearing -- keep ONE knob
+# (cpus-per-task) with the LTO peak derived from it.
+#
+# --mem is therefore sized from that 5.2 GiB measurement with ~3x
+# headroom, not from the 32G the first successful run happened to
+# request.  Over-asking is not free: a large single-node request waits on
+# memory fragmentation across a partition where 86 of 88 nodes are in
+# "mix" state.
+#
+# Historical note on sizing to schedule: 3-5 min builds (1641554,
+# 1659159) ran at 16 CPUs/64G.  The builds that stayed fast after the
+# downsize were incremental and never re-ran a full LTO link; a commit
+# touching a widely-included header does.
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=16G
 #SBATCH --time=02:00:00
 #SBATCH --output=rrea_cd_build_%j.out
 #SBATCH --error=rrea_cd_build_%j.err
@@ -93,6 +128,26 @@ mapfile -t source_commit_lines < <(
 SOURCE_COMMIT="${source_commit_lines[0]%$'\r'}"
 [[ "${SOURCE_COMMIT}" =~ ^[0-9a-f]{40}$ ]] \
     || die "archive CODEX_SOURCE_COMMIT must be exactly 40 lowercase hexadecimal characters"
+
+# The transport bundle is untracked and moves to the cluster separately from
+# the code, so RREA_SMOKE_TABLE_MANIFEST names a file this archive did not
+# carry and cannot vouch for.  The native smokes validate whichever bundle
+# they load -- they would print NATIVE_SMOKES_PASSED against a stale one just
+# as happily -- so the only thing that can catch drift here is the tracked
+# digest, read out of the archive whose own SHA-256 was verified above.
+# mapfile, not a bare $( | head -1 ): under errexit a non-matching grep would
+# fail the assignment and abort with a bare exit 1, so the `|| die` that was
+# meant to explain it would never run -- and head -1 would hide a second match.
+mapfile -t tracked_digest_hits < <(
+    tar -xOf "${RREA_SOURCE_ARCHIVE}" scripts/rrea_run_support.py \
+    | grep -A2 '^DEFAULT_MANIFEST_SHA256' | grep -oE '[0-9a-f]{64}' || true
+)
+[[ "${#tracked_digest_hits[@]}" -eq 1 ]] \
+    || die "expected exactly one DEFAULT_MANIFEST_SHA256 in the source archive, got ${#tracked_digest_hits[@]}"
+TRACKED_MANIFEST_SHA256="${tracked_digest_hits[0]}"
+ACTUAL_MANIFEST_SHA256="$(sha256sum "${RREA_SMOKE_TABLE_MANIFEST}" | awk '{print $1}')"
+[[ "${ACTUAL_MANIFEST_SHA256}" == "${TRACKED_MANIFEST_SHA256}" ]] \
+    || die "cluster transport bundle is not the one this commit expects: tracked ${TRACKED_MANIFEST_SHA256}, found ${ACTUAL_MANIFEST_SHA256} at ${RREA_SMOKE_TABLE_MANIFEST}; run: python scripts/olivia.py push-tables"
 
 EXPECTED_WARPX_COMMIT="8f3ee117692d653904fdb096dcbb3647554d143e"
 EXPECTED_AMREX_COMMIT="bf15fdce52093c715a1dd9a9da64ba66f0233be1"
@@ -192,7 +247,7 @@ BUILD_LOG="${EVIDENCE_DIR}/build.log"
         -DCMAKE_CXX_FLAGS="-pthread" \
         -DCMAKE_C_FLAGS_RELEASE="${OPT_FLAGS}" \
         -DCMAKE_CXX_FLAGS_RELEASE="${OPT_FLAGS}" \
-        -DCMAKE_EXE_LINKER_FLAGS="-pthread" \
+        -DCMAKE_EXE_LINKER_FLAGS="-pthread -flto=${PARALLEL}" \
         -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=ON \
         -DWarpX_DIMS=RZ \
         -DWarpX_PRECISION=DOUBLE \
@@ -276,11 +331,12 @@ done < <(
         \( -name 'rrea_*_smoke' -o -name 'rrea_*_smoke_rz' \) \
         -perm -u+x -print0
 )
-# 19 ctest-registered natives plus the two production-linked overlay twins
+# 20 ctest-registered natives (including the checkpoint-relayout fold smoke,
+# restart_epoch_2026_08) plus the two production-linked overlay twins
 # (work-graph and charged-interleave) that compile the transport headers in
 # the exact environment the shipped lib_RZ objects use.
-[[ "${native_smoke_count}" -ge 21 ]] \
-    || die "expected at least 21 native smoke executions, ran ${native_smoke_count}"
+[[ "${native_smoke_count}" -ge 22 ]] \
+    || die "expected at least 22 native smoke executions, ran ${native_smoke_count}"
 echo "NATIVE_SMOKES_PASSED=${native_smoke_count}"
 
 RREA_SMOKE_INPUT="${REPO_ROOT}/cases/rrea/amrex_smoke/rrea_enabled/inputs"

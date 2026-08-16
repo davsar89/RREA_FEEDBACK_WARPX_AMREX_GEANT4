@@ -426,7 +426,6 @@ inline void RreaRunChargedEventInterleave(
                 mark_stopped_at(segment_limit.effective_end_fraction);
                 break;
             }
-            remaining_begin_fraction = segment_limit.effective_end_fraction;
             break;
         }
         amrex::Real const event_fraction = hazard.event_fraction;

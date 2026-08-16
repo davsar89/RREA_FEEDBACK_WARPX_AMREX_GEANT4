@@ -87,51 +87,14 @@ int main(int argc, char** argv)
             bad[0].values = {1.0, 3.0, 2.0};
             require_rejected(bad, "nonmonotone sampled values");
         }
-        {
-            std::string const physical_scales =
-                R"({"hard_moller_mfp_scale":1.0,)"
-                R"("electron_collision_loss_scale":1.0,)"
-                R"("electron_scattering_theta_scale":1.0})";
-            rrea::ValidateRreaPhysicalTransportScales(physical_scales);
-            auto require_scale_rejected = [](std::string const& manifest, char const* label) {
-                bool rejected = false;
-                try {
-                    rrea::ValidateRreaPhysicalTransportScales(manifest);
-                } catch (std::runtime_error const&) {
-                    rejected = true;
-                }
-                if (!rejected) {
-                    throw std::runtime_error(
-                        std::string("transport-scale contract accepted ") + label);
-                }
-            };
-            require_scale_rejected(
-                R"({"electron_collision_loss_scale":1.0,)"
-                R"("electron_scattering_theta_scale":1.0})",
-                "a missing required field");
-            require_scale_rejected(
-                R"({"hard_moller_mfp_scale":"bad",)"
-                R"("electron_collision_loss_scale":1.0,)"
-                R"("electron_scattering_theta_scale":1.0})",
-                "a malformed field");
-            require_scale_rejected(
-                R"({"hard_moller_mfp_scale":1.0,)"
-                R"("electron_collision_loss_scale":0.99,)"
-                R"("electron_scattering_theta_scale":1.0})",
-                "a non-unity field");
-        }
         rrea::RreaInteractionTables tables;
         tables.Load(argv[1]);
-        if (!tables.Loaded()) {
-            throw std::runtime_error("tables did not report loaded");
+        // Load() throws on every failure path, so Loaded() only restates
+        // SchemaVersion()'s one bit.
+        if (tables.SchemaVersion() != 6 || tables.ManifestSha256().empty()) {
+            throw std::runtime_error(
+                "smoke did not load production schema 6 with a manifest hash");
         }
-        if (tables.ManifestSha256().empty()) {
-            throw std::runtime_error("manifest SHA256 is empty");
-        }
-        if (tables.SchemaVersion() != 6 || !tables.IsProductionSchema6()) {
-            throw std::runtime_error("smoke did not load production schema 6");
-        }
-        tables.RequireProductionSchema6();
         // Production Goudsmit-Saunderson elastic + positron brems load test.
         double const lam_e = tables.ElasticMeanFreePath(false, 1.0e6, 1.0);
         double const lam_p = tables.ElasticMeanFreePath(true, 1.0e6, 1.0);

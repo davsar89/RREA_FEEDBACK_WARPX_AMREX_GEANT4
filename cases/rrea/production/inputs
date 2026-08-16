@@ -19,8 +19,6 @@ rrea.positron_species = rrea_positrons
 rrea.interaction_table_manifest = "__RREA_RUNNER_MUST_SET_MANIFEST__"
 rrea.interaction_table_manifest_sha256 = "RREA_RUNNER_MUST_SET_MANIFEST_SHA256"
 rrea.transport_model = rrea_mc_pic_v6_geant4_10_7_4p04
-rrea.photon_feedback = 1
-rrea.enable_positron_transport = 1
 rrea.transport_max_optical_depth_per_substep = 0.05
 rrea.transport_max_subcycles = 8192
 rrea.transport_strict_guards = 1
@@ -38,7 +36,10 @@ rrea.python_field_overwrite_allowed = 0
 rrea.acceleration_z_max_m = 400
 rrea.acceleration_field_v_per_m = -400000
 rrea.low_energy_cutoff_eV = 1000.0
-rrea.photon_cutoff_eV = 1000.0
+# Must equal the loaded manifest's brems_absolute_cutoff_eV -- the engine aborts
+# otherwise.  One physical quantity: below it a photon is neither created by
+# bremsstrahlung nor transported, and its energy deposits locally.
+rrea.photon_cutoff_eV = 50000.0
 # The capture driver supplies population policy, target, cadence, and strict
 # ceilings from config/rrea_defaults.json.  Keeping no mirror here prevents a
 # second source of truth.

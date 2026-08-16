@@ -1,7 +1,7 @@
 """Optical emissions (337.1 nm N2 2P and 777.4 nm OI) from a profiled-video capture.
 
 Physics (Xu, Celestin & Pasko, JGR 120, 1355, 2015, doi:10.1002/2014JA020425;
-repo copy optical_emissions_Xu.pdf): TGF-scale electron avalanches excite air
+repo copy docs/papers/optical_emissions_Xu.pdf): TGF-scale electron avalanches excite air
 molecules mainly through the huge population of low-energy secondary
 electrons.  Two source terms:
 
@@ -68,12 +68,12 @@ electrons.  Two source terms:
   simulation does not contain (Heumesser et al., GRL 48, 2021).
 
 Emission altitude: quenching/density/E-over-N are evaluated at the mean z of
-the ENERGETIC (>100 keV tracked) electrons, while the 337 nm emitters follow
-the low-energy ionization volume (Xu Fig. 5: half of N2(C) production is by
-electrons below ~13 eV).  The two are cross-checked at runtime against the
-instantaneous ionization-weighted altitude derived from the recorded
-positive-ion center of mass (positive ions sit where ionization happened).
-A warning is printed if the offset exceeds 300 m.
+the ENERGETIC electrons (the video diagnostic's energy threshold), while the
+337 nm emitters follow the low-energy ionization volume (Xu Fig. 5: half of
+N2(C) production is by electrons below ~13 eV).  The two are cross-checked at
+runtime against the instantaneous ionization-weighted altitude derived from the
+recorded positive-ion center of mass (positive ions sit where ionization
+happened).  A warning is printed if the offset exceeds 300 m.
 
 Radiative transfer to the observer IS modelled, by default: the source rates
 are handed to cloudscat (scripts/rrea_cloud_scattering.py) for Mie + Rayleigh
@@ -110,6 +110,10 @@ from pathlib import Path
 
 import numpy as np
 
+from rrea_cloud_scattering import (
+    OBSERVER_ALTITUDE_M_MSL,
+    emission_weighted_altitude,
+)
 from compute_rrea_radio_waveform import (
     add_cloud_arguments,
     as_float,
@@ -274,6 +278,98 @@ def enhancement_337(en_td: np.ndarray) -> np.ndarray:
     return np.exp(np.interp(en, XU_EN_TD, np.log(ratio)))
 
 
+def deposition_weighted_enhancement(
+    n_ion_m3: np.ndarray,
+    abs_e_kvpm: np.ndarray,
+    t_frames_s: np.ndarray,
+    cell_volume_m3: np.ndarray,
+    n_z_m3: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Pure core of the frame-local Xu enhancement (closed-form testable).
+
+    Per frame interval: deposition = clip(delta n_positive_ion, >= 0) * cell
+    volume (ion drift/recombination makes raw deltas negative, which would
+    unbound the ratio), local E/N from |E| and the row air density, and
+    f_local = sum(dep * f(E/N)) / sum(dep).  Returns (interval midpoints,
+    f_local series, stats) where stats carries the two deposition-weighted
+    summaries whose difference IS the spatial Jensen gap:
+    f_of_mean_en = f(<E/N>) vs f_local_mean = <f(E/N)>.
+    """
+    t_mid: list[float] = []
+    f_local: list[float] = []
+    dep_sum = f_num = en_num = 0.0
+    for k in range(1, n_ion_m3.shape[0]):
+        dep = (np.clip(np.asarray(n_ion_m3[k], dtype=float)
+                       - np.asarray(n_ion_m3[k - 1], dtype=float), 0.0, None)
+               * cell_volume_m3[None, :])
+        total = float(np.sum(dep))
+        if total <= 0.0:
+            continue
+        en_td = (np.asarray(abs_e_kvpm[k], dtype=float) * 1e3
+                 / n_z_m3[:, None] / 1e-21)
+        f_cell = enhancement_337(en_td)
+        t_mid.append(0.5 * float(t_frames_s[k - 1] + t_frames_s[k]))
+        f_local.append(float(np.sum(dep * f_cell)) / total)
+        dep_sum += total
+        f_num += float(np.sum(dep * f_cell))
+        en_num += float(np.sum(dep * en_td))
+    if not t_mid:
+        return np.array([]), np.array([]), {}
+    stats = {
+        "f_local_mean": f_num / dep_sum,
+        "f_of_mean_en": float(enhancement_337(np.array([en_num / dep_sum]))[0]),
+    }
+    return np.array(t_mid), np.array(f_local), stats
+
+
+def frame_local_enhancement(
+    capture_dir: Path,
+    profile: dict,
+    verbose: bool = True,
+) -> tuple[np.ndarray, np.ndarray, dict] | None:
+    """Frame-derived local enhancement, or None without a frame stream.
+
+    Import is function-local in BOTH directions: the renderer imports this
+    module the same way, so a module-level import here would be a cycle.
+    """
+    try:
+        from render_rrea_profiled_video import (
+            frame_array_indices,
+            load_frames,
+        )
+    except ImportError as exc:  # pragma: no cover - environment-dependent
+        if verbose:
+            print(f"note: frame reader unavailable ({exc}); "
+                  "scalar enhancement kept")
+        return None
+    try:
+        frames, frame_meta, capture_meta, _ = load_frames(capture_dir)
+    except SystemExit as exc:
+        if verbose:
+            print(f"note: no frame stream ({exc}); scalar enhancement kept")
+        return None
+    idx = frame_array_indices(capture_meta, frames)
+    if idx["positive_ion"] is None:
+        if verbose:
+            print("note: frames lack n_positive_ion_m3; "
+                  "scalar enhancement kept")
+        return None
+    nz, nr = frames.shape[2], frames.shape[3]
+    r_min = float(capture_meta["r_min_m"])
+    dr = (float(capture_meta["r_max_m"]) - r_min) / nr
+    z_min = float(capture_meta["z_min_m"])
+    dz = (float(capture_meta["z_max_m"]) - z_min) / nz
+    r_centers = r_min + (np.arange(nr) + 0.5) * dr
+    vol = 2.0 * math.pi * r_centers * dr * dz
+    alt = (float(capture_meta["altitude_msl_at_z0_m"]) + z_min
+           + (np.arange(nz) + 0.5) * dz)
+    n_z = np.interp(alt, profile["alt_m"], profile["n_m3"])
+    t_frames = np.array([float(m["time_s"]) for m in frame_meta])
+    return deposition_weighted_enhancement(
+        frames[:, idx["positive_ion"]], frames[:, idx["field"]],
+        t_frames, vol, n_z)
+
+
 def optical_series(
     capture_dir: Path,
     *,
@@ -323,8 +419,8 @@ def optical_series(
     if not (25.0 < ev_per_pair < 60.0):
         print("WARN: eV/pair outside 25-60 -- pair counting or energy ledger "
               "changed; yields may be biased")
-    # Absorbed photons are already folded into the pair count; sub-5%-of-parent
-    # brems is continuous drag, never re-deposited, so it is the one channel
+    # Absorbed photons are already folded into the pair count; brems below the
+    # manifest cut is continuous drag, never re-deposited, so it is the one channel
     # genuinely MISSING from the fluorescence driver.
     total_loss_eV = max(reduced["energy_loss_eV_cum"][-1], 1.0)
     photon_share = reduced["photon_absorbed_eV_cum"][-1] / total_loss_eV
@@ -402,6 +498,28 @@ def optical_series(
         en_td = np.zeros_like(t)
         f_enh = np.ones_like(t)
 
+    # Frame-local enhancement replaces the single-mean-E/N scalar whenever
+    # the capture still carries its frame stream: the deposition-weighted
+    # integral of f(E/N(r,z)) is exactly the quantity the scalar path
+    # approximates with one number (the spatial mixture was the review's
+    # unmeasured gap; Jensen bounds it inside f's [1.0, 1.8] range).
+    f_enh_source = "scalar " + reduced["field_fraction_column"]
+    local = frame_local_enhancement(capture_dir, profile, verbose=verbose)
+    if local is not None:
+        t_mid, f_series, stats = local
+        if t_mid.size:
+            w_dep = np.clip(dep_mev_s, 0.0, None)
+            f_scalar = (float(np.average(f_enh, weights=w_dep))
+                        if float(np.sum(w_dep)) > 0.0 else float(np.mean(f_enh)))
+            f_enh = np.interp(t, t_mid, f_series,
+                              left=f_series[0], right=f_series[-1])
+            f_enh_source = "frame-local deposition-weighted f(E/N)"
+            if verbose:
+                print(f"337 enhancement: scalar-column f = {f_scalar:.3f}, "
+                      f"frame f(<E/N>) = {stats['f_of_mean_en']:.3f}, "
+                      f"frame-local <f> = {stats['f_local_mean']:.3f} "
+                      "(2nd vs 3rd isolates the spatial Jensen gap)")
+
     r337_lo = dep_mev_s * fy337  # degradation term only
     r337_hi = r337_lo * f_enh  # x Xu field-enhancement estimate (not a bound)
     r777_mid = pairs_rate * EXC_PER_PAIR_777 * q777
@@ -426,6 +544,7 @@ def optical_series(
         "r777_hi": r777_mid * UNCERTAINTY_FACTOR_777,
         "ev_per_pair": ev_per_pair,
         "field_fraction_column": reduced["field_fraction_column"],
+        "f_enh_source": f_enh_source,
         "e0_peak_kv_per_m_used": e0_kv,
         "e0_origin": e0_origin,
     }
@@ -434,7 +553,7 @@ def optical_series(
 def scattered_irradiance(
     series: dict,
     *,
-    observer_alt_m: float = 20000.0,
+    observer_alt_m: float = OBSERVER_ALTITUDE_M_MSL,
     n_photons: int = 200_000,
     seed: int = 20200,
     cloud: dict | None = None,
@@ -531,12 +650,7 @@ def observer_geometry(
     ground receiver of plot_rrea_radio_multiband.py so one definition of "how
     far away is the source" serves them all.
     """
-    total = float(np.sum(np.clip(weights, 0.0, None)))
-    src_alt_m = float(
-        np.average(alt_m, weights=np.clip(weights, 0.0, None))
-        if total > 0.0
-        else np.mean(alt_m)
-    )
+    src_alt_m = emission_weighted_altitude(alt_m, weights)
     vertical_m = observer_alt_m - src_alt_m
     r_m = math.hypot(offset_m, vertical_m)
     if r_m <= 0.0:
@@ -577,11 +691,12 @@ def main() -> int:
                         help="ambient peak field (default: the capture's "
                              "recorded profile_e0_peak_v_per_m; explicit "
                              "values override it with a WARN on mismatch)")
-    parser.add_argument("--observer-altitude-km-msl", type=float, default=20.0,
+    parser.add_argument("--observer-altitude-km-msl", type=float,
+                        default=OBSERVER_ALTITUDE_M_MSL / 1e3,
                         help="observer MSL altitude for the irradiance panel "
-                             "(default 20 km: the ER-2 aircraft overhead; "
-                             "distance = observer altitude - mean emission "
-                             "altitude)")
+                             "(default %(default)g km: the ER-2 aircraft "
+                             "overhead; distance = observer altitude - mean "
+                             "emission altitude)")
     parser.add_argument("--distance-km", type=float, default=None,
                         help="explicit observer distance; overrides "
                              "--observer-altitude-km-msl when given")

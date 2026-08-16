@@ -13,7 +13,7 @@ class RreaWarpXCoupling;
 
 struct RreaAirInteractionConfig {
     amrex::Real low_energy_cutoff_eV = 1000.0;
-    amrex::Real photon_cutoff_eV = 1000.0;
+    amrex::Real photon_cutoff_eV = 50000.0;
     bool debug_fixed_ionization_source = false;
     amrex::Real fixed_ionization_source_weight = 0.0;
     amrex::Real fixed_ionization_secondary_eV = 0.0;

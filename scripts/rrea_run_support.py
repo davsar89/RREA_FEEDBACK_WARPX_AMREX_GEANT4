@@ -17,6 +17,8 @@ import re
 import shutil
 import stat
 import subprocess
+import threading
+import time
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -32,6 +34,18 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULTS_PATH = ROOT / "config/rrea_defaults.json"
 DEFAULT_BASE_INPUT = ROOT / "cases/rrea/production/inputs"
 SCHEMA6_TRANSPORT_MODEL = "rrea_mc_pic_v6_geant4_10_7_4p04"
+
+# The digest of the bundle THIS commit expects.  The bundle itself is
+# untracked and moves to the cluster separately, so this tracked constant is
+# the only statement of bundle identity that travels with the code -- and it
+# lives here, not in the validator, because every run path can reach it from
+# here.  Until 2026-07-30 nothing read it: the operator hand-supplied a digest
+# and every check compared the bundle against itself, which is what let OLIVIA
+# run a stale bundle undetected.  Update it in the same commit that installs a
+# bundle.
+DEFAULT_MANIFEST_SHA256 = (
+    "c3296cf0cc9d01eaefbd1fe73e4591dbac8ab079c0d10c27cb7b5c2247ebef35"
+)
 RUN_DIRECTORY_MARKER = ".rrea_run_directory.json"
 
 # The engine refuses a rouletted-species ceiling below 2x its resample target
@@ -41,6 +55,35 @@ RUN_DIRECTORY_MARKER = ".rrea_run_directory.json"
 # 2.0 aborted the 2026-07-26 E125 1 ms production leg at t=9.5 us).
 MIN_ELECTRON_CEILING_FACTOR = 2.0
 MIN_UNROULETTED_CEILING_FACTOR = 16.0
+# FULL-INFO MANDATE (user 2026-07-27): the video capture grid ALWAYS spans
+# the full domain radius -- cropping happens at render time only, where it
+# is reversible.  A 600 m capture grid shipped by accident twice (the user
+# had widened it long before; the 2026-07-26 defaults centralization
+# silently regressed it by preferring the sbatch fallback), cropping the
+# whole v7 leg-1 frame stream at 600 m forever and forcing a from-zero
+# rerun.  The driver derives the video pixel counts from the simulation
+# grid (native resolution) and aborts on any capture radius other than the
+# domain radius.  The fraction below is the RENDER-TIME default display
+# crop for spatial visualizations (0.4 x domain covers the strong-field
+# region inside the taper).
+VIDEO_DISPLAY_DOMAIN_FRACTION = 0.4
+# More one-sane-value knobs removed by the same 2026-07-27 audit: the
+# driver derives these; the flags remain for deliberate one-off studies.
+CELL_SIZE_M = 5.0            # native radial cell; every geometry obeys it
+# Dense-frame window, ABSOLUTE.  It must span the multiplication peak, which
+# is a physical timescale (~10 us at E125) and has nothing to do with how long
+# the run was chosen to last.  This was briefly stop_time_s/100, which happened
+# to give the right 10 us on the then-current 1 ms profile and then silently
+# shrank to 2 us when the profile moved to a 200 us stop -- the v13 capture is
+# scheduled with that 2 us window.  Never re-couple this to stop_time_s.
+EARLY_DENSE_WINDOW_S = 1.0e-5
+# The ambient-field radial taper is ALWAYS on (user 2026-07-27): full
+# strength inside the start fraction, fading to zero at the domain edge.
+# v6-v8 silently ran laterally uniform because the taper was an optional
+# submission env; the driver now derives it (production 10 km config:
+# 2000 -> 10000 m).  Explicit flags exist ONLY for the contract-pinned
+# C&D campaign path.
+TAPER_START_DOMAIN_FRACTION = 0.2
 
 
 def required_time_steps(stop_time_s: float, dt_s: float) -> int:
@@ -72,14 +115,12 @@ _TOP_LEVEL_KEYS = frozenset((
     "run_profiles",
 ))
 _CAPTURE_NUMERIC_KEYS = frozenset((
-    "dt_s", "stop_time_s", "early_stop_s",
+    "dt_s", "stop_time_s",
     "domain_radius_m", "domain_height_m",
-    "n_cell_r", "n_cell_z",
-    "energy_threshold_eV", "channel_radius_m", "channel_length_m",
+    "n_cell_z",
+    "channel_radius_m", "channel_length_m",
     "seed_energy_eV", "seed_time_window_s",
     "diag_interval", "injected_real_electrons",
-    "video_nr", "video_nz",
-    "video_r_min_m", "video_r_max_m", "video_z_min_m", "video_z_max_m",
     "early_frames", "late_frames", "warp_capture_fps",
     "positive_ion_reduced_mobility_stp_m2_per_vs",
     "negative_ion_reduced_mobility_stp_m2_per_vs",
@@ -87,24 +128,39 @@ _CAPTURE_NUMERIC_KEYS = frozenset((
     "electron_reduced_mobility_stp_m2_per_vs",
     "attachment_nu2_stp_s", "attachment_nu3_stp_s",
     "max_grid_size", "max_grid_size_at_64_ranks",
-    "poisson_max_bottom_iterations",
+    "poisson_max_bottom_iterations", "checkpoint_keep",
 ))
 # Numeric capture keys allowed to be exactly zero.
 _CAPTURE_ZERO_OK_KEYS = frozenset((
-    "video_r_min_m", "video_z_min_m", "attachment_nu2_stp_s",
+    "attachment_nu2_stp_s",
     "seed_time_window_s",
 ))
 _CAPTURE_STRING_KEYS = frozenset((
+    "field_model",
     "ion_mobility_model", "electron_mobility_model",
     "fluid_attachment_model",
 ))
+# Field-model identity (QE model-scope containment 2026-08).  The model name
+# is canonical physics identity in the engine (physics_config v2), while any
+# run-derived QE-ordering status is analysis provenance and never enters a
+# config.  Only the conductivity-Poisson model exists; the Maxwell RZ-Yee
+# name is reserved for the unimplemented finite-speed branch and is rejected
+# everywhere until that branch lands and passes its promotion gates.
+FIELD_MODEL_QE = "quasi_electrostatic_conductivity_poisson"
+FIELD_MODEL_MAXWELL_RESERVED = "maxwell_rz_yee_material_coupled"
+SUPPORTED_FIELD_MODELS = frozenset((FIELD_MODEL_QE,))
 _CAPTURE_KEYS = _CAPTURE_NUMERIC_KEYS | _CAPTURE_STRING_KEYS
+# early_stop_s is deliberately NOT here.  A profile that pins it is how the
+# dense window drifted once already, so the loader now rejects the key and
+# EARLY_DENSE_WINDOW_S is the only thing that sets it for production.  The
+# --early-stop-s flag survives for deliberate one-off studies and for the
+# C&D campaign, which pins 1 us through its own plan rather than a profile.
 _PROFILE_KEYS = frozenset((
     "_purpose",
-    "e0_kv_per_m", "stop_time_s", "dt_s", "early_stop_s",
-    "domain_radius_m", "domain_height_m", "n_cell_r", "n_cell_z",
+    "e0_kv_per_m", "stop_time_s", "dt_s",
+    "domain_radius_m", "n_cell_r", "n_cell_z",
     "injected_real_electrons", "checkpoint_interval",
-    "legs", "leg_walltime", "leg_ntasks",
+    "legs", "leg_walltime", "leg_ntasks", "leg_qos",
 ))
 
 
@@ -164,6 +220,19 @@ def load_rrea_defaults(path: Path = DEFAULTS_PATH) -> dict[str, Any]:
     capture = defaults.get("capture_defaults")
     if not isinstance(capture, dict):
         raise SystemExit(f"{path}: capture_defaults must be an object")
+    banned_video_keys = sorted(
+        {
+            "video_r_max_m", "video_nr", "video_nz",
+            "video_r_min_m", "video_z_min_m", "video_z_max_m",
+        } & set(capture)
+    )
+    if banned_video_keys:
+        raise SystemExit(
+            f"{path}: capture_defaults must NOT set "
+            f"{', '.join(banned_video_keys)} -- FULL-INFO MANDATE: the video "
+            f"capture grid always spans the full domain at native resolution "
+            f"(derived in the driver); crop at render time only"
+        )
     _reject_unknown_keys(path, "capture_defaults", capture, _CAPTURE_KEYS)
     missing = sorted(_CAPTURE_KEYS - set(capture))
     if missing:
@@ -191,6 +260,14 @@ def load_rrea_defaults(path: Path = DEFAULTS_PATH) -> dict[str, Any]:
             raise SystemExit(
                 f"{path}: capture_defaults.{key} must be a non-empty string"
             )
+    if capture["field_model"] not in SUPPORTED_FIELD_MODELS:
+        raise SystemExit(
+            f"{path}: capture_defaults.field_model "
+            f"{capture['field_model']!r} is not implemented; supported: "
+            f"{', '.join(sorted(SUPPORTED_FIELD_MODELS))} "
+            f"({FIELD_MODEL_MAXWELL_RESERVED!r} is reserved for the "
+            f"unimplemented finite-speed field branch)"
+        )
     profiles = defaults.get("run_profiles")
     if not isinstance(profiles, dict):
         raise SystemExit(f"{path}: run_profiles must be an object")
@@ -384,11 +461,20 @@ def _validate_inventory_contract(
     return expected_hashes
 
 
-def require_schema6_manifest(path: Path, expected_sha256: str | None) -> str:
+def require_schema6_manifest(
+    path: Path,
+    expected_sha256: str | None,
+    *,
+    allow_foreign_bundle: bool = False,
+) -> str:
     """Fail closed on manifest identity, physical scales, and frozen artifacts.
 
     The inventory is authoritative for files owned by the frozen bundle.
     Unrelated extra files are intentionally ignored.
+
+    `allow_foreign_bundle` drops only the DEFAULT_MANIFEST_SHA256 cross-check,
+    for callers deliberately validating a bundle that is not the installed
+    one.  No production run path passes it.
     """
     path = path.expanduser().resolve()
     expected = (expected_sha256 or "").strip().lower()
@@ -420,19 +506,32 @@ def require_schema6_manifest(path: Path, expected_sha256: str | None) -> str:
     actual = sha256_file(path)
     if actual != expected:
         raise SystemExit(f"schema-6 manifest SHA mismatch for {path}: expected {expected}, got {actual}")
-
-    manifest_artifacts = _manifest_artifact_hashes(payload)
-    if len(manifest_artifacts) != 46:
+    # The operator-supplied digest alone is self-referential: one copied off
+    # the cluster proves only that the cluster agrees with itself, which is
+    # exactly how a stale bundle survives.  Cross-check against the tracked
+    # constant, which `git archive` carries and the bundle transfer does not,
+    # so a bundle older than this commit cannot run on any path.  Default-on:
+    # scoping it to a path equal to ROOT/... would silently no-op whenever the
+    # repo root and the manifest come from different trees, which the capture
+    # sbatch (REPO_ROOT) and the campaign (--repo-root vs --manifest) can each
+    # do on their own.  A caller wanting a bundle other than the installed one
+    # has to say so out loud.
+    if not allow_foreign_bundle and actual != DEFAULT_MANIFEST_SHA256:
         raise SystemExit(
-            f"{path}: authenticated schema-6 artifact set has "
-            f"{len(manifest_artifacts)} unique entries; expected exactly 46"
+            f"schema-6 bundle at {path} is not the one this commit expects: "
+            f"tracked {DEFAULT_MANIFEST_SHA256}, loaded {actual}. "
+            "The bundle is untracked and moves separately -- refresh it "
+            "(scripts/olivia.py push-tables) or install the matching bundle."
         )
-    inventory = path.parent / "SHA256SUMS.txt"
-    inventory_records = _parse_checksum_inventory(inventory)
-    expected_hashes = _validate_inventory_contract(
-        manifest_artifacts, inventory_records, expected
-    )
-    for relative_text, wanted in expected_hashes.items():
+
+    # The manifest is the sole inventory.  SHA256SUMS.txt restated every digest
+    # the manifest already carries; a bundle no longer ships one.  The artifact
+    # count is not pinned either -- it is a property of the bundle, and the
+    # digest loop below is what actually protects the run.
+    manifest_artifacts = _manifest_artifact_hashes(payload)
+    if not manifest_artifacts:
+        raise SystemExit(f"{path}: schema-6 manifest declares no artifacts")
+    for relative_text, wanted in manifest_artifacts.items():
         if relative_text == "manifest.json":
             continue
         relative = Path(relative_text)
@@ -440,9 +539,9 @@ def require_schema6_manifest(path: Path, expected_sha256: str | None) -> str:
         try:
             artifact.relative_to(path.parent.resolve())
         except ValueError as exc:
-            raise SystemExit(f"{inventory}: artifact escapes bundle: {relative}") from exc
+            raise SystemExit(f"{path}: artifact escapes bundle: {relative}") from exc
         if not artifact.is_file():
-            raise SystemExit(f"schema-6 artifact listed by {inventory} is missing: {relative}")
+            raise SystemExit(f"schema-6 artifact declared by {path} is missing: {relative}")
         got = sha256_file(artifact)
         if got != wanted:
             raise SystemExit(
@@ -914,6 +1013,80 @@ def write_prelaunch_provenance(
     return attempt_path
 
 
+CHECKPOINT_ROTATE_POLL_S = 60.0
+# A checkpoint must be untouched this long before it may be deleted, so that
+# rotation can never race the writer. Size it against the WRITE cost (~2 s
+# measured), not against the interval: it protects everything younger, so a
+# grace far above the write cadence silently raises the retained count. At a
+# 20 s cadence, 300 s held ~17 checkpoints instead of `keep`; 60 s is still a
+# 30x margin over the write and settles at a handful.
+CHECKPOINT_ROTATE_MIN_AGE_S = 60.0
+
+
+def rotate_checkpoints(
+    prefix: Path, keep: int, min_age_s: float = CHECKPOINT_ROTATE_MIN_AGE_S
+) -> int:
+    """Keep the newest `keep` settled checkpoints under `prefix`; sweep the rest.
+
+    Unrotated, a bare-driver capture grew checkpoints at ~110 GB/h (measured
+    2026-08-14).  The OLIVIA sbatch rotates its own in bash, but that file is
+    frozen by the restart hash, so this is the driver-side owner of the rule.
+
+    SETTLED, not merely "has a header".  `WarpXHeader` appears BEFORE the
+    rrea_checkpoint/ subtree is written, so header-presence alone marked a
+    live checkpoint deletable and killed a run on 2026-08-15:
+    `Could not open file: chk000080/rrea_checkpoint/Level_0/ne_low_D_00002`.
+    A directory is settled only when nothing inside it has been touched for
+    `min_age_s`, so anything the engine is still writing is out of reach.
+    Returns the count removed.
+    """
+    if keep < 1:
+        raise ValueError("keep must be >= 1: refusing to delete every checkpoint")
+    parent, stem = prefix.parent, prefix.name
+    if not parent.is_dir():
+        return 0
+    cutoff = time.time() - min_age_s
+
+    def quiet(path: Path) -> bool:
+        """True when nothing inside has been touched since `cutoff`."""
+        try:
+            return all(e.stat().st_mtime <= cutoff for e in path.rglob("*"))
+        except OSError:
+            return False  # vanished or churning: leave it alone
+
+    def settled(path: Path) -> bool:
+        """Authoritative marker AND quiet on disk.
+
+        `rrea_checkpoint/COMPLETE` is what --restart-checkpoint itself demands,
+        so it is the engine's own statement that a checkpoint is usable --
+        unlike `WarpXHeader`, which lands before the rrea subtree is written
+        and cost a run on 2026-08-15. The quiet check stays as well: the marker
+        says the RREA part finished, not that every WarpX file is closed.
+        """
+        return (path / "rrea_checkpoint" / "COMPLETE").is_file() and quiet(path)
+
+    removed = 0
+    # `.old.*` are abandoned renames, so age alone settles them.
+    for stale in sorted(parent.glob(f"{stem}*.old.*")):
+        if stale.is_dir() and not _is_link_or_reparse(stale) and quiet(stale):
+            shutil.rmtree(stale, ignore_errors=True)
+            removed += 1
+    # Only SETTLED checkpoints are counted or deleted: one still being written
+    # neither occupies a keep slot nor becomes a deletion candidate.
+    ready = sorted(
+        (
+            path
+            for path in parent.glob(f"{stem}[0-9]*")
+            if path.is_dir() and not _is_link_or_reparse(path) and settled(path)
+        ),
+        key=lambda path: path.name,
+    )
+    for old in ready[: max(0, len(ready) - keep)]:
+        shutil.rmtree(old, ignore_errors=True)
+        removed += 1
+    return removed
+
+
 def run_command(
     command: list[str],
     run_dir: Path,
@@ -921,6 +1094,7 @@ def run_command(
     *,
     provenance: dict[str, Any] | None = None,
     completion_artifacts_to_invalidate: Iterable[str] = (),
+    checkpoint_rotation: tuple[Path, int] | None = None,
 ) -> None:
     env = os.environ.copy()
     if cpus_per_rank > 0:
@@ -956,18 +1130,43 @@ def run_command(
         + "\n",
         encoding="utf-8",
     )
-    with (run_dir / "stdout.txt").open("a", encoding="utf-8") as stdout, (
-        run_dir / "stderr.txt"
-    ).open("a", encoding="utf-8") as stderr:
-        result = subprocess.run(
-            command,
-            cwd=ROOT,
-            env=env,
-            stdout=stdout,
-            stderr=stderr,
-            text=True,
-            check=False,
+    # The engine writes checkpoints itself while this subprocess runs, so the
+    # rotation has to poll alongside it rather than run before or after.
+    rotate_stop = threading.Event()
+    rotate_thread: threading.Thread | None = None
+    if checkpoint_rotation is not None:
+        rotate_prefix, rotate_keep = checkpoint_rotation
+
+        def _rotate_loop() -> None:
+            while not rotate_stop.wait(CHECKPOINT_ROTATE_POLL_S):
+                try:
+                    rotate_checkpoints(rotate_prefix, rotate_keep)
+                except OSError:
+                    pass  # a half-written checkpoint is retried next tick
+
+        rotate_thread = threading.Thread(
+            target=_rotate_loop, name="checkpoint-rotate", daemon=True
         )
+        rotate_thread.start()
+    try:
+        with (run_dir / "stdout.txt").open("a", encoding="utf-8") as stdout, (
+            run_dir / "stderr.txt"
+        ).open("a", encoding="utf-8") as stderr:
+            result = subprocess.run(
+                command,
+                cwd=ROOT,
+                env=env,
+                stdout=stdout,
+                stderr=stderr,
+                text=True,
+                check=False,
+            )
+    finally:
+        rotate_stop.set()
+        if rotate_thread is not None:
+            rotate_thread.join(timeout=30.0)
+        if checkpoint_rotation is not None:
+            rotate_checkpoints(*checkpoint_rotation)
     exit_payload = {
         "format": "rrea_command_exit_v1",
         "attempt_record": attempt_reference,

@@ -2,6 +2,7 @@
 
 #include "rrea/RreaConstants.H"
 #include "rrea/RreaFieldHandoff.H"
+#include "rrea/RreaInteractionTables.H"
 
 #include <AMReX_Array4.H>
 #include <AMReX_BLProfiler.H>
@@ -102,8 +103,9 @@ void LowEnergyFluidState::ValidateCarrierTransportConfig(
     LowEnergyFluidConfig const& config,
     bool require_drift_cfl)
 {
-    auto valid_model = [](std::string const& model) {
-        return model == "absolute" || model == "reduced_stp_density_scaled";
+    auto valid_model = [](std::string const& model, bool allow_table) {
+        return model == "absolute" || model == "reduced_stp_density_scaled"
+            || (allow_table && model == "en_table_flux_v1");
     };
     auto positive = [](double value) {
         return std::isfinite(value) && value > 0.0;
@@ -111,11 +113,18 @@ void LowEnergyFluidState::ValidateCarrierTransportConfig(
     auto check = [&](char const* species,
                      std::string const& model,
                      double absolute,
-                     double reduced) {
-        if (!valid_model(model)) {
+                     double reduced,
+                     bool allow_table = false) {
+        if (!valid_model(model, allow_table)) {
             throw std::runtime_error(
                 std::string("enabled ") + species
                 + " carrier has invalid mobility model: " + model);
+        }
+        if (model == "en_table_flux_v1") {
+            // The scalar constants are unused: the caller-evaluated cell
+            // mobility field carries the closure and is validated where it
+            // is bound.
+            return;
         }
         double const selected = model == "absolute" ? absolute : reduced;
         if (!positive(selected)) {
@@ -146,7 +155,8 @@ void LowEnergyFluidState::ValidateCarrierTransportConfig(
             "low-energy-electron",
             config.electron_mobility_model,
             config.electron_mobility_m2_per_vs,
-            config.electron_reduced_mobility_stp_m2_per_vs);
+            config.electron_reduced_mobility_stp_m2_per_vs,
+            /*allow_table=*/true);
     }
     bool const uses_reduced =
         (drift_ions
@@ -208,7 +218,8 @@ void LowEnergyFluidState::BuildImplicitFaceTransport(
     LowEnergyFluidConfig const& config,
     amrex::Array<amrex::MultiFab*, AMREX_SPACEDIM> const& face_sigma,
     amrex::Array<amrex::MultiFab*, AMREX_SPACEDIM> const& face_number_flux,
-    amrex::Array<amrex::MultiFab*, AMREX_SPACEDIM> const& face_donor)
+    amrex::Array<amrex::MultiFab*, AMREX_SPACEDIM> const& face_donor,
+    amrex::MultiFab const* electron_mobility_cell)
 {
     BL_PROFILE("LowEnergyFluidState::BuildImplicitFaceTransport");
     if (!m_implicit_drift_prepared) {
@@ -216,6 +227,28 @@ void LowEnergyFluidState::BuildImplicitFaceTransport(
             "BuildImplicitFaceTransport requires PrepareImplicitCarrierDrift");
     }
     ValidateCarrierTransportConfig(config, true);
+    bool const electron_mobility_from_field = config.electron_drift_enable
+        && config.electron_mobility_model == "en_table_flux_v1";
+    if (electron_mobility_from_field != (electron_mobility_cell != nullptr)) {
+        throw std::runtime_error(
+            "en_table_flux_v1 face transport requires exactly its evaluated "
+            "electron-mobility cell field (and no other model may bind one)");
+    }
+    if (electron_mobility_from_field) {
+        // The face average reads the neighbor cell across box seams, so the
+        // supplied field must carry filled ghost values; never turn a NaN
+        // into zero silently.
+        if (electron_mobility_cell->nGrow() < 1) {
+            throw std::runtime_error(
+                "en_table_flux_v1 electron-mobility field needs >= 1 ghost cell");
+        }
+        if (electron_mobility_cell->contains_nan(0, 1, 1, false)
+            || electron_mobility_cell->min(0, 1, false) < 0.0) {
+            throw std::runtime_error(
+                "en_table_flux_v1 electron-mobility field must be finite and "
+                "non-negative including ghost cells");
+        }
+    }
     std::array<FaceMobilityParams, 3> const mobility = {
         face_mobility_params(
             config.ion_mobility_model,
@@ -259,6 +292,9 @@ void LowEnergyFluidState::BuildImplicitFaceTransport(
             auto const neg = m_drift_old_neg->const_array(mfi);
             auto const ele = m_drift_old_ele->const_array(mfi);
             auto const density_ratio = m_drift_den_g->const_array(mfi);
+            auto const mu_e_cell = electron_mobility_from_field
+                ? electron_mobility_cell->const_array(mfi)
+                : amrex::Array4<amrex::Real const>{};
             auto const e = face_efield[dir]->const_array(mfi);
             auto const sigma = face_sigma[dir]->array(mfi);
             auto const flux = face_number_flux[dir]->array(mfi);
@@ -274,6 +310,13 @@ void LowEnergyFluidState::BuildImplicitFaceTransport(
                     return std::max(static_cast<double>(ele(ii, jj, k)), 0.0);
                 };
                 auto carrier_mobility = [&](int species, int ii, int jj) {
+                    // en_table_flux_v1: the caller-evaluated cell mobility is
+                    // the single electron source for BOTH the number flux and
+                    // the face conductivity below; ions keep their models.
+                    if (species == 2 && electron_mobility_from_field) {
+                        return std::max(
+                            static_cast<double>(mu_e_cell(ii, jj, k)), 0.0);
+                    }
                     return face_mobility(
                         mobility[static_cast<std::size_t>(species)],
                         checked_density_ratio(
@@ -704,6 +747,105 @@ void LowEnergyFluidState::CollectCarrierDriftCenterDiagnostics(
     if (neg_count > 0.0) {
         m_last_carrier_drift.negative_ion_center_r_m = sums[4] / neg_count;
         m_last_carrier_drift.negative_ion_center_z_m = sums[5] / neg_count;
+    }
+}
+
+void BuildElectronClosureCellFields(
+    amrex::Geometry const& geom,
+    amrex::MultiFab const& efield_x_cell,
+    amrex::MultiFab const& efield_z_cell,
+    amrex::MultiFab const* density_ratio,
+    double scalar_density_ratio,
+    LowEnergyElectronClosure const& closure,
+    amrex::MultiFab* mu_e_cell,
+    amrex::MultiFab* nu_att_cell,
+    LowEnergyClosureFieldDiagnostics& diagnostics)
+{
+    BL_PROFILE("rrea::BuildElectronClosureCellFields");
+    if (!closure.Loaded()) {
+        throw std::runtime_error(
+            "BuildElectronClosureCellFields requires a loaded electron closure");
+    }
+    if (mu_e_cell == nullptr && nu_att_cell == nullptr) {
+        throw std::runtime_error(
+            "BuildElectronClosureCellFields needs at least one output field");
+    }
+    for (amrex::MultiFab* field : {mu_e_cell, nu_att_cell}) {
+        if (field == nullptr) {
+            continue;
+        }
+        if (field->nGrow() < 1) {
+            throw std::runtime_error(
+                "closure cell fields need >= 1 ghost cell for the face stencil");
+        }
+        // Defines the never-read out-of-domain ghosts so downstream
+        // finite-value validation sees a fully initialized field.
+        field->setVal(0.0);
+    }
+    for (amrex::MFIter mfi(efield_z_cell, amrex::TilingIfNotGPU());
+         mfi.isValid(); ++mfi) {
+        auto const bx = mfi.tilebox();
+        auto const er = efield_x_cell.const_array(mfi);
+        auto const ez = efield_z_cell.const_array(mfi);
+        auto const den = density_ratio
+            ? density_ratio->const_array(mfi)
+            : amrex::Array4<amrex::Real const>{};
+        bool const has_density = density_ratio != nullptr;
+        auto const mu = mu_e_cell != nullptr
+            ? mu_e_cell->array(mfi)
+            : amrex::Array4<amrex::Real>{};
+        auto const nu = nu_att_cell != nullptr
+            ? nu_att_cell->array(mfi)
+            : amrex::Array4<amrex::Real>{};
+        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
+            double const chi = has_density
+                ? static_cast<double>(den(i, j, k))
+                : scalar_density_ratio;
+            double const e_mag = std::hypot(
+                static_cast<double>(er(i, j, k)),
+                static_cast<double>(ez(i, j, k)));
+            if (!std::isfinite(chi) || !(chi > 0.0)
+                || !std::isfinite(e_mag)) {
+                ++diagnostics.invalid_cells;
+                return;
+            }
+            // The complete local |E| and the actual positive neutral density
+            // -- never a face-normal component, never the mobility floor.
+            double const en_td =
+                e_mag * 1.0e21 / (chi * n_loschmidt_m3);
+            RreaClosureRangeStatus status{};
+            auto const coefficients = closure.Evaluate(en_td, status);
+            switch (status) {
+            case RreaClosureRangeStatus::HeldBelow:
+                ++diagnostics.held_below_cells;
+                break;
+            case RreaClosureRangeStatus::AboveRange:
+                ++diagnostics.above_range_cells;
+                break;
+            case RreaClosureRangeStatus::Invalid:
+                ++diagnostics.invalid_cells;
+                return;
+            case RreaClosureRangeStatus::InRange:
+                break;
+            }
+            diagnostics.min_en_td = std::min(diagnostics.min_en_td, en_td);
+            diagnostics.max_en_td = std::max(diagnostics.max_en_td, en_td);
+            if (mu_e_cell != nullptr) {
+                mu(i, j, k) = static_cast<amrex::Real>(
+                    static_cast<double>(coefficients.k0_flux_ref_m2_per_vs)
+                    / chi);
+            }
+            if (nu_att_cell != nullptr) {
+                nu(i, j, k) = static_cast<amrex::Real>(
+                    static_cast<double>(coefficients.nu3_ref_per_s)
+                    * chi * chi);
+            }
+        });
+    }
+    for (amrex::MultiFab* field : {mu_e_cell, nu_att_cell}) {
+        if (field != nullptr) {
+            field->FillBoundary(geom.periodicity());
+        }
     }
 }
 

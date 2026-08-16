@@ -57,8 +57,6 @@ from rrea_cd_contract import (  # noqa: E402
     cd_population_ceilings,
 )
 from rrea_cd_report_analysis import (  # noqa: E402
-    _certificate_source_eligibility_fields,
-    _comparison_source_evidence,
     all_physics_threshold_deviation,
     build_geometry_certificate,
     build_timestep_evidence,
@@ -578,11 +576,17 @@ def test_campaign_plan_requires_file_and_internal_contract_authentication(tmp_pa
     with pytest.raises(SystemExit, match="campaign case record key set is not exact"):
         load_authenticated_campaign_plan(path, stale_mode_sha)
 
+    # The reviewed file SHA, not any digest stored inside the file, is what
+    # rejects an edited plan.
     document["stage"] = "e0-scan"
     path.write_text(json.dumps(document), encoding="utf-8")
-    tampered_sha = hashlib.sha256(path.read_bytes()).hexdigest()
-    with pytest.raises(SystemExit, match="campaign plan role|unsigned campaign-plan mirrors"):
-        load_authenticated_campaign_plan(path, tampered_sha)
+    with pytest.raises(SystemExit, match="campaign plan file SHA mismatch"):
+        load_authenticated_campaign_plan(path, file_sha)
+
+    document["plan_role"] = "stage"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(SystemExit, match="campaign plan role"):
+        load_authenticated_campaign_plan(path, hashlib.sha256(path.read_bytes()).hexdigest())
 
 
 def test_e0_scan_submission_shards_must_exactly_cover_canonical_plan():
@@ -1062,9 +1066,8 @@ def test_ineligible_source_cannot_pass_timestep_comparison_or_evidence():
     )
     assert affected["comparisons"][-1]["status"] == ("INCONCLUSIVE_SOURCE_ENSEMBLE_INELIGIBLE")
     assert affected["comparisons"][-1]["all_source_ensembles_locally_eligible"] is False
-    assert affected["comparisons"][-1]["source_eligibility_sha256"]
-    # Even spoofing the aggregate comparison status cannot bypass the source
-    # attestations checked independently by the certificate builder.
+    # Even spoofing the aggregate comparison status cannot bypass the
+    # per-comparison verdicts checked independently by the certificate builder.
     affected["status"] = "PASS_HAS_ACCEPTED_PRODUCTION_DT"
     affected["accepted_production_dt_s"] = 2.5e-9
     certificate = build_timestep_evidence(summaries, results)
@@ -1128,16 +1131,6 @@ def test_timestep_spatial_gate_cannot_drop_zero_valued_realizations():
 
 def test_ineligible_sources_cannot_pass_geometry_comparisons_or_certificate():
     transfer_sha = "a" * 64
-    source_fields = _certificate_source_eligibility_fields(
-        [
-            _comparison_source_evidence(
-                {
-                    "coarse": _local_eligibility("geometry-dt-coarse"),
-                    "fine": _local_eligibility("geometry-dt-fine"),
-                }
-            )
-        ]
-    )
     timestep_evidence = {
         "format": "rrea_cd_timestep_evidence_v1",
         "status": "PASS",
@@ -1152,7 +1145,7 @@ def test_ineligible_sources_cannot_pass_geometry_comparisons_or_certificate():
             }
             for e0 in (90.0, 105.0, 119.0)
         ],
-        **source_fields,
+        "all_source_ensembles_locally_eligible": True,
     }
 
     def geometry_result(
@@ -1211,7 +1204,6 @@ def test_ineligible_sources_cannot_pass_geometry_comparisons_or_certificate():
     taper = tapered_domain_summary(geometry_results)
     assert any(item["status"] == "INCONCLUSIVE_SOURCE_ENSEMBLE_INELIGIBLE" for item in radial)
     assert any(item["status"] == "INCONCLUSIVE_SOURCE_ENSEMBLE_INELIGIBLE" for item in taper)
-    assert all(item["source_eligibility_sha256"] for item in [*radial, *taper])
     for item in [*radial, *taper]:
         item["status"] = "PASS"
     geometry_certificate = build_geometry_certificate(radial, taper, timestep_evidence)

@@ -2,6 +2,7 @@
 #define WARPX_RREA_WARPX_COUPLING_H
 
 #include "RreaAirInteraction.H"
+#include "RreaCheckpointRankState.H"
 #include "RreaSolvePurpose.H"
 
 #include "rrea/RreaAmrexAdvance.H"
@@ -241,8 +242,7 @@ public:
         amrex::Real photon_energy_eV,
         amrex::Real positron_energy_eV,
         amrex::Real table_energy_guard_fraction,
-        bool optical_depth_violation,
-        bool strict_abort);
+        bool optical_depth_violation);
 
     amrex::Real LowEnergyCutoffEv() const noexcept;
     amrex::Real HardMollerSecondaryThresholdEv() const noexcept
@@ -365,8 +365,22 @@ private:
     std::string CanonicalMeshLayout() const;
     void WriteRankState(std::string const& dir) const;
     void ReadRankState(std::string const& dir);
+    // restart_epoch_2026_08: the registry values and their fold classes are
+    // emitted by ONE visitor per registry, so the capture order and the fold
+    // table cannot drift apart -- misclassifying a field means mislabelling it
+    // at its single definition site, and the write-time Replicated police in
+    // WriteRankState catches that on every ordinary checkpoint.
+    template <typename Visit>
+    void VisitRankIntegerState(Visit&& visit) const;
+    template <typename Visit>
+    void VisitRankRealState(Visit&& visit) const;
+    std::vector<RreaRankStateFoldClass> RankIntegerFoldRules() const;
+    std::vector<RreaRankStateFoldClass> RankRealFoldRules() const;
     std::vector<std::uint64_t> CaptureRankIntegerState() const;
     std::vector<amrex::Real> CaptureRankRealState() const;
+    // Abort (no opt-in) or record + report a tolerated continuation-epoch
+    // deviation.  `description` names the gate and both values.
+    void ToleratedRestartEpochDeviationOrAbort(std::string const& description) const;
     void RestoreRankState(
         std::vector<std::uint64_t> const& integers,
         std::vector<amrex::Real> const& reals);
@@ -415,7 +429,6 @@ private:
     bool m_initialized = false;
     bool m_enabled = false;
     bool m_replace_warpx_poisson = false;
-    bool m_particle_external_field_allowed = false;
     bool m_previous_position_components_ready = false;
     bool m_restored_from_checkpoint = false;
     bool m_positions_captured_for_step = false;
@@ -436,9 +449,10 @@ private:
     amrex::Real m_profile_injection_z_min_m = std::numeric_limits<amrex::Real>::quiet_NaN();
     amrex::Real m_profile_injection_z_max_m = std::numeric_limits<amrex::Real>::quiet_NaN();
     amrex::Real m_low_energy_cutoff_eV = amrex::Real(1000.0);
-    amrex::Real m_hard_moller_secondary_threshold_eV = amrex::Real(100000.0);
+    // 0 == unset: every table-driven run takes this from the loaded manifest.
+    amrex::Real m_hard_moller_secondary_threshold_eV = amrex::Real(0.0);
     bool m_hard_moller_secondary_threshold_input_set = false;
-    amrex::Real m_photon_cutoff_eV = amrex::Real(1000.0);
+    amrex::Real m_photon_cutoff_eV = amrex::Real(50000.0);
     int m_diag_interval = 0;
     // mesh_diag_interval_split (2026-07-05): the per-step rrea_diag mesh trees
     // write one file per box per field (~450 files/tree at production layout);
@@ -481,18 +495,29 @@ private:
     std::string m_positron_species_name = "rrea_positrons";
     std::string m_interaction_table_manifest_path;
     std::string m_expected_interaction_table_manifest_sha256;
+    // en_table fluid closure (external review 2026-08-16): the authenticated
+    // E/N-dependent electron mobility/attachment bundle.  Required (and
+    // loaded, digest-verified) exactly when an en_table_* fluid model is
+    // selected; m_advance_config.electron_closure binds it for the advance.
+    std::string m_electron_closure_manifest_path;
+    std::string m_expected_electron_closure_manifest_sha256;
+    LowEnergyElectronClosure m_electron_closure;
     std::string m_transport_model;
     std::string m_output_dir = "rrea_output";
     std::string m_video_diag_output_dir;
     std::string m_video_diag_frame_schedule_path;
     std::string m_debug_mpi_trace_dir;
-    // Validation-only observation path.  The path itself is intentionally not
-    // part of checkpoint/physics provenance; the enabled bit and independently
-    // supplied base-input digest are.  Production models reject this option.
-    std::string m_debug_initialization_audit_path;
-    std::string m_debug_initialization_audit_base_input_sha256;
     std::string m_pending_checkpoint_dir;
     std::string m_pending_rank_state_sha256;
+    // restart_epoch_2026_08: explicit escalation for continuing a run across
+    // an executable rebuild and/or an MPI rank-count change.  Both keys are
+    // required together; neither enters CanonicalPhysicsConfiguration (the
+    // escalation must not gate itself out of the byte-compared config).
+    // Deviations are recorded (mutable: the gates live in const validators)
+    // and emitted into the next checkpoint metadata as provenance.
+    bool m_allow_restart_epoch_change = false;
+    std::string m_restart_epoch_change_reason;
+    mutable std::vector<std::string> m_restart_epoch_deviations;
     std::uint64_t m_pending_video_frame_write_count = 0;
     bool m_pending_video_frame_write_count_set = false;
     std::uint64_t m_pending_cd_plane_write_count = 0;
@@ -590,7 +615,6 @@ private:
     amrex::Real m_max_transport_positron_tau = amrex::Real(0.0);
     std::uint64_t m_max_transport_subcycles = 0;
     std::uint64_t m_transport_optical_depth_violation_count = 0;
-    std::uint64_t m_strict_transport_abort_count = 0;
     amrex::Real m_max_transport_electron_energy_eV = amrex::Real(0.0);
     amrex::Real m_max_transport_photon_energy_seen_eV = amrex::Real(0.0);
     amrex::Real m_max_transport_positron_energy_eV = amrex::Real(0.0);
@@ -603,11 +627,14 @@ private:
     bool m_transport_density_profile_enabled = false;
     amrex::Real m_profile_altitude_msl_at_z0_m = amrex::Real(9000.0);
     std::string m_initial_field_mode = "constant";
+    // Immutable field-model identity (canonical physics configuration, so a
+    // checkpoint can never be continued under a different field equation).
+    // Only the conductivity-Poisson model exists; the Maxwell RZ-Yee name is
+    // reserved and rejected until that branch is implemented and certified.
+    std::string m_field_model = "quasi_electrostatic_conductivity_poisson";
     std::string m_field_profile_path;
     std::string m_density_profile_path;
     RreaAltitudeProfile m_transport_density_profile;
-    bool m_photon_feedback_input_enabled = false;
-    bool m_positron_transport_input_enabled = false;
     std::string m_population_ceiling_policy = "strict_abort_v1";
     long m_max_electron_macros = 0;
     long m_max_photon_macros = 0;
@@ -616,6 +643,10 @@ private:
     // resample; 0 = disabled for that species).  Strict ceilings above stay
     // as fail-closed backstops.
     long m_population_target_electron_macros = 0;
+    // Frozen at zero: photon roulette would change the realized alive photon
+    // energy, which the strict photon transport ledger cannot account for.
+    // Not settable; it stays a member because physics_config.txt and the
+    // checkpoint metadata both carry it as provenance.
     long m_population_target_photon_macros = 0;
     long m_population_target_positron_macros = 0;
     // No native policy default: production runners/decks own this value via

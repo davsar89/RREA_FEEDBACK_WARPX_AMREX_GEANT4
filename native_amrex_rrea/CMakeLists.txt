@@ -182,6 +182,16 @@ if(RREA_AMREX_BUILD_TESTS)
     )
     target_compile_features(rrea_checkpoint_json_smoke PRIVATE cxx_std_17)
     add_test(NAME rrea_checkpoint_json_smoke COMMAND rrea_checkpoint_json_smoke)
+
+    # Rank-count fold behind the restart-epoch escalation: standalone (no
+    # AMReX) like the JSON smoke, so the fold arithmetic pins run anywhere.
+    add_executable(rrea_checkpoint_relayout_smoke src/RreaCheckpointRelayoutSmoke.cpp)
+    target_include_directories(rrea_checkpoint_relayout_smoke
+        PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/warpx_overlay/Source/Rrea
+    )
+    target_compile_features(rrea_checkpoint_relayout_smoke PRIVATE cxx_std_17)
+    add_test(NAME rrea_checkpoint_relayout_smoke COMMAND rrea_checkpoint_relayout_smoke)
 endif()
 
 if(RREA_AMREX_INSTALL)

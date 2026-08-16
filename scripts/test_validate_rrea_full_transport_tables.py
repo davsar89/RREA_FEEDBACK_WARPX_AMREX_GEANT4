@@ -38,39 +38,10 @@ def _complete_test_bundle(tmp_path: Path) -> Path:
     for relative in final_paths + validation_paths:
         _write_artifact(bundle / relative)
 
-    fixture_path = Path("validation/fixture_manifest.json")
-    fixture_target = bundle / fixture_path
-    fixture_members = [
-        relative for relative in validation_paths if relative != fixture_path.as_posix()
-    ]
-    fixture_target.write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "promotion_eligible": True,
-                "interaction_table_probe_sha256": "a" * 64,
-                "fixtures": [
-                    {
-                        "path": relative,
-                        "sha256": sha256_file(bundle / relative),
-                        "status": "passed",
-                    }
-                    for relative in fixture_members
-                ],
-            },
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-    )
-
-    # Required sets contribute 28 unique paths (one shared runtime CSV, 13
-    # final-state files, 14 validation files).  Add 18 authenticated provenance
-    # artifacts to reproduce the frozen bundle's 46-artifact contract.
-    provenance_paths = [
-        Path("provenance") / f"test_{index:02d}.json" for index in range(18)
-    ]
-    for relative in provenance_paths:
-        _write_artifact(bundle / relative)
+    # The manifest is the sole inventory: no SHA256SUMS.txt, no fixture manifest,
+    # and no pinned artifact count.  Only the required runtime, final-state and
+    # validation paths are declared.
+    provenance_paths: list[Path] = []
 
     def artifact(relative: str | Path) -> dict[str, str]:
         text = Path(relative).as_posix()
@@ -110,22 +81,6 @@ def _complete_test_bundle(tmp_path: Path) -> Path:
     }
     manifest_path = bundle / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
-    records = {
-        table_path.as_posix(): sha256_file(bundle / table_path),
-        **{
-            path: sha256_file(bundle / path)
-            for path in final_paths + validation_paths
-        },
-        **{
-            path.as_posix(): sha256_file(bundle / path)
-            for path in provenance_paths
-        },
-        "manifest.json": sha256_file(manifest_path),
-    }
-    (bundle / "SHA256SUMS.txt").write_text(
-        "".join(f"{digest}  {relative}\n" for relative, digest in sorted(records.items())),
-        encoding="utf-8",
-    )
     return manifest_path
 
 
@@ -133,9 +88,10 @@ def test_complete_schema6_bundle_passes_and_ignores_unrelated_extra_file(tmp_pat
     manifest = _complete_test_bundle(tmp_path)
     (manifest.parent / "operator-notes.txt").write_text("not bundle-owned\n")
     payload = validate_schema6_bundle(manifest, sha256_file(manifest))
-    assert payload["status"] == "passed"
-    assert payload["declared_artifact_count"] == 46
-    assert payload["checksum_inventory_entry_count"] == 47
+    assert payload["status"] == "passed", payload["issues"]
+    # Not pinned to a literal: the count is a property of the bundle, and the
+    # digest loop is what protects it.
+    assert payload["declared_artifact_count"] > 0
 
 
 def test_schema6_bundle_detects_post_manifest_artifact_mutation(tmp_path):
@@ -145,7 +101,7 @@ def test_schema6_bundle_detects_post_manifest_artifact_mutation(tmp_path):
     )
     payload = validate_schema6_bundle(manifest, sha256_file(manifest))
     assert payload["status"] == "failed"
-    assert any("inventory_artifact_sha256_mismatch" in issue for issue in payload["issues"])
+    assert any("declared_artifact_sha256_mismatch" in issue for issue in payload["issues"])
 
 
 def test_runtime_policy_rejects_nonunity_physical_scale():

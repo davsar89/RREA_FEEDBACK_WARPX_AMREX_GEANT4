@@ -18,18 +18,14 @@ from typing import Any, Sequence
 
 from rrea_file_integrity import sha256_file
 from rrea_run_support import (
+    DEFAULT_MANIFEST_SHA256,
     SCHEMA6_TRANSPORT_MODEL,
     _manifest_artifact_hashes,
-    _parse_checksum_inventory,
-    _validate_inventory_contract,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MANIFEST = (
     ROOT / "rrea_transport_tables" / "schema6" / "production" / "manifest.json"
-)
-DEFAULT_MANIFEST_SHA256 = (
-    "fbe97a9cc8795bb4039cb84ac901b57c315f3cf239c8146c2641b65fbe30218d"
 )
 DEFAULT_REPORT = (
     ROOT / "runs_rrea" / "full_transport_tables_schema6_validation.json"
@@ -97,7 +93,6 @@ REQUIRED_VALIDATION_PATHS = {
     "validation/gs_slab_positron.csv",
     "validation/wentzel_slab_electron.csv",
     "validation/wentzel_slab_positron.csv",
-    "validation/fixture_manifest.json",
 }
 
 
@@ -288,58 +283,11 @@ def _check_declared_artifact_sets(
             "pair_final_state_index_empty",
         )
 
-    fixture_path = bundle / "validation" / "fixture_manifest.json"
-    try:
-        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        issues.append(f"fixture_manifest_unreadable:{type(exc).__name__}")
-        return
-    # This is the version of the validation-fixture manifest format, not the
-    # transport-bundle schema version.
-    _issue(issues, fixture.get("schema_version") == 1, "fixture_manifest_format_not_v1")
-    _issue(
-        issues,
-        fixture.get("promotion_eligible") is True,
-        "fixture_manifest_not_promotion_eligible",
-    )
-    probe_sha = fixture.get("interaction_table_probe_sha256")
-    _issue(
-        issues,
-        isinstance(probe_sha, str)
-        and len(probe_sha) == 64
-        and all(char in "0123456789abcdef" for char in probe_sha),
-        "fixture_manifest_probe_sha256_invalid",
-    )
-    fixtures = fixture.get("fixtures")
-    if not isinstance(fixtures, list) or not fixtures:
-        issues.append("fixture_manifest_has_no_fixtures")
-        return
-    declared_hashes = {
-        str(entry.get("path")): str(entry.get("sha256"))
-        for entry in manifest.get("validation_artifacts", [])
-        if isinstance(entry, dict)
-    }
-    fixture_paths: list[str] = []
-    for index, entry in enumerate(fixtures):
-        if not isinstance(entry, dict):
-            issues.append(f"fixture_entry_not_object:{index}")
-            continue
-        relative = entry.get("path")
-        if entry.get("status") != "passed":
-            issues.append(f"fixture_not_passed:{relative or index}")
-        if not isinstance(relative, str) or relative not in declared_hashes:
-            issues.append(f"fixture_not_declared_by_manifest:{relative or index}")
-            continue
-        fixture_paths.append(relative)
-        if entry.get("sha256") != declared_hashes[relative]:
-            issues.append(f"fixture_hash_disagrees_with_manifest:{relative}")
-    expected_fixture_paths = REQUIRED_VALIDATION_PATHS - {
-        "validation/fixture_manifest.json"
-    }
-    if set(fixture_paths) != expected_fixture_paths or len(fixture_paths) != len(
-        expected_fixture_paths
-    ):
-        issues.append("fixture_manifest_matrix_incomplete_or_duplicated")
+    # The validation-fixture manifest is no longer shipped.  It restated each
+    # validation artifact's path and sha256 from this same manifest and then
+    # checked the two agreed -- one file compared against a copy of itself in the
+    # same bundle.  The declared-artifact digest loop above verifies those files
+    # against the bytes on disk, which is the check that had content.
 
 
 def validate_schema6_bundle(
@@ -376,32 +324,26 @@ def validate_schema6_bundle(
 
     bundle = manifest_path.parent
     artifact_count = 0
-    inventory_count = 0
+    # The manifest is the sole inventory.  A bundle no longer ships
+    # SHA256SUMS.txt: it restated every digest the manifest already carries, and
+    # the engine re-hashes each table as it loads it, so the outer list could
+    # only ever agree or be wrong.  Verify the manifest's own digests directly.
     try:
         artifact_hashes = _manifest_artifact_hashes(manifest)
         artifact_count = len(artifact_hashes)
-        if artifact_count != 46:
-            issues.append(f"manifest_artifact_count_{artifact_count}_expected_46")
-        inventory = _parse_checksum_inventory(bundle / "SHA256SUMS.txt")
-        inventory_count = len(inventory)
-        expected_hashes = _validate_inventory_contract(
-            artifact_hashes, inventory, manifest_sha
-        )
-        for relative, wanted in expected_hashes.items():
+        for relative, wanted in artifact_hashes.items():
             path = bundle / relative
             if not path.is_file():
-                issues.append(f"inventory_artifact_missing:{relative}")
+                issues.append(f"declared_artifact_missing:{relative}")
                 continue
             actual = sha256_file(path)
             if actual != wanted:
                 issues.append(
-                    f"inventory_artifact_sha256_mismatch:{relative}:"
+                    f"declared_artifact_sha256_mismatch:{relative}:"
                     f"expected={wanted}:actual={actual}"
                 )
-    except SystemExit as exc:
-        issues.append(f"inventory_contract_failed:{exc}")
     except (OSError, UnicodeError, ValueError, KeyError) as exc:
-        issues.append(f"inventory_validation_error:{type(exc).__name__}:{exc}")
+        issues.append(f"artifact_validation_error:{type(exc).__name__}:{exc}")
 
     _check_runtime_policy(manifest, issues)
     _check_runtime_tables(manifest, bundle, issues)
@@ -415,7 +357,6 @@ def validate_schema6_bundle(
         "manifest_sha256": manifest_sha,
         "expected_manifest_sha256": expected,
         "declared_artifact_count": artifact_count,
-        "checksum_inventory_entry_count": inventory_count,
         "required_runtime_table_count": len(REQUIRED_TABLE_NAMES),
         "unity_transport_scales": {
             key: manifest.get(key) for key in EXPECTED_SCALES

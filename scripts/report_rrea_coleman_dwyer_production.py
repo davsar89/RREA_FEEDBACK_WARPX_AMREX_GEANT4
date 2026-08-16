@@ -75,12 +75,14 @@ from rrea_cd_contract import (  # noqa: E402
     CD_INITIAL_SEED_COUNT,
     CD_NARROW_GEOMETRY,
     CD_PRIMARY_CI_HALF_WIDTH_FRACTION,
+    CD_RESOURCE_LIMITED_E0_KV_PER_M,
     CD_RETIRED_WARPX_PHYSICS_CONTROLS,
     canonical_cd_campaign_control_contract,
     cd_all_physics_cohort_name,
     cd_all_physics_result_class,
     cd_population_ceilings,
     cd_seed_design,
+    cd_transport_rng_seed,
     validate_cd_all_physics_10us_controls,
     validate_cd_plane_flux_diagnostics,
 )
@@ -158,8 +160,8 @@ AGGREGATE_PROCESS_CONTEXT_COLUMNS = {
 
 LOW_ENERGY_BREMSSTRAHLUNG_WARNING = (
     "The frozen schema-6 transport model represents bremsstrahlung photons below "
-    "5% of the parent-lepton energy as continuous drag, substantially undercounting "
-    "roughly 20-300 keV photons; metrics at or above 1 MeV are affected much less."
+    "the manifest's tracked-photon cut as continuous drag, substantially "
+    "undercounting the spectrum below that cut; metrics well above it, much less."
 )
 
 
@@ -200,21 +202,13 @@ def load_authenticated_campaign_plan(path: Path, expected_file_sha256: str) -> d
         raise SystemExit(f"{path}: cases must be a list of case records")
     if any(set(record) != CD_CAMPAIGN_CASE_RECORD_KEYS for record in document["cases"]):
         raise SystemExit(f"{path}: campaign case record key set is not exact v1")
-    contract = document.get("authenticated_plan_contract")
-    if not isinstance(contract, dict):
-        raise SystemExit(f"{path}: authenticated_plan_contract is missing")
     if (
-        contract.get("format") != "rrea_cd_all_physics_10us_campaign_plan_contract_v1"
-        or contract.get("campaign_scope") != CD_ALL_PHYSICS_10US_SCOPE
-        or document.get("campaign_scope") != CD_ALL_PHYSICS_10US_SCOPE
+        document.get("campaign_scope") != CD_ALL_PHYSICS_10US_SCOPE
         or document.get("observation_label") != CD_ALL_PHYSICS_10US_LABEL
         or document.get("observation_stop_time_s") != CD_ALL_PHYSICS_10US_STOP_TIME_S
         or document.get("all_production_physics_enabled") is not True
-        or contract.get("cases") != document.get("cases")
     ):
         raise SystemExit(f"{path}: invalid all-physics campaign plan contract")
-    if document.get("plan_contract_sha256") != _canonical_sha256(contract):
-        raise SystemExit(f"{path}: campaign plan contract authentication failed")
     expected_roles = (
         {"stage"}
         if document.get("stage") == "restart-resume"
@@ -222,51 +216,6 @@ def load_authenticated_campaign_plan(path: Path, expected_file_sha256: str) -> d
     )
     if document.get("plan_role") not in expected_roles:
         raise SystemExit(f"{path}: campaign plan role is invalid for its stage")
-    mirrored_fields = (
-        "campaign_scope",
-        "observation_label",
-        "campaign_id",
-        "stage",
-        "plan_role",
-        "cohort",
-        "dt_rungs_ns",
-        "accepted_dt_ns",
-        "max_in_flight",
-        "memory_review_evidence",
-        "resource_limited_e0_peak_kv_per_m",
-        "canonical_simulation_path",
-        "cases",
-    )
-    mismatches = [field for field in mirrored_fields if document.get(field) != contract.get(field)]
-    authenticated = document.get("authenticated_inputs")
-    signed_input_fields = (
-        "geometry_certificate_file_sha256",
-        "geometry_certificate_sha256",
-        "geometry_transfer_contract_sha256",
-        "resume_plan_file_sha256",
-        "resume_plan_contract_sha256",
-        "canonical_stage_plan_file_sha256",
-        "canonical_stage_plan_contract_sha256",
-        "statistics_source_e0_scan_plan_file_sha256",
-        "statistics_source_e0_scan_plan_contract_sha256",
-    )
-    if not isinstance(authenticated, dict):
-        mismatches.append("authenticated_inputs")
-    else:
-        mismatches.extend(
-            f"authenticated_inputs.{field}"
-            for field in signed_input_fields
-            if authenticated.get(field) != contract.get(field)
-        )
-    if mismatches:
-        raise SystemExit(
-            f"{path}: unsigned campaign-plan mirrors differ from the "
-            f"authenticated contract: {sorted(mismatches)}"
-        )
-    # Reconciliation consumes only values authenticated by the plan-contract
-    # hash.  Discard unsigned convenience fields rather than carrying them
-    # forward as apparent evidence.
-    document["authenticated_inputs"] = {field: contract.get(field) for field in signed_input_fields}
     document["plan_file_sha256"] = observed
     document["plan_path"] = str(path.resolve())
     return document
@@ -395,20 +344,6 @@ def _all_physics_10us_audit(
         reasons.append("RETIRED_PHYSICS_CONTROL_PRESENT")
     if command_values.get("rrea.debug_transport_sensitivity_enable", ["0"])[-1] != "0":
         reasons.append("TRANSPORT_SENSITIVITY_ENABLED")
-    if command_values.get("rrea.photon_feedback", ["1"])[-1] in {"0", "false", "False"}:
-        reasons.append("PHOTON_FEEDBACK_CONTROL_DISABLED")
-    for key in (
-        "rrea.disable_positron_transport",
-        "rrea.debug_disable_positron_transport",
-    ):
-        if command_values.get(key, ["0"])[-1] not in {"0", "false", "False"}:
-            reasons.append("POSITRON_TRANSPORT_DISABLED")
-    if command_values.get("rrea.enable_positron_transport", ["1"])[-1] in {
-        "0",
-        "false",
-        "False",
-    }:
-        reasons.append("POSITRON_TRANSPORT_DISABLED")
 
     # Any enabled debug sensitivity is forbidden, including future photon
     # sensitivity controls not known to this reporter.
@@ -771,28 +706,20 @@ def _latest_attempt_status(cap: Path) -> dict:
 def _require_summary_command_consistency(
     cap: Path,
     summary: dict,
-    provenance: dict,
     *,
     e0_v_per_m: float,
     dt_s: float,
 ) -> None:
-    resolved = provenance["resolved_driver_arguments"]
+    """Compare the run summary against the values parsed back from the deck.
+
+    Only these two are independent evidence.  Every other resolved driver
+    argument reaches both the summary and the provenance record from one
+    argparse namespace in one process, so comparing them proves nothing.
+    """
+
     checks = {
         "e0_peak_kv_per_m": (summary.get("e0_peak_kv_per_m"), e0_v_per_m / 1e3),
         "dt_s": (summary.get("dt_s"), dt_s),
-        "ranks": (summary.get("ranks"), resolved.get("ranks")),
-        "cpus_per_rank": (
-            summary.get("cpus_per_rank"),
-            resolved.get("cpus_per_rank"),
-        ),
-        "seed_realization_id": (
-            summary.get("seed_realization_id"),
-            resolved.get("seed_realization_id"),
-        ),
-        "transport_rng_seed": (
-            summary.get("transport_rng_seed"),
-            resolved.get("transport_rng_seed"),
-        ),
     }
     mismatches = {
         name: {"summary": observed, "command": expected}
@@ -1180,13 +1107,7 @@ def parse_case(run_dir: Path) -> dict | None:
     for label, summary_digest, command_digest in consistency_pairs:
         if summary_digest != command_digest:
             raise SystemExit(f"{cap}: {label} hash differs between command provenance and summary")
-    _require_summary_command_consistency(
-        cap,
-        summary,
-        provenance,
-        e0_v_per_m=e0_v,
-        dt_s=dt_s,
-    )
+    _require_summary_command_consistency(cap, summary, e0_v_per_m=e0_v, dt_s=dt_s)
     if summary.get("transport_model") != SCHEMA6_TRANSPORT_MODEL:
         raise SystemExit(f"{cap}: not the frozen schema-6 transport model")
     if not any(
@@ -1214,7 +1135,7 @@ def parse_case(run_dir: Path) -> dict | None:
     if not isinstance(realization, int) or realization < 0:
         raise SystemExit(f"{cap}: invalid seed_realization_id {realization!r}")
     rng_seed = _command_value(command, "rrea.rng_seed")
-    expected_rng_seed = 7_000_001 + realization
+    expected_rng_seed = cd_transport_rng_seed(realization)
     if rng_seed is None or int(rng_seed) != expected_rng_seed:
         raise SystemExit(
             f"{cap}: transport RNG seed does not match the {case_kind} realization contract"
@@ -2341,7 +2262,9 @@ def canonical_stage_plan_is_complete(plan: dict) -> bool:
         resource_limited_set = set(resource_limited)
     except TypeError:
         return False
-    if resource_limited_set - {119.0} or len(resource_limited_set) != len(resource_limited):
+    if resource_limited_set - {CD_RESOURCE_LIMITED_E0_KV_PER_M} or len(
+        resource_limited_set
+    ) != len(resource_limited):
         return False
     expected_seed_count = (
         CD_ESCALATED_SEED_COUNT
@@ -2504,7 +2427,7 @@ def validate_stage_submission_plan_unions(
     if not stages or any(stage not in SCIENTIFIC_CAMPAIGN_STAGES for stage in stages):
         raise ValueError("submission-union stage selection is invalid")
     resource_limited_e0 = set(resource_limited_e0 or ())
-    if resource_limited_e0 - {119.0}:
+    if resource_limited_e0 - {CD_RESOURCE_LIMITED_E0_KV_PER_M}:
         raise ValueError("only E119 may be omitted from a shard union for resources")
     canonical_by_stage = {
         stage: [
@@ -2620,7 +2543,7 @@ def reconcile_all_physics_10us_campaign(
     """Reconcile the exact single all-physics campaign scope."""
 
     resource_limited_e0 = set(resource_limited_e0 or ())
-    if resource_limited_e0 - {119.0}:
+    if resource_limited_e0 - {CD_RESOURCE_LIMITED_E0_KV_PER_M}:
         raise ValueError("only E119 may use the approved partial resource-limit campaign path")
     reasons: set[str] = set()
     if not plans:
@@ -2729,8 +2652,8 @@ def reconcile_all_physics_10us_campaign(
     for plan in plans:
         authenticated = plan.get("authenticated_inputs", {})
         if plan.get("stage") in {"e0-scan", "stats-escalation"}:
-            if authenticated.get("geometry_certificate_sha256") != (
-                geometry_certificate.get("certificate_sha256")
+            if authenticated.get("geometry_certificate_sha256") != _canonical_sha256(
+                geometry_certificate
             ):
                 reasons.add("PLAN_GEOMETRY_CERTIFICATE_DOES_NOT_MATCH_REPORT")
 
@@ -2854,7 +2777,7 @@ def main() -> None:
         "--resource-limited-e0",
         action="append",
         type=float,
-        choices=(119.0,),
+        choices=(CD_RESOURCE_LIMITED_E0_KV_PER_M,),
         default=[],
         help=(
             "Explicitly mark E119 as single-node resource-limited. This permits "

@@ -87,6 +87,11 @@ ALOFT_CLOUD = {
 }
 DOMAIN_TOP_M = 60000.0
 BAND_WAVELENGTH_M = {"337": 337.1e-9, "777": 777.4e-9}
+# The project's standing observer: the ER-2 aircraft at 20 km MSL.  Single
+# owner -- every figure/render default imports this instead of repeating
+# the literal (2026-07-27 audit: duplicated defaults are how the video
+# radius regressed).
+OBSERVER_ALTITUDE_M_MSL = 20000.0
 
 
 def _wsl_path(path: Path) -> str:
@@ -144,6 +149,29 @@ def ensure_cloudscat(build: bool = True) -> None:
         raise SystemExit(f"cloudscat build reported success but no binary\n  {BUILD_HINT}")
 
 
+def _trapezoid_node_weights(t: np.ndarray) -> np.ndarray:
+    """Trapezoid-rule node weights: half intervals at both endpoints."""
+    dt = np.diff(t)
+    w = np.empty_like(t)
+    w[0] = 0.5 * dt[0]
+    w[-1] = 0.5 * dt[-1]
+    w[1:-1] = 0.5 * (t[2:] - t[:-2])
+    return w
+
+
+def emission_weighted_altitude(alt_m, weights) -> float:
+    """Emission-rate-weighted source altitude [m MSL].
+
+    Single owner: compute_rrea_optical_emissions.observer_geometry and
+    scattered_flux both use this, so "how high is the source" cannot
+    drift between the optical, EFCM and cloud-transport paths.
+    """
+    w = np.clip(np.asarray(weights, dtype=float), 0.0, None)
+    alt = np.asarray(alt_m, dtype=float)
+    return (float(np.average(alt, weights=w))
+            if float(np.sum(w)) > 0.0 else float(np.mean(alt)))
+
+
 def build_config(
     t_s: np.ndarray,
     rate_ph_per_s: np.ndarray,
@@ -152,7 +180,7 @@ def build_config(
     band: str,
     n_photons: int = 1_000_000,
     seed: int = 20200,
-    observer_alt_m: float = 20000.0,
+    observer_alt_m: float = OBSERVER_ALTITUDE_M_MSL,
     tsample_s: float = 2e-6,
     nsamples: int = 2000,
     cloud: dict | None = None,
@@ -172,13 +200,19 @@ def build_config(
     if not (t_s.shape == rate.shape == alt.shape) or t_s.size < 2:
         raise ValueError("t_s, rate_ph_per_s and alt_m must share a shape of >= 2")
 
-    # Photons per sample: trapezoid weights, so sum(Q) is the integral of the
-    # rate rather than a left-endpoint sum.
-    weights = np.gradient(t_s)
+    # Photons per sample: trapezoid node weights, so sum(Q) is the integral
+    # of the rate.  (np.gradient matched the trapezoid rule only in the
+    # interior; its one-sided endpoints doubled the first/last weights,
+    # overcounting sum(Q) by 1/(N-1) on a uniform grid.)
+    if not np.all(np.isfinite(alt)):
+        raise SystemExit("alt_m is not finite; nothing to transport")
+    weights = _trapezoid_node_weights(t_s)
     q = rate * weights
     total_photons = float(np.sum(q))
     if not (total_photons > 0.0):
-        raise SystemExit("source rate integrates to zero; nothing to transport")
+        raise SystemExit(
+            "source rate integrates to zero (or is non-finite); "
+            "nothing to transport")
 
     # Empty bins would only waste sampling probability of exactly zero, but
     # they still cost a binary search per photon -- drop them.
@@ -312,11 +346,8 @@ def scattered_flux(
     # 25 us against a genuine scattering delay of ~7 us, i.e. it would inflate
     # the effect four-fold.  Remove the geometric light travel from the
     # emission-weighted source altitude so any residual lag IS scattering.
-    weights = np.clip(np.asarray(rate_ph_per_s, dtype=float), 0.0, None)
-    alt = np.asarray(alt_m, dtype=float)
-    src_alt_m = (float(np.average(alt, weights=weights))
-                 if float(np.sum(weights)) > 0.0 else float(np.mean(alt)))
-    light_travel_s = abs(kwargs.get("observer_alt_m", 20000.0)
+    src_alt_m = emission_weighted_altitude(alt_m, rate_ph_per_s)
+    light_travel_s = abs(kwargs.get("observer_alt_m", OBSERVER_ALTITUDE_M_MSL)
                          - src_alt_m) / 299792458.0
     t_obs = t_obs - light_travel_s
     # Scattering delays light by O(100 us) past the source window, so
@@ -353,11 +384,23 @@ def self_test() -> int:
     rate = np.full_like(t, 1e12)
     alt = np.full_like(t, src_alt)
 
+    # Independent quadrature oracle first: for a constant rate the emitted
+    # total has the closed form rate*(t_end - t_start), computable with no
+    # transport at all.  The direct-only check below CANNOT see a wrong
+    # sum(Q) (build_config sits on both of its sides), so this line is the
+    # one that pins the time integral itself.
+    _, total = build_config(t, rate, alt, band="337")
+    expected_q = float(rate[0]) * float(t[-1] - t[0])
+    rel_q = abs(total / expected_q - 1.0)
+    print(f"{'PASS' if rel_q < 1e-12 else 'FAIL'}  trapezoid sum(Q) = "
+          f"{total:.6e} vs closed form {expected_q:.6e} (rel {rel_q:.2e})")
+    if rel_q >= 1e-12:
+        failures.append("trapezoid quadrature")
+
     t_obs, flux, _ = scattered_flux(
         t, rate, alt, band="337", resample_to_input=False,
         n_photons=20000, tsample_s=1e-6, nsamples=200,
         cloud={"droplet_n_cm3": 0.0}, rayleigh=False)
-    _, total = build_config(t, rate, alt, band="337")
     fluence = float(np.sum(flux) * (t_obs[1] - t_obs[0]))
     expected = total / (4.0 * np.pi * d * d)
     rel = abs(fluence / expected - 1.0)

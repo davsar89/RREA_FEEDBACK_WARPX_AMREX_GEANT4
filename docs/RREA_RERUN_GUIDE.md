@@ -14,11 +14,32 @@ specific to invoking the driver:
   existing run additionally requires `--overwrite-output` and its ownership
   marker.
 
-The production manifest digest is the pinned digest in
-`scripts/validate_rrea_full_transport_tables.py` (`DEFAULT_MANIFEST_SHA256`);
-quote that exact value wherever a command below shows
-`<pinned schema-6 manifest digest>`. Verify it and all declared artifacts
-before a run:
+The production manifest digest is `DEFAULT_MANIFEST_SHA256` in
+`scripts/rrea_run_support.py`, and how you pass it depends on the caller:
+
+- **Through `olivia.py`** (every cluster submission): pass
+  `PROFILED_INTERACTION_MANIFEST_SHA256=auto`. It resolves the digest from
+  that constant after checking the cluster bundle matches, and refuses any
+  digest that does NOT equal the verified current one. (It cannot refuse a
+  copied digest as such: one that happens to match is indistinguishable and
+  is forwarded. Passing `=auto` is therefore a discipline, not something the
+  tool can enforce for you.) AGENTS.md, "OLIVIA", owns why a hand-copied
+  digest is forbidden; it is not repeated here.
+- **Direct `python scripts/...` invocations** (the local smoke below, and the
+  C&D campaign planner): these take `--manifest-sha256` and reject anything
+  that is not a literal 64-hex digest — `auto` fails closed. Read the value
+  out of `DEFAULT_MANIFEST_SHA256` and paste it. The placeholder
+  `<pinned schema-6 manifest digest>` in the commands below marks exactly
+  these.
+
+**The table bundle does not travel with the code.** It is gitignored, so
+`olivia.py sync` (a `git archive` extracted over tracked files) leaves the
+cluster's copy untouched. After regenerating or reinstalling a bundle, run
+`python scripts/olivia.py push-tables`. Builds and submissions now refuse
+while the cluster bundle differs from this checkout's, so a missed push fails
+closed rather than producing wrong physics.
+
+Verify the bundle and all declared artifacts before a run:
 
 ```powershell
 python scripts/validate_rrea_full_transport_tables.py
@@ -187,6 +208,76 @@ and appends. A campaign restart may only finish the original scope stop time
 cannot extend the scientific observation window. Do not manually edit a
 capture before restart.
 
+### Restart-epoch escalation (executable rebuild / rank-count change)
+
+Executable and MPI rank count are the only identity gates with a sanctioned
+break, and it is never implicit. A **break leg** -- the first leg on a rebuilt
+engine, or any leg that changes `LEG_NTASKS` -- sets
+`PROFILED_VIDEO_RESTART_EPOCH_REASON=<why>`, which arms
+`--restart-epoch-break`: engine and driver then tolerate and RECORD those
+deviations (checkpoint metadata + command provenance) instead of aborting,
+and the per-rank counters fold deterministically onto the new layout. A
+rank-count change must also pin `PROFILED_VIDEO_MAX_GRID_SIZE=64` at 64+
+ranks, or the driver's rank-aware default changes the pinned
+`amr.max_grid_size` token and the BoxArray. Every LATER leg of an
+epoch-broken run needs the standing acknowledgment
+`PROFILED_VIDEO_RESTART_EPOCH_ACK=1` (the leg-1 command provenance record is
+write-once, so its ranks/executable/sbatch-hash comparisons stay mismatched
+forever); the
+first leg after any edit to the capture sbatch itself needs the same ACK for
+its self-hash. The physics-configuration byte match never relaxes -- hold the
+thread knobs and every physics flag fixed across a break.
+
+### Extending a finished profiled capture past its stop time
+
+A profiled video capture (not a C&D campaign) can be continued past the stop
+time it was launched with, so a completed 200 us run reaches 500 us by adding
+legs rather than by rerunning from step 0. `stop_time`, `max_step` and
+`my_constants.final_time_s` are already in the restart contract's mutable set,
+the field taper is radial and carries no time dependence, and the seed weight
+is `injected_real_electrons / macro_count`, so nothing physical moves. The
+capture sbatch stages the last COMPLETE checkpoint as the restart anchor, and
+its drain guard compares against the stop time you pass, so a larger one
+resumes instead of draining.
+
+The constraint is the frame schedule, which the restart leg regenerates and
+which may only ever grow by appending (`require_identical_file(...,
+allow_append=True)`). The late segment is
+`linspace(early_stop_s, final_time_s, late_frames)`, so the new stop time must
+land on the existing grid; solve for it rather than rounding to a nice number:
+
+```python
+spacing = (old_final_s - early_stop_s) / (old_late_frames - 1)
+late_frames = round((target_s - early_stop_s) / spacing) + 1     # 500 us -> 4125
+stop_time_s = repr(early_stop_s + spacing * (late_frames - 1))   # 17 digits
+```
+
+Pass both as explicit `KEY=VALUE` arguments (they beat the run profile) with
+`PROFILED_VIDEO_RESTART_FROM=auto` and the unchanged `RUN_TAG`. If the
+regenerated schedule is not a prefix the leg fails closed and captures
+nothing, so a wrong stop time costs a queue slot, never the run.
+
+Budget the disk before committing to a longer window, because the frame stream
+dominates everything else the run writes. One frame is
+`len(arrays_per_frame) * nr * nz * real_size_bytes`; read those from the
+capture's own video-capture metadata rather than assuming, since
+`real_size_bytes` is 8 in production (double what a float32 stream would cost).
+At the E125 geometry that is 80 MB per frame, so 200 us is 1719 frames /
+138 GB and 500 us is 4244 frames / 340 GB -- and the driver prints exactly this
+estimate as `video capture schedule: N frames (~X GB raw frame stream)` at the
+top of every leg, which is the number to trust. On top of the live stream, the
+final leg tars the whole capture into permanent storage with `zstd -8`, so plan
+for that archive alongside it, not instead of it.
+
+Two files must NOT be edited while such a run is extendable, because their
+hashes are pinned in the capture's recorded command provenance and
+strict-matched on every restart:
+`cluster/olivia/slurm_rrea_profiled_video_capture.sbatch`
+(`canonical_sbatch_sha256`) and `cases/rrea/production/inputs`
+(`base_input_sha256`). The driver itself is not hashed for a video-chain run
+(`runner_source_set_sha256` is null unless the C&D campaign submitter sets it),
+so driver fixes remain deployable mid-run.
+
 ## C&D analysis and campaign planning
 
 Analyze completed capture directories with:
@@ -282,20 +373,28 @@ order, the quota rules, and the module-stack rule every WarpX job obeys.
 The canonical launcher is
 `cluster/olivia/slurm_rrea_profiled_video_capture.sbatch`.
 
-Multi-day captures are submitted as a dependency chain through
+Multi-day captures are submitted through
 `cluster/olivia/submit_profiled_video_chain.sh` (via
-`python scripts/olivia.py script`, KEY=VALUE arguments). Every number
-comes from `config/rrea_defaults.json` -- `capture_defaults` for shared
-driver defaults and `run_profiles.<name>` for the case -- including
-population control. The E125 1 ms capture is:
+`python scripts/olivia.py script`, KEY=VALUE arguments). AGENTS.md,
+"OLIVIA", owns which leg shape to reach for, whether to chain, and why; it is
+not restated here, because that choice turns on measured queue behaviour
+that changes.
+Every number comes from `config/rrea_defaults.json` -- `capture_defaults`
+for shared driver defaults and `run_profiles.<name>` for the case --
+including population control and the leg shape itself
+(`legs`/`leg_walltime`/`leg_ntasks`/`leg_qos`). The E125 200 us capture is:
 
 ```bash
 python scripts/olivia.py script cluster/olivia/submit_profiled_video_chain.sh \
-    RUN_PROFILE=e125_1ms_10km \
+    RUN_PROFILE=e125_200us_10km \
     RUN_TAG=<unique run tag> \
     RREA_WARPX_EXE=<approved engine build>/bin/warpx.rz.MPI.OMP.DP.PDP.EB \
-    PROFILED_INTERACTION_MANIFEST_SHA256=<frozen schema-6 sha>
+    PROFILED_INTERACTION_MANIFEST_SHA256=auto
 ```
+
+To continue a capture already under way, add `PROFILED_VIDEO_RESTART_FROM=auto`
+and `LEGS=<chain length>`; add `CHAIN_AFTER=<jobid>` when a leg is still queued
+or running, which counts that job as leg 1 and hangs the rest off it.
 
 Passing extra `PROFILED_VIDEO_*` KEY=VALUE overrides is for one-off
 experiments only; a repeated configuration belongs in `run_profiles`.

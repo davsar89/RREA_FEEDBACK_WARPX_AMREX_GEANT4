@@ -2,6 +2,7 @@
 
 #include "rrea/RreaConstants.H"
 #include "rrea/RreaFieldHandoff.H"
+#include "rrea/RreaInteractionTables.H"
 
 #include <AMReX_Array4.H>
 #include <AMReX_MFIter.H>
@@ -514,6 +515,19 @@ PostDriftIdentityDiagnostics verify_post_drift_identities(
         maxima[3]};
 }
 
+// The two en_table selections, gated exactly as the fluid bindings gate
+// them: mobility only participates while electron drift is enabled.
+bool table_mobility_selected(LowEnergyFluidConfig const& fluid)
+{
+    return fluid.electron_drift_enable
+        && fluid.electron_mobility_model == "en_table_flux_v1";
+}
+
+bool table_attachment_selected(LowEnergyFluidConfig const& fluid)
+{
+    return fluid.attachment_model == "en_table_attachment_v1";
+}
+
 }  // namespace
 
 RreaAmrexAdvance::RreaAmrexAdvance(
@@ -715,13 +729,101 @@ void RreaAmrexAdvance::SolveInitialElectrostaticState(
 {
     ValidateEvolutionConfig(config);
     m_last_diagnostics.has_implicit_solve = false;
+    bool const mobility_table = table_mobility_selected(config.fluid);
+    if (mobility_table) {
+        EvaluateClosureFields(config, true, false, "initial static solve");
+    }
     for (int lev = 0; lev < static_cast<int>(m_levels.size()); ++lev) {
         auto& fluid = *m_fluids[lev];
         fluid.ComputeFluidChargeDensity();
-        fluid.ComputeConductivity(config.fluid, m_levels[lev].density_ratio);
+        fluid.ComputeConductivity(
+            config.fluid,
+            m_levels[lev].density_ratio,
+            mobility_table ? m_mu_e_cell[lev].get() : nullptr);
     }
     AssembleTotalCharge(config.collect_electrostatic_charge_diagnostics);
     SolveStatic(config);
+}
+
+void RreaAmrexAdvance::EvaluateClosureFields(
+    RreaAmrexAdvanceConfig const& config,
+    bool build_mobility,
+    bool build_attachment,
+    char const* stage)
+{
+    if (config.electron_closure == nullptr
+        || !config.electron_closure->Loaded()) {
+        throw std::runtime_error(
+            "en_table fluid models require a loaded electron closure binding");
+    }
+    auto ensure_fields =
+        [this](amrex::Vector<std::unique_ptr<amrex::MultiFab>>& fields) {
+            if (!fields.empty()) {
+                return;
+            }
+            fields.reserve(m_levels.size());
+            for (auto const& level : m_levels) {
+                fields.push_back(std::make_unique<amrex::MultiFab>(
+                    level.box_array, level.distribution_map, 1, 1));
+                fields.back()->setVal(0.0);
+            }
+        };
+    if (build_mobility) {
+        ensure_fields(m_mu_e_cell);
+    }
+    if (build_attachment) {
+        ensure_fields(m_nu_att_cell);
+    }
+    LowEnergyClosureFieldDiagnostics local;
+    for (int lev = 0; lev < static_cast<int>(m_levels.size()); ++lev) {
+        auto const& level = m_levels[lev];
+        BuildElectronClosureCellFields(
+            level.geom,
+            *level.efield_x,
+            *level.efield_z,
+            level.density_ratio,
+            config.fluid.transport_density_ratio,
+            *config.electron_closure,
+            build_mobility ? m_mu_e_cell[lev].get() : nullptr,
+            build_attachment ? m_nu_att_cell[lev].get() : nullptr,
+            local);
+    }
+    // Collective gate: every rank reaches this reduction in lockstep (the
+    // evaluation points are structural, not data-dependent), so an
+    // above-range or invalid state aborts globally before any commit.
+    double extrema[2] = {-local.min_en_td, local.max_en_td};
+    amrex::ParallelDescriptor::ReduceRealMax(extrema, 2);
+    amrex::Long counts[3] = {
+        static_cast<amrex::Long>(local.held_below_cells),
+        static_cast<amrex::Long>(local.above_range_cells),
+        static_cast<amrex::Long>(local.invalid_cells)};
+    amrex::ParallelDescriptor::ReduceLongSum(counts, 3);
+    double const min_en_td = -extrema[0];
+    double const max_en_td = extrema[1];
+    if (counts[1] > 0 || counts[2] > 0) {
+        std::ostringstream message;
+        message << std::scientific << std::setprecision(17)
+                << "electron closure range violation at " << stage
+                << ": above_range_cells=" << counts[1]
+                << ", invalid_cells=" << counts[2]
+                << ", realized_min_en_td=" << min_en_td
+                << ", realized_max_en_td=" << max_en_td
+                << ", certified=[" << config.electron_closure->MinEnTd()
+                << ", " << config.electron_closure->MaxEnTd() << "] Td";
+        throw std::runtime_error(message.str());
+    }
+    if (m_last_diagnostics.closure_evaluated) {
+        m_last_diagnostics.closure_min_en_td =
+            std::min(m_last_diagnostics.closure_min_en_td, min_en_td);
+        m_last_diagnostics.closure_max_en_td =
+            std::max(m_last_diagnostics.closure_max_en_td, max_en_td);
+    } else {
+        m_last_diagnostics.closure_min_en_td = min_en_td;
+        m_last_diagnostics.closure_max_en_td = max_en_td;
+        m_last_diagnostics.closure_evaluated = true;
+    }
+    m_last_diagnostics.closure_held_below_cells =
+        static_cast<long>(counts[0]);
 }
 
 void RreaAmrexAdvance::AdvanceOneStep(
@@ -745,19 +847,45 @@ void RreaAmrexAdvance::AdvanceOneStep(
     m_last_diagnostics.charge_continuity_scale_at_max = 0.0;
     m_last_diagnostics.max_weighted_post_drift_gauss_residual = 0.0;
     m_last_diagnostics.post_drift_gauss_residual_scale = 0.0;
+    m_last_diagnostics.closure_evaluated = false;
+    m_last_diagnostics.closure_min_en_td = 0.0;
+    m_last_diagnostics.closure_max_en_td = 0.0;
+    m_last_diagnostics.closure_held_below_cells = 0;
+
+    bool const mobility_table = table_mobility_selected(config.fluid);
+    bool const attachment_table = table_attachment_selected(config.fluid);
+    if (mobility_table || attachment_table) {
+        // Beginning-of-step coefficient centering (first production
+        // implementation): both the attachment frequency consumed by the
+        // chemistry below and the first face-transport mobility come from
+        // the field carried into the step -- the same field that pushed the
+        // kinetic particles which produced the sources.  The time-step
+        // ladder owns proving this lag is below the closure-data
+        // uncertainty; the Picard loop re-centers mobility on every solve.
+        EvaluateClosureFields(
+            config, mobility_table, attachment_table, "beginning of step");
+    }
 
     for (int lev = 0; lev < static_cast<int>(m_levels.size()); ++lev) {
         auto& fluid = *m_fluids[lev];
         auto const& level = m_levels[lev];
         // density_scaled_fluid_coefficients: the attachment update needs the
-        // per-cell density ratio when attachment_model = density_scaled.
-        fluid.UpdateFromIonizationSource(dt_s, config.fluid, level.density_ratio);
+        // per-cell density ratio when attachment_model = density_scaled; the
+        // en_table model consumes its evaluated frequency field instead.
+        fluid.UpdateFromIonizationSource(
+            dt_s,
+            config.fluid,
+            level.density_ratio,
+            attachment_table ? m_nu_att_cell[lev].get() : nullptr);
         m_last_diagnostics.max_normalized_reaction_charge_residual = std::max(
             m_last_diagnostics.max_normalized_reaction_charge_residual,
             fluid.LastReactionChargeConservationResidual());
         // Cell sigma/tau remain useful diagnostics.  The implicit operator
         // below uses the separately constructed physical face sigma.
-        fluid.ComputeConductivity(config.fluid, level.density_ratio);
+        fluid.ComputeConductivity(
+            config.fluid,
+            level.density_ratio,
+            mobility_table ? m_mu_e_cell[lev].get() : nullptr);
         fluid.PrepareImplicitCarrierDrift(
             level.geom, config.fluid, level.density_ratio);
         fluid.BuildImplicitFaceTransport(
@@ -766,7 +894,8 @@ void RreaAmrexAdvance::AdvanceOneStep(
             config.fluid,
             amrex::GetArrOfPtrs(m_face_sigma[lev]),
             amrex::GetArrOfPtrs(m_face_number_flux[lev]),
-            amrex::GetArrOfPtrs(m_face_donor[lev]));
+            amrex::GetArrOfPtrs(m_face_donor[lev]),
+            mobility_table ? m_mu_e_cell[lev].get() : nullptr);
     }
 
     // This pre-drift charge is the right-hand state for the full-step
@@ -788,6 +917,14 @@ void RreaAmrexAdvance::AdvanceOneStep(
             m_poisson_solver.LastSolveDiagnostics();
         m_last_diagnostics.has_implicit_solve = true;
 
+        if (mobility_table) {
+            // The solve refreshed the authoritative face fields AND their
+            // cell averages, so the field-dependent mobility is re-evaluated
+            // from the complete trial |E| before the trial face transport is
+            // rebuilt: the coefficient is inside the same fixed point as the
+            // donors and currents, never one field behind.
+            EvaluateClosureFields(config, true, false, "Picard trial");
+        }
         for (int lev = 0; lev < static_cast<int>(m_levels.size()); ++lev) {
             auto& fluid = *m_fluids[lev];
             auto const& level = m_levels[lev];
@@ -797,7 +934,8 @@ void RreaAmrexAdvance::AdvanceOneStep(
                 config.fluid,
                 amrex::GetArrOfPtrs(m_face_sigma_trial[lev]),
                 amrex::GetArrOfPtrs(m_face_number_flux_trial[lev]),
-                amrex::GetArrOfPtrs(m_face_donor_trial[lev]));
+                amrex::GetArrOfPtrs(m_face_donor_trial[lev]),
+                mobility_table ? m_mu_e_cell[lev].get() : nullptr);
         }
         FaceTransportConvergence const check = compare_face_transport(
             m_face_number_flux,
@@ -865,7 +1003,13 @@ void RreaAmrexAdvance::AdvanceOneStep(
             config.fluid,
             level.density_ratio,
             config.collect_ion_drift_center_diagnostics);
-        fluid.ComputeConductivity(config.fluid, level.density_ratio);
+        // The mobility cell field still holds the converged trial's
+        // evaluation, so the diagnostic cell sigma describes the same
+        // closure the committed face operator used.
+        fluid.ComputeConductivity(
+            config.fluid,
+            level.density_ratio,
+            mobility_table ? m_mu_e_cell[lev].get() : nullptr);
     }
 
     PostDriftIdentityDiagnostics const identity = verify_post_drift_identities(

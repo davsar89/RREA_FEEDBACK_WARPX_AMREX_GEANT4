@@ -12,13 +12,14 @@ import subprocess
 import sys
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, NamedTuple
 
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
+from rrea_cloud_scattering import OBSERVER_ALTITUDE_M_MSL
+from rrea_run_support import VIDEO_DISPLAY_DOMAIN_FRACTION
 from rrea_video_contract import (
-    dedup_reduced_rows_by_step,
     VIDEO_V3_ARRAYS_PER_FRAME,
     VIDEO_V3_FORMAT,
     parse_warp_control_points,
@@ -28,6 +29,10 @@ from rrea_video_contract import (
 
 PANEL_CHOICES = ("abs", "fraction", "delta", "both", "all")
 PREVIEW_TIMES_S = [0.0, 0.25e-6, 0.5e-6, 1.0e-6, 10.0e-6, 50.0e-6, 100.0e-6]
+# Pooled samples retained per colour-limit accumulator (see compute_limits).
+# 8e6 resolves the 99.7th percentile far finer than the +0.2 dex pad the
+# window itself applies, and caps the pass near 0.4 GB at any capture length.
+LIMITS_SAMPLE_BUDGET = 8_000_000
 # Default nonlinear playback: brisk through sparse growth, slower around the
 # active interval, then accelerating through a long relaxation tail.
 DEFAULT_WARP_SPEC = "0:6,70:6,95:2,150:8,300:25,1000:60"
@@ -155,18 +160,8 @@ def smooth2d(values: np.ndarray, sigma: float) -> np.ndarray:
     return sliding_window_view(padded, kernel.size, axis=0) @ kernel
 
 
-def robust_limits(values: np.ndarray, *, positive_log: bool = False) -> tuple[float, float]:
+def robust_limits(values: np.ndarray) -> tuple[float, float]:
     finite = values[np.isfinite(values)]
-    if positive_log:
-        finite = finite[finite > 0.0]
-        if finite.size == 0:
-            return -3.0, 3.0
-        logs = np.log10(finite)
-        lo = float(np.nanpercentile(logs, 2.0))
-        hi = float(np.nanpercentile(logs, 99.5))
-        if not math.isfinite(lo) or not math.isfinite(hi) or hi <= lo:
-            lo, hi = float(np.nanmin(logs)), float(np.nanmax(logs) + 1.0)
-        return lo, hi
     if finite.size == 0:
         return 0.0, 1.0
     lo = float(np.nanpercentile(finite, 0.5))
@@ -233,13 +228,60 @@ def frame_array_indices(capture_meta: dict[str, Any], frames: np.ndarray) -> dic
         )
     names = {str(name): index for index, name in enumerate(arrays)}
     electron_index = names.get("n_energetic_e_ge_threshold_m3", 0)
-    ion_index = names.get("n_positive_ion_m3")
     field_index = names.get("abs_E_kVpm", frames.shape[1] - 1)
+
+    def optional(name: str) -> int | None:
+        index = names.get(name)
+        return None if index is None else int(index)
+
+    # The photon and positron density grids have been captured since 5f33be8
+    # and were never read.  Both are >= the capture energy threshold (1 MeV),
+    # like the electron grid -- not the full populations.
     return {
         "electron": int(electron_index),
-        "positive_ion": None if ion_index is None else int(ion_index),
+        "positive_ion": optional("n_positive_ion_m3"),
+        "photon": optional("n_photon_ge_threshold_m3"),
+        "positron": optional("n_positron_ge_threshold_m3"),
         "field": int(field_index),
     }
+
+
+class DensityPanel(NamedTuple):
+    source: str    # frame_array_indices key holding the grid
+    title: str
+    quantity: str  # colourbar reads "log10 <quantity> density (m^-3)"
+    cmap: str
+
+
+# Every density panel renders identically (log10 of a per-volume density), so
+# they share one code path rather than each growing a slot of its own -- but
+# the LABELS and COLOURS are per-kind and must travel with the source key.
+# Keeping them apart is what let 2060626 title the photon and positron panels
+# "Positive ions on AMReX mesh"; the shared path had no way to know better.
+# Only the ion grid is unthresholded: photon/positron are the >= 1 MeV
+# populations, the same cut as the electron map.
+#
+# One species, one colour ramp.  All four (magma for electrons, below) are
+# perceptually uniform and colourblind-safe, and they separate by mid-range
+# hue -- red, orange, green, blue -- which is where most pixels sit.  They do
+# share a near-black low end, so an empty panel looks the same in all of them.
+DENSITY_PANELS = {
+    "ion": DensityPanel(
+        "positive_ion", "Positive ions on AMReX mesh", "positive ion", "plasma"),
+    "photon": DensityPanel(
+        "photon", "Photons, E >= 1 MeV", "photon", "viridis"),
+    "positron": DensityPanel(
+        "positron", "Positrons, E >= 1 MeV", "positron", "cividis"),
+}
+
+
+def parse_density_panels(text: str) -> list[str]:
+    kinds = [item.strip() for item in text.split(",") if item.strip()]
+    unknown = [kind for kind in kinds if kind not in DENSITY_PANELS]
+    if unknown:
+        raise SystemExit(
+            f"--density-panels: unknown {unknown}; choose from {sorted(DENSITY_PANELS)}")
+    return kinds
 
 
 def iter_cropped_arrays(
@@ -249,23 +291,26 @@ def iter_cropped_arrays(
     *,
     electron_smooth_sigma: float,
     field_smooth_sigma: float,
-) -> Iterable[tuple[np.ndarray, np.ndarray | None, np.ndarray]]:
+) -> Iterable[tuple[np.ndarray, dict[str, np.ndarray], np.ndarray]]:
     electron_index = int(indices["electron"])
     field_index = int(indices["field"])
-    ion_index = indices.get("positive_ion")
+    density_indices = {
+        kind: int(indices[panel.source])
+        for kind, panel in DENSITY_PANELS.items()
+        if indices.get(panel.source) is not None
+    }
     for frame_index in range(frames.shape[0]):
         electron = np.asarray(frames[frame_index, electron_index, :, r_slice], dtype=float)
         field = np.asarray(frames[frame_index, field_index, :, r_slice], dtype=float)
-        positive_ion = (
-            np.asarray(frames[frame_index, int(ion_index), :, r_slice], dtype=float)
-            if ion_index is not None
-            else None
-        )
+        densities = {
+            kind: smooth2d(
+                np.asarray(frames[frame_index, source, :, r_slice], dtype=float),
+                electron_smooth_sigma)
+            for kind, source in density_indices.items()
+        }
         electron = smooth2d(electron, electron_smooth_sigma)
-        if positive_ion is not None:
-            positive_ion = smooth2d(positive_ion, electron_smooth_sigma)
         field = smooth2d(field, field_smooth_sigma)
-        yield electron, positive_ion, field
+        yield electron, densities, field
 
 
 def compute_limits(
@@ -283,12 +328,35 @@ def compute_limits(
     tuple[float, float],
 ]:
     electron_logs: list[np.ndarray] = []
-    ion_logs: list[np.ndarray] = []
+    density_logs: dict[str, list[np.ndarray]] = {kind: [] for kind in DENSITY_PANELS}
     field_values: list[np.ndarray] = []
     fraction_values: list[np.ndarray] = []
     initial_field = None
-    initial_floor = None
-    for electron, positive_ion, field in iter_cropped_arrays(
+    # Only percentiles come out of this pass, but it used to retain every cell
+    # of every frame in six accumulators -- O(frames x cells), which is what put
+    # a full-length render near 99 GB and OOM-killed a 24 GB job.  A fixed
+    # sample budget makes the pass frame-count independent.  Sampling, not
+    # binning: a fixed-range histogram would quantise |fraction-1| against its
+    # own 1e-6 clamp and visibly distort the delta panel in the quiet regime,
+    # while decimation is unbiased and has no resolution floor.
+    nframes = max(1, int(frames.shape[0]))
+    ncols = len(range(*r_slice.indices(int(frames.shape[3]))))
+    per_frame_budget = max(1, LIMITS_SAMPLE_BUDGET // nframes)
+
+    def thin(values: np.ndarray) -> np.ndarray:
+        if values.size > per_frame_budget:
+            keep = -(-values.size // per_frame_budget)
+            # The flatten is z-major/r-minor, so a stride sharing a factor with
+            # the row length would resample the same r-columns on every row.
+            while ncols > 1 and math.gcd(keep, ncols) != 1:
+                keep += 1
+            values = values[::keep]
+        # Anything that is still a view -- a strided sample, or a ravel of the
+        # frame -- would pin its whole frame-sized base array in the list and
+        # defeat the budget entirely.  Only materialise in that case.
+        return values if values.base is None else values.copy()
+
+    for electron, densities, field in iter_cropped_arrays(
         frames,
         indices,
         r_slice,
@@ -297,17 +365,19 @@ def compute_limits(
     ):
         positive = electron[electron > 0.0]
         if positive.size:
-            electron_logs.append(np.log10(positive))
-        if positive_ion is not None:
-            positive_ion_positive = positive_ion[positive_ion > 0.0]
-            if positive_ion_positive.size:
-                ion_logs.append(np.log10(positive_ion_positive))
-        field_values.append(field[np.isfinite(field)])
+            electron_logs.append(thin(np.log10(positive)))
+        for kind, grid in densities.items():
+            grid_positive = grid[grid > 0.0]
+            if grid_positive.size:
+                density_logs[kind].append(thin(np.log10(grid_positive)))
+        # |E| is defined in every cell and the fraction's denominator is floored
+        # above zero, so both isfinite masks were all-True and each allocated a
+        # full-size copy per frame for nothing; nanpercentile ignores NaN anyway.
+        field_values.append(thin(field.ravel()))
         if initial_field is None:
             initial_field = np.array(field, copy=True)
-            initial_floor = max(float(np.nanmax(initial_field)) * 1.0e-12, 1.0e-12)
-        fraction = field / np.maximum(initial_field, initial_floor)
-        fraction_values.append(fraction[np.isfinite(fraction)])
+        fraction_values.append(
+            thin(field_for_panel(field, initial_field, "fraction").ravel()))
     # Anchor the color scale to the peak and show a bounded number of decades
     # below it. A plain low percentile can span 10+ decades and flatten the
     # useful structure into saturated blobs.
@@ -316,17 +386,23 @@ def compute_limits(
         lo = max(float(np.nanpercentile(flat, 30.0)), hi - decades)
         return (lo, hi)
 
+    # Release each accumulator as it is reduced: they used to stay live through
+    # the whole tail, coexisting with the concatenation and the partition copy.
+    def drain(chunks: list[np.ndarray]) -> np.ndarray:
+        flat = np.concatenate(chunks)
+        chunks.clear()
+        return flat
+
     if electron_logs:
-        electron_limits = log_window(np.concatenate(electron_logs), 6.5)
+        electron_limits = log_window(drain(electron_logs), 6.5)
     else:
         electron_limits = (-3.0, 3.0)
-    if ion_logs:
-        ion_limits = log_window(np.concatenate(ion_logs), 7.0)
-    else:
-        ion_limits = None
-    field_limits = robust_limits(np.concatenate(field_values), positive_log=False)
-    fraction_flat = np.concatenate(fraction_values)
-    fraction_flat = fraction_flat[np.isfinite(fraction_flat)]
+    density_limits: dict[str, tuple[float, float] | None] = {
+        kind: (log_window(drain(logs), 7.0) if logs else None)
+        for kind, logs in density_logs.items()
+    }
+    field_limits = robust_limits(drain(field_values))
+    fraction_flat = drain(fraction_values)
     if fraction_flat.size:
         delta_abs = np.abs(fraction_flat - 1.0)
         half_width = float(np.nanpercentile(delta_abs, 99.5))
@@ -340,7 +416,7 @@ def compute_limits(
         half_width = 1.0e-3
     fraction_limits = (1.0 - half_width, 1.0 + half_width)
     delta_percent_limits = (-100.0 * half_width, 100.0 * half_width)
-    return electron_limits, ion_limits, field_limits, fraction_limits, delta_percent_limits
+    return electron_limits, density_limits, field_limits, fraction_limits, delta_percent_limits
 
 
 def panel_names(field_panel: str) -> list[str]:
@@ -357,19 +433,24 @@ def output_name(
     r_max_display_m: float | None,
     fps: int,
     symmetric_radius_display: bool,
-    segment_output: str | None = None,
+    grid_panel_count: int = 0,
 ) -> str:
+    """Output filename. The grid tag COUNTS the panels rather than asserting.
+
+    It was the literal "4panel" from before 2060626 added the photon and
+    positron density panels, so every grid video since has been named for a
+    layout it does not have. Deriving it means the name cannot go stale again.
+    """
     r_tag = "fullr" if r_max_display_m is None else f"r{int(round(r_max_display_m))}"
     if symmetric_radius_display:
         r_tag = f"sym{r_tag}"
-    panel_tag = {"abs": "absE", "fraction": "Efraction", "delta": "EdeltaPct", "grid": "4panel"}[panel]
-    if segment_output:
-        prefix = Path(segment_output).stem
-    elif segment_name == "early_0_1us":
-        prefix = "profiled_rrea_0_1us"
-    elif segment_name == "late_1_100us":
-        prefix = "profiled_rrea_1_100us"
-    elif segment_name == "combined":
+    panel_tag = {
+        "abs": "absE",
+        "fraction": "Efraction",
+        "delta": "EdeltaPct",
+        "grid": f"{grid_panel_count}panel",
+    }[panel]
+    if segment_name == "combined":
         prefix = "profiled_rrea_combined_18s"
     else:
         prefix = f"profiled_rrea_{segment_name}"
@@ -395,15 +476,16 @@ def panel_config(
 ) -> dict[str, Any]:
     if panel == "fraction":
         return {
-            "label": "|E| / |E(t=0)|",
-            "title_prefix": "Field fraction, autoscaled around 1",
+            "label": "1 + (|E| - |E$_0$|) / max|E$_0$|",
+            "title_prefix": (
+                "Field change / peak ambient |E$_0$|, autoscaled around 1"),
             "limits": fraction_limits,
             "cmap": "coolwarm",
         }
     if panel == "delta":
         return {
-            "label": "100 * (|E| / |E(t=0)| - 1) (%)",
-            "title_prefix": "Field change from initial (%)",
+            "label": "100 * (|E| - |E$_0$|) / max|E$_0$| (%)",
+            "title_prefix": "Field change, % of peak ambient |E$_0$|",
             "limits": delta_percent_limits,
             "cmap": "coolwarm",
         }
@@ -428,7 +510,7 @@ def make_frame_plot(
     total_e: float,
     title: str,
     electron_log_limits: tuple[float, float],
-    ion_log_limits: tuple[float, float] | None,
+    density_log_limits: dict[str, tuple[float, float] | None],
     field_limits: tuple[float, float],
     fraction_limits: tuple[float, float],
     delta_percent_limits: tuple[float, float],
@@ -442,22 +524,18 @@ def make_frame_plot(
     electron_log = np.ma.log10(electron_masked)
     cmap_e = plt.get_cmap("magma").copy()
     cmap_e.set_bad("black")
+    # This is the 2-panel preview plotter, so of the density kinds it draws only
+    # ion; the grid renderer is the one that consumes the whole dict.
+    ion_log_limits = density_log_limits.get("ion")
     has_ion_panel = positive_ion_density is not None and ion_log_limits is not None
     if has_ion_panel:
         ion_masked = np.ma.masked_less_equal(positive_ion_density, 0.0)
         ion_log = np.ma.log10(ion_masked)
-        cmap_i = plt.get_cmap("plasma").copy()
+        cmap_i = plt.get_cmap(DENSITY_PANELS["ion"].cmap).copy()
         cmap_i.set_bad("black")
 
-    floor = max(float(np.nanmax(initial_field)) * 1.0e-12, 1.0e-12)
-    fraction = field / np.maximum(initial_field, floor)
     config = panel_config(panel, field_limits, fraction_limits, delta_percent_limits)
-    if panel == "fraction":
-        field_plot = fraction
-    elif panel == "delta":
-        field_plot = 100.0 * (fraction - 1.0)
-    else:
-        field_plot = field
+    field_plot = field_for_panel(field, initial_field, panel)
     field_title = f"{config['title_prefix']}\ntime = {time_us:.3f} us"
 
     fig, axes = plt.subplots(
@@ -494,11 +572,11 @@ def make_frame_plot(
             vmax=ion_log_limits[1],
             interpolation="bilinear",
         )
-        axes[1].set_title("Positive ions on AMReX mesh")
+        axes[1].set_title(DENSITY_PANELS["ion"].title)
         axes[1].set_xlabel(x_label)
         axes[1].set_ylabel("altitude MSL (km)")
         cb1 = fig.colorbar(im1, ax=axes[1])
-        cb1.set_label("log10 positive ion density (m^-3)")
+        cb1.set_label(f"log10 {DENSITY_PANELS['ion'].quantity} density (m^-3)")
 
     im2 = field_axis.imshow(
         field_plot,
@@ -551,12 +629,33 @@ def electron_log_for_plot(electron_density: np.ndarray) -> np.ma.MaskedArray:
 
 
 def field_for_panel(field: np.ndarray, initial_field: np.ndarray, panel: str) -> np.ndarray:
-    floor = max(float(np.nanmax(initial_field)) * 1.0e-12, 1.0e-12)
+    """Field grid as the named panel draws it. One definition, three callers.
+
+    The fraction and delta panels normalise the field CHANGE by the PEAK
+    initial field -- one scalar for the whole frame -- not by each cell's own
+    initial field. A per-cell ratio divides by ~0 wherever the ambient
+    profile has no field, which on this geometry is everything above ~14 km
+    and everything outside the r taper: the panel filled with saturated red
+    and row-to-row stripes there, and every bit of it was division noise
+    rather than screening. AT THE PEAK-FIELD CELL the cell's own initial field
+    IS the peak, so there this is exactly the quantity the panel always
+    showed; the +1 keeps the colour scale centred on no-change. Elsewhere it
+    deliberately is not: a cell whose ambient is half the peak now reads half
+    the screening FRACTION it used to, because the denominator no longer
+    varies with altitude and radius. That is the intent -- the per-cell
+    denominator is what made the taper and the field-free top of the domain
+    unreadable -- but magnitudes are NOT comparable with videos rendered
+    before this change.
+    """
+    if panel == "abs":
+        return field
+    # nanmax over a profile that is zero everywhere would still divide by a
+    # positive number rather than produce inf.
+    scale = max(float(np.nanmax(initial_field)), 1.0e-12)
+    relative = (field - initial_field) / scale
     if panel == "fraction":
-        return field / np.maximum(initial_field, floor)
-    if panel == "delta":
-        return 100.0 * (field / np.maximum(initial_field, floor) - 1.0)
-    return field
+        return 1.0 + relative
+    return 100.0 * relative
 
 
 def build_segment_plan(segment: dict[str, Any], frame_meta: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -595,6 +694,21 @@ def build_segment_plan(segment: dict[str, Any], frame_meta: list[dict[str, Any]]
             file=sys.stderr,
         )
     return plan
+
+
+def capture_is_complete(
+    render_map: dict[str, Any], frame_meta: list[dict[str, Any]]
+) -> bool:
+    """True when the LAST scheduled capture was actually written, i.e. the
+    simulation reached the end of its frame schedule (a final render), as
+    opposed to a mid-run preview snapshot of a still-running capture."""
+    last_scheduled = max(
+        int(mapping["capture_index"])
+        for segment in render_map["segments"].values()
+        for mapping in segment["frames"]
+    )
+    captured = {int(row["capture_index"]) for row in frame_meta}
+    return last_scheduled in captured
 
 
 def build_warp_plan(
@@ -691,57 +805,6 @@ def start_ffmpeg_rawvideo(
     return subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
 
-LIGHT_SPEED_M_PER_S = 2.99792458e8
-
-
-def plane_crossing_rate_series(
-    frames: np.ndarray,
-    indices: dict[str, int | None],
-    capture_meta: dict[str, Any],
-    altitude_km: float,
-) -> tuple[np.ndarray, str] | None:
-    """>=1 MeV electron crossing rate through a fixed MSL altitude plane.
-
-    Proxy, not a recorded tally: the runaway electrons cross at ~c, so the
-    crossing rate is c times the disk integral of the energetic number density
-    at the plane, Phi(t) = c * sum_r n_e(r, z_plane) * 2*pi*r*dr  [s^-1].  The
-    time shape equals the true (upward) crossing rate up to that ~c factor.
-    Returns None -- caller falls back to the whole-domain population -- when the
-    plane is disabled (altitude <= 0) or lands outside the captured z-range.
-    """
-    if altitude_km is None or altitude_km <= 0.0:
-        return None
-    electron_index = indices.get("electron")
-    if electron_index is None:
-        return None
-    nr = int(capture_meta["nr"])
-    nz = int(capture_meta["nz"])
-    r_min = float(capture_meta["r_min_m"])
-    r_max = float(capture_meta["r_max_m"])
-    z_min = float(capture_meta["z_min_m"])
-    z_max = float(capture_meta["z_max_m"])
-    altitude0_km = float(capture_meta["altitude_msl_at_z0_m"]) / 1000.0
-    z_target_m = (altitude_km - altitude0_km) * 1000.0
-    if not (z_min <= z_target_m <= z_max):
-        print(
-            f"lightcurve plane altitude {altitude_km} km (z={z_target_m:.0f} m) is outside "
-            f"the captured z-range [{z_min:.0f},{z_max:.0f}] m; using whole-domain population",
-            file=sys.stderr,
-        )
-        return None
-    dz = (z_max - z_min) / nz
-    j = max(0, min(nz - 1, int((z_target_m - z_min) / dz)))
-    dr = (r_max - r_min) / nr
-    r_centers = r_min + (np.arange(nr, dtype=float) + 0.5) * dr
-    disk_weight = 2.0 * np.pi * r_centers * dr  # m^2 disk area element per r-cell
-    plane_line = np.asarray(frames[:, int(electron_index), j, :], dtype=float)  # (nframes, nr)
-    content_per_m = plane_line @ disk_weight  # >=1 MeV electrons per meter of altitude
-    phi = LIGHT_SPEED_M_PER_S * np.clip(content_per_m, 0.0, None)  # crossing rate, s^-1
-    z_center_m = z_min + (j + 0.5) * dz
-    label = f"e- >=1 MeV crossing {altitude0_km + z_center_m / 1000.0:.1f} km (1/s)"
-    return phi, label
-
-
 def radio_waveform_series(input_dir: Path) -> tuple[np.ndarray, np.ndarray, str] | None:
     """Band-limited far-field radio waveform for the bottom strip panel.
 
@@ -757,6 +820,7 @@ def radio_waveform_series(input_dir: Path) -> tuple[np.ndarray, np.ndarray, str]
             boxcar,
             butterworth_band_mask,
             current_moment_series,
+            qe_validity,
             radiated_field,
             source_context,
         )
@@ -785,64 +849,113 @@ def radio_waveform_series(input_dir: Path) -> tuple[np.ndarray, np.ndarray, str]
         if math.isfinite(corner_hz)
         else ""
     )
+    # The strip is a radio product, so it carries the field-model scope as a
+    # permanent LABEL rather than the figure scripts' fail-closed gate: the
+    # video deliberately spans the collapse phase, so a gate here would just
+    # be an always-on override baked into the render sbatch.  Report-only and
+    # defensive -- the scope tag must never fail a cluster render.
+    scope_note = ""
+    extents = series.get("capture_extents")
+    if extents:
+        try:
+            qe = qe_validity(
+                series["reduced"], series["source_geometry"],
+                extents["z_max_m"], extents["r_max_m"],
+            )
+        except ValueError:
+            qe = {"available": False}
+        if qe.get("available") and qe["overall_status"] != "WITHIN_QE_ORDERING":
+            scope_note = (
+                "; QE MODEL-SCOPE OUTPUT (collapse-phase timing not established)"
+            )
     label = (
         "radio sferic E (V/m): 1-500 kHz, R=100 km, theta=90 deg, ground image x2; "
         "recorded currents (kinetic e- + positrons + fluid); Dwyer & Cummer 2013"
         + corner_note
+        + scope_note
     )
     return np.asarray(series["t_s"]) * 1.0e6, e_band, label
 
 
-def reduced_population_lightcurve(path: Path) -> tuple[np.ndarray, np.ndarray]:
-    """Read restart-deduplicated N(>=1 MeV) without radio-source coupling."""
-    try:
-        with path.open(newline="", encoding="utf-8") as handle:
-            rows = list(csv.DictReader(handle))
-    except OSError as exc:
-        raise SystemExit(f"cannot read {path}: {exc}") from exc
-    ordered = dedup_reduced_rows_by_step(rows, source=path)
+# Which population the video's top strip tracks.  Both species are THIN SLABS
+# (user 2026-08-02: "I always meant for the lightcurves to be thin slabs"),
+# read from the very same CSVs the multiband figure's photon panel draws, so
+# the two deliverables cannot disagree.  The slab altitudes are per species and
+# live in extract_rrea_band_series.BAND_SPECIES, not here, so there is one
+# owner and no transcribed altitude to drift.
+LIGHTCURVE_SPECIES = ("photon", "electron")
+DEFAULT_LIGHTCURVE_SPECIES = "photon"
 
-    try:
-        time_s = np.array([float((row.get("time_s") or "").strip()) for row in ordered])
-        n_ge1mev = np.array(
-            [float((row.get("N_kinetic_e_ge_1MeV_real") or "").strip()) for row in ordered]
-        )
-    except ValueError as exc:
-        raise SystemExit(f"{path} has a malformed lightcurve value") from exc
-    if not np.all(np.isfinite(n_ge1mev)) or np.any(n_ge1mev < 0.0):
-        raise SystemExit(f"{path} N_kinetic_e_ge_1MeV_real is invalid")
-    return time_s, n_ge1mev
+
+# A band series that stops short of the frames is as wrong as a missing one,
+# and far harder to see: the strip just ends early while the radio and optical
+# strips -- rebuilt from rrea_reduced.csv every render -- run to the last frame.
+# v14 drew three videos that way, the series frozen 48 us behind the frames,
+# because nothing re-reduced it between renders.  The render sbatch now always
+# does; this is the guard for every other caller.  The tolerance is 1% of the
+# rendered span, which absorbs the only legitimate shortfall (a live capture
+# writing a frame or two between the reduction and the render) while rejecting
+# staleness that would misinform.
+LIGHTCURVE_STALE_FRACTION = 0.01
 
 
 def lightcurve_strip_series(
     input_dir: Path,
-) -> tuple[np.ndarray, np.ndarray, str] | None:
-    """Whole-domain N(>= 1 MeV) lightcurve for the top strip panel.
+    species: str = DEFAULT_LIGHTCURVE_SPECIES,
+    frames_end_s: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, str, str] | None:
+    """Thin-slab population lightcurve for the top strip panel.
 
-    Reads only the population and timeline columns from the reduced CSV.
-    Linear scale (user rule; replaces the electron-panel inset). Returns
-    (times_us, n_ge1MeV, label) or None on CSV-less or invalid captures.
+    Returns (times_us, population, title, y_label), or None when the capture
+    has no slab series -- in which case the strip is DROPPED rather than
+    quietly refilled from some other quantity, which is what made the video
+    and the figure look like they disagreed.  Linear scale (user rule).
+
+    ``frames_end_s`` is the last frame time this render will draw; pass it and
+    a series that does not reach it is dropped too, for the same reason.
     """
-    reduced_path = input_dir / "rrea_reduced.csv"
-    if not reduced_path.exists():
+    # Imported here, not at module scope: extract_rrea_band_series imports
+    # load_frames from THIS module, so a top-level import would close the cycle.
+    from extract_rrea_band_series import (
+        BAND_SPECIES,
+        load_band_series,
+        slab_label,
+    )
+
+    band = load_band_series(input_dir, species)
+    if band is None:
+        print(
+            f"lightcurve strip disabled: this capture has no "
+            f"{BAND_SPECIES[species][1]} -- run "
+            f"scripts/extract_rrea_band_series.py on the capture host",
+            file=sys.stderr)
         return None
-    try:
-        time_s, n_ge1mev = reduced_population_lightcurve(reduced_path)
-    except SystemExit as exc:
-        print(f"lightcurve strip disabled: {exc}", file=sys.stderr)
-        return None
-    label = "source lightcurve: N(E >= 1 MeV) electrons (linear)"
+    if frames_end_s is not None and len(band["time_s"]):
+        band_end_s = float(band["time_s"][-1])
+        span_s = frames_end_s - float(band["time_s"][0])
+        if span_s > 0.0 and (
+            frames_end_s - band_end_s > LIGHTCURVE_STALE_FRACTION * span_s
+        ):
+            print(
+                f"lightcurve strip disabled: {BAND_SPECIES[species][1]} stops "
+                f"at t={band_end_s * 1.0e6:.3f} us but the render draws frames "
+                f"to t={frames_end_s * 1.0e6:.3f} us -- re-run "
+                f"scripts/extract_rrea_band_series.py on the capture host",
+                file=sys.stderr)
+            return None
+    title, y_label = slab_label(band, species)
     return (
-        time_s * 1.0e6,
-        n_ge1mev,
-        label,
+        band["time_s"] * 1.0e6,
+        band["n_ge1MeV_real"],
+        f"{title}, linear)",
+        y_label,
     )
 
 
 def optical_strip_series(
     input_dir: Path,
     cloud_scattering: bool = False,
-    observer_alt_m: float = 20000.0,
+    observer_alt_m: float = OBSERVER_ALTITUDE_M_MSL,
     cloud_photons: int = 1_000_000,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str] | None:
     """337.1 / 777.4 nm optical series for the video's strip panel.
@@ -916,7 +1029,7 @@ def render_plan_to_mp4(
     x_label: str,
     symmetric_radius_display: bool,
     electron_log_limits: tuple[float, float],
-    ion_log_limits: tuple[float, float] | None,
+    density_log_limits: dict[str, tuple[float, float] | None],
     field_limits: tuple[float, float],
     fraction_limits: tuple[float, float],
     delta_percent_limits: tuple[float, float],
@@ -928,8 +1041,6 @@ def render_plan_to_mp4(
     style: str,
     lightcurve_inset: bool,
     repair_field_spikes: bool,
-    lightcurve_series: tuple[np.ndarray, str] | None = None,
-    lightcurve_smooth_frames: int = 1,
     radio_series: tuple[np.ndarray, np.ndarray, str] | None = None,
     optical_strip: tuple[np.ndarray, np.ndarray, np.ndarray, str] | None = None,
     lightcurve_strip: tuple[np.ndarray, np.ndarray, str] | None = None,
@@ -941,10 +1052,18 @@ def render_plan_to_mp4(
     kinds = [kind for row in panels_grid for kind in row]
     electron_index = int(indices["electron"])
     field_index = int(indices["field"])
-    ion_index = indices.get("positive_ion")
-    has_ion_panel = "ion" in kinds
-    if has_ion_panel and (ion_index is None or ion_log_limits is None):
-        raise SystemExit("ion panel requested but capture has no positive-ion array")
+    # Every density panel resolves the same way; a requested one whose grid the
+    # capture lacks is an error, not a silently blank panel.
+    density_indices: dict[str, int] = {}
+    for kind, panel in DENSITY_PANELS.items():
+        if kind not in kinds:
+            continue
+        index = indices.get(panel.source)
+        if index is None or density_log_limits.get(kind) is None:
+            raise SystemExit(
+                f"{kind} panel requested but the capture has no "
+                f"{panel.source} array")
+        density_indices[kind] = int(index)
     field0_raw = np.asarray(frames[0, field_index, :, r_slice], dtype=float)
     spike_mask = static_field_spike_mask(field0_raw) if repair_field_spikes else None
     if spike_mask is not None:
@@ -953,14 +1072,16 @@ def render_plan_to_mp4(
     initial_field = display_array(initial_field, symmetric_radius_display=symmetric_radius_display)
     cmap_e = plt.get_cmap("magma").copy()
     cmap_e.set_bad("black")
-    cmap_i = plt.get_cmap("plasma").copy()
-    cmap_i.set_bad("black")
+    density_cmaps = {}
+    for kind, panel in DENSITY_PANELS.items():
+        density_cmaps[kind] = plt.get_cmap(panel.cmap).copy()
+        density_cmaps[kind].set_bad("black")
 
     # Smoothed-frame cache: plans advance monotonically in capture index, so a
     # handful of entries covers the current interpolation bracket.
-    cache: dict[int, tuple[np.ndarray, np.ndarray | None, np.ndarray]] = {}
+    cache: dict[int, tuple[np.ndarray, dict[str, np.ndarray], np.ndarray]] = {}
 
-    def smoothed_triplet(index: int) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+    def smoothed_triplet(index: int) -> tuple[np.ndarray, dict[str, np.ndarray], np.ndarray]:
         cached = cache.get(index)
         if cached is not None:
             return cached
@@ -968,12 +1089,13 @@ def render_plan_to_mp4(
             smooth2d(np.asarray(frames[index, electron_index, :, r_slice], dtype=float), electron_smooth_sigma),
             symmetric_radius_display=symmetric_radius_display,
         )
-        positive_ion = None
-        if has_ion_panel:
-            positive_ion = display_array(
-                smooth2d(np.asarray(frames[index, int(ion_index), :, r_slice], dtype=float), electron_smooth_sigma),
+        densities = {
+            kind: display_array(
+                smooth2d(np.asarray(frames[index, source, :, r_slice], dtype=float), electron_smooth_sigma),
                 symmetric_radius_display=symmetric_radius_display,
             )
+            for kind, source in density_indices.items()
+        }
         field_raw = np.asarray(frames[index, field_index, :, r_slice], dtype=float)
         if spike_mask is not None:
             field_raw = repair_masked_cells(field_raw, spike_mask)
@@ -981,24 +1103,24 @@ def render_plan_to_mp4(
             smooth2d(field_raw, field_smooth_sigma),
             symmetric_radius_display=symmetric_radius_display,
         )
-        cache[index] = (electron, positive_ion, field)
+        cache[index] = (electron, densities, field)
         if len(cache) > 4:
             for stale in sorted(cache)[: len(cache) - 4]:
                 if stale != index:
                     del cache[stale]
         return cache[index]
 
-    def compose(entry: dict[str, Any]) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+    def compose(entry: dict[str, Any]) -> tuple[np.ndarray, dict[str, np.ndarray], np.ndarray]:
         i0, i1, alpha = int(entry["i0"]), int(entry["i1"]), float(entry["alpha"])
-        e0, ion0, f0 = smoothed_triplet(i0)
+        e0, d0, f0 = smoothed_triplet(i0)
         if i1 == i0 or alpha <= 0.0:
-            return e0, ion0, f0
-        e1, ion1, f1 = smoothed_triplet(i1)
+            return e0, d0, f0
+        e1, d1, f1 = smoothed_triplet(i1)
         blend = 1.0 - alpha
         electron = blend * e0 + alpha * e1
-        positive_ion = blend * ion0 + alpha * ion1 if ion0 is not None else None
+        densities = {kind: blend * d0[kind] + alpha * d1[kind] for kind in d0}
         field = blend * f0 + alpha * f1
-        return electron, positive_ion, field
+        return electron, densities, field
 
     def suptitle_for(entry: dict[str, Any]) -> str:
         rate = entry.get("rate_us_per_s")
@@ -1007,7 +1129,7 @@ def render_plan_to_mp4(
         return f"{title}   |   {playback_text(float(rate))}"
 
     first = plan[0]
-    electron, positive_ion, field = compose(first)
+    electron, densities, field = compose(first)
 
     config_by_kind = {
         kind: panel_config(kind, field_limits, fraction_limits, delta_percent_limits)
@@ -1015,11 +1137,11 @@ def render_plan_to_mp4(
         if kind in ("abs", "fraction", "delta")
     }
 
-    def panel_data(kind: str, electron: np.ndarray, positive_ion: np.ndarray | None, field: np.ndarray) -> np.ndarray:
+    def panel_data(kind: str, electron: np.ndarray, densities: dict[str, np.ndarray], field: np.ndarray) -> np.ndarray:
         if kind == "electron":
             return electron_log_for_plot(electron)
-        if kind == "ion":
-            return electron_log_for_plot(positive_ion)
+        if kind in DENSITY_PANELS:
+            return electron_log_for_plot(densities[kind])
         return field_for_panel(field, initial_field, kind)
 
     nrows = len(panels_grid)
@@ -1079,7 +1201,7 @@ def render_plan_to_mp4(
             kind = row[j]
             if kind == "electron":
                 im = axis.imshow(
-                    panel_data(kind, electron, positive_ion, field),
+                    panel_data(kind, electron, densities, field),
                     origin="lower",
                     aspect="auto",
                     extent=extent,
@@ -1093,24 +1215,27 @@ def render_plan_to_mp4(
                 )
                 fig.colorbar(im, cax=axis.inset_axes([1.012, 0.0, 0.022, 1.0])).set_label("log10 smoothed weighted density (m^-3)")
                 electron_axis = axis
-            elif kind == "ion":
+            elif kind in DENSITY_PANELS:
+                kind_limits = density_log_limits[kind]
+                panel = DENSITY_PANELS[kind]
                 im = axis.imshow(
-                    panel_data(kind, electron, positive_ion, field),
+                    panel_data(kind, electron, densities, field),
                     origin="lower",
                     aspect="auto",
                     extent=extent,
-                    cmap=cmap_i,
-                    vmin=ion_log_limits[0],
-                    vmax=ion_log_limits[1],
+                    cmap=density_cmaps[kind],
+                    vmin=kind_limits[0],
+                    vmax=kind_limits[1],
                     interpolation="bilinear",
                 )
-                axis.set_title("Positive ions on AMReX mesh")
+                axis.set_title(panel.title)
                 title_obj = None
-                fig.colorbar(im, cax=axis.inset_axes([1.012, 0.0, 0.022, 1.0])).set_label("log10 positive ion density (m^-3)")
+                fig.colorbar(im, cax=axis.inset_axes([1.012, 0.0, 0.022, 1.0])).set_label(
+                    f"log10 {panel.quantity} density (m^-3)")
             else:
                 config = config_by_kind[kind]
                 im = axis.imshow(
-                    panel_data(kind, electron, positive_ion, field),
+                    panel_data(kind, electron, densities, field),
                     origin="lower",
                     aspect="auto",
                     extent=extent,
@@ -1225,7 +1350,7 @@ def render_plan_to_mp4(
         finish_inset(inset, "N >= 1 MeV (linear)")
 
     if lightcurve_axis is not None and lightcurve_strip is not None:
-        lc_t_us, lc_n, lc_label = lightcurve_strip
+        lc_t_us, lc_n, lc_label, lc_y_label = lightcurve_strip
         dark = style == "dark"
         lightcurve_axis.plot(
             lc_t_us, lc_n, lw=0.8, color="#40c4ff" if dark else "tab:blue"
@@ -1234,7 +1359,7 @@ def render_plan_to_mp4(
         lightcurve_axis.set_ylim(bottom=0.0)
         if radio_axis is None and optical_axis is None:
             lightcurve_axis.set_xlabel("t (us)", fontsize=8)
-        lightcurve_axis.set_ylabel("N >= 1 MeV", fontsize=8)
+        lightcurve_axis.set_ylabel(lc_y_label, fontsize=8)
         lightcurve_axis.tick_params(labelsize=7)
         lightcurve_axis.set_title(lc_label, fontsize=8)
         lightcurve_axis.grid(alpha=0.2)
@@ -1309,6 +1434,11 @@ def render_plan_to_mp4(
         )
 
     fig.canvas.draw()
+    # Do NOT freeze the layout engine here.  Calling fig.set_layout_engine("none")
+    # after this first draw looks like an easy win -- constrained_layout nominally
+    # re-solves the axes tree every draw -- but measured on this render path
+    # (6 panels, dpi 140, 24 frames, 3 interleaved reps after a warmup) it is
+    # 448 -> 560 ms/frame, i.e. 25% SLOWER.  Measure before reinstating it.
     buffer = np.asarray(fig.canvas.buffer_rgba())
     height, width = buffer.shape[0], buffer.shape[1]
     encoder = start_ffmpeg_rawvideo(
@@ -1321,12 +1451,12 @@ def render_plan_to_mp4(
     )
     assert encoder.stdin is not None
     try:
-        encoder.stdin.write(buffer.tobytes())
+        encoder.stdin.write(buffer.data)
         for entry in plan[1:]:
-            electron, positive_ion, field = compose(entry)
+            electron, densities, field = compose(entry)
             profile_line.set_data(radial_profile(field), alt_centers_km)
             for kind, im, title_obj in artists:
-                im.set_data(panel_data(kind, electron, positive_ion, field))
+                im.set_data(panel_data(kind, electron, densities, field))
                 if title_obj is None:
                     continue
                 if kind == "electron":
@@ -1348,7 +1478,7 @@ def render_plan_to_mp4(
                     f"canvas size changed mid-render ({width}x{height} -> "
                     f"{buffer.shape[1]}x{buffer.shape[0]}); cannot stream to ffmpeg"
                 )
-            encoder.stdin.write(buffer.tobytes())
+            encoder.stdin.write(buffer.data)
     except BrokenPipeError:
         # ffmpeg exited early; fall through to wait() so its real exit code
         # (surfaced below) is what the user sees -- not this pipe write, and
@@ -1387,18 +1517,18 @@ def _render_output_job(
     )
     indices = frame_array_indices(capture_meta, frames)
     ion_limits = spec["ion_log_limits"]
-    lightcurve_series = None
-    if bool(spec["lightcurve_inset"]):
-        lightcurve_series = plane_crossing_rate_series(
-            frames,
-            indices,
-            capture_meta,
-            float(spec.get("lightcurve_plane_altitude_km") or 0.0),
-        )
-    radio_series = radio_waveform_series(input_dir)
-    optical_strip = optical_strip_series(
-        input_dir, cloud_scattering=bool(spec.get("cloud_scattering", False)))
-    lightcurve_strip = lightcurve_strip_series(input_dir)
+    # Older specs carry only the ion window; fall back to it so a re-render of
+    # an existing plan still works.
+    density_limits = {
+        kind: (tuple(value) if value is not None else None)
+        for kind, value in (spec.get("density_log_limits")
+                            or {"ion": ion_limits}).items()
+    }
+    # Built once in render() and carried on the spec; recomputing them here ran
+    # the cloudscat transport once per output job.
+    radio_series = spec.get("radio_series")
+    optical_strip = spec.get("optical_strip")
+    lightcurve_strip = spec.get("lightcurve_strip")
     render_plan_to_mp4(
         frames=frames,
         frame_meta=frame_meta,
@@ -1413,7 +1543,7 @@ def _render_output_job(
         x_label=x_label,
         symmetric_radius_display=spec["symmetric_radius_display"],
         electron_log_limits=tuple(spec["electron_log_limits"]),
-        ion_log_limits=None if ion_limits is None else tuple(ion_limits),
+        density_log_limits=density_limits,
         field_limits=tuple(spec["field_limits"]),
         fraction_limits=tuple(spec["fraction_limits"]),
         delta_percent_limits=tuple(spec["delta_percent_limits"]),
@@ -1425,8 +1555,6 @@ def _render_output_job(
         style=spec["style"],
         lightcurve_inset=bool(spec["lightcurve_inset"]),
         repair_field_spikes=bool(spec["repair_field_spikes"]),
-        lightcurve_series=lightcurve_series,
-        lightcurve_smooth_frames=int(spec.get("lightcurve_smooth_frames") or 1),
         radio_series=radio_series,
         optical_strip=optical_strip,
         lightcurve_strip=lightcurve_strip,
@@ -1447,7 +1575,7 @@ def write_preview_pngs(
     x_label: str,
     symmetric_radius_display: bool,
     electron_log_limits: tuple[float, float],
-    ion_log_limits: tuple[float, float] | None,
+    density_log_limits: dict[str, tuple[float, float] | None],
     field_limits: tuple[float, float],
     fraction_limits: tuple[float, float],
     delta_percent_limits: tuple[float, float],
@@ -1516,7 +1644,7 @@ def write_preview_pngs(
                 total_e=total_e,
                 title="Profiled RREA preview",
                 electron_log_limits=electron_log_limits,
-                ion_log_limits=ion_log_limits,
+                density_log_limits=density_log_limits,
                 field_limits=field_limits,
                 fraction_limits=fraction_limits,
                 delta_percent_limits=delta_percent_limits,
@@ -1536,21 +1664,20 @@ def render(
     electron_smooth_sigma: float,
     field_smooth_sigma: float,
     field_panel: str,
+    density_panels: list[str],
     layout: str,
     crf: int,
     preset: str,
     dpi: int,
     preview_only: bool,
-    render_combined: bool,
     style: str,
+    lightcurve_species: str = DEFAULT_LIGHTCURVE_SPECIES,
     time_warp: bool,
     warp_only: bool,
     warp_spec: str,
     lightcurve_inset: bool,
-    lightcurve_plane_altitude_km: float,
-    lightcurve_smooth_frames: int,
     repair_field_spikes: bool,
-    cloud_scattering: bool,
+    cloud_scattering: bool | None,
     weak_tgf_threshold: float,
     jobs: int,
     electron_log_limits_override: tuple[float, float] | None,
@@ -1560,7 +1687,40 @@ def render(
     field_delta_percent_limits_override: tuple[float, float] | None,
 ) -> dict[str, Any]:
     frames, frame_meta, capture_meta, render_map = load_frames(input_dir)
+    if cloud_scattering is None:
+        # Derived default (user 2026-07-27): the cloudscat transport costs
+        # ~15 min per uncached case, so mid-run preview snapshots skip it and
+        # show the raw source rate; a COMPLETE capture (simulation finished,
+        # final render) gets the ER-2 irradiance panel.  Force either way
+        # with --cloud-scattering / --no-cloud-scattering.
+        cloud_scattering = capture_is_complete(render_map, frame_meta)
+        print(
+            "cloud scattering auto: "
+            + ("ON (capture complete -- final render)" if cloud_scattering
+               else "OFF (mid-run preview; --cloud-scattering forces it)"),
+            file=sys.stderr,
+        )
+    # The three strip series depend only on input_dir and cloud_scattering, both
+    # settled by now, but used to be rebuilt inside every render job.  With the
+    # default two segments that ran the ~15 min cloudscat transport twice, and
+    # since run_cached is check-then-act with no lock, two concurrent workers
+    # both missed the cache and wrote the same digest directory.  Compute once.
+    radio_series = radio_waveform_series(input_dir)
+    optical_strip = optical_strip_series(input_dir, cloud_scattering=cloud_scattering)
+    lightcurve_strip = lightcurve_strip_series(
+        input_dir,
+        lightcurve_species,
+        frames_end_s=max(float(row["time_s"]) for row in frame_meta),
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
+    if r_max_display_m is None:
+        # Default display crop (user 2026-07-27): the capture spans the
+        # full domain (full-info mandate), the strong-field region sits
+        # inside the display fraction.  Pass --r-max-display-m (up to the
+        # captured radius) for any other window -- re-render, never rerun.
+        r_max_display_m = VIDEO_DISPLAY_DOMAIN_FRACTION * float(
+            capture_meta["r_max_m"]
+        )
     r_slice, base_extent = crop_columns(capture_meta, r_max_display_m)
     extent, x_label = display_extent_and_xlabel(
         base_extent,
@@ -1569,6 +1729,12 @@ def render(
     indices = frame_array_indices(capture_meta, frames)
     panels = panel_names(field_panel)
     have_ion = indices["positive_ion"] is not None
+    # A requested density map the capture lacks is an error, not a blank panel.
+    for kind in density_panels:
+        if indices.get(DENSITY_PANELS[kind].source) is None:
+            raise SystemExit(
+                f"--density-panels asked for {kind} but this capture has no "
+                f"{DENSITY_PANELS[kind].source} array")
     if layout == "grid":
         if not have_ion:
             raise SystemExit(
@@ -1586,7 +1752,7 @@ def render(
         or ("delta" in needed_field_kinds and field_delta_percent_limits_override is None)
     )
     if missing_limits:
-        electron_limits, ion_limits, field_limits, fraction_limits, delta_percent_limits = compute_limits(
+        electron_limits, density_limits, field_limits, fraction_limits, delta_percent_limits = compute_limits(
             frames,
             indices,
             r_slice,
@@ -1596,16 +1762,17 @@ def render(
     else:
         print("all needed color limits fixed on the command line; skipping the limits pass", file=sys.stderr)
         electron_limits = (-3.0, 3.0)
-        ion_limits = None
+        density_limits = {kind: None for kind in DENSITY_PANELS}
         field_limits = (0.0, 1.0)
         fraction_limits = (0.9, 1.1)
         delta_percent_limits = (-10.0, 10.0)
     if electron_log_limits_override is not None:
         electron_limits = electron_log_limits_override
     if positive_ion_log_limits_override is not None:
-        ion_limits = positive_ion_log_limits_override
+        density_limits["ion"] = positive_ion_log_limits_override
     if not have_ion:
-        ion_limits = None
+        density_limits["ion"] = None
+    ion_limits = density_limits["ion"]
     if field_limits_kvpm_override is not None:
         field_limits = field_limits_kvpm_override
     if field_fraction_limits_override is not None:
@@ -1643,6 +1810,10 @@ def render(
             "symmetric_radius_display": symmetric_radius_display,
             "electron_log_limits": list(electron_limits),
             "ion_log_limits": None if ion_limits is None else list(ion_limits),
+            "density_log_limits": {
+                kind: (None if limits is None else list(limits))
+                for kind, limits in density_limits.items()
+            },
             "field_limits": list(field_limits),
             "fraction_limits": list(fraction_limits),
             "delta_percent_limits": list(delta_percent_limits),
@@ -1653,19 +1824,27 @@ def render(
             "dpi": dpi,
             "style": style,
             "lightcurve_inset": lightcurve_inset,
-            "lightcurve_plane_altitude_km": lightcurve_plane_altitude_km,
-            "lightcurve_smooth_frames": lightcurve_smooth_frames,
             "repair_field_spikes": repair_field_spikes,
             "cloud_scattering": cloud_scattering,
+            "radio_series": radio_series,
+            "optical_strip": optical_strip,
+            "lightcurve_strip": lightcurve_strip,
         }
 
+    density_row = [kind for kind in density_panels
+                   if indices.get(DENSITY_PANELS[kind].source) is not None]
     if layout == "grid":
-        panel_jobs: list[tuple[str, list[list[str]]]] = [
-            ("grid", [["electron", "ion"], ["abs", "fraction"]]),
-        ]
+        # Wrap into the squarest grid that holds every panel.  With the historic
+        # single ion map that is exactly the old 2x2; adding photon and positron
+        # gives a balanced 3x2 instead of a 4-wide row over two empty cells.
+        ordered = ["electron"] + density_row + ["abs", "fraction"]
+        ncols_grid = math.ceil(math.sqrt(len(ordered)))
+        grid_rows = [ordered[start:start + ncols_grid]
+                     for start in range(0, len(ordered), ncols_grid)]
+        panel_jobs: list[tuple[str, list[list[str]]]] = [("grid", grid_rows)]
     else:
         panel_jobs = [
-            (panel, [["electron"] + (["ion"] if have_ion else []) + [panel]])
+            (panel, [["electron"] + density_row + [panel]])
             for panel in panels
         ]
 
@@ -1674,37 +1853,29 @@ def render(
     if not preview_only:
         for panel_name, panels_grid_for_job in panel_jobs:
             if not warp_only:
+                # A video is ONE file (AGENTS.md, "Deliverable outputs"): the
+                # segments concatenate in map order into a single output whose
+                # playback rate follows the capture schedule.  Rendering each
+                # segment to its own file as well drew every frame twice to
+                # ship the same deliverable, and the extra outputs each cost a
+                # pool worker with its own copy of the frame arrays.
+                combined_plan: list[dict[str, Any]] = []
                 for segment_name, segment_value in render_map["segments"].items():
-                    plan = build_segment_plan(segment_value, frame_meta)
-                    if not plan:
+                    segment_plan = build_segment_plan(segment_value, frame_meta)
+                    if not segment_plan:
                         print(
                             f"segment {segment_name}: no captured frames yet; skipping",
                             file=sys.stderr,
                         )
-                        continue
-                    title = segment_value.get(
-                        "title",
-                        f"{segment_name.replace('_', ' ')} ({len(plan)} frames)",
-                    ) + tgf_tag
-                    output_path = output_dir / output_name(
-                        segment_name,
-                        panel_name,
-                        r_max_display_m,
-                        fps,
-                        symmetric_radius_display,
-                        segment_value.get("output"),
-                    )
-                    job_specs.append(job_spec(plan, panels_grid_for_job, title, output_path))
-                if render_combined:
-                    combined_plan: list[dict[str, Any]] = []
-                    for segment_value in render_map["segments"].values():
-                        combined_plan.extend(build_segment_plan(segment_value, frame_meta))
+                    combined_plan.extend(segment_plan)
+                if combined_plan:
                     combined_path = output_dir / output_name(
                         "combined",
                         panel_name,
                         r_max_display_m,
                         fps,
                         symmetric_radius_display,
+                        sum(len(row) for row in panels_grid_for_job),
                     )
                     job_specs.append(
                         job_spec(
@@ -1724,6 +1895,7 @@ def render(
                     r_max_display_m,
                     fps,
                     symmetric_radius_display,
+                    sum(len(row) for row in panels_grid_for_job),
                 )
                 job_specs.append(
                     job_spec(
@@ -1759,7 +1931,7 @@ def render(
         x_label=x_label,
         symmetric_radius_display=symmetric_radius_display,
         electron_log_limits=electron_limits,
-        ion_log_limits=ion_limits,
+        density_log_limits=density_limits,
         field_limits=field_limits,
         fraction_limits=fraction_limits,
         delta_percent_limits=delta_percent_limits,
@@ -1795,7 +1967,6 @@ def render(
             "preset": preset,
             "dpi": dpi,
             "preview_only": preview_only,
-            "render_combined": render_combined,
             "style": style,
             "time_warp": time_warp,
             "warp_only": warp_only,
@@ -1834,13 +2005,28 @@ def render(
     return summary
 
 
+def _slab_altitude_help() -> str:
+    """Slab altitudes for --help, read from their owner so they cannot drift."""
+    from extract_rrea_band_series import BAND_SPECIES
+
+    return ", ".join(f"{name} {alt / 1e3:g} km MSL"
+                     for name, (alt, _csv) in sorted(BAND_SPECIES.items()))
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input_dir", type=Path)
     parser.add_argument("--output-dir", type=Path)
-    parser.add_argument("--no-compact-npz", action="store_true")
-    # Default None = full captured domain (user decision 2026-07-12: full
-    # domain by default; pass an explicit radius only to crop).
+    # Opt-in, not opt-out: this DEFLATEs the whole frame stream single-threaded
+    # (60-115 min on a full 137.5 GB capture) and only duplicates data that
+    # video_frames.bin already holds.  As a default it silently tripled the cost
+    # of any hand-run render that forgot to suppress it.
+    parser.add_argument("--compact-npz", action="store_true")
+    # Default None = VIDEO_DISPLAY_DOMAIN_FRACTION x the captured domain
+    # (user 2026-07-27: the capture always spans the full domain, so the
+    # default display shows the strong-field region; pass any explicit
+    # radius up to the full domain for a different window -- re-render,
+    # never rerun).
     parser.add_argument("--r-max-display-m", type=float, default=None)
     parser.add_argument(
         "--symmetric-radius-display",
@@ -1850,6 +2036,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--electron-smooth-sigma", type=float, default=0.7)
     parser.add_argument("--field-smooth-sigma", type=float, default=0.3)
     parser.add_argument("--field-panel", choices=PANEL_CHOICES, default="both")
+    parser.add_argument(
+        "--density-panels", default="ion,photon,positron",
+        help="comma-separated density maps to render from "
+        f"{sorted(DENSITY_PANELS)} (default: ion). photon and positron "
+        "are the >= 1 MeV populations, same threshold as the electron map.")
     parser.add_argument(
         "--layout",
         choices=("grid", "row"),
@@ -1862,14 +2053,25 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--crf", type=int, default=14)
     parser.add_argument("--preset", default="slow")
     parser.add_argument("--dpi", type=int, default=180)
+    parser.add_argument(
+        "--lightcurve-species", choices=sorted(LIGHTCURVE_SPECIES),
+        default=DEFAULT_LIGHTCURVE_SPECIES,
+        help="species whose THIN-SLAB lightcurve the top strip draws "
+             "(default %(default)s; slabs at " + _slab_altitude_help() + "). "
+             "The strip is dropped, never refilled from another quantity, if "
+             "that species has no slab CSV")
     parser.add_argument("--preview-only", action="store_true")
-    parser.add_argument("--render-combined", action="store_true")
+    parser.add_argument(
+        "--cloud-scattering", dest="cloud_scattering", action="store_true",
+        help="force the optical strip to the irradiance an ER-2 observer "
+             "records after cloudscat cloud transport (uW/m2; ~15 min per "
+             "uncached case)")
     parser.add_argument(
         "--no-cloud-scattering", dest="cloud_scattering", action="store_false",
-        help="draw the optical strip as the raw source photon rate (ph/s) "
-             "instead of the irradiance an ER-2 observer records after "
-             "cloudscat cloud transport (uW/m2)")
-    parser.set_defaults(cloud_scattering=True)
+        help="force the optical strip to the raw source photon rate (ph/s)")
+    # Neither flag: derived in render() -- ON when the capture is complete
+    # (final render), OFF for a mid-run preview snapshot.
+    parser.set_defaults(cloud_scattering=None)
     # Dark style, light-curve inset, and static-spike repair are the canonical
     # rendering style.
     parser.add_argument(
@@ -1889,25 +2091,6 @@ def parse_args() -> argparse.Namespace:
         help="Comma-separated 'sim_time_us:playback_rate_us_per_s' control points; "
         "rates are interpolated linearly in simulation time between points. "
         f"Default: {DEFAULT_WARP_SPEC}",
-    )
-    parser.add_argument(
-        "--lightcurve-plane-altitude-km",
-        type=float,
-        default=13.0,
-        help="When the light-curve inset is drawn, plot the >=1 MeV electron crossing "
-        "rate through this MSL altitude plane (proxy: c * disk-integrated density at "
-        "the plane, in 1/s) instead of the whole-domain population. Set <=0 (or an "
-        "out-of-domain altitude) to fall back to the whole-domain N(>=1 MeV). "
-        "Default: 13.0 km.",
-    )
-    parser.add_argument(
-        "--lightcurve-smooth-frames",
-        type=int,
-        default=9,
-        help="Gentle centered moving-average window (in frames) applied to the "
-        "plane crossing-rate light-curve to damp Monte-Carlo jitter. Averages only "
-        "over nonzero (beam-present) frames and preserves the no-beam gaps. Set to "
-        "1 (or 0) to disable smoothing. Default: 9.",
     )
     parser.add_argument(
         "--weak-tgf-threshold",
@@ -1980,25 +2163,24 @@ def main() -> None:
     summary = render(
         args.input_dir,
         args.output_dir,
-        write_compact_npz=not args.no_compact_npz,
+        write_compact_npz=args.compact_npz,
         r_max_display_m=args.r_max_display_m,
         symmetric_radius_display=args.symmetric_radius_display,
         electron_smooth_sigma=args.electron_smooth_sigma,
         field_smooth_sigma=args.field_smooth_sigma,
         field_panel=args.field_panel,
+        density_panels=parse_density_panels(args.density_panels),
         layout=args.layout,
         crf=args.crf,
         preset=args.preset,
         dpi=args.dpi,
         preview_only=args.preview_only,
-        render_combined=args.render_combined,
         style="dark",
+        lightcurve_species=args.lightcurve_species,
         time_warp=args.time_warp,
         warp_only=args.warp_only,
         warp_spec=args.warp_spec,
         lightcurve_inset=True,
-        lightcurve_plane_altitude_km=args.lightcurve_plane_altitude_km,
-        lightcurve_smooth_frames=args.lightcurve_smooth_frames,
         repair_field_spikes=True,
         cloud_scattering=args.cloud_scattering,
         weak_tgf_threshold=args.weak_tgf_threshold,

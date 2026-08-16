@@ -40,6 +40,9 @@ struct RreaAmrexAdvanceConfig {
     LowEnergyFluidConfig fluid;
     ConductivityPoissonConfig poisson;
     FieldInitializerConfig field_initializer;
+    // Non-owning binding for the en_table_* fluid models; must outlive the
+    // advance and be Loaded() whenever either table model is selected.
+    LowEnergyElectronClosure const* electron_closure = nullptr;
     // fluid_hot_loop_opt_2026_07: the ion-drift center-of-mass sweep is pure
     // diagnostics; the coupling sets this true only on reduced-CSV diag steps.
     bool collect_ion_drift_center_diagnostics = true;
@@ -73,6 +76,16 @@ struct RreaAmrexAdvanceDiagnostics {
     double charge_continuity_scale_at_max = 0.0;
     double max_weighted_post_drift_gauss_residual = 0.0;
     double post_drift_gauss_residual_scale = 0.0;
+    // Realized-E/N accounting when an en_table_* closure evaluated this call:
+    // min/max span every evaluation (beginning-of-step chemistry field and
+    // every Picard trial field -- all realized states the closure consumed);
+    // held_below_cells is the LAST evaluation's count of the declared
+    // hold-lowest-node policy.  Above-range or invalid states abort before
+    // any commit, so they never appear here.
+    bool closure_evaluated = false;
+    double closure_min_en_td = 0.0;
+    double closure_max_en_td = 0.0;
+    long closure_held_below_cells = 0;
 };
 
 class RreaAmrexAdvance {
@@ -110,6 +123,16 @@ private:
     void ValidateEvolutionConfig(RreaAmrexAdvanceConfig const& config) const;
     void AssembleTotalCharge(bool collect_diagnostics);
     void SolveStatic(RreaAmrexAdvanceConfig const& config);
+    // en_table closure support: evaluate the closure cell fields for every
+    // level from the CURRENT bound cell fields, then collectively reduce the
+    // range diagnostics and abort on any above-range/invalid state before it
+    // can be committed.  Called before chemistry (attachment), before the
+    // first face transport, and after every Picard field solve (mobility).
+    void EvaluateClosureFields(
+        RreaAmrexAdvanceConfig const& config,
+        bool build_mobility,
+        bool build_attachment,
+        char const* stage);
 
     amrex::Vector<RreaAmrexLevelBinding> m_levels;
     amrex::Vector<std::unique_ptr<LowEnergyFluidState>> m_fluids;
@@ -126,6 +149,10 @@ private:
     amrex::Vector<FaceFabArray> m_face_number_flux_trial;
     amrex::Vector<FaceFabArray> m_face_donor;
     amrex::Vector<FaceFabArray> m_face_donor_trial;
+    // en_table closure cell fields (1 ghost for the face stencil), allocated
+    // lazily on the first step that selects a table model.
+    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_mu_e_cell;
+    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_nu_att_cell;
     // fluid_marshalling_cache_2026_07: the grid layout and all field objects
     // bound into the Poisson state stay fixed for this advance object's
     // lifetime.  Build these vectors once instead of copying Geometry,

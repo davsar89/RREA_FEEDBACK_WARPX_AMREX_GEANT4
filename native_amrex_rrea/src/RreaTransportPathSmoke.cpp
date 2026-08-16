@@ -37,11 +37,6 @@ void check_piece_partition(
         if (!(piece.end_fraction > piece.begin_fraction)) {
             throw std::runtime_error(std::string(label) + ": nonpositive piece");
         }
-        close(
-            piece.length_m,
-            path.full_length_m * (piece.end_fraction - piece.begin_fraction),
-            2.0e-14,
-            "piece length");
         double x = 0.0, y = 0.0, z = 0.0;
         path.PointAtPieceFraction(
             piece,

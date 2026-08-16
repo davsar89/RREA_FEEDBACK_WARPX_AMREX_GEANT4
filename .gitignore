@@ -53,10 +53,18 @@ id_ed25519*
 *.png
 EFIELD_profile/*.png
 
+# Literature lives in one place and IS tracked (private GitLab remote, user
+# 2026-08-14).  Everything else matching *.pdf stays ignored -- in particular
+# the compiled architecture guide and explainer, which are LaTeX build
+# products of tracked .tex sources and are not source.
+!docs/papers/
+!docs/papers/*.pdf
+
 # Frozen external inputs and local review helpers. These are provisioned
 # separately and must not enter a source archive.
 /rrea_transport_tables/schema6/production/
 /scripts/build_code_bundle.py
+/CODE_BUNDLE.md
 
 # WarpX/openPMD/generated simulation outputs
 runs*/
@@ -104,3 +112,8 @@ Thumbs.db
 docs/*.aux
 docs/*.toc
 docs/*.synctex.gz
+
+# Deliverable products (see docs/README.md). GB-scale MP4s and rendered
+# figures -- build products of a capture, never sources.
+/e125_radio/
+/e125_videos/

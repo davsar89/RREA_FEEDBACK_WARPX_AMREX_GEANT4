@@ -13,6 +13,11 @@ VIDEO_V3_ARRAYS_PER_FRAME = (
     "n_photon_ge_threshold_m3",
     "n_positron_ge_threshold_m3",
 )
+# The "threshold" in the array names above, part of the frozen contract:
+# every downstream label (renderer panels, figure captions) says "1 MeV",
+# so this is a constant, not a knob -- a run captured at any other value
+# would silently mislabel its whole product chain.
+ENERGY_THRESHOLD_EV = 1.0e6
 
 
 def parse_warp_control_points(

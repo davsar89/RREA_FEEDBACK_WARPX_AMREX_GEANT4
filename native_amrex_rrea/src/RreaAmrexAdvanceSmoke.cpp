@@ -1,6 +1,8 @@
 #include "rrea/RreaAmrexAdvance.H"
 #include "rrea/RreaConstants.H"
 #include "rrea/RreaFieldInitializer.H"
+#include "rrea/RreaInteractionTables.H"
+#include "RreaClosureSmokeBundle.H"
 
 #include <AMReX.H>
 #include <AMReX_BoxArray.H>
@@ -13,9 +15,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <filesystem>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 
@@ -226,12 +231,13 @@ void run_smoke()
             "reaction, face-current, or post-drift charge identity failed");
     require(step_diag.level_charge.size() == 1,
             "charge diagnostics omitted the AMReX level");
-    auto const& charge = step_diag.level_charge[0];
-    double const charge_sum = charge.particle_charge_c
-        + charge.fluid_charge_c + charge.external_charge_c;
-    double const charge_scale = std::max(std::abs(charge_sum), 1.0e-30);
-    require(std::abs(charge.solved_charge_c - charge_sum) / charge_scale < 1.0e-12,
-            "solved-charge diagnostic does not close");
+    // rho is uniform and read-only across the advance, so the annular cell
+    // volumes must telescope to the closed form rho*pi*R^2*Z on this domain.
+    double const seeded_charge_c = 2.5e-12 * rrea::pi * 16.0 * 16.0
+        * (AMREX_SPACEDIM >= 2 ? 32.0 : 1.0);
+    require(std::abs(step_diag.level_charge[0].particle_charge_c - seeded_charge_c)
+                <= identity_tolerance * seeded_charge_c,
+            "integrated PIC charge lost the analytic seeded charge");
     amrex::Print() << "RreaAmrexAdvanceSmoke: implicit normalized residual = "
                    << step_diag.implicit_solve.normalized_final_residual
                    << ", boundary-flux mismatch = "
@@ -534,6 +540,283 @@ void run_quasineutral_source_continuity_smoke()
         << diag.charge_continuity_scale_at_max << " C/m^3\n";
 }
 
+// ---- en_table closure integration ------------------------------------------
+//
+// The quasi-neutral source/drift fixture rerun under the table models.  A
+// FLAT table (constant K0/nu3 across its nodes) is algebraically the
+// constant reduced/density_scaled pair, so the two runs must agree to
+// round-off -- the table plumbing itself must not perturb the fixed
+// production physics.  A VARYING table must change the answer, converge its
+// Picard fixed point with per-iteration reevaluation, and record the
+// realized band; a short table must abort above range; a high table must
+// hold below range and say so.
+
+struct TableRunResult {
+    std::unique_ptr<amrex::MultiFab> ne;
+    std::unique_ptr<amrex::MultiFab> np;
+    std::unique_ptr<amrex::MultiFab> nn;
+    std::unique_ptr<amrex::MultiFab> rho_fluid;
+    std::unique_ptr<amrex::MultiFab> ez;
+    rrea::RreaAmrexAdvanceDiagnostics diag;
+};
+
+TableRunResult run_quasineutral_fixture(
+    rrea::LowEnergyElectronClosure const* closure,
+    int steps)
+{
+    auto domain = make_domain();
+    amrex::MultiFab phi(domain.ba, domain.dm, 1, 1);
+    amrex::MultiFab rho(domain.ba, domain.dm, 1, 0);
+    amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
+    amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
+    amrex::MultiFab density_ratio(domain.ba, domain.dm, 1, 1);
+    phi.setVal(0.0);
+    rho.setVal(2.5e-12);
+    er.setVal(0.0);
+    ez.setVal(0.0);
+    density_ratio.setVal(0.25);
+
+    rrea::RreaAmrexLevelBinding binding{
+        domain.geom,
+        domain.ba,
+        domain.dm,
+        &phi,
+        &rho,
+        nullptr,
+        &er,
+        &ez,
+        &density_ratio};
+    rrea::RreaAmrexAdvance advance({binding}, 1);
+    rrea::RreaAmrexAdvanceConfig config;
+    config.poisson.relative_tolerance = 1.0e-10;
+    config.poisson.absolute_tolerance = 1.0e-12;
+    config.poisson.verbose = 0;
+    // Uniform -90 kV/m over the whole 32 m height at chi = 0.25 puts the
+    // whole fixture at E/N = 13.4 Td.
+    config.field_initializer.ez_acceleration_v_per_m = -90000.0;
+    config.field_initializer.acceleration_z_max_m = 32.0;
+    config.fluid.electron_drift_enable = true;
+    config.fluid.ion_drift_enable = false;
+    if (closure != nullptr) {
+        config.fluid.electron_mobility_model = "en_table_flux_v1";
+        config.fluid.attachment_model = "en_table_attachment_v1";
+        config.electron_closure = closure;
+    } else {
+        config.fluid.electron_mobility_model = "reduced_stp_density_scaled";
+        config.fluid.electron_reduced_mobility_stp_m2_per_vs = 0.05;
+        config.fluid.attachment_model = "density_scaled";
+        config.fluid.attachment_nu2_stp_s = 0.0;
+        config.fluid.attachment_nu3_stp_s = 1.0e8;
+    }
+
+    auto& fluid = advance.Fluid(0);
+    auto const domain_lo = domain.geom.Domain().smallEnd();
+    for (amrex::MFIter mfi(fluid.LowElectronDensity(), false);
+         mfi.isValid(); ++mfi) {
+        auto const bx = mfi.validbox();
+        auto const electrons = fluid.LowElectronDensity().array(mfi);
+        auto const positive = fluid.PositiveIonDensity().array(mfi);
+        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
+            amrex::ignore_unused(k);
+            // Weakly coupled on purpose (dt*sigma << eps0): at 1e20 the
+            // implicit screening response of this closed box swept the trial
+            // fields across 0.9-525 Td and the range gate (correctly)
+            // aborted.  The table-vs-constant comparison needs the fixture to
+            // LIVE at its 13.4 Td operating point, not to re-run the quench.
+            double const carrier_density = 1.0e14 * (
+                1.0 + 0.01 * static_cast<double>(i - domain_lo[0])
+                + 0.005 * static_cast<double>(j - domain_lo[1]));
+            electrons(i, j, k) = carrier_density;
+            positive(i, j, k) = carrier_density;
+        });
+    }
+
+    advance.InitializeBackgroundState(
+        config.field_initializer,
+        rrea::BackgroundFieldInitializationMode::InitializeAnalyticField);
+    advance.SolveInitialElectrostaticState(config);
+    for (int step = 0; step < steps; ++step) {
+        for (amrex::MFIter mfi(fluid.LowElectronSourceRate(), false);
+             mfi.isValid(); ++mfi) {
+            auto const bx = mfi.validbox();
+            auto const electron_source = fluid.LowElectronSourceRate().array(mfi);
+            auto const positive_source = fluid.PositiveIonSourceRate().array(mfi);
+            amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
+                amrex::ignore_unused(k);
+                double const source = 1.0e11 * (
+                    1.0 + 0.02 * static_cast<double>(i - domain_lo[0])
+                    + 0.01 * static_cast<double>(j - domain_lo[1]));
+                electron_source(i, j, k) = source;
+                positive_source(i, j, k) = source;
+            });
+        }
+        advance.AdvanceOneStep(2.5e-9, config);
+    }
+
+    TableRunResult result;
+    auto copy_out = [&domain](amrex::MultiFab const& source) {
+        auto copy = std::make_unique<amrex::MultiFab>(
+            domain.ba, domain.dm, 1, 0);
+        amrex::MultiFab::Copy(*copy, source, 0, 0, 1, 0);
+        return copy;
+    };
+    result.ne = copy_out(fluid.LowElectronDensity());
+    result.np = copy_out(fluid.PositiveIonDensity());
+    result.nn = copy_out(fluid.NegativeIonDensity());
+    result.rho_fluid = copy_out(fluid.FluidChargeDensity());
+    result.ez = copy_out(ez);
+    result.diag = advance.LastDiagnostics();
+    return result;
+}
+
+// Max |a-b| normalized by the GLOBAL max magnitude: per-cell relative
+// differences are meaningless at the zero crossings of signed fields like
+// rho_fluid, while any real plumbing difference moves values at the field's
+// own scale.
+double max_relative_difference(
+    amrex::MultiFab const& a,
+    amrex::MultiFab const& b)
+{
+    double worst_absolute = 0.0;
+    double scale = 0.0;
+    for (amrex::MFIter mfi(a, false); mfi.isValid(); ++mfi) {
+        auto const bx = mfi.validbox();
+        auto const a_arr = a.const_array(mfi);
+        auto const b_arr = b.const_array(mfi);
+        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
+            scale = std::max(
+                {scale,
+                 std::abs(static_cast<double>(a_arr(i, j, k))),
+                 std::abs(static_cast<double>(b_arr(i, j, k)))});
+            worst_absolute = std::max(
+                worst_absolute,
+                std::abs(static_cast<double>(a_arr(i, j, k))
+                         - static_cast<double>(b_arr(i, j, k))));
+        });
+    }
+    double maxima[2] = {worst_absolute, scale};
+    amrex::ParallelDescriptor::ReduceRealMax(maxima, 2);
+    return maxima[0] / std::max(maxima[1], 1.0e-300);
+}
+
+void run_table_closure_smoke()
+{
+    namespace fs = std::filesystem;
+    fs::path const dir =
+        fs::temp_directory_path() / "rrea_advance_closure_smoke";
+    fs::remove_all(dir);
+    auto load_bundle = [&dir](std::vector<rrea_closure_smoke::Row> const& rows,
+                              double range_lo,
+                              double range_hi) {
+        auto const bundle = rrea_closure_smoke::write_bundle(
+            dir,
+            rrea_closure_smoke::csv_text(rows),
+            range_lo,
+            range_hi);
+        return rrea::LowEnergyElectronClosure::Load(
+            bundle.first, bundle.second);
+    };
+
+    // (1) Flat table == constant pair, to round-off.
+    auto const flat = load_bundle(
+        {rrea_closure_smoke::row_for_targets(3.0, 0.05, 1.0e8),
+         rrea_closure_smoke::row_for_targets(30.0, 0.05, 1.0e8)},
+        3.0,
+        30.0);
+    auto const constant_run = run_quasineutral_fixture(nullptr, 3);
+    auto const flat_run = run_quasineutral_fixture(&flat, 3);
+    require(!constant_run.diag.closure_evaluated
+                && flat_run.diag.closure_evaluated,
+            "closure-evaluated flag does not track the selected model");
+    require(max_relative_difference(*constant_run.ne, *flat_run.ne) < 1.0e-9
+                && max_relative_difference(*constant_run.np, *flat_run.np)
+                    < 1.0e-9
+                && max_relative_difference(*constant_run.nn, *flat_run.nn)
+                    < 1.0e-9
+                && max_relative_difference(
+                       *constant_run.rho_fluid, *flat_run.rho_fluid)
+                    < 1.0e-9
+                && max_relative_difference(*constant_run.ez, *flat_run.ez)
+                    < 1.0e-9,
+            "a FLAT en_table run must reproduce the constant-model run");
+    require(flat_run.diag.closure_min_en_td > 3.0
+                && flat_run.diag.closure_max_en_td < 30.0
+                && flat_run.diag.closure_held_below_cells == 0,
+            "flat-table run realized an unexpected E/N band");
+
+    // (2) A varying table changes the physics and still converges its
+    // per-iteration reevaluated fixed point.
+    auto const varying = load_bundle(
+        {rrea_closure_smoke::row_for_targets(3.0, 0.15, 4.0e7),
+         rrea_closure_smoke::row_for_targets(30.0, 0.05, 1.2e7)},
+        3.0,
+        30.0);
+    auto const varying_run = run_quasineutral_fixture(&varying, 3);
+    require(varying_run.diag.closure_evaluated
+                && varying_run.diag.carrier_picard_donor_changes == 0
+                && varying_run.diag.carrier_picard_normalized_current_change
+                    <= 1.0e-10,
+            "varying-table Picard iteration did not confirm its fixed point");
+    require(max_relative_difference(*constant_run.ne, *varying_run.ne)
+                > 1.0e-4,
+            "a varying en_table did not change the dynamics at all");
+    double const identity_tolerance = 1024.0
+        * std::numeric_limits<amrex::Real>::epsilon();
+    require(varying_run.diag.max_normalized_face_current_residual
+                <= identity_tolerance
+            && varying_run.diag.max_normalized_charge_continuity_residual
+                <= identity_tolerance,
+            "table-mobility run violated the face-current/continuity identity");
+
+    // (3) Above the certified range the step aborts before committing.
+    auto const short_table = load_bundle(
+        {rrea_closure_smoke::row_for_targets(3.0, 0.15, 4.0e7),
+         rrea_closure_smoke::row_for_targets(10.0, 0.08, 1.5e7)},
+        3.0,
+        10.0);
+    require_throws(
+        [&]() { (void)run_quasineutral_fixture(&short_table, 1); },
+        "a realized E/N above the certified range did not abort");
+
+    // (4) Below range the declared hold policy runs and is counted.
+    auto const high_table = load_bundle(
+        {rrea_closure_smoke::row_for_targets(20.0, 0.06, 1.3e7),
+         rrea_closure_smoke::row_for_targets(30.0, 0.05, 1.2e7)},
+        20.0,
+        30.0);
+    auto const held_run = run_quasineutral_fixture(&high_table, 1);
+    require(held_run.diag.closure_held_below_cells == 16 * 32
+                && held_run.diag.closure_min_en_td < 20.0,
+            "hold-below policy did not count the whole below-range fixture");
+
+    // (5) A table model without its closure binding fails closed.
+    require_throws(
+        [&]() {
+            auto domain = make_domain();
+            amrex::MultiFab phi(domain.ba, domain.dm, 1, 1);
+            amrex::MultiFab rho(domain.ba, domain.dm, 1, 0);
+            amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
+            amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
+            phi.setVal(0.0);
+            rho.setVal(0.0);
+            er.setVal(0.0);
+            ez.setVal(0.0);
+            rrea::RreaAmrexLevelBinding binding{
+                domain.geom, domain.ba, domain.dm,
+                &phi, &rho, nullptr, &er, &ez, nullptr};
+            rrea::RreaAmrexAdvance advance({binding}, 1);
+            rrea::RreaAmrexAdvanceConfig config;
+            config.fluid.electron_mobility_model = "en_table_flux_v1";
+            advance.InitializeBackgroundState(
+                config.field_initializer,
+                rrea::BackgroundFieldInitializationMode::PreserveBoundField);
+            advance.AdvanceOneStep(1.0e-9, config);
+        },
+        "en_table model without a closure binding did not fail closed");
+
+    fs::remove_all(dir);
+}
+
 #if (AMREX_SPACEDIM >= 2)
 // Radial-taper background: a plasma-free static solve must reproduce the
 // tapered phi_bg(r,z) through the SAME discrete operator and wall stencils
@@ -657,6 +940,7 @@ int main(int argc, char** argv)
         run_picard_donor_flip_smoke();
         run_subnormal_face_current_smoke();
         run_quasineutral_source_continuity_smoke();
+        run_table_closure_smoke();
 #if (AMREX_SPACEDIM >= 2)
         run_taper_smoke();
 #endif

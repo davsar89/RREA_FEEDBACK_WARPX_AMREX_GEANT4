@@ -23,11 +23,45 @@ subcommand.
 | Cancel jobs | `olivia.py cancel <jobids...>` (scancel, then shows the queue) |
 | Quota before submitting | `olivia.py quota` (`cost` + sanitized-env `dusage`) |
 | File up / down | `olivia.py push local remote` / `olivia.py pull remote local` |
+| Read a remote file | `olivia.py cat <path>` (absolute, or relative to the project base) |
 | Update the cluster repo | `olivia.py sync` (repo_amrex_latest ← committed HEAD, digest-verified) |
+| Update the table bundle | `olivia.py push-tables` (`sync` does NOT carry it; no-op when current) |
 | Build the engine | `olivia.py build [--watch]` (archive HEAD, upload, verify, sbatch) |
-| Chained production capture | `olivia.py script cluster/olivia/submit_profiled_video_chain.sh KEY=VALUE...` (recipe in `docs/RREA_RERUN_GUIDE.md`) |
+| Production capture leg | `olivia.py script cluster/olivia/submit_profiled_video_chain.sh KEY=VALUE...` (one hand-resubmitted leg; recipe in `docs/RREA_RERUN_GUIDE.md`, leg shape in AGENTS.md) |
 | C&D campaign | `cluster/olivia/submit_rrea_cd_campaign.py`, executed on OLIVIA (its own authenticated contract) |
-| Pull capture analysis CSVs | `olivia.py pull-capture <captures...>` (`--list` to enumerate) |
+| Reduce the slab lightcurves | `olivia.py run "python3 <repo>/scripts/extract_rrea_band_series.py <capture>"` (both species in one pass) |
+| Pull capture analysis CSVs | `olivia.py pull-capture <captures...>` (`--list` to enumerate; required files plus the side-cars that exist) |
+| Render a video | `olivia.py run "sbatch --qos=devel --mem=<N>G --export=ALL,RENDER_INPUT_DIR=<capture> <repo>/cluster/olivia/slurm_rrea_profiled_video_render.sbatch"` |
+| Retune a PENDING job in place | `olivia.py run "scontrol update jobid=<id> TimeLimit=12:00:00 MinMemoryNode=65536"` (no cancel, so it keeps its queue position; `MinMemoryNode` wants **MB**, not `64G`; take the memory from the chain script's `--mem`, which owns it, rather than from this example) |
+
+## Capture to deliverable
+
+The order matters and is the thing most often got wrong: the slab lightcurves
+are reduced ON the cluster, so reducing after pulling gives you a figure with
+three empty panels and a video with no strip.
+
+1. **Reduce** (host-side, seconds; re-run it whenever the capture has advanced):
+   `olivia.py run "python3 <repo>/scripts/extract_rrea_band_series.py <capture>"`
+   writes `rrea_video/{photon,electron}_band_series.csv`.
+2. **Render** (host-side; frames never leave the cluster). Submit the render
+   sbatch as above and download only the `.mp4`. Size `--mem` from the frame
+   count — it is the cost driver, not CPU.
+3. **Pull** the small CSVs: `olivia.py pull-capture <capture>`. This carries
+   the required three plus `current_profile.csv` and both `*_band_series.csv`
+   when they exist, so step 1 must already have run.
+4. **Draw** locally: `python scripts/plot_rrea_radio_multiband.py <local
+   capture dir> --output <figure>.png`. The figure scripts fail closed when
+   the capture's QE-ordering metrics are outside scope over the analyzed
+   window — expected for every collapse-phase capture — so a deliberate
+   model-scope figure adds `--allow-outside-qe-scope`, which watermarks the
+   figure and writes the `*_field_model_scope.json` sidecar beside it. The
+   metric definitions and the fail-closed rationale live in the architecture
+   guide's model-scope section.
+
+Deliverable folders, naming, and the FINAL-vs-preview rule are policy and live
+in `AGENTS.md`, "Deliverable outputs". What a slab curve means, the slab
+altitudes, and the two rules for reading one are in the architecture guide,
+"Radio-emission waveforms" — read them before interpreting a slab panel.
 
 Raw one-liners are banned because nested `wsl`/`bash` quoting, PowerShell
 expansion of `$name` and `$()`, and git-bash rewriting of the POSIX socket path
@@ -59,11 +93,12 @@ W=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke
   sources/rrea_cd_<full-commit>/           # immutable extracted tracked source
   upstream_git/{WarpX-26.06-*,AMReX-26.06-*}/  # clean pinned upstream sources
   opt/rrea_cd_26_06_<commit12>_job<id>/    # unique build, executable, evidence
-  runs/profiled_video_schema6_<jobid>/     # production capture outputs
+  runs/scratch_<RUN_TAG>/                  # LIVE capture (the chain script's run dir)
+  runs/profiled_video_schema6_<jobid>/     # per-leg permanent output
   logs/                                    # Slurm .out/.err
   repo_amrex_latest/rrea_transport_tables/schema6/production/   # frozen tables
-      # manifest digest: DEFAULT_MANIFEST_SHA256 in
-      # scripts/validate_rrea_full_transport_tables.py
+      # NOT carried by sync -- push it with `olivia.py push-tables`.
+      # Expected digest: DEFAULT_MANIFEST_SHA256 in scripts/rrea_run_support.py
 ```
 
 ## Runtime modules
@@ -78,8 +113,9 @@ module load NRIS/CPU
 module load foss/2025a
 ```
 
-The canonical build launcher intentionally uses this same two-module stack and
-fails closed if its required `cmake`, Git, MPI compiler, Python, archive, and
+The canonical build launcher intentionally uses this same runtime stack plus a
+build-only `Python/3.13.1-GCCcore-14.2.0` (three modules, not two), and fails
+closed if its required `cmake`, Git, MPI compiler, Python, archive, and
 hashing tools are unavailable. Do not add an undocumented interactive module
 stack around it.
 

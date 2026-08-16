@@ -22,7 +22,6 @@ from submit_rrea_cd_campaign import (  # noqa: E402
     CANONICAL_SBATCH,
     CD_ALL_PHYSICS_10US_E0_KV_PER_M,
     CampaignExecutionInputs,
-    _canonical_sha256,
     _campaign_case_record,
     _filter_resource_limited_cases,
     _load_geometry_certificate,
@@ -40,6 +39,7 @@ from submit_rrea_cd_campaign import (  # noqa: E402
     sbatch_command,
 )
 from rrea_cd_contract import (  # noqa: E402
+    CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M,
     CD_CAMPAIGN_DRIVER_ARGUMENT_KEYS,
     CD_COHORT_CONFIRMATORY_100K,
     CD_COHORT_CONFIRMATORY_200K,
@@ -49,8 +49,9 @@ from rrea_cd_contract import (  # noqa: E402
 import run_rrea_profiled_video_capture as capture_runner  # noqa: E402
 from rrea_cd_report_analysis import (  # noqa: E402
     REQUIRED_LOCAL_ELIGIBILITY_GATES,
-    _certificate_source_eligibility_fields,
-    _comparison_source_evidence,
+    build_geometry_certificate,
+    radial_boundary_summary,
+    tapered_domain_summary,
 )
 from report_rrea_coleman_dwyer_production import (  # noqa: E402
     canonical_stage_plan_is_complete,
@@ -394,8 +395,6 @@ def test_case_environment_locks_all_physics_ten_us_and_minimal_video():
     assert env["PROFILED_VIDEO_LATE_FRAMES"] == "2"
     assert env["PROFILED_VIDEO_NR"] == "64"
     assert env["PROFILED_VIDEO_NZ"] == "128"
-    assert env["PROFILED_VIDEO_R_MAX_M"] == "1200"
-    assert env["PROFILED_VIDEO_REMOTE_RENDER"] == "0"
     assert env["PROFILED_VIDEO_POPULATION_TARGET"] == "0"
 
     geometry_cases = build_cases(
@@ -403,15 +402,6 @@ def test_case_environment_locks_all_physics_ten_us_and_minimal_video():
         accepted_dt_ns=1.25,
         realization_ids=(0,),
     )
-    assert {
-        case_environment(
-            geometry_case,
-            campaign_id="audit",
-            remote_root=Path("/project/root"),
-            execution_inputs=TEST_EXECUTION_INPUTS,
-        )["PROFILED_VIDEO_R_MAX_M"]
-        for geometry_case in geometry_cases
-    } == {"2400", "10000"}
     for geometry_case in geometry_cases:
         contract = expected_case_control_contract(
             geometry_case,
@@ -446,16 +436,6 @@ def test_runner_owned_base_input_has_semantic_all_physics_contract():
     ("old", "new", "message"),
     [
         ("rrea.enable = 1", "rrea.enable = 0", "rrea.enable=1"),
-        (
-            "rrea.photon_feedback = 1",
-            "rrea.photon_feedback = 0",
-            "rrea.photon_feedback=1",
-        ),
-        (
-            "rrea.enable_positron_transport = 1",
-            "rrea.enable_positron_transport = 0",
-            "rrea.enable_positron_transport=1",
-        ),
         (
             "rrea.replace_warpx_poisson = 1",
             "rrea.replace_warpx_poisson = 0",
@@ -521,7 +501,7 @@ def test_runner_owned_base_input_rejects_debug_controls_and_duplicates(tmp_path)
 
     duplicate_path = tmp_path / "duplicate_inputs"
     duplicate_path.write_text(
-        text + "\nrrea.photon_feedback = 1\n",
+        text + "\nrrea.enable = 1\n",
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="repeats protected"):
@@ -647,102 +627,89 @@ def test_restart_plan_must_keep_campaign_id():
         _require_resume_campaign_id(drifted_contract, "campaign-a")
 
 
-def test_geometry_certificate_loader_rejects_an_obsolete_wrapper(tmp_path):
-    body = _geometry_certificate_body()
-    certificate = {**body, "certificate_sha256": _canonical_sha256(body)}
-    path = tmp_path / "wrapped_geometry.json"
-    path.write_text(json.dumps({"geometry_certificate": certificate}), encoding="utf-8")
-    with pytest.raises(ValueError, match="format"):
-        _load_geometry_certificate(
-            path,
-            hashlib.sha256(path.read_bytes()).hexdigest(),
-        )
+def _producer_geometry_certificate(accepted_dt_s=0.625e-9):
+    """Build the certificate exactly as the report's producer emits it.
 
+    A hand-written fixture is what let the producer add a
+    ``required_geometry`` key that the submitter's hand-typed copy then
+    rejected, without a single test noticing.
+    """
 
-def _geometry_certificate_body(accepted_dt_s=0.625e-9):
-    eligible_source = {
-        "ensemble_sha256": "b" * 64,
-        "eligibility": {
-            **{gate: True for gate in REQUIRED_LOCAL_ELIGIBILITY_GATES},
-            "all_required_local_gates_pass": True,
-            "reason_codes": [],
+    results = []
+    for e0 in CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M:
+        for radius_m, n_cell_r, taper_start_m, taper_end_m in (
+            (1200.0, 240, None, None),
+            (2400.0, 480, None, None),
+            (10_000.0, 2000, 2000.0, 10_000.0),
+        ):
+            label = f"E{e0:g}-{radius_m:g}"
+            results.append(
+                {
+                    "ensemble_sha256": hashlib.sha256(label.encode()).hexdigest(),
+                    "eligibility": {gate: True for gate in REQUIRED_LOCAL_ELIGIBILITY_GATES},
+                    "e0_peak_kv_per_m": e0,
+                    "dt_s": accepted_dt_s,
+                    "domain_radius_m": radius_m,
+                    "n_cell_r": n_cell_r,
+                    "field_taper_r_start_m": taper_start_m,
+                    "field_taper_r_end_m": taper_end_m,
+                    "seed_count": 100_000,
+                    "seed_design": "initial_100k_unit_weight",
+                    "seed_escalation_reason": None,
+                    "transfer_contract_sha256": "a" * 64,
+                    "multipliers_by_realization": {str(index): 10.0 for index in range(3)},
+                }
+            )
+    return build_geometry_certificate(
+        radial_boundary_summary(results),
+        tapered_domain_summary(results),
+        {
+            "status": "PASS",
+            "accepted_dt_s": accepted_dt_s,
+            "transfer_contract_sha256": "a" * 64,
+            "all_source_ensembles_locally_eligible": True,
         },
-    }
-    source_fields = _certificate_source_eligibility_fields(
-        [_comparison_source_evidence({"narrow": eligible_source, "wide": eligible_source})]
     )
 
-    def comparison(e0):
-        return {
-            "e0_peak_kv_per_m": e0,
-            "dt_s": accepted_dt_s,
-            "matched_realizations": ["0", "1", "2"],
-            "all_source_ensembles_locally_eligible": True,
-            "status": "PASS",
-        }
 
-    return {
-        "format": "rrea_cd_geometry_certificate_v1",
-        "status": "PASS",
-        "accepted_dt_s": accepted_dt_s,
-        "transfer_contract_sha256": "a" * 64,
-        "required_geometry": {
-            "radial_domains_m": [1200.0, 2400.0],
-            "production_taper_domain_m": 10000.0,
-            "production_taper_start_end_m": [2000.0, 10000.0],
-            "e0_peak_kv_per_m": [105.0, 119.0],
-        },
-        "entries": [
-            {
-                "e0_peak_kv_per_m": e0,
-                "status": "PASS",
-                "seed_count": 100_000,
-                "seed_design": "initial_100k_unit_weight",
-                "seed_escalation_reason": None,
-                "realization_cohort": {
-                    "name": CD_COHORT_ENGINEERING,
-                    "complete": True,
-                    "definitive": False,
-                    "realization_ids": [0, 1, 2],
-                    "expected_realization_ids": [0, 1, 2],
-                    "reason": None,
-                },
-                "radial_boundary": comparison(e0),
-                "production_taper": comparison(e0),
-            }
-            for e0 in (105.0, 119.0)
-        ],
-        "covered_e0_peak_kv_per_m": [105.0, 119.0],
-        "resource_limited_e0_peak_kv_per_m": [],
-        "lower_field_progression_authorized": True,
-        **source_fields,
-        "reason_codes": [],
-    }
-
-
-def test_geometry_certificate_requires_exact_all_physics_fixed_cohort(tmp_path):
-    body = _geometry_certificate_body()
-    certificate = {**body, "certificate_sha256": _canonical_sha256(body)}
-    path = tmp_path / "geometry.json"
+def _write_geometry_certificate(path, certificate):
     path.write_text(json.dumps(certificate), encoding="utf-8")
-    file_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_geometry_certificate_loader_rejects_an_obsolete_wrapper(tmp_path):
+    path = tmp_path / "wrapped_geometry.json"
+    file_sha = _write_geometry_certificate(
+        path, {"geometry_certificate": _producer_geometry_certificate()}
+    )
+    with pytest.raises(ValueError, match="format"):
+        _load_geometry_certificate(path, file_sha)
+
+
+def test_submitter_accepts_the_certificate_its_own_producer_emits(tmp_path):
+    certificate = _producer_geometry_certificate()
+    assert certificate["status"] == "PASS"
+    path = tmp_path / "geometry.json"
+    file_sha = _write_geometry_certificate(path, certificate)
     assert _load_geometry_certificate(path, file_sha)["status"] == "PASS"
 
-    mixed = json.loads(json.dumps(body))
-    mixed["entries"][0]["production_taper"]["matched_realizations"] = [
-        str(value) for value in range(100, 110)
-    ]
-    mixed_certificate = {
-        **mixed,
-        "certificate_sha256": _canonical_sha256(mixed),
-    }
-    mixed_path = tmp_path / "mixed_geometry.json"
-    mixed_path.write_text(json.dumps(mixed_certificate), encoding="utf-8")
-    with pytest.raises(ValueError, match="mix cohorts"):
-        _load_geometry_certificate(
-            mixed_path,
-            hashlib.sha256(mixed_path.read_bytes()).hexdigest(),
-        )
+
+def test_geometry_certificate_covered_field_must_have_passed(tmp_path):
+    certificate = _producer_geometry_certificate()
+    certificate["entries"][0]["status"] = "INCONCLUSIVE"
+    path = tmp_path / "not_passed_geometry.json"
+    file_sha = _write_geometry_certificate(path, certificate)
+    with pytest.raises(ValueError, match="covered entry is not PASS"):
+        _load_geometry_certificate(path, file_sha)
+
+
+def test_geometry_certificate_must_cover_both_geometry_fields(tmp_path):
+    certificate = _producer_geometry_certificate()
+    certificate["entries"] = certificate["entries"][:1]
+    path = tmp_path / "partial_geometry.json"
+    file_sha = _write_geometry_certificate(path, certificate)
+    with pytest.raises(ValueError, match="does not cover exactly"):
+        _load_geometry_certificate(path, file_sha)
 
 
 def test_cli_exposes_fixed_cohort_selection_and_two_job_throttle():

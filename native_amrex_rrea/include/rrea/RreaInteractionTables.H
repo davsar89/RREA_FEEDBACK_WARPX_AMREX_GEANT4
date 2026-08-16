@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace rrea {
 
@@ -87,7 +88,6 @@ struct RreaConditionalCdfGroup {
 void ValidateRreaConditionalCdfGroups(
     amrex::Vector<RreaConditionalCdfGroup> const& groups,
     std::string const& source_label);
-void ValidateRreaPhysicalTransportScales(std::string const& manifest_text);
 
 // Goudsmit-Saunderson / Wentzel elastic-scattering tables.
 // Per-energy elastic mean free path, effective screening eta (few-collision
@@ -211,16 +211,6 @@ void ValidateRreaPairEmpiricalRecordContract(
     std::uint32_t flags,
     std::array<std::uint32_t, 3> const& reserved_words);
 
-// Schema-6 pair samples are accompanied by an independently validated index.
-// Keep the production loader's exact schema/selector contract available to a
-// focused native mutation test so a producer/consumer schema skew cannot be
-// promoted unnoticed.
-void ValidateRreaPairEmpiricalIndexContract(
-    std::string const& index_json,
-    std::uint64_t binary_record_count,
-    std::string const& binary_sha256,
-    std::string const& payload_sha256);
-
 [[nodiscard]] bool RreaPairChannelHasPhaseSpace(
     amrex::Real photon_energy_eV,
     RreaPhotonChannel channel) noexcept;
@@ -238,15 +228,13 @@ public:
 
     [[nodiscard]] bool Loaded() const noexcept { return m_loaded; }
     [[nodiscard]] int SchemaVersion() const noexcept { return m_loaded ? 6 : 0; }
-    [[nodiscard]] bool IsProductionSchema6() const noexcept { return m_loaded; }
-    void RequireProductionSchema6() const;
     [[nodiscard]] RreaCertifiedEnergyRange ElectronCertifiedEnergyRangeEv() const noexcept
     {
-        return m_electron_certified_range;
+        return m_charged_certified_range;
     }
     [[nodiscard]] RreaCertifiedEnergyRange PositronCertifiedEnergyRangeEv() const noexcept
     {
-        return m_positron_certified_range;
+        return m_charged_certified_range;
     }
     [[nodiscard]] RreaCertifiedEnergyRange PhotonCertifiedEnergyRangeEv() const noexcept
     {
@@ -258,6 +246,13 @@ public:
     [[nodiscard]] bool PhotonFeedbackEnabled() const noexcept
     {
         return m_photon_feedback_enabled;
+    }
+    // The manifest loader throws unless BOTH are declared true, so on any
+    // table-driven run these are 1; a manifest-less validation deck leaves
+    // them 0.  They are what the diagnostics report -- there is no deck knob.
+    [[nodiscard]] bool PositronTransportEnabled() const noexcept
+    {
+        return m_positron_transport_enabled;
     }
     // Minimum tabulated value over the energy window [lo_eV, hi_eV]: grid points
     // inside the window plus the interpolated values at both window edges.
@@ -304,6 +299,9 @@ public:
     {
         return m_hard_moller_secondary_threshold_eV;
     }
+    // Single owner of the tracked-brems rule: below this a photon is continuous
+    // drag, above it an explicit particle.  A flat energy, not a fraction of the
+    // parent, so there is one number and nothing restates it.
     [[nodiscard]] amrex::Real BremsAbsoluteCutoffEv() const noexcept
     {
         return m_brems_absolute_cutoff_eV;
@@ -343,7 +341,6 @@ public:
     [[nodiscard]] amrex::Real SamplePositronBremsstrahlungPhotonEnergy(
         amrex::Real primary_energy_eV,
         amrex::Real cdf_u) const;
-    [[nodiscard]] amrex::Real RunawayThresholdField(amrex::Real density_ratio) const;
     [[nodiscard]] amrex::Real SampleMollerSecondaryEnergy(
         amrex::Real primary_energy_eV,
         amrex::Real cdf_u) const;
@@ -444,14 +441,14 @@ private:
     std::string m_manifest_sha256;
     amrex::Real m_w_air_eV_per_ion_pair = 33.97;
     amrex::Real m_hard_moller_secondary_threshold_eV = 0.0;
-    amrex::Real m_brems_photon_cutoff_fraction = 0.0;
     amrex::Real m_brems_absolute_cutoff_eV = 0.0;
     amrex::Real m_reference_density_kg_m3 = 0.0;
     // Mean discrete delta-ray energy per hard-Moller event, on the hard-Moller
     // rate table's own energy grid. Filled once by Load().
     amrex::Vector<amrex::Real> m_hard_moller_mean_secondary_eV;
-    RreaCertifiedEnergyRange m_electron_certified_range;
-    RreaCertifiedEnergyRange m_positron_certified_range;
+    // One certified window for both charged species: the manifest declares a
+    // single charged_energy_range_eV.
+    RreaCertifiedEnergyRange m_charged_certified_range;
     RreaCertifiedEnergyRange m_photon_certified_range;
     std::map<std::string, RreaInteractionTable> m_tables;
     std::map<std::string, std::string> m_table_sha256s;
@@ -472,6 +469,83 @@ private:
 };
 
 std::string RreaSha256File(std::string const& path);
+
+// ---- Low-energy electron closure (authenticated E/N table) ----------------
+//
+// Field-dependent reduced FLUX mobility K0(E/N) and reference three-body
+// attachment frequency nu3_ref(E/N) for the en_table_flux_v1 /
+// en_table_attachment_v1 fluid models, loaded from a manifest+CSV bundle
+// whose bytes are bound by SHA-256 against a digest pinned in the run inputs
+// (the frozen transport-bundle integrity pattern).  Local coefficients are
+// K0/chi and nu3_ref*chi^2 with chi the Loschmidt-relative density ratio;
+// the loader refuses a bundle whose reference density is not Loschmidt.
+//
+// Range policy is part of the loaded model, never silent: inside the
+// certified range interpolation is piecewise log-linear on the positive
+// quantities (exact at nodes); BELOW range the lowest node is held and the
+// caller counts it (the production geometry guarantees ~zero-field volume,
+// so a strict below-range abort could never run); ABOVE range the caller
+// must abort before committing any state.  The v1 data product declares a
+// zero two-body channel over its whole range, so the loader rejects a
+// nonzero two_body_frequency_ref_s column instead of carrying a dead field.
+//
+// Host-side only by design: every production fluid loop runs on CPU, and
+// coefficients are written into cell MultiFabs before any kernel reads them.
+
+enum class RreaClosureRangeStatus { InRange, HeldBelow, AboveRange, Invalid };
+
+struct RreaElectronClosureCoefficients {
+    amrex::Real k0_flux_ref_m2_per_vs = amrex::Real(0.0);
+    amrex::Real nu3_ref_per_s = amrex::Real(0.0);
+};
+
+class LowEnergyElectronClosure {
+public:
+    LowEnergyElectronClosure() = default;
+
+    // Loads and fully validates the bundle: manifest digest match, schema
+    // version, model id, Loschmidt reference density, policy identifiers,
+    // artifact digest, exact CSV header, strictly increasing E/N nodes,
+    // finite positive coefficients, and the internal derivation identities
+    // k3 = W_F*eta/N^2, nu3_ref = k3*N0^2, K0 = W_F/(E/N*N0).  Throws
+    // std::runtime_error on any violation.
+    static LowEnergyElectronClosure Load(
+        std::string const& manifest_path,
+        std::string const& expected_manifest_sha256);
+
+    [[nodiscard]] bool Loaded() const noexcept { return !m_en_td.empty(); }
+    [[nodiscard]] RreaElectronClosureCoefficients Evaluate(
+        double en_td, RreaClosureRangeStatus& status) const noexcept;
+    // Strict variant for startup validation and tests: throws on
+    // AboveRange/Invalid (a below-range hold is legal and returned).
+    [[nodiscard]] RreaElectronClosureCoefficients EvaluateHost(
+        double en_td) const;
+    [[nodiscard]] double MinEnTd() const noexcept { return m_en_td.front(); }
+    [[nodiscard]] double MaxEnTd() const noexcept { return m_en_td.back(); }
+    [[nodiscard]] std::string const& ModelId() const noexcept
+    {
+        return m_model_id;
+    }
+    [[nodiscard]] std::string const& ManifestSha256() const noexcept
+    {
+        return m_manifest_sha256;
+    }
+    [[nodiscard]] std::string const& InterpolationId() const noexcept
+    {
+        return m_interpolation_id;
+    }
+
+private:
+    std::vector<double> m_en_td;
+    std::vector<double> m_log_en_td;
+    std::vector<double> m_k0_flux_ref;
+    std::vector<double> m_log_k0_flux_ref;
+    std::vector<double> m_nu3_ref;
+    std::vector<double> m_log_nu3_ref;
+    std::string m_model_id;
+    std::string m_manifest_sha256;
+    std::string m_interpolation_id;
+};
 
 }  // namespace rrea
 

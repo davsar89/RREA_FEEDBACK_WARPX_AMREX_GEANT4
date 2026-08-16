@@ -129,22 +129,46 @@ void LowEnergyFluidState::SetVal(double value)
 void LowEnergyFluidState::UpdateFromIonizationSource(
     double dt,
     LowEnergyFluidConfig const& config,
-    amrex::MultiFab const* density_ratio)
+    amrex::MultiFab const* density_ratio,
+    amrex::MultiFab const* attachment_frequency_cell)
 {
     BL_PROFILE("LowEnergyFluidState::UpdateFromIonizationSource");
     if (!std::isfinite(dt) || dt < 0.0) {
         throw std::runtime_error("LowEnergyFluidState requires non-negative dt");
     }
     if (config.attachment_model != "constant"
-        && config.attachment_model != "density_scaled") {
+        && config.attachment_model != "density_scaled"
+        && config.attachment_model != "en_table_attachment_v1") {
         throw std::runtime_error(
-            "rrea.fluid_attachment_model must be 'constant' or 'density_scaled'");
-    }
-    if (config.attachment_nu2_stp_s < 0.0 || config.attachment_nu3_stp_s < 0.0) {
-        throw std::runtime_error(
-            "rrea.attachment_nu2_stp_s / attachment_nu3_stp_s must be non-negative");
+            "rrea.fluid_attachment_model must be 'constant', 'density_scaled',"
+            " or 'en_table_attachment_v1'");
     }
     bool const density_scaled_attachment = config.attachment_model == "density_scaled";
+    bool const table_attachment = config.attachment_model == "en_table_attachment_v1";
+    // Validate only the constants the selected model consumes: the fluid
+    // coefficients default to NaN so an unset scientific constant fails loud
+    // here instead of silently entering the closure.
+    if (density_scaled_attachment
+        && (!std::isfinite(config.attachment_nu2_stp_s)
+            || !std::isfinite(config.attachment_nu3_stp_s)
+            || config.attachment_nu2_stp_s < 0.0
+            || config.attachment_nu3_stp_s < 0.0)) {
+        throw std::runtime_error(
+            "rrea.attachment_nu2_stp_s / attachment_nu3_stp_s must be finite "
+            "and non-negative for the density_scaled attachment model");
+    }
+    if (table_attachment != (attachment_frequency_cell != nullptr)) {
+        throw std::runtime_error(
+            "en_table_attachment_v1 requires exactly its evaluated "
+            "attachment-frequency cell field (and no other model may bind one)");
+    }
+    if (table_attachment
+        && (attachment_frequency_cell->contains_nan(0, 1, 0, false)
+            || attachment_frequency_cell->min(0, 0, false) < 0.0)) {
+        throw std::runtime_error(
+            "en_table_attachment_v1 attachment-frequency field must be "
+            "finite and non-negative");
+    }
 
     double const attachment_frequency = std::max(config.attachment_frequency_s, 0.0);
     double const attachment_decay = std::exp(-attachment_frequency * dt);
@@ -217,12 +241,19 @@ void LowEnergyFluidState::UpdateFromIonizationSource(
         auto const attach = density_scaled_attachment
             ? m_attach_factors->const_array(mfi)
             : attach_factors_default;
+        auto const attach_nu_cell = table_attachment
+            ? attachment_frequency_cell->const_array(mfi)
+            : attach_factors_default;
         amrex::ParallelFor(
             bx,
             [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
                 // density_scaled_fluid_coefficients: per-cell exact-exponential
                 // update with nu(rho) = nu2*rho + nu3*rho^2; the constant model
                 // keeps the precomputed scalar factors (bit-exact legacy path).
+                // The en_table path reads the caller-evaluated nu(E/N, rho)
+                // field directly -- it changes every step with the field, so
+                // it must never touch the density-only cache -- and uses
+                // expm1 so the source integral stays accurate at small nu*dt.
                 double nu = attachment_frequency;
                 double decay = attachment_decay;
                 double source_factor = source_attachment_factor;
@@ -230,6 +261,11 @@ void LowEnergyFluidState::UpdateFromIonizationSource(
                     nu = attach(i, j, k, 0);
                     decay = attach(i, j, k, 1);
                     source_factor = attach(i, j, k, 2);
+                } else if (table_attachment) {
+                    nu = static_cast<double>(attach_nu_cell(i, j, k));
+                    double const x = nu * dt;
+                    decay = std::exp(-x);
+                    source_factor = (nu > 0.0) ? -std::expm1(-x) / nu : dt;
                 }
                 double const low_electron_source_rate =
                     amrex::max(src_low_electron(i, j, k), 0.0);
@@ -337,7 +373,8 @@ void LowEnergyFluidState::UpdateFromIonizationSource(
 
 void LowEnergyFluidState::ComputeConductivity(
     LowEnergyFluidConfig const& config,
-    amrex::MultiFab const* density_ratio)
+    amrex::MultiFab const* density_ratio,
+    amrex::MultiFab const* electron_mobility_cell)
 {
     BL_PROFILE("LowEnergyFluidState::ComputeConductivity");
     // Only carriers that are actually advanced contribute to the implicit
@@ -347,6 +384,13 @@ void LowEnergyFluidState::ComputeConductivity(
     ValidateCarrierTransportConfig(config, false);
     bool const include_ions = config.ion_drift_enable;
     bool const include_electrons = config.electron_drift_enable;
+    bool const electron_mobility_from_field = include_electrons
+        && config.electron_mobility_model == "en_table_flux_v1";
+    if (electron_mobility_from_field != (electron_mobility_cell != nullptr)) {
+        throw std::runtime_error(
+            "en_table_flux_v1 diagnostic conductivity requires exactly its "
+            "evaluated electron-mobility cell field");
+    }
     // fluid_hot_loop_opt_2026_07: pre-branch the mobility model outside the
     // per-cell loop (identical arithmetic; see MobilityParams).
     MobilityParams const mob_pos = make_mobility_params(
@@ -375,6 +419,9 @@ void LowEnergyFluidState::ComputeConductivity(
         auto const nn = m_n_neg->const_array(mfi);
         auto const den = density_ratio ? density_ratio->const_array(mfi) : amrex::Array4<amrex::Real const>{};
         bool const has_density = density_ratio != nullptr;
+        auto const mu_e_cell = electron_mobility_from_field
+            ? electron_mobility_cell->const_array(mfi)
+            : amrex::Array4<amrex::Real const>{};
         auto const sigma = m_sigma->array(mfi);
         auto const tau = m_tau_m->array(mfi);
         amrex::ParallelFor(
@@ -389,8 +436,10 @@ void LowEnergyFluidState::ComputeConductivity(
                     scalar_density_ratio);
                 double value = 0.0;
                 if (include_electrons) {
-                    value += mobility_from(mob_ele, dens)
-                        * amrex::max(ne(i, j, k), 0.0);
+                    double const mu_e_local = electron_mobility_from_field
+                        ? static_cast<double>(mu_e_cell(i, j, k))
+                        : mobility_from(mob_ele, dens);
+                    value += mu_e_local * amrex::max(ne(i, j, k), 0.0);
                 }
                 if (include_ions) {
                     value += mobility_from(mob_pos, dens)

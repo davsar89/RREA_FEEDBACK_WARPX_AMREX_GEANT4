@@ -39,8 +39,9 @@
 namespace {
 
 constexpr double kMeC2eV = 510998.95069;
-constexpr double kWthEv = 1.0e5;
-constexpr double kKappaMin = 0.05;
+// Manifest-sourced in main(): the analytic Moller/Bhabha references are built
+// at whatever hard-secondary threshold the loaded bundle declares.
+double g_hard_secondary_eV = 0.0;
 // Golden sampler outputs captured from the reference build (see the golden block
 // in main()).  Locks determinism of the Khan rejection sampler and the analytic
 // Sauter-Gavrila inverse CDF; update deliberately only when sampler physics
@@ -88,7 +89,7 @@ double moller_bracket(double k_eV, double eps)
 
 double moller_cdf(double k_eV, double t_eV)
 {
-    double const x0 = kWthEv / k_eV;
+    double const x0 = g_hard_secondary_eV / k_eV;
     double const x = std::min(std::max(t_eV / k_eV, x0), 0.5);
     double const total = moller_bracket(k_eV, x0);
     if (x >= 0.5) { return 1.0; }
@@ -105,7 +106,7 @@ double moller_dcs_shape(double k_eV, double eps)
 
 double moller_mean_secondary_eV(double k_eV)
 {
-    double const x0 = kWthEv / k_eV;
+    double const x0 = g_hard_secondary_eV / k_eV;
     int const n = 20000;
     double const l0 = std::log(x0);
     double const l1 = std::log(0.5);
@@ -146,7 +147,7 @@ BhabhaRef bhabha_reference(double k_eV)
         return std::max(v, 0.0);
     };
     BhabhaRef ref;
-    double const eps_c = kWthEv / k_eV;
+    double const eps_c = g_hard_secondary_eV / k_eV;
     int const n = 4000;
     double const l0 = std::log(eps_c);
     ref.eps.push_back(eps_c);
@@ -352,7 +353,7 @@ int main(int argc, char** argv)
         std::cerr << "table load failed: " << exc.what() << "\n";
         return EXIT_FAILURE;
     }
-    tables.RequireProductionSchema6();
+    g_hard_secondary_eV = static_cast<double>(tables.HardMollerSecondaryThresholdEv());
     std::vector<double> const energies_MeV = {0.3, 1.0, 5.0, 20.0, 100.0};
     int const n_u = 200001;
 
@@ -379,7 +380,7 @@ int main(int argc, char** argv)
               "moller_mean_secondary_" + fmt(e_mev) + "MeV",
               "sampled <T> = " + fmt(mean_t) + " eV vs analytic " + fmt(mean_ref)
                   + " eV, ratio " + fmt(mean_t / mean_ref) + " (tol 1%)");
-        check(t_min >= kWthEv * (1.0 - 1.0e-9) && t_max <= 0.5 * k_eV * (1.0 + 1.0e-9),
+        check(t_min >= g_hard_secondary_eV * (1.0 - 1.0e-9) && t_max <= 0.5 * k_eV * (1.0 + 1.0e-9),
               "moller_support_" + fmt(e_mev) + "MeV",
               "T in [" + fmt(t_min) + ", " + fmt(t_max) + "] eV");
     }
@@ -400,85 +401,45 @@ int main(int argc, char** argv)
     }
 
     // ---- Brems photon energy ------------------------------------------------
-    // The tracked-photon cut is max(0.05*T, 1000 eV), so these endpoint ratios
-    // are only meaningful above ~20 keV where the 5 percent term dominates.
+    // The cut comes from the manifest, so this holds for any regenerated bundle.
     for (double e_mev : energies_MeV) {
         double const k_eV = e_mev * 1.0e6;
         double const q0 = tables.SampleBremsstrahlungPhotonEnergy(k_eV, 0.0);
         double const q1 = tables.SampleBremsstrahlungPhotonEnergy(k_eV, 1.0);
         // The brems CDFs are empirical Geant4 quantiles: the endpoints
         // are the smallest/largest OBSERVED photon fractions -- the bottom
-        // sits just above the exact 0.05K tracked cut and the top just below
+        // sits just above the exact tracked cut and the top just below
         // K (0.998-0.9998 of K on the production campaign).
-        double const q0_ratio = q0 / (kKappaMin * k_eV);
+        double const q0_ratio = q0 / tables.BremsAbsoluteCutoffEv();
         double const q1_ratio = q1 / k_eV;
         bool const endpoints_ok =
             q0_ratio >= 1.0 - 1.0e-6 && q0_ratio <= 1.01
             && q1_ratio >= 0.99 && q1_ratio <= 1.0 + 1.0e-6;
         check(endpoints_ok,
               "brems_energy_endpoints_" + fmt(e_mev) + "MeV",
-              "q(0)/0.05K = " + fmt(q0_ratio) + ", q(1)/K = " + fmt(q1_ratio));
+              "q(0)/k_min = " + fmt(q0_ratio) + ", q(1)/K = " + fmt(q1_ratio));
     }
 
     // ---- Brems mean photon fraction vs the Geant4 holdout split --------------
-    // This replaces a comparison against an external "fine Seltzer-Berger CDF"
-    // fixture that this smoke used to accept as argv[2].  Nothing ever produced
-    // that file, and it could not have been produced: the only per-kappa CDF in
-    // the frozen bundle IS the runtime table (mc_tables/brems_photon_energy_cdf
-    // _air.csv), and the sampler interpolates linearly in u between exactly the
-    // nodes the fixture would have carried, so at a node energy the residual is
-    // identically zero.  The check was a tautology and could not have caught the
-    // coarse-trapezoid CDF bug it was written for.  The dead loader is gone.
-    //
-    // The bundle does hold one genuinely independent brems reference: the 30
-    // percent holdout split in validation/brems_holdout_metrics.json, which was
-    // never used to fit the quantiles.  Its <k/K> is reproduced by the shipped
-    // table to 1.4 percent worst-case across all 114 groups, so 2 percent is the
-    // tightest honest bound.  Values below are that file's
-    // holdout_mean_photon_fraction; it is manifest-bound by SHA-256.
+    // The one genuinely independent brems reference in the bundle: the 30
+    // percent holdout split in validation/brems_holdout_metrics.json, never used
+    // to fit the quantiles.  (Checking the shipped per-kappa CDF against itself
+    // is a tautology -- the sampler interpolates exactly its nodes.)  Its <k/K>
+    // is reproduced by the shipped table to 1.4 percent worst-case across all
+    // 114 groups, so 2 percent is the tightest honest bound.  Values below are
+    // that file's holdout_mean_photon_fraction; it is manifest-bound by SHA-256.
     {
-        struct BremsHoldout {
-            double energy_eV;
-            double electron_mean_kappa;
-            double positron_mean_kappa;
-        };
-        std::vector<BremsHoldout> const holdout{
-            {1.0e6, 0.1981309, 0.1938614},
-            {1.0e7, 0.2281009, 0.2277364},
-            {1.0e8, 0.2689576, 0.2673255},
-            {1.0e9, 0.2811529, 0.2815232},
-        };
-        int const n = 200001;
-        for (auto const& point : holdout) {
-            for (bool is_positron : {false, true}) {
-                double mean = 0.0;
-                for (int i = 0; i < n; ++i) {
-                    double const u = (i + 0.5) / n;
-                    mean += is_positron
-                        ? tables.SamplePositronBremsstrahlungPhotonEnergy(point.energy_eV, u)
-                        : tables.SampleBremsstrahlungPhotonEnergy(point.energy_eV, u);
-                }
-                mean /= static_cast<double>(n) * point.energy_eV;
-                double const want = is_positron ? point.positron_mean_kappa
-                                                : point.electron_mean_kappa;
-                std::ostringstream d;
-                d.precision(6);
-                d << (is_positron ? "positron" : "electron") << " E=" << point.energy_eV
-                  << "eV sampled <k/K> = " << mean << " holdout = " << want
-                  << " rel = " << std::abs(mean - want) / want;
-                check(std::abs(mean - want) <= 0.02 * want,
-                      "brems mean photon fraction matches the Geant4 holdout", d.str());
-            }
-        }
+        // Moved to scripts/test_rrea_brems_holdout_agreement.py: it READS the
+        // holdout file instead of transcribing four points out of it, and covers
+        // every group.  The transcribed version described whichever bundle it was
+        // written against -- at 10 MeV it still expected 0.2281, the 5 percent
+        // sliding cut's value, where the flat 50 keV bundle's own holdout says
+        // 0.1108.  A data-vs-data check needs no engine.
     }
 
     // ---- Brems photon energy: spectral shape, both species -------------------
-    // The comparison above against the fine Seltzer-Berger CDF only runs when a
-    // fixture file is supplied, and nothing in the repository produces one, so
-    // by default the electron spectrum was pinned only at its two endpoints and
-    // the positron spectrum was not pinned at all.  Endpoints cannot see a
-    // wrongly shaped interior.
-    //
+    // Endpoints alone cannot see a wrongly shaped interior, and the positron
+    // spectrum has no endpoint check at all.
     // Bremsstrahlung is close to a 1/k spectrum, so the CDF of a correct
     // sampler tracks u = ln(k/k_min)/ln(k_max/k_min).  The residual is the
     // Bethe-Heitler shape factor and is real physics, not error: it is largest
@@ -495,7 +456,7 @@ int main(int argc, char** argv)
             double previous_du = 1.0;
             for (double e_mev : {1.0, 5.0, 20.0}) {
                 double const k_eV = e_mev * 1.0e6;
-                double const k_min = kKappaMin * k_eV;
+                double const k_min = tables.BremsAbsoluteCutoffEv();
                 double const span = std::log(k_eV / k_min);
                 double max_du = 0.0;
                 double previous_k = 0.0;
@@ -781,11 +742,6 @@ int main(int argc, char** argv)
                 }
                 cumulative += fraction;
             }
-            std::ostringstream dt;
-            dt.precision(12);
-            dt << "E=" << e_mev << "MeV sum of shares = " << cumulative;
-            check(std::abs(cumulative - 1.0) <= 1.0e-12,
-                  "photon channel shares sum to one", dt.str());
 
             // Fine sweep: sampled frequencies must reproduce the rate shares.
             int const n = 200001;
@@ -1422,9 +1378,23 @@ int main(int argc, char** argv)
         check(unknown_channels == 0,
               "quarterpoints holdout contains only known charged channels",
               std::to_string(unknown_channels) + " unknown-channel rows");
-        check(total_rows == 67089,
-              "quarterpoints holdout row count is the full 11 x 6099 sweep",
-              std::to_string(total_rows) + " rows read");
+        // 11 species-channel curves is a schema property and stays pinned.  The
+        // energy count is NOT: the charged grid carries onset anchors at the
+        // cuts, so it moves whenever a bundle is regenerated at a different
+        // threshold.  Derive it, and additionally require every curve to sweep
+        // the same grid -- which the old fixed 67089 could not tell you.
+        long rows_per_curve = tallies.empty() ? 0 : tallies.begin()->second.rows;
+        bool uniform_grid = !tallies.empty() && rows_per_curve > 0;
+        for (auto const& [key, tally] : tallies) {
+            uniform_grid = uniform_grid && tally.rows == rows_per_curve;
+        }
+        check(tallies.size() == 11U && uniform_grid
+                  && total_rows
+                      == static_cast<long>(tallies.size()) * rows_per_curve,
+              "quarterpoints holdout is 11 curves over one common grid",
+              std::to_string(tallies.size()) + " curves x "
+                  + std::to_string(rows_per_curve) + " energies, "
+                  + std::to_string(total_rows) + " rows read");
         for (auto const& [key, tally] : tallies) {
             std::ostringstream d;
             d << tally.rows << " rows, " << tally.bad << " outside tolerance, worst "

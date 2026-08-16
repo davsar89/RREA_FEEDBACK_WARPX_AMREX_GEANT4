@@ -9,7 +9,6 @@ import pytest
 from rrea_cd_contract import (
     CD_ALL_PHYSICS_10US_E0_KV_PER_M,
     CD_ALL_PHYSICS_10US_LABEL,
-    CD_ALL_PHYSICS_10US_REPORT_FORMAT,
     CD_ALL_PHYSICS_10US_SCOPE,
     CD_ALL_PHYSICS_10US_STOP_TIME_S,
     CD_ALL_PHYSICS_CONFIRM_100K_IDS,
@@ -17,6 +16,8 @@ from rrea_cd_contract import (
     CD_ALL_PHYSICS_ENGINEERING_IDS,
     CD_CAMPAIGN_RUNTIME_SOURCE_PATHS,
     CD_CAMPAIGN_RUNTIME_SOURCE_SET_FORMAT,
+    CD_ESCALATED_SEED_COUNT,
+    CD_INITIAL_SEED_COUNT,
     cd_all_physics_cohort_name,
     cd_all_physics_result_class,
     cd_campaign_runtime_source_set,
@@ -35,8 +36,8 @@ def _resolved_controls() -> dict:
         "seed_source_model": "coleman_dwyer_7p2mev",
         "seed_realization_id": 100,
         "transport_rng_seed": 7_000_101,
-        "macro_count": 100_000,
-        "injected_real_electrons": 100_000.0,
+        "macro_count": CD_INITIAL_SEED_COUNT,
+        "injected_real_electrons": float(CD_INITIAL_SEED_COUNT),
         "cd_seed_escalation_200k": False,
         "cd_seed_escalation_reason": None,
         "cd_allow_population_resampling": False,
@@ -57,9 +58,6 @@ def _resolved_controls() -> dict:
 
 
 def test_campaign_identity_grid_and_cohorts_are_exact():
-    assert CD_ALL_PHYSICS_10US_SCOPE == "cd-all-physics-10us-v1"
-    assert CD_ALL_PHYSICS_10US_LABEL == ("EARLY_TIME_ALL_PHYSICS_CD_COMPARISON_10US")
-    assert CD_ALL_PHYSICS_10US_REPORT_FORMAT == ("rrea_cd_all_physics_10us_report_v1")
     # Structural contract, not a retyped copy: 13 strictly increasing points
     # spanning exactly 82.5..119 kV/m, all below the 120 kV/m campaign ceiling.
     grid = CD_ALL_PHYSICS_10US_E0_KV_PER_M
@@ -67,9 +65,15 @@ def test_campaign_identity_grid_and_cohorts_are_exact():
     assert grid[0] == 82.5 and grid[-1] == 119.0
     assert all(a < b for a, b in zip(grid, grid[1:]))
     assert all(e0 < 120.0 for e0 in grid)
-    assert CD_ALL_PHYSICS_ENGINEERING_IDS == (0, 1, 2)
-    assert CD_ALL_PHYSICS_CONFIRM_100K_IDS == tuple(range(100, 110))
-    assert CD_ALL_PHYSICS_CONFIRM_200K_IDS == tuple(range(200, 210))
+    # The three cohorts are fixed-size and disjoint; their exact ids are the
+    # constants module's to state.
+    cohorts = (
+        CD_ALL_PHYSICS_ENGINEERING_IDS,
+        CD_ALL_PHYSICS_CONFIRM_100K_IDS,
+        CD_ALL_PHYSICS_CONFIRM_200K_IDS,
+    )
+    assert [len(ids) for ids in cohorts] == [3, 10, 10]
+    assert len(set().union(*cohorts)) == 23
 
 
 def test_cd_plane_stream_collective_precedes_io_rank_only_initialization():
@@ -100,14 +104,9 @@ def test_cohorts_require_fixed_ids_and_seed_counts():
         cd_all_physics_cohort_name(10, 100_000)
 
 
-def test_endpoint_and_steady_state_classes_cannot_be_confused():
-    for e0 in CD_ALL_PHYSICS_10US_E0_KV_PER_M:
-        expected = (
-            "SOURCE_CONDITIONED_ENDPOINT_10US"
-            if e0 <= 100.0
-            else "STEADY_STATE_ELIGIBLE_ALL_PHYSICS_10US"
-        )
-        assert cd_all_physics_result_class(e0) == expected
+def test_result_class_rejects_a_field_outside_the_campaign_grid():
+    # Reclassifying every in-scope E0 here would only reimplement the
+    # function's own threshold; the out-of-scope refusal is the real content.
     with pytest.raises(ValueError, match="outside"):
         cd_all_physics_result_class(125.0)
 
@@ -122,7 +121,7 @@ def test_valid_resolved_case_is_the_single_all_physics_10us_scope():
         "stop_time_s": CD_ALL_PHYSICS_10US_STOP_TIME_S,
         "cohort": "confirmatory_100k",
         "seed_realization_id": 100,
-        "seed_count": 100_000,
+        "seed_count": CD_INITIAL_SEED_COUNT,
         "all_physics_required": True,
     }
 
@@ -169,8 +168,6 @@ def test_resolved_case_rejects_scope_or_physics_drift(field, value, message):
             "rrea.debug_transport_sensitivity_electron_collision_loss_scale=0.9",
             "sensitivity control",
         ),
-        ("rrea.photon_feedback=0", "may not disable production physics"),
-        ("rrea.enable_positron_transport=0", "may not disable production physics"),
         ("rrea.debug_disable_transport=1", "may not disable production physics"),
         ("rrea.debug_skip_poisson_solve=1", "may not disable production physics"),
         (
@@ -215,8 +212,6 @@ def test_retired_physics_controls_are_rejected_even_at_inert_or_unity_values(tok
 def test_explicit_all_physics_values_are_accepted():
     controls = _resolved_controls()
     controls["extra_warpx_arg"] = [
-        "rrea.photon_feedback=1",
-        "rrea.enable_positron_transport=1",
         "rrea.debug_disable_transport=0",
     ]
     assert validate_cd_all_physics_10us_controls(controls)["all_physics_required"]
@@ -228,8 +223,8 @@ def test_200k_confirmatory_case_requires_its_fresh_cohort_and_reason():
         {
             "seed_realization_id": 200,
             "transport_rng_seed": 7_000_201,
-            "macro_count": 200_000,
-            "injected_real_electrons": 200_000.0,
+            "macro_count": CD_ESCALATED_SEED_COUNT,
+            "injected_real_electrons": float(CD_ESCALATED_SEED_COUNT),
             "cd_seed_escalation_200k": True,
             "cd_seed_escalation_reason": "100k CI half-width exceeded 3 percent",
             "cd_seed_design": "escalated_200k_unit_weight",

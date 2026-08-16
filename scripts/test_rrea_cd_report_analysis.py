@@ -14,12 +14,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from rrea_cd_report_analysis import (  # noqa: E402
     REQUIRED_LOCAL_ELIGIBILITY_GATES,
-    _certificate_source_eligibility_fields,
-    _comparison_source_evidence,
     _valid_source_git_identity,
     all_physics_threshold_deviation,
     apply_campaign_level_verdict_gates,
-    authenticated_certificate,
     transport_reference_run_binding,
 )
 from rrea_cd_contract import CD_TRANSFER_EXECUTION_IDENTITY_KEYS  # noqa: E402
@@ -51,35 +48,16 @@ def _identity() -> dict[str, str]:
     }
 
 
-def _source_eligibility_fields() -> dict:
-    source = {
-        "ensemble_sha256": "a" * 64,
-        "eligibility": {
-            **{gate: True for gate in REQUIRED_LOCAL_ELIGIBILITY_GATES},
-            "reason_codes": [],
-        },
-    }
-    comparison = _comparison_source_evidence({"source": source})
-    return _certificate_source_eligibility_fields([comparison])
-
-
 def _timestep_and_geometry(*, status: str = "PASS") -> tuple[dict, dict]:
-    source_fields = _source_eligibility_fields()
-    timestep = {
-        "format": "rrea_cd_timestep_evidence_v1",
+    common = {
         "status": status,
         "accepted_dt_s": 6.25e-10,
-        **source_fields,
+        "all_source_ensembles_locally_eligible": True,
     }
-    geometry = authenticated_certificate(
-        "rrea_cd_geometry_certificate_v1",
-        {
-            "status": status,
-            "accepted_dt_s": 6.25e-10,
-            **source_fields,
-        },
+    return (
+        {"format": "rrea_cd_timestep_evidence_v1", **common},
+        {"format": "rrea_cd_geometry_certificate_v1", **common},
     )
-    return timestep, geometry
 
 
 def _definitive_result(
