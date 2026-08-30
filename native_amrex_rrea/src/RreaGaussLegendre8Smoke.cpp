@@ -1,4 +1,5 @@
 #include "rrea/RreaGaussLegendre8.H"
+#include "rrea/RreaSmokeRequire.H"
 
 #include <algorithm>
 #include <cmath>
@@ -38,16 +39,6 @@ double profile(double x)
     return sum;
 }
 
-void require_close(double actual, double expected, char const* label)
-{
-    double const scale = std::max({1.0, std::abs(actual), std::abs(expected)});
-    double const tolerance = 256.0 * std::numeric_limits<double>::epsilon() * scale;
-    if (std::abs(actual - expected) > tolerance) {
-        throw std::runtime_error(
-            std::string(label) + " mismatch: actual=" + std::to_string(actual)
-            + " expected=" + std::to_string(expected));
-    }
-}
 
 }  // namespace
 
@@ -66,7 +57,7 @@ int main()
                 return profile(x);
             });
         double const expected = antiderivative(end) - antiderivative(begin);
-        require_close(whole, expected, "degree-14 nonuniform profile");
+        rrea::smoke::require_close(whole, expected, "degree-14 nonuniform profile", 256.0);
         if (samples.size() != 8U) {
             throw std::runtime_error("Gauss-Legendre helper did not use exactly eight samples");
         }
@@ -79,7 +70,7 @@ int main()
         double const pieces = rrea::RreaGaussLegendre8Integrate<double>(
             begin, split, profile)
             + rrea::RreaGaussLegendre8Integrate<double>(split, end, profile);
-        require_close(pieces, expected, "piecewise clipped profile");
+        rrea::smoke::require_close(pieces, expected, "piecewise clipped profile", 256.0);
         if (rrea::RreaGaussLegendre8Integrate<double>(end, begin, profile) != 0.0) {
             throw std::runtime_error("empty/reversed interval did not return zero");
         }

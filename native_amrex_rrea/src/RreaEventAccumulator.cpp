@@ -270,10 +270,10 @@ void RreaEventAccumulator::NormalizeAndSync(
     auto const domain_lo = geom.Domain().smallEnd();
 
     auto normalize_source = [&](amrex::MultiFab& mf, bool divide_by_dt) {
-        // offrank_event_deposit_fix: fold grow-cell deposits (off-rank
+        // Fold grow-cell deposits (off-rank
         // backtracked interaction points) into the owning valid cells before
-        // normalizing.  When nothing landed in a grow cell this adds exact
-        // zeros, so single-rank and all-local runs stay bit-identical.
+        // normalizing. When nothing landed in a grow cell this has no numerical
+        // effect.
         mf.SumBoundary(geom.periodicity());
         for (amrex::MFIter mfi(mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
             auto const bx = mfi.tilebox();
@@ -528,8 +528,8 @@ void RreaEventAccumulator::AddToRecipientCell(
 
     // Beyond even the grown boxes (single-step chords in certification beams,
     // or a deck whose c*dt exceeds n_grow cells): NEVER clamp the deposit
-    // into a wrong local cell -- that silently moved charge/energy and made
-    // results decomposition-dependent (external review 2026-07-10, item 2).
+    // into a wrong local cell -- that moves charge/energy and makes results
+    // decomposition-dependent.
     // Defer instead; FlushDeferredOffboxDeposits routes it exactly to the
     // owning cell during NormalizeAndSync via one deterministic global order.
     m_deferred_offbox.at(lev).push_back(DeferredOffboxDeposit{

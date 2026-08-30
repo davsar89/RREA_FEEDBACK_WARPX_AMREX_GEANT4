@@ -1,26 +1,24 @@
-// Sampler-level spectrum smoke for the discrete scattering channels
-// (2026-07 scattering review, harness stage B3).
+// Sampler-level spectrum smoke for the discrete scattering channels.
 //
-// Loads the requested authenticated manifest/tables and evaluates each sampler's quantile
+// Loads the requested semantic transport configuration and evaluates each sampler's quantile
 // function on a dense deterministic u-grid (the samplers are pure functions
 // of (E, u), so this measures the exact sampled distribution with no Monte
 // Carlo noise), comparing against independent analytic references:
 //
-//   - Moller secondary energy vs the closed-form Moller CDF and mean transfer
-//     (catches the 13-node linear-interpolation tail bias, audit finding F2);
+//   - Moller secondary energy vs the closed-form Moller CDF and mean transfer;
 //   - Bhabha secondary energy vs the full Bhabha DCS CDF;
 //   - brems photon energy endpoints, the 1/k spectral shape of both species,
-//     and mean photon fraction vs the Geant4 holdout split that was never
-//     used to fit the shipped quantiles;
+//     and mean photon fraction vs an independent Geant4 holdout;
 //   - brems photon angle moments vs the Geant4/Tsai contract distribution;
 //   - in-flight annihilation final state: energy closure, kinematic support,
 //     and mean photon energy fraction vs the Heitler spectrum.
 // (The Moller/Bhabha lab-angle kinematics are tested against the engine's own
 // functions in rrea_charged_interleave_smoke.)
 //
-// usage: rrea_scattering_sampler_smoke <manifest.json>
+// usage: rrea_scattering_sampler_smoke <transport_physics.json>
 
 #include "rrea/RreaInteractionTables.H"
+#include "rrea/RreaTableContainer.H"
 
 #include <AMReX.H>
 
@@ -39,7 +37,7 @@
 namespace {
 
 constexpr double kMeC2eV = 510998.95069;
-// Manifest-sourced in main(): the analytic Moller/Bhabha references are built
+// Transport configuration-sourced in main(): the analytic Moller/Bhabha references are built
 // at whatever hard-secondary threshold the loaded bundle declares.
 double g_hard_secondary_eV = 0.0;
 // Golden sampler outputs captured from the reference build (see the golden block
@@ -343,7 +341,7 @@ std::string fmt(double v)
 int main(int argc, char** argv)
 {
     if (argc < 2) {
-        std::cerr << "usage: rrea_scattering_sampler_smoke <manifest.json>\n";
+        std::cerr << "usage: rrea_scattering_sampler_smoke <transport_physics.json>\n";
         return EXIT_FAILURE;
     }
     rrea::RreaInteractionTables tables;
@@ -375,7 +373,7 @@ int main(int argc, char** argv)
         mean_t /= n_u;
         double const mean_ref = moller_mean_secondary_eV(k_eV);
         check(max_du <= 0.005, "moller_cdf_distance_" + fmt(e_mev) + "MeV",
-              "max|u - u_analytic| = " + fmt(max_du) + " (tol 0.005; pre-fix tail-node bias F2)");
+              "max|u - u_analytic| = " + fmt(max_du) + " (tol 0.005)");
         check(std::abs(mean_t / mean_ref - 1.0) <= 0.01,
               "moller_mean_secondary_" + fmt(e_mev) + "MeV",
               "sampled <T> = " + fmt(mean_t) + " eV vs analytic " + fmt(mean_ref)
@@ -396,12 +394,11 @@ int main(int argc, char** argv)
             max_du = std::max(max_du, std::abs(u - bhabha_cdf(ref, t / k_eV)));
         }
         check(max_du <= 0.01, "bhabha_cdf_vs_full_dcs_" + fmt(e_mev) + "MeV",
-              "max|u - u_fullDCS| = " + fmt(max_du)
-                  + " (tol 0.01; pre-fix 1/T^2+K/2 tables, F1)");
+              "max|u - u_fullDCS| = " + fmt(max_du) + " (tol 0.01)");
     }
 
     // ---- Brems photon energy ------------------------------------------------
-    // The cut comes from the manifest, so this holds for any regenerated bundle.
+    // The cut comes from the transport configuration, so this holds for any regenerated bundle.
     for (double e_mev : energies_MeV) {
         double const k_eV = e_mev * 1.0e6;
         double const q0 = tables.SampleBremsstrahlungPhotonEnergy(k_eV, 0.0);
@@ -420,31 +417,13 @@ int main(int argc, char** argv)
               "q(0)/k_min = " + fmt(q0_ratio) + ", q(1)/K = " + fmt(q1_ratio));
     }
 
-    // ---- Brems mean photon fraction vs the Geant4 holdout split --------------
-    // The one genuinely independent brems reference in the bundle: the 30
-    // percent holdout split in validation/brems_holdout_metrics.json, never used
-    // to fit the quantiles.  (Checking the shipped per-kappa CDF against itself
-    // is a tautology -- the sampler interpolates exactly its nodes.)  Its <k/K>
-    // is reproduced by the shipped table to 1.4 percent worst-case across all
-    // 114 groups, so 2 percent is the tightest honest bound.  Values below are
-    // that file's holdout_mean_photon_fraction; it is manifest-bound by SHA-256.
-    {
-        // Moved to scripts/test_rrea_brems_holdout_agreement.py: it READS the
-        // holdout file instead of transcribing four points out of it, and covers
-        // every group.  The transcribed version described whichever bundle it was
-        // written against -- at 10 MeV it still expected 0.2281, the 5 percent
-        // sliding cut's value, where the flat 50 keV bundle's own holdout says
-        // 0.1108.  A data-vs-data check needs no engine.
-    }
-
     // ---- Brems photon energy: spectral shape, both species -------------------
     // Endpoints alone cannot see a wrongly shaped interior, and the positron
     // spectrum has no endpoint check at all.
     // Bremsstrahlung is close to a 1/k spectrum, so the CDF of a correct
     // sampler tracks u = ln(k/k_min)/ln(k_max/k_min).  The residual is the
     // Bethe-Heitler shape factor and is real physics, not error: it is largest
-    // at low energy and shrinks as the spectrum hardens (measured 0.21 -> 0.17
-    // -> 0.13 over 1 -> 5 -> 20 MeV).  So rather than a flat envelope, require
+    // at low energy and shrinks as the spectrum hardens. Require
     // that ordering as well -- a spectrum wrong at high energy could sit inside
     // a loose envelope but cannot reproduce the trend.  The two species are
     // then compared against each other, which is what actually guards the
@@ -526,8 +505,7 @@ int main(int argc, char** argv)
                             && std::abs(m2 / tsai_rms - 1.0) <= 0.05;
             check(ok, "brems_angle_tsai_" + fmt(e_mev) + "MeV",
                   "<gamma theta> = " + fmt(m1) + " (Tsai " + fmt(tsai_mean) + "), rms = "
-                      + fmt(m2) + " (Tsai " + fmt(tsai_rms)
-                      + ") (tol 5%; pre-fix exponential sampler, F8)");
+                      + fmt(m2) + " (Tsai " + fmt(tsai_rms) + ") (tol 5%)");
         }
     }
 
@@ -566,11 +544,11 @@ int main(int argc, char** argv)
         check(n_out == 0, "annihilation_support_" + fmt(e_mev) + "MeV",
               fmt(100.0 * n_out / std::max<long>(n_draws, 1))
                   + "% of draws outside the kinematic range ["
-                  + fmt(eps_lo) + ", " + fmt(eps_hi) + "] (pre-fix lab-beta support, F11)");
+                  + fmt(eps_lo) + ", " + fmt(eps_hi) + "]");
         check(std::abs(mean_eps / mean_ref - 1.0) <= 0.01,
               "annihilation_mean_fraction_" + fmt(e_mev) + "MeV",
               "sampled <eps> = " + fmt(mean_eps) + " vs Heitler " + fmt(mean_ref)
-                  + " (tol 1%; pre-fix constant-kernel 1/eps sampling, F11)");
+                  + " (tol 1%)");
     }
 
     // ---- Annihilation at rest, and the rejection accept draw -----------------
@@ -694,15 +672,9 @@ int main(int argc, char** argv)
         }
     }
 
-    // (The former "Moller lab-angle spec closure" block was a tautology on a
-    // local copy of the formula; the ENGINE's kinematics are now tested in
-    // rrea_charged_interleave_smoke.)
-
     // ---- Photon interaction channel selection --------------------------------
-    // Nothing exercised this before.  It always returns a valid enum, so a
-    // mis-normalised cumulative share would silently shift the Compton / pair /
-    // photoelectric mix -- and with it the photon-feedback gain -- while every
-    // downstream consumer kept working.  The shares come from
+    // A mis-normalised cumulative share shifts the Compton / pair /
+    // photoelectric mix and photon-feedback gain. The shares come from
     // PhotonProcessInverseLengths, which is public, so the inversion can be
     // checked directly rather than inferred: each boundary must fall exactly at
     // the cumulative rate fraction, and a fine u-sweep must reproduce the
@@ -1032,15 +1004,8 @@ int main(int argc, char** argv)
     }
 
     // ---- elastic model branch switch at 100 MeV ------------------------------
-    // SampleGsCosTheta picks Goudsmit-Saunderson at or below 100 MeV and
-    // WentzelVI strictly above, off separate frozen tables.  Every existing test
-    // sat far below the transition, so the high-energy branch had never run.
-    // The path-scaling sweep below now spans it, but that alone would not notice
-    // a broken selector: both tables satisfy the composition law, so a silent
-    // fallback to GS would still pass.  What pins the selector is that the two
-    // sides disagree across a single ulp -- the elastic MFP table carries a
-    // deliberate anchor pair there, with the screening parameter stepping about
-    // 11 percent.
+    // SampleGsCosTheta selects Goudsmit-Saunderson at or below 100 MeV and
+    // WentzelVI above it. An anchor pair across one ulp pins that selector.
     {
         double const transition_eV = 1.0e8;
         double const above_eV = std::nextafter(transition_eV, 1.0e9);
@@ -1169,10 +1134,7 @@ int main(int argc, char** argv)
                        << "MeV n=" << n << " mean(1-cos)=" << defl
                        << " chain=" << expect
                        << " ratio=" << (expect > 0.0 ? defl / expect : 0.0);
-                    // Band is tighter than the factor of 2 this started with:
-                    // the chain is now exact rather than quadrature-limited, so
-                    // the residual spread (0.78 to 1.03 across both species) is
-                    // table interpolation, not reference error.
+                    // The exact chain leaves table interpolation as the residual.
                     check(expect > 0.0 && defl > 0.65 * expect && defl < 1.5 * expect,
                           "GS mean deflection matches single-scatter chain", d1.str());
                     if (prev_defl > 0.0 && defl > 0.0) {
@@ -1203,7 +1165,7 @@ int main(int argc, char** argv)
     // the bundle pins this. The closure is
     //     restricted(E) + <T>(E)/lambda_hardMoller(E)  ==  unrestricted(E)
     // and NIST ESTAR gives the dry-air minimum as about 1.66 MeV cm^2/g near
-    // 1.2-1.5 MeV. At the manifest's reference density that is
+    // 1.2-1.5 MeV. At the configuration's reference density that is
     //     1.66 MeV cm^2/g * 1.20479e-3 g/cm^3 * 1e2 cm/m = 200.0 kV/m.
     // 2 percent is the honest bound: ESTAR's own tabulation is quoted to three
     // figures and the minimum is shallow.
@@ -1242,14 +1204,13 @@ int main(int argc, char** argv)
               "total collision stopping power matches NIST ESTAR dry air", d.str());
         check(best_energy_mev > 1.0 && best_energy_mev < 2.0,
               "collision stopping minimum sits where ESTAR puts it", d.str());
-        // The discrete term is the half that is easy to lose: it was hardwired
-        // to zero until 2026-07-25, which understated the drag by ~9 percent
-        // and made the local-runaway gate fire too easily.
+        // The discrete term is independently required; a structural zero would
+        // understate drag and make the local-runaway gate fire too easily.
         check(best_discrete_kv_per_m > 0.05 * best_restricted_kv_per_m,
               "discrete delta-ray drag is present, not a structural zero", d.str());
     }
 
-    // ---- Frozen-bundle quarter-point replay: every charged rate and drag ----
+    // ---- Production-bundle quarter-point replay: every charged rate and drag ----
     //
     // The bundle ships a Geant4-referenced holdout
     // (validation/charged_transport_quarterpoints_air.csv: 11 species-channel
@@ -1259,17 +1220,32 @@ int main(int argc, char** argv)
     // against the LOADED accessors so a wrong column, shifted grid, unit slip,
     // or wrong density exponent in any charged channel fails loudly.
     // reference_value is the independent Geant4 side; runtime_value is the
-    // generator's own frozen self-check and is deliberately unused.
+    // generator's own self-check and is deliberately unused.
     {
-        std::string const manifest_path(argv[1]);
-        std::size_t const cut = manifest_path.find_last_of("/\\");
+        std::string const config_path(argv[1]);
+        std::size_t const cut = config_path.find_last_of("/\\");
         std::string const validation_csv =
             (cut == std::string::npos ? std::string()
-                                      : manifest_path.substr(0, cut + 1))
-            + "validation/charged_transport_quarterpoints_air.csv";
-        std::ifstream stream(validation_csv);
-        check(static_cast<bool>(stream),
-              "quarterpoints holdout is present beside the manifest",
+                                      : config_path.substr(0, cut + 1))
+            + "validation/charged_transport_quarterpoints_air.csv.rtb";
+        auto const holdout = rrea::table_container::Read(validation_csv);
+        auto const holdout_energy =
+            rrea::table_container::Column(holdout, "energy_eV");
+        auto const holdout_reference =
+            rrea::table_container::Column(holdout, "reference_value");
+        auto const holdout_relerr =
+            rrea::table_container::Column(holdout, "relative_error");
+        auto const holdout_species =
+            rrea::table_container::TextColumn(holdout, "species");
+        auto const holdout_channel =
+            rrea::table_container::TextColumn(holdout, "channel");
+        std::size_t const holdout_rows = rrea::table_container::Rows(holdout);
+        check(holdout_energy.size() == holdout_rows
+                  && holdout_reference.size() == holdout_rows
+                  && holdout_relerr.size() == holdout_rows
+                  && holdout_species.size() == holdout_rows
+                  && holdout_channel.size() == holdout_rows,
+              "quarterpoints holdout columns agree with its row count",
               validation_csv);
 
         auto evaluate = [&tables](bool positron, std::string const& channel,
@@ -1316,22 +1292,14 @@ int main(int argc, char** argv)
         std::map<std::string, ChannelTally> tallies;
         long unknown_channels = 0;
         long total_rows = 0;
-        std::string line;
-        std::getline(stream, line);  // header
-        while (std::getline(stream, line)) {
-            if (line.empty()) { continue; }
-            std::istringstream fields(line);
-            std::string energy_s, species, channel, reference_s;
-            std::getline(fields, energy_s, ',');
-            std::getline(fields, species, ',');
-            std::getline(fields, channel, ',');
-            std::getline(fields, reference_s, ',');
-            std::string relerr_s;
-            std::getline(fields, relerr_s, ',');  // runtime_value (unused)
-            std::getline(fields, relerr_s, ',');
-            double const e_eV = std::stod(energy_s);
-            double const reference = std::stod(reference_s);
-            double const generation_relerr = std::abs(std::stod(relerr_s));
+        for (std::size_t row = 0; row < holdout_rows; ++row) {
+            std::string const& species = holdout_species[row];
+            std::string const& channel = holdout_channel[row];
+            double const e_eV = static_cast<double>(holdout_energy[row]);
+            double const reference = static_cast<double>(holdout_reference[row]);
+            double const generation_relerr =
+                std::abs(static_cast<double>(holdout_relerr[row]));
+            std::string const energy_s = std::to_string(e_eV);
             bool const positron = species == "positron";
             double const value = evaluate(positron, channel, e_eV, 1.0);
             auto& tally = tallies[species + "/" + channel];
@@ -1381,8 +1349,7 @@ int main(int argc, char** argv)
         // 11 species-channel curves is a schema property and stays pinned.  The
         // energy count is NOT: the charged grid carries onset anchors at the
         // cuts, so it moves whenever a bundle is regenerated at a different
-        // threshold.  Derive it, and additionally require every curve to sweep
-        // the same grid -- which the old fixed 67089 could not tell you.
+        // threshold. Derive it and require every curve to sweep the same grid.
         long rows_per_curve = tallies.empty() ? 0 : tallies.begin()->second.rows;
         bool uniform_grid = !tallies.empty() && rows_per_curve > 0;
         for (auto const& [key, tally] : tallies) {
@@ -1426,11 +1393,9 @@ int main(int argc, char** argv)
 
     if (g_failures > 0) {
         std::cout << "rrea_scattering_sampler_smoke: " << g_failures
-                  << " check(s) failed (pre-Phase-D failures are expected guard-rails: "
-                     "F1 Bhabha, F2 Moller tail, F8 Tsai angle, F11 annihilation, S4b brems)\n";
+                  << " check(s) failed\n";
         return EXIT_FAILURE;
     }
-    std::cout << "rrea_scattering_sampler_smoke passed manifest_sha256="
-              << tables.ManifestSha256() << "\n";
+    std::cout << "rrea_scattering_sampler_smoke passed\n";
     return EXIT_SUCCESS;
 }

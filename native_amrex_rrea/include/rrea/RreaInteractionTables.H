@@ -1,6 +1,8 @@
 #ifndef RREA_INTERACTION_TABLES_H
 #define RREA_INTERACTION_TABLES_H
 
+#include "rrea/RreaConstants.H"
+
 #include <AMReX_REAL.H>
 #include <AMReX_Vector.H>
 
@@ -59,7 +61,6 @@ struct RreaPositronTransportCoefficients {
 struct RreaInteractionTable {
     std::string name;
     std::string path;
-    std::string sha256;
     std::string value_column;
     std::string units;
     std::string interpolation = "loglog_linear";
@@ -202,15 +203,6 @@ struct RreaPairEmpiricalBlock {
     amrex::Vector<RreaPairEmpiricalRecord> training_records;
 };
 
-// Shared by the binary loader and native mutation tests.  Validation occurs
-// before a schema-6 table load can mutate runtime state or consume RNG draws.
-void ValidateRreaPairEmpiricalRecordContract(
-    RreaPairEmpiricalRecord const& record,
-    RreaPhotonChannel expected_channel,
-    amrex::Real expected_primary_energy_eV,
-    std::uint32_t flags,
-    std::array<std::uint32_t, 3> const& reserved_words);
-
 [[nodiscard]] bool RreaPairChannelHasPhaseSpace(
     amrex::Real photon_energy_eV,
     RreaPhotonChannel channel) noexcept;
@@ -223,8 +215,8 @@ void ValidateRreaPairEmpiricalRecordContract(
 
 class RreaInteractionTables {
 public:
-    // Only the frozen production schema-6 contract is accepted.
-    void Load(std::string const& manifest_path);
+    // Only the production schema-6 contract is accepted.
+    void Load(std::string const& config_path);
 
     [[nodiscard]] bool Loaded() const noexcept { return m_loaded; }
     [[nodiscard]] int SchemaVersion() const noexcept { return m_loaded ? 6 : 0; }
@@ -247,8 +239,8 @@ public:
     {
         return m_photon_feedback_enabled;
     }
-    // The manifest loader throws unless BOTH are declared true, so on any
-    // table-driven run these are 1; a manifest-less validation deck leaves
+    // The configuration loader throws unless BOTH are declared true, so on any
+    // table-driven run these are 1; a configuration-less validation deck leaves
     // them 0.  They are what the diagnostics report -- there is no deck knob.
     [[nodiscard]] bool PositronTransportEnabled() const noexcept
     {
@@ -258,18 +250,12 @@ public:
     // inside the window plus the interpolated values at both window edges.
     // Returns false when the table is absent/empty, the window is degenerate,
     // or either edge lies outside the table (no silent clipping). Used by the
-    // startup worst-case optical-depth guard
-    // (photon review 2026-07).
+    // startup worst-case optical-depth guard.
     [[nodiscard]] bool MinTableValueInRange(
         std::string const& name,
         amrex::Real lo_eV,
         amrex::Real hi_eV,
         amrex::Real& min_value) const noexcept;
-    [[nodiscard]] std::string const& ManifestSha256() const noexcept { return m_manifest_sha256; }
-    [[nodiscard]] std::map<std::string, std::string> const& TableSha256s() const noexcept
-    {
-        return m_table_sha256s;
-    }
 
     // Native probe API: uses the exact production interpolation implementation
     // and therefore shares its strict, endpoint-inclusive range contract.
@@ -282,11 +268,11 @@ public:
     [[nodiscard]] RreaPositronTransportCoefficients PositronTransportCoefficients(
         amrex::Real energy_eV, amrex::Real density_ratio) const;
 
-    [[nodiscard]] amrex::Real WAirEvPerIonPair() const noexcept { return m_w_air_eV_per_ion_pair; }
+    [[nodiscard]] amrex::Real WAirEvPerIonPair() const noexcept
+    {
+        return static_cast<amrex::Real>(mean_energy_per_ion_pair_air_eV);
+    }
     [[nodiscard]] amrex::Real ElectronCollisionLoss(
-        amrex::Real energy_eV,
-        amrex::Real density_ratio) const;
-    [[nodiscard]] amrex::Real ElectronEffectiveDrag(
         amrex::Real energy_eV,
         amrex::Real density_ratio) const;
     [[nodiscard]] amrex::Real ElectronHardMollerMeanFreePath(
@@ -309,7 +295,7 @@ public:
     // Air density these tables were generated at.  Every density_ratio argument
     // below means rho(z) divided by THIS, and by nothing else -- the RREA
     // threshold and the reduced ion mobility are quoted at different densities
-    // and must not reuse the same ratio.  Load() requires the manifest to
+    // and must not reuse the same ratio.  Load() requires the configuration to
     // declare it.
     [[nodiscard]] amrex::Real ReferenceDensityKgM3() const noexcept
     {
@@ -350,6 +336,9 @@ public:
     [[nodiscard]] amrex::Real ElectronBremsstrahlungMeanFreePath(
         amrex::Real energy_eV,
         amrex::Real density_ratio) const;
+    [[nodiscard]] amrex::Real ElectronTrackedBremsEnergyLoss(
+        amrex::Real energy_eV,
+        amrex::Real density_ratio) const;
     [[nodiscard]] amrex::Real SampleBremsstrahlungPhotonEnergy(
         amrex::Real primary_energy_eV,
         amrex::Real cdf_u) const;
@@ -371,7 +360,7 @@ public:
         amrex::Real cdf_u) const;
     [[nodiscard]] amrex::Real PhotoelectricElectronEnergy(amrex::Real photon_energy_eV) const;
     // Sauter-Gavrila photoelectron polar cos(theta) relative to the incident
-    // photon direction (sauter_gavrila_photoelectron_angle_2026_07).
+    // photon direction.
     // PhotoelectricAngle is inverted directly; the independent
     // PhotoelectricAzimuth draw is consumed only by the cone rotation at the
     // call site.
@@ -387,9 +376,6 @@ public:
         amrex::Real draw_lepton_polar,
         amrex::Real draw_lepton_azimuth) const;
     [[nodiscard]] amrex::Real PositronCollisionLoss(
-        amrex::Real energy_eV,
-        amrex::Real density_ratio) const;
-    [[nodiscard]] amrex::Real PositronEffectiveDrag(
         amrex::Real energy_eV,
         amrex::Real density_ratio) const;
     [[nodiscard]] amrex::Real PositronSoftRadiativeDrag(
@@ -438,20 +424,17 @@ private:
     bool m_positron_transport_enabled = false;
     std::string m_table_class;
     std::string m_transport_model;
-    std::string m_manifest_sha256;
-    amrex::Real m_w_air_eV_per_ion_pair = 33.97;
     amrex::Real m_hard_moller_secondary_threshold_eV = 0.0;
     amrex::Real m_brems_absolute_cutoff_eV = 0.0;
     amrex::Real m_reference_density_kg_m3 = 0.0;
     // Mean discrete delta-ray energy per hard-Moller event, on the hard-Moller
     // rate table's own energy grid. Filled once by Load().
     amrex::Vector<amrex::Real> m_hard_moller_mean_secondary_eV;
-    // One certified window for both charged species: the manifest declares a
+    // One certified window for both charged species: the configuration declares a
     // single charged_energy_range_eV.
     RreaCertifiedEnergyRange m_charged_certified_range;
     RreaCertifiedEnergyRange m_photon_certified_range;
     std::map<std::string, RreaInteractionTable> m_tables;
-    std::map<std::string, std::string> m_table_sha256s;
     amrex::Vector<RreaMollerCdfGroup> m_moller_cdf;
     std::map<std::string, amrex::Vector<RreaConditionalCdfGroup>> m_conditional_cdfs;
     amrex::Vector<RreaPhotoelectricSubshellCdfGroup> m_photoelectric_subshell_cdf;
@@ -468,26 +451,22 @@ private:
     amrex::Real m_gs_wentzel_transition_energy_eV = 0.0;
 };
 
-std::string RreaSha256File(std::string const& path);
-
-// ---- Low-energy electron closure (authenticated E/N table) ----------------
+// ---- Low-energy electron closure (measured-data E/N table) -----------------
 //
-// Field-dependent reduced FLUX mobility K0(E/N) and reference three-body
-// attachment frequency nu3_ref(E/N) for the en_table_flux_v1 /
-// en_table_attachment_v1 fluid models, loaded from a manifest+CSV bundle
-// whose bytes are bound by SHA-256 against a digest pinned in the run inputs
-// (the frozen transport-bundle integrity pattern).  Local coefficients are
-// K0/chi and nu3_ref*chi^2 with chi the Loschmidt-relative density ratio;
+// Field-dependent reduced FLUX mobility K0(E/N) and reference two-/three-body
+// attachment frequencies for the en_table_flux_v1 /
+// en_table_attachment_v1 fluid models, loaded directly from one semantic CSV.
+// Local coefficients are
+// K0/chi and nu2_ref*chi + nu3_ref*chi^2, with chi the density ratio;
 // the loader refuses a bundle whose reference density is not Loschmidt.
 //
 // Range policy is part of the loaded model, never silent: inside the
-// certified range interpolation is piecewise log-linear on the positive
+// valid-range interpolation is piecewise log-linear on the positive
 // quantities (exact at nodes); BELOW range the lowest node is held and the
 // caller counts it (the production geometry guarantees ~zero-field volume,
 // so a strict below-range abort could never run); ABOVE range the caller
-// must abort before committing any state.  The v1 data product declares a
-// zero two-body channel over its whole range, so the loader rejects a
-// nonzero two_body_frequency_ref_s column instead of carrying a dead field.
+// must abort before committing any state. The two-body onset is nonnegative
+// linear-in-log(E/N) across a zero bracket and log-linear once positive.
 //
 // Host-side only by design: every production fluid loop runs on CPU, and
 // coefficients are written into cell MultiFabs before any kernel reads them.
@@ -496,22 +475,23 @@ enum class RreaClosureRangeStatus { InRange, HeldBelow, AboveRange, Invalid };
 
 struct RreaElectronClosureCoefficients {
     amrex::Real k0_flux_ref_m2_per_vs = amrex::Real(0.0);
+    amrex::Real nu2_ref_per_s = amrex::Real(0.0);
     amrex::Real nu3_ref_per_s = amrex::Real(0.0);
+    amrex::Real longitudinal_diffusion_ref_m2_per_s = amrex::Real(0.0);
+    amrex::Real transverse_diffusion_ref_m2_per_s = amrex::Real(0.0);
 };
 
 class LowEnergyElectronClosure {
 public:
     LowEnergyElectronClosure() = default;
 
-    // Loads and fully validates the bundle: manifest digest match, schema
-    // version, model id, Loschmidt reference density, policy identifiers,
-    // artifact digest, exact CSV header, strictly increasing E/N nodes,
-    // finite positive coefficients, and the internal derivation identities
-    // k3 = W_F*eta/N^2, nu3_ref = k3*N0^2, K0 = W_F/(E/N*N0).  Throws
+    // Loads and fully validates one table: exact unit-bearing CSV header,
+    // strictly increasing E/N nodes, finite positive coefficients, and the
+    // internal derivation identities
+    // k2 = W_F*eta/N, nu2_ref = k2*N0, k3 = W_F*eta/N^2,
+    // nu3_ref = k3*N0^2, K0 = W_F/(E/N*N0). Throws
     // std::runtime_error on any violation.
-    static LowEnergyElectronClosure Load(
-        std::string const& manifest_path,
-        std::string const& expected_manifest_sha256);
+    static LowEnergyElectronClosure Load(std::string const& table_path);
 
     [[nodiscard]] bool Loaded() const noexcept { return !m_en_td.empty(); }
     [[nodiscard]] RreaElectronClosureCoefficients Evaluate(
@@ -526,10 +506,6 @@ public:
     {
         return m_model_id;
     }
-    [[nodiscard]] std::string const& ManifestSha256() const noexcept
-    {
-        return m_manifest_sha256;
-    }
     [[nodiscard]] std::string const& InterpolationId() const noexcept
     {
         return m_interpolation_id;
@@ -540,10 +516,14 @@ private:
     std::vector<double> m_log_en_td;
     std::vector<double> m_k0_flux_ref;
     std::vector<double> m_log_k0_flux_ref;
+    std::vector<double> m_nu2_ref;
     std::vector<double> m_nu3_ref;
     std::vector<double> m_log_nu3_ref;
+    std::vector<double> m_longitudinal_diffusion_ref;
+    std::vector<double> m_log_longitudinal_diffusion_ref;
+    std::vector<double> m_transverse_diffusion_ref;
+    std::vector<double> m_log_transverse_diffusion_ref;
     std::string m_model_id;
-    std::string m_manifest_sha256;
     std::string m_interpolation_id;
 };
 

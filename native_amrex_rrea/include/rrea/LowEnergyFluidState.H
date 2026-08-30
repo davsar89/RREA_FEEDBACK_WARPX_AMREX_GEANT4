@@ -18,71 +18,84 @@ struct LowEnergyFluidConfig {
     double positive_ion_mobility_m2_per_vs = 2.0e-4;
     double negative_ion_mobility_m2_per_vs = 2.0e-4;
     bool ion_drift_enable = false;
-    // conduction_charge_persistence_fix: low-energy electrons must advect so
-    // the conduction (screening) charge accumulates in rho_fluid; the implicit
-    // beta = eps0 + dt*sigma field solve alone is memoryless.  Enabled by
-    // default because without it the self-consistent field never relaxes
-    // cumulatively.
+    // Low-energy electrons advect so the fluid charge update and the face
+    // current consumed by Ampere's law describe the same carrier motion.
     bool electron_drift_enable = true;
-    // Electron models: "absolute", "reduced_stp_density_scaled", or
-    // "en_table_flux_v1" (field-dependent flux mobility from the
-    // authenticated closure bundle; the caller supplies the evaluated cell
-    // mobility field, and this struct's scalar is unused).
+    // Electron models: "absolute" (constant mu, the smokes' analytic
+    // control) or "en_table_flux_v1", the production closure -- a
+    // field-dependent flux mobility mu(E/N) from the hybrid dry-air bundle,
+    // supplied by the caller as an evaluated cell field.  There is no
+    // density-only production arm: the table owns the E/N dependence.
     std::string electron_mobility_model = "absolute";
-    // Fail-closed scientific defaults (closure review 2026-08-16): the three
-    // fluid coefficients that carry the closure physics default to NaN so a
-    // direct engine invocation cannot silently acquire a stale historical
-    // pair; every deck that selects a model consuming one of them must state
-    // it, and validation only inspects the constants the selected model
-    // actually uses.
-    double electron_reduced_mobility_stp_m2_per_vs =
-        std::numeric_limits<double>::quiet_NaN();
     std::string ion_mobility_model = "absolute";
-    double positive_ion_reduced_mobility_stp_m2_per_vs = 1.4e-4;
-    double negative_ion_reduced_mobility_stp_m2_per_vs = 1.9e-4;
-    double ion_mobility_density_ratio_floor = 0.05;
+    double positive_ion_reduced_mobility_stp_m2_per_vs = 0.0;
+    double negative_ion_reduced_mobility_stp_m2_per_vs = 0.0;
+    double ion_mobility_density_ratio_floor = 0.0;
     double ion_drift_cfl = 0.5;
     double transport_density_ratio = 1.0;
     double attachment_frequency_s = 2.0e6;
-    // density_scaled_fluid_coefficients (EM/fluid review 2026-07): with
-    // attachment_model = "density_scaled" the per-cell attachment frequency is
-    //     nu(rho) = attachment_nu2_stp_s * rho + attachment_nu3_stp_s * rho^2
-    // (two-body dissociative + three-body, both quoted at STP), replacing the
-    // constant attachment_frequency_s.  "constant" keeps the legacy behavior
-    // bit-exactly.  "en_table_attachment_v1" consumes a caller-evaluated
-    // field-dependent frequency field instead and bypasses both scalars and
-    // the density-only attachment cache.
+    // Attachment models: "constant" applies attachment_frequency_s
+    // everywhere (the smokes' analytic control); "en_table_attachment_v1" is
+    // the production closure and consumes a caller-evaluated nu(E/N, rho)
+    // cell field, including its two- and three-body density dependence.
     std::string attachment_model = "constant";
-    double attachment_nu2_stp_s = std::numeric_limits<double>::quiet_NaN();
-    double attachment_nu3_stp_s = std::numeric_limits<double>::quiet_NaN();
-    double recombination_coefficient_m3_per_s = 0.0;
-    // thread_transport_2026_07: OpenMP thread count for the ion-drift
-    // finite-volume substep only (0 = follow the global OpenMP setting).
-    // The substep is a pure stencil update with tile-disjoint writes and no
-    // reductions, so the result is bitwise-identical for any value.
-    int omp_threads = 0;
+    // Effective room-temperature dry-air chemistry.  Keep electron-ion and
+    // ion-ion pair losses separate: they consume different species even
+    // though both conserve charge exactly.
+    double electron_ion_recombination_coefficient_m3_per_s = 0.0;
+    double ion_ion_recombination_coefficient_m3_per_s = 0.0;
+    // Collisional detachment n_neg -> n_e + M (charge conserving). Default 0
+    // because the active closure has no source-validated detachment rate; the
+    // channel remains available for an explicitly justified study value.
+    double detachment_frequency_s = 0.0;
 };
 
 // Rank-local realized-E/N accounting from one closure cell-field build.
 // Callers reduce across ranks and must abort on above_range/invalid before
-// committing any state; held_below counts the declared hold-lowest-node
-// policy in action and is reporting, not an error.
+// committing any state.  Integrated and peak activity measures distinguish
+// quiet cells below a table endpoint from active plasma.  The production v3
+// endpoint is the measured zero-field asymptote, so holding it is physical;
+// the fractions remain useful for tables whose endpoint is not an asymptote.
+// The conductivity proxy omits qe because it cancels in held/total ratios.
 struct LowEnergyClosureFieldDiagnostics {
     double min_en_td = std::numeric_limits<double>::max();
     double max_en_td = 0.0;
     long held_below_cells = 0;
     long above_range_cells = 0;
     long invalid_cells = 0;
+    double max_above_range_en_td = -1.0;
+    int max_above_range_i = -1;
+    int max_above_range_j = -1;
+    double max_above_range_electron_density_m3 = 0.0;
+    double max_above_range_source_rate_m3_s = 0.0;
+    double max_above_range_conductivity_proxy_per_m_v_s = 0.0;
+    double electron_count = 0.0;
+    double held_below_electron_count = 0.0;
+    double electron_source_rate_per_s = 0.0;
+    double held_below_electron_source_rate_per_s = 0.0;
+    double electron_conductivity_proxy_m2_per_v_s = 0.0;
+    double held_below_electron_conductivity_proxy_m2_per_v_s = 0.0;
+    double max_electron_density_m3 = 0.0;
+    double max_held_below_electron_density_m3 = 0.0;
+    double max_electron_source_rate_m3_s = 0.0;
+    double max_held_below_electron_source_rate_m3_s = 0.0;
+    double max_electron_conductivity_proxy_per_m_v_s = 0.0;
+    double max_held_below_electron_conductivity_proxy_per_m_v_s = 0.0;
 };
 
-// Phase-1/2/3 closure evaluation (external review 2026-08-16): from the
-// complete cell-centered field magnitude |E| = hypot(Er, Ez) and the
+// Closure evaluation from the complete cell-centered field magnitude
+// |E| = hypot(Er, Ez) and the
 // Loschmidt-relative density ratio chi, evaluate E/N = |E|*1e21/(chi*N0) and
-// write the LOCAL coefficients mu_e = K0(E/N)/chi [m^2/Vs] and
-// nu_att = nu3_ref(E/N)*chi^2 [1/s] into cell fields (either output may be
-// null when its model is inactive).  No mobility floor enters E/N: chi is
+// write the LOCAL coefficients mu_e = K0(E/N)/chi [m^2/Vs],
+// nu_att = nu2_ref(E/N)*chi + nu3_ref(E/N)*chi^2 [1/s], and the RZ tensor
+// D = D_T I + (D_L-D_T) b b with b = E/|E| and D_L,D_T ~ 1/chi.
+// Any output may be null when its model is inactive.  The tensor output has
+// components (Drr, Drz, Dzz); at exactly zero field it becomes D_T I because
+// no preferred direction exists.  No mobility floor enters E/N: chi is
 // validated positive and a nonpositive/nonfinite chi or field is counted in
-// diagnostics.invalid_cells.  Outputs need >= 1 ghost cell; valid cells are
+// diagnostics.invalid_cells.  Optional electron-density and source fields
+// supply activity weights for the counted lower-asymptote hold; they do not
+// alter either coefficient.  Outputs need >= 1 ghost cell; valid cells are
 // written and FillBoundary supplies the rest, so the face-transport stencil
 // never reads fabricated out-of-domain physics.
 void BuildElectronClosureCellFields(
@@ -92,8 +105,11 @@ void BuildElectronClosureCellFields(
     amrex::MultiFab const* density_ratio,
     double scalar_density_ratio,
     LowEnergyElectronClosure const& closure,
+    amrex::MultiFab const* electron_density,
+    amrex::MultiFab const* electron_source_rate,
     amrex::MultiFab* mu_e_cell,
     amrex::MultiFab* nu_att_cell,
+    amrex::MultiFab* electron_diffusion_tensor_cell,
     LowEnergyClosureFieldDiagnostics& diagnostics);
 
 struct LowEnergyCarrierDriftDiagnostics {
@@ -101,7 +117,10 @@ struct LowEnergyCarrierDriftDiagnostics {
     double cfl_dt_s = 1.0e300;
     int substeps = 0;
     double max_outgoing_cfl = 0.0;
-    double max_normalized_continuity_residual = 0.0;
+    double unlimited_max_outgoing_cfl = 0.0;
+    double min_outflow_scale = 1.0;
+    double limited_outflow_fraction = 0.0;
+    double limited_electron_number_fraction = 0.0;
     double positive_ion_center_r_m = 0.0;
     double positive_ion_center_z_m = 0.0;
     double positive_ion_initial_center_z_m = 0.0;
@@ -110,6 +129,26 @@ struct LowEnergyCarrierDriftDiagnostics {
     double negative_ion_center_z_m = 0.0;
     double density_ratio_at_positive_ion_center = 1.0;
     double mu_pos_at_positive_ion_center_m2_per_vs = 0.0;
+};
+
+// A density below this value is transported as vacuum, but remains stored in
+// the conservative carrier and charge state.  Even if the entire canonical
+// 10-km-radius by 7-km domain were filled at this density, it would contain
+// only 2.2e-18 carriers.  This is a numerical representation rule, not a
+// configurable physical model parameter.
+inline constexpr double carrier_transport_vacuum_density_m3 = 1.0e-30;
+
+struct LowEnergyFaceTransportDiagnostics {
+    double max_face_conductivity_siemens_per_m = 0.0;
+    double max_explicit_diffusion_number = 0.0;
+};
+
+// Optional audit of independently written nodal-face copies immediately
+// before OverrideSync. Production leaves this disabled; decomposition tests
+// use it to prove that synchronization is canonicalization, not a hidden
+// physics selection between disagreeing copies.
+struct LowEnergyFaceSyncDiagnostics {
+    double max_pre_sync_duplicate_difference = 0.0;
 };
 
 struct LowEnergyFluidHistoricalState {
@@ -149,11 +188,20 @@ public:
     // caller owns evaluation, range policy, and finite/nonnegative
     // validation of the field (BuildElectronClosureCellFields), it must be
     // non-null exactly when that model is selected, and the table path never
-    // reads the density-only attachment cache.
+    // reads the density-only attachment cache.  clear_sources=false retains
+    // the outer-step rates for another fractional reaction interval.
     void UpdateFromIonizationSource(
         double dt,
         LowEnergyFluidConfig const& config,
         amrex::MultiFab const* density_ratio = nullptr,
+        amrex::MultiFab const* attachment_frequency_cell = nullptr,
+        bool clear_sources = true);
+    // Spectral-rate bound for the local reaction Jacobian,
+    //   nu_att + nu_det + alpha_ei(ne+n_pos) + alpha_ii(n_pos+n_neg),
+    // used only to choose/check the reaction/transport splitting interval.
+    // Exact channel solves remain in UpdateFromIonizationSource.
+    double MaxReactionFrequency(
+        LowEnergyFluidConfig const& config,
         amrex::MultiFab const* attachment_frequency_cell = nullptr);
     // FluidChargeDensity is an independently persisted conservative variable.
     // After a caller directly changes any carrier density, call
@@ -163,43 +211,45 @@ public:
     // collect_center_diagnostics gates the
     // post-drift center-of-mass sweep (a pure-diagnostic full-mesh pass with
     // global reductions, consumed only by the reduced CSV on diag steps).
-    // The initial-center latch always runs until it is set so
-    // positive_ion_initial_center_z_m keeps its historical first-step value.
-    // Freeze the post-chemistry carrier state used by the full-step implicit
-    // field/current pair.  Every Picard trial is built from this same state.
-    void PrepareImplicitCarrierDrift(
+    // The initial-center latch runs until it captures the first-step value.
+    // Freeze the post-chemistry state used by the explicit conservative
+    // carrier flux and its identical Maxwell current.
+    void PrepareExplicitCarrierTransport(
         amrex::Geometry const& geom,
         LowEnergyFluidConfig const& config,
         amrex::MultiFab const* density_ratio = nullptr);
-    // Build physical face conductivity, per-species number flux (components
-    // +ion, -ion, electron), and donor markers from a physical face E field.
-    // The same number flux is later consumed by ApplyImplicitCarrierDrift.
-    // electron_mobility_cell is the en_table_flux_v1 binding (non-null
-    // exactly when that model is selected, >= 1 filled ghost cell, finite
-    // and nonnegative): the same evaluated cell mobility feeds the face
-    // average used by BOTH the number flux and the face conductivity, so the
-    // transport-current/elliptic-current identity survives the table model.
-    void BuildImplicitFaceTransport(
+    // Governing face law for species s:
+    //   Gamma_s = sign(q_s) mu_s E n_upwind - delta_se D.grad(n_e).
+    // Values 0 < n <= carrier_transport_vacuum_density_m3 are read as vacuum
+    // by this flux law only; the stored conservative state is never erased.
+    // The same Gamma is consumed by ApplyExplicitCarrierTransport and Maxwell.
+    // electron_mobility_cell and electron_diffusion_tensor_cell are the
+    // en_table_flux_v1 bindings (non-null exactly when that model is selected,
+    // >= 1 filled ghost cell).  The same drift-plus-diffusion number flux is
+    // consumed by the density update and by Maxwell current; diffusion is
+    // never folded into sigma*E.
+    LowEnergyFaceTransportDiagnostics BuildExplicitFaceTransport(
+        double dt,
         amrex::Geometry const& geom,
         amrex::Array<amrex::MultiFab const*, AMREX_SPACEDIM> const& face_efield,
         LowEnergyFluidConfig const& config,
-        amrex::Array<amrex::MultiFab*, AMREX_SPACEDIM> const& face_sigma,
         amrex::Array<amrex::MultiFab*, AMREX_SPACEDIM> const& face_number_flux,
-        amrex::Array<amrex::MultiFab*, AMREX_SPACEDIM> const& face_donor,
-        amrex::MultiFab const* electron_mobility_cell = nullptr);
-    // Apply one finite-volume update from the exact converged face fluxes.
-    // This routine never subcycles: an excessive multidimensional outgoing
-    // CFL is a consistency error and fails closed before modifying densities.
-    void ApplyImplicitCarrierDrift(
+        amrex::MultiFab const* electron_mobility_cell = nullptr,
+        amrex::MultiFab const* electron_diffusion_tensor_cell = nullptr);
+    // Finite-volume update:
+    //   n_s^(k+1) = n_s^k - dt/V sum_faces(Gamma_s A).
+    // A conservative donor-cell scale caps the total outgoing Courant number;
+    // the limited shared face flux is also the current consumed by Maxwell.
+    void ApplyExplicitCarrierTransport(
         double dt,
         amrex::Geometry const& geom,
-        amrex::Array<amrex::MultiFab const*, AMREX_SPACEDIM> const& face_number_flux,
+        amrex::Array<amrex::MultiFab*, AMREX_SPACEDIM> const& face_number_flux,
         LowEnergyFluidConfig const& config,
         amrex::MultiFab const* density_ratio = nullptr,
-        bool collect_center_diagnostics = true);
-    // Cell sigma/tau_m stay diagnostic (only FACE sigma enters the solve),
-    // but they must describe the same closure: the en_table_flux_v1 model
-    // passes the same evaluated cell mobility here as the face build uses.
+        bool collect_center_diagnostics = true,
+        LowEnergyFaceSyncDiagnostics* face_sync_diagnostics = nullptr);
+    // Cell sigma/tau_m stay diagnostic.  The en_table_flux_v1 model passes the
+    // same evaluated cell mobility here as the face flux uses.
     void ComputeConductivity(
         LowEnergyFluidConfig const& config,
         amrex::MultiFab const* density_ratio = nullptr,
@@ -253,22 +303,12 @@ private:
     double m_last_reaction_charge_residual = 0.0;
     bool m_positive_ion_initial_center_set = false;
     double m_positive_ion_initial_center_z_m = 0.0;
-    // Persist only the frozen carrier/density state used by production
-    // Picard iterations.  The compatibility cell-field wrapper owns its
-    // temporary cell-to-face interpolation storage locally.
-    std::unique_ptr<amrex::MultiFab> m_drift_old_pos;
-    std::unique_ptr<amrex::MultiFab> m_drift_old_neg;
-    std::unique_ptr<amrex::MultiFab> m_drift_old_ele;
-    std::unique_ptr<amrex::MultiFab> m_drift_den_g;
-    bool m_implicit_drift_prepared = false;
-    // Cached density-scaled attachment factors (components: 0 = decay,
-    // 1 = source factor); valid while (dt, density-ratio field) are unchanged.
-    std::unique_ptr<amrex::MultiFab> m_attach_factors;
-    double m_attach_cache_dt = -1.0;
-    amrex::MultiFab const* m_attach_cache_density = nullptr;
-    double m_attach_cache_nu2 = -1.0;
-    double m_attach_cache_nu3 = -1.0;
-    double m_attach_cache_scalar_ratio = -1.0;
+    // Frozen post-chemistry state for one explicit face-transport update.
+    std::unique_ptr<amrex::MultiFab> m_transport_old_pos;
+    std::unique_ptr<amrex::MultiFab> m_transport_old_neg;
+    std::unique_ptr<amrex::MultiFab> m_transport_old_ele;
+    std::unique_ptr<amrex::MultiFab> m_transport_den_g;
+    bool m_explicit_transport_prepared = false;
 };
 
 }  // namespace rrea

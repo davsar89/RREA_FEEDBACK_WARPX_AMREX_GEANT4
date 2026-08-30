@@ -8,6 +8,8 @@
 // inlining/FMA divergence between the tested and the shipped code.
 
 #include "RreaParticleInteraction.H"
+#include "rrea/RreaLorentzPush.H"
+#include "rrea/RreaSeedSchedule.H"
 
 #include <AMReX.H>
 #include <AMReX_Algorithm.H>
@@ -22,7 +24,7 @@
 namespace rrea::warpx {
 
 // Classification of the frozen-rate channel revalidation at a sampled event
-// depth (threshold_null_event_2026_07): open at the event -> proceed; closed
+// depth: open at the event -> proceed; closed
 // at the event but open at the frozen substep-start energy -> explicit
 // unbiased null event (continuous drag legitimately carried the particle
 // across the channel-opening boundary); closed at both -> the selection
@@ -46,6 +48,95 @@ RreaClassifyChargedChannelRevalidation(
 // stop would book its sources on the excluded half-open face (which the
 // collective transaction validator turns into an abort after every rank has
 // finished transport).
+// Per-channel hazard rate, in inverse metres: what one discrete channel
+// contributes to the competing-risk optical depth.
+//
+//     1/lambda = 1 / mfp   channel open and mfp > 0
+//              = 0         otherwise
+//
+// The gate is exact rather than a small rate, so the hazard inversion can
+// never select a closed channel; and it SHORT-CIRCUITS, so a closed channel
+// never queries a table outside the domain where that channel is defined.
+// The mean free path therefore arrives as a nullary callable, not a value.
+//
+// One owner.  This construction was written out at seven sites across the
+// electron, positron and newborn phases; a gate or an inversion drifting at
+// any one of them would silently have given a particle's secondaries
+// different physics from the particle itself.  Deliberately takes no state
+// of its own: the callers hold mutable per-substep frozen energies and gate
+// flags, and capturing those here by value would freeze them at their
+// pre-substep values.
+template <typename MeanFreePath>
+[[nodiscard]] inline amrex::Real RreaChannelInverseLength(
+    bool channel_open, MeanFreePath&& mean_free_path_m)
+{
+    if (!channel_open) {
+        return amrex::Real(0.0);
+    }
+    amrex::Real const mfp = mean_free_path_m();
+    return mfp > amrex::Real(0.0) ? amrex::Real(1.0) / mfp : amrex::Real(0.0);
+}
+
+// Path-averaged field over one sub-interval of a transport chord: the work
+// the parallel field did along it, and the mean E and B the impulse uses.
+struct RreaPathFieldSubRange {
+    amrex::Real work_eV = 0.0;
+    amrex::Real avg_ex_v_per_m = 0.0;
+    amrex::Real avg_ey_v_per_m = 0.0;
+    amrex::Real avg_ez_v_per_m = 0.0;
+    amrex::Real avg_bx_t = 0.0;
+    amrex::Real avg_by_t = 0.0;
+    amrex::Real avg_bz_t = 0.0;
+    amrex::Real length_m = 0.0;
+};
+
+// One half-step field impulse (Strang), shared by the electron, positron and
+// newborn charged paths.  Energy comes STRICTLY from the line-integral work:
+// the vector impulse only rotates the direction -- physically turning a
+// backward-scattered lepton around -- after which the magnitude is
+// renormalized to the running kinetic energy, so direction and energy can
+// never disagree.  Returns the half-step work in eV for the callers that keep
+// a field-work ledger.
+[[nodiscard]] inline amrex::Real RreaApplyChargedFieldHalfKick(
+    RreaPathFieldSubRange const& field_range,
+    amrex::Real half_dt_s,
+    amrex::Real charge_sign,
+    amrex::Real& kinetic_energy_eV,
+    amrex::Real& dir_x,
+    amrex::Real& dir_y,
+    amrex::Real& dir_z)
+{
+    amrex::Real const u_mag =
+        rrea::RreaElectronProperVelocityFromKineticEv(kinetic_energy_eV);
+    amrex::Real const impulse_scale =
+        charge_sign
+        * (amrex::Real(kRreaSpeedOfLightMPerS) * amrex::Real(kRreaSpeedOfLightMPerS)
+           / amrex::Real(kRreaElectronRestEnergyEv))
+        * half_dt_s;
+    amrex::Real const ux_minus =
+        u_mag * dir_x + impulse_scale * field_range.avg_ex_v_per_m;
+    amrex::Real const uy_minus =
+        u_mag * dir_y + impulse_scale * field_range.avg_ey_v_per_m;
+    amrex::Real const uz_minus =
+        u_mag * dir_z + impulse_scale * field_range.avg_ez_v_per_m;
+    auto const rotated = rrea::RreaBorisMagneticRotate(
+        {ux_minus, uy_minus, uz_minus}, impulse_scale,
+        field_range.avg_bx_t, field_range.avg_by_t, field_range.avg_bz_t);
+    amrex::Real const ux = rotated.x;
+    amrex::Real const uy = rotated.y;
+    amrex::Real const uz = rotated.z;
+    amrex::Real const norm = std::sqrt(ux * ux + uy * uy + uz * uz);
+    if (norm > amrex::Real(0.0) && std::isfinite(static_cast<double>(norm))) {
+        dir_x = ux / norm;
+        dir_y = uy / norm;
+        dir_z = uz / norm;
+    }
+    amrex::Real const half_work_eV = amrex::Real(0.5) * field_range.work_eV;
+    kinetic_energy_eV =
+        amrex::max(amrex::Real(0.0), kinetic_energy_eV + half_work_eV);
+    return half_work_eV;
+}
+
 [[nodiscard]] inline bool RreaChargedStopIsEscape(
     bool path_exits_domain,
     amrex::Real path_fraction,
@@ -99,6 +190,89 @@ inline void RreaPartitionContinuousIonPairs(
         }
         emit(amrex::Real(0.5) * (begin + end), pair_weight);
     }
+}
+
+// Continuous drag over one event-free chord segment -- the one owner for the
+// electron, positron and newborn loops. Governing law:
+//
+//     dE = Int_segment (L_col,restricted + L_soft,rad) n(l) dl,
+//
+// capped so the tracked energy never crosses the charged cutoff: the
+// limiter shortens the segment at the crossing and the plan promotes the
+// loss to exactly E - E_cut (terminal handoff owns the residual).  Ion
+// pairs are dE_col / W_air, prorated by RreaPartitionContinuousIonPairs.
+// Tracked hard-transfer and hard-brems losses stay DISCRETE: hard_stop
+// feeds only the ledger's mean-rate partition (pass a zero callable where
+// the policy is per-event, e.g. positron Bhabha).  Callers own the ledger
+// records, the ion-pair emit sink, and the energy update, all from the
+// returned plan; on !limit_valid the caller must fail closed.
+struct RreaContinuousDragSegmentPlan {
+    amrex::Real effective_end_fraction = amrex::Real(0.0);
+    bool applied = false;      // guard passed and a segment was planned
+    bool limit_valid = true;   // false: no finite monotone cutoff point
+    bool reaches_cutoff = false;
+    amrex::Real drag_loss_eV = amrex::Real(0.0);
+    amrex::Real collision_loss_eV = amrex::Real(0.0);
+    amrex::Real soft_radiative_loss_eV = amrex::Real(0.0);
+    amrex::Real hard_transfer_loss_eV = amrex::Real(0.0);
+    amrex::Real raw_collision_loss_eV = amrex::Real(0.0);
+};
+
+template <typename Integrate, typename CollisionStop, typename SoftStop,
+          typename HardStop>
+[[nodiscard]] inline RreaContinuousDragSegmentPlan
+RreaPlanContinuousDragSegment(
+    amrex::Real begin_fraction,
+    amrex::Real end_fraction,
+    amrex::Real kinetic_energy_eV,
+    amrex::Real stopping_energy_eV,
+    amrex::Real low_energy_cutoff_eV,
+    Integrate&& integrate,
+    CollisionStop&& collision_stop,
+    SoftStop&& soft_stop,
+    HardStop&& hard_stop)
+{
+    RreaContinuousDragSegmentPlan plan;
+    plan.effective_end_fraction = begin_fraction;
+    if (!(end_fraction > begin_fraction)
+        || !(kinetic_energy_eV > amrex::Real(0.0))
+        || stopping_energy_eV < low_energy_cutoff_eV) {
+        return plan;
+    }
+    auto total_stop = [&](amrex::Real chi) {
+        return collision_stop(chi) + soft_stop(chi);
+    };
+    auto const limit = RreaLimitContinuousSegmentAtCutoff(
+        begin_fraction, end_fraction, kinetic_energy_eV,
+        low_energy_cutoff_eV,
+        [&](amrex::Real requested_end_fraction) {
+            return integrate(begin_fraction, requested_end_fraction,
+                             total_stop);
+        });
+    if (!limit.valid) {
+        plan.limit_valid = false;
+        return plan;
+    }
+    plan.applied = true;
+    plan.reaches_cutoff = limit.reaches_cutoff;
+    plan.effective_end_fraction = limit.effective_end_fraction;
+    plan.raw_collision_loss_eV = integrate(
+        begin_fraction, plan.effective_end_fraction, collision_stop);
+    amrex::Real const raw_soft_eV = integrate(
+        begin_fraction, plan.effective_end_fraction, soft_stop);
+    amrex::Real const available_eV = amrex::max(
+        amrex::Real(0.0), kinetic_energy_eV - low_energy_cutoff_eV);
+    plan.drag_loss_eV = limit.reaches_cutoff
+        ? available_eV
+        : amrex::min(plan.raw_collision_loss_eV + raw_soft_eV, available_eV);
+    plan.collision_loss_eV = amrex::min(
+        plan.raw_collision_loss_eV, plan.drag_loss_eV);
+    plan.soft_radiative_loss_eV = amrex::max(
+        amrex::Real(0.0), plan.drag_loss_eV - plan.collision_loss_eV);
+    plan.hard_transfer_loss_eV = amrex::min(
+        integrate(begin_fraction, plan.effective_end_fraction, hard_stop),
+        available_eV);
+    return plan;
 }
 
 inline void RreaNormalizeDirection(
@@ -174,9 +348,9 @@ inline void RreaSampleConeDirection(
 }
 
 // Inverse-transform Poisson sample from a single uniform, capped at k_max
-// (gs_elastic_upgrade_fix few-collision branch; mean < GsFewCollisionThreshold so
+// (few-collision branch; mean < GsFewCollisionThreshold so
 // exp(-mean) is safe).  Callers set k_max = ceil(3*threshold) so P(K > k_max) ~
-// 1e-6 no matter how the manifest configures the threshold -- no silent
+// 1e-6 no matter how the transport configuration configures the threshold -- no silent
 // truncation.  Consumes exactly one uniform regardless of k_max.
 inline int RreaPoissonSampleCapped(amrex::Real mean, amrex::Real u, int k_max)
 {
@@ -209,9 +383,7 @@ inline amrex::Real RreaMollerSecondaryCosThetaLab(
         return amrex::Real(1.0);
     }
     // Free-electron Moller two-body lab kinematics for an initially resting
-    // target electron.  This replaces the former collinear-secondary shortcut,
-    // which made every hard secondary immediately field-aligned and strongly
-    // over-multiplied near threshold.
+    // target electron.
     amrex::Real const value = secondary_kinetic_eV
         * (primary_kinetic_eV + amrex::Real(2.0) * me_c2_eV)
         / (primary_kinetic_eV * (secondary_kinetic_eV + amrex::Real(2.0) * me_c2_eV));
@@ -392,8 +564,8 @@ inline void RreaRunChargedEventInterleave(
                   "the uncommitted transaction is rejected");
         }
         // Refreeze: rates and the sampled exponential depth use the SURVIVOR
-        // energy of the previous event, re-taken every iteration.  Hoisting
-        // this out of the loop is the historical dt-collapse bug.
+        // energy of the previous event, re-taken every iteration. Hoisting
+        // this out of the loop incorrectly reuses a pre-event rate.
         amrex::Real const frozen_energy_eV = kinetic_energy_eV;
         std::array<amrex::Real, 3> const taus = channel_taus(
             frozen_energy_eV, remaining_begin_fraction, subcycle_end);

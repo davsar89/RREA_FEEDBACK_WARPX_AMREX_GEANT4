@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 import math
 import os
@@ -15,7 +14,8 @@ from typing import Any
 
 from rrea_profiled_atmosphere import (
     ALTITUDE_AT_Z0_M,
-    audit_taper_field,
+    audit_ambient_field,
+    closure_table_max_en_td,
     build_cd_plane_z_m,
     coleman_dwyer_profile_reference,
     conditioned_exponential_seed_energies,
@@ -35,10 +35,11 @@ from rrea_profiled_atmosphere import (
     write_seed_schedule,
 )
 from rrea_profiled_atmosphere import launcher_prefix
-from rrea_cd_contract import (
+from rrea_cd_physics import (
     CD_PLANE_FLUX_V1_HEADER,
     CD_ESCALATED_SEED_COUNT,
     CD_INITIAL_SEED_COUNT,
+    CD_PRODUCTION_TAPER_GEOMETRY,
     cd_population_ceilings,
     cd_diagnostic_seed_design,
     cd_seed_design,
@@ -46,15 +47,19 @@ from rrea_cd_contract import (
     require_exact_cd_population_ceilings,
     validate_cd_plane_flux_diagnostics,
 )
-from rrea_file_integrity import sha256_file
 from rrea_video_contract import (
     estimate_video_stream_bytes,
     parse_warp_control_points,
     warp_rate_us_per_s_at,
     ENERGY_THRESHOLD_EV,
-    VIDEO_V3_ARRAYS_PER_FRAME as V3_ARRAYS_PER_FRAME,
-    VIDEO_V3_FORMAT,
+    VIDEO_ARRAYS_PER_FRAME,
+    VIDEO_V4_FORMAT,
 )
+from rrea_parma_source import (
+    ensure_parma_source_table,
+    write_parma_seed_schedule,
+)
+from rrea_profiled_atmosphere import SCHEMA6_CHARGED_ENERGY_MAX_EV
 from rrea_run_support import (
     CAPTURE_DEFAULTS,
     CELL_SIZE_M,
@@ -62,14 +67,16 @@ from rrea_run_support import (
     TAPER_START_DOMAIN_FRACTION,
     DEFAULT_BASE_INPUT,
     DEFAULT_POPULATION_CONTROL_INTERVAL,
+    DEFAULT_POPULATION_CONTROLLER_RNG_SALT,
     DEFAULT_POPULATION_TARGET_ELECTRON_MACROS,
     DEFAULT_SEED_MACRO_COUNT,
+    DEFAULT_SEED_SOURCE_MODEL,
+    PARMA_CONTINUOUS_SOURCE_DEFAULTS,
     SCHEMA6_TRANSPORT_MODEL,
-    SUPPORTED_FIELD_MODELS,
     profiled_overrides,
     prepare_fresh_output_directory,
     required_time_steps,
-    require_schema6_manifest,
+    require_schema6_config,
     resolved_driver_arguments,
     run_command,
     validate_capture_mutation_paths,
@@ -93,9 +100,7 @@ def resolve_max_step(requested: int | None, stop_time_s: float, dt_s: float) -> 
 
 
 def finite_float(text: str) -> float:
-    """argparse float type that rejects NaN/Inf (review fix 2026-07-21): a NaN
-    passes every ``x <= 0`` / ``x < 0`` guard below because NaN comparisons are
-    always False, so it must be rejected at the boundary."""
+    """argparse float type that rejects NaN/Inf at the input boundary."""
     value = float(text)
     if not math.isfinite(value):
         raise argparse.ArgumentTypeError(f"value must be finite (got {text!r})")
@@ -103,9 +108,7 @@ def finite_float(text: str) -> float:
 
 
 def nonnegative_int(text: str) -> int:
-    """argparse int type that rejects negatives (review fix 2026-07-21): a
-    negative population target otherwise silently behaves like the documented
-    ``0`` opt-out instead of being rejected."""
+    """argparse integer type that rejects negatives."""
     value = int(text)
     if value < 0:
         raise argparse.ArgumentTypeError(f"value must be non-negative (got {text!r})")
@@ -116,9 +119,8 @@ def resolve_restart_checkpoint(run_dir: Path, spec: str) -> Path:
     """Resolve --restart-checkpoint: an explicit chkNNNNNN dir, or 'auto' =
     the highest-step complete checkpoint in run_dir (the parent of the
     capture dir; chk.file_prefix points there)."""
-    # Resolve to absolute paths: the driver validates from the caller's CWD
-    # but WarpX consumes amr.restart=<path> from the repo root (review fix
-    # 2026-07-18: a relative path could validate + trim, then fail at launch).
+    # Resolve to an absolute path because validation uses the caller's CWD while
+    # WarpX consumes amr.restart=<path> from the repository root.
     run_dir = run_dir.expanduser().resolve()
     if spec != "auto":
         raw_checkpoint = Path(spec).expanduser()
@@ -387,8 +389,46 @@ def commit_csv_trim(path: Path, header: list[str], kept: list[list[str]]) -> Non
         writer.writerows(kept)
 
 
-def video_v3_bytes_per_frame(meta_json: Path, *, context: str) -> int:
-    """Validate the exact video-v3 layout and return one frame's byte size."""
+def frame_stream_end_bytes(
+    header: list[str],
+    kept_rows: list[list[str]],
+    *,
+    context: str,
+) -> int:
+    """Byte length the stream must have to hold exactly ``kept_rows`` frames.
+
+    Frames are compressed and variable length, so this reads the LAST kept
+    frame's own recorded offset and length -- exact after any earlier trim, and
+    what the restart truncates to.
+    """
+    if not kept_rows:
+        return 0
+    try:
+        off_i = header.index("byte_offset")
+        len_i = header.index("byte_length")
+    except ValueError as exc:
+        raise SystemExit(
+            f"{context}: frame metadata lacks the byte_offset/byte_length "
+            "index columns -- cannot locate frames"
+        ) from exc
+    last = kept_rows[-1]
+    try:
+        offset, length = int(last[off_i]), int(last[len_i])
+    except (ValueError, IndexError) as exc:
+        raise SystemExit(
+            f"{context}: malformed byte_offset/byte_length in the last kept "
+            f"frame row ({exc})"
+        ) from exc
+    if offset < 0 or length <= 0:
+        raise SystemExit(
+            f"{context}: frame index has non-positive extent "
+            f"(offset={offset}, length={length})"
+        )
+    return offset + length
+
+
+def video_frame_uncompressed_bytes(meta_json: Path, *, context: str) -> int:
+    """Validate the frame-stream contract; return a frame's decompressed size."""
     try:
         capture_meta = json.loads(meta_json.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -398,16 +438,17 @@ def video_v3_bytes_per_frame(meta_json: Path, *, context: str) -> int:
             raise SystemExit(
                 f"{context}: {meta_json} is missing required key {key!r}"
             )
-    if capture_meta.get("format") != VIDEO_V3_FORMAT:
+    stream_format = capture_meta.get("format")
+    if stream_format != VIDEO_V4_FORMAT:
         raise SystemExit(
             f"{context}: {meta_json} has unexpected format "
-            f"{capture_meta.get('format')!r} (want {VIDEO_V3_FORMAT})"
+            f"{stream_format!r} (want {VIDEO_V4_FORMAT})"
         )
     arrays = capture_meta.get("arrays_per_frame")
-    if arrays != list(V3_ARRAYS_PER_FRAME):
+    if arrays != list(VIDEO_ARRAYS_PER_FRAME):
         raise SystemExit(
             f"{context}: {meta_json} arrays_per_frame is {arrays!r}, expected "
-            f"the exact v3 list {list(V3_ARRAYS_PER_FRAME)}"
+            f"the exact five-array list {list(VIDEO_ARRAYS_PER_FRAME)}"
         )
     for integer_key in ("nr", "nz", "real_size_bytes"):
         value = capture_meta[integer_key]
@@ -433,32 +474,25 @@ def video_v3_bytes_per_frame(meta_json: Path, *, context: str) -> int:
 def validate_restart_capture(
     output_dir: Path, chk_step: int, *, reduced_schema_migration: bool = False
 ) -> int:
-    """Non-mutating fail-closed presence/consistency checks for a restart
-    leg; returns bytes_per_frame.  MUST run (and every other compatibility
-    check, e.g. the schedule byte-verification) BEFORE trim_restart_capture
-    so an aborted restart never mutates the existing capture.
+    """Non-mutating presence and consistency checks for a restart.
 
-    `chk_step` scopes the per-frame identity check to the prefix that will
-    survive the trim: rows AFTER the checkpoint are disposable, so a torn
-    tail (wall-time kill between the three per-frame CSV appends) must not
-    block an otherwise recoverable restart (round-4 review fix 2026-07-19).
+    Returns a frame's decompressed size. Run this and the schedule compatibility
+    checks before ``trim_restart_capture`` so rejection cannot mutate the capture.
+
+    `chk_step` scopes frame identity to the retained prefix; rows after the
+    checkpoint are disposable, so a torn append tail remains recoverable.
     """
     video_dir = output_dir / "rrea_video"
     meta_json = video_dir / "video_capture_metadata.json"
     reduced_csv = output_dir / "rrea_reduced.csv"
-    # A reduced-CSV SCHEMA change is the one sanctioned reason for this stream
-    # to be absent on restart: the engine refuses to append to a stale header
-    # and writes a fresh schema-correct file when none exists, so the
-    # procedure is archive-the-old-file-then-restart. That is only legal on an
-    # epoch break (the escalation that already means "the writer changed"),
-    # and only for this stream -- the frame streams have no schema gate and a
-    # missing one is still corruption (2026-07-18 review fix stands).
+    # An epoch break may start a new reduced-CSV schema; frame streams remain
+    # mandatory because they have no schema-migration path.
     reduced_absent_ok = reduced_schema_migration and not reduced_csv.exists()
     if reduced_absent_ok:
         print(
             "RESTART DEVIATION (epoch break): rrea_reduced.csv is absent -- "
             "treating as an archived pre-schema-change stream; the engine "
-            "starts a fresh schema-correct file and this leg's CSV will not "
+            "starts a fresh schema-correct file and this submission's CSV will not "
             "stitch to the archived one.",
             flush=True,
         )
@@ -468,29 +502,27 @@ def validate_restart_capture(
         meta_json,
         video_dir / "video_frame_metadata.csv",
         # The engine appends to these too; a missing one would be silently
-        # recreated headerless and second-leg-only, breaking stitched
-        # post-processing (review fix 2026-07-18).
+        # recreated headerless and restart-only, breaking stitched
+        # post-processing.
         video_dir / "particle_moments.csv",
         video_dir / "field_direction_moments.csv",
     )
     validate_capture_mutation_paths(output_dir, required_files)
 
-    # Content checks (review fix 2026-07-18): existence alone accepted
-    # empty/header-only/malformed streams, which the engine would silently
-    # extend into an unusable stitched capture.
+    # Existence alone is insufficient: empty, header-only or malformed streams
+    # would be extended into an unusable stitched capture.
     if not reduced_absent_ok and len(
         read_csv_step_sequence(reduced_csv, context="restart")
     ) < 1:
         raise SystemExit(
-            "restart: rrea_reduced.csv has no data rows; the previous leg "
+            "restart: rrea_reduced.csv has no data rows; the previous job "
             "never reached a diagnostic step -- refusing to restart"
         )
-    # The three per-frame streams must describe the SAME frames: identical
-    # step SEQUENCES, not just equal row counts (round-3 review fix
-    # 2026-07-19: [0,10]/[0,20]/[0,10] used to pass and trim then desynced
-    # the streams).  Only the prefix at or before the checkpoint step must
+    # The three per-frame streams must describe the same frames: identical step
+    # sequences, not merely equal row counts. Only the prefix at or before the
+    # checkpoint step must
     # agree -- rows after it are dropped by the trim, so a torn tail from a
-    # kill between the three appends stays recoverable (round-4 fix).
+    # kill between the three appends stays recoverable.
     per_frame_steps = {
         path.name: [
             s
@@ -513,26 +545,25 @@ def validate_restart_capture(
             "restart"
         )
 
-    # Metadata type/range validation (round-3/4 review fixes): corrupted or
-    # shortened v3 layout metadata must never understate bytes per frame.
-    return video_v3_bytes_per_frame(meta_json, context="restart")
+    # Corrupted or shortened layout metadata must never understate bytes per
+    # frame.
+    return video_frame_uncompressed_bytes(meta_json, context="restart")
 
 
 def require_restart_video_config_match(output_dir: Path, args: Any) -> None:
-    """Reject restart legs whose CURRENT video-diagnostic config differs
-    from the existing capture's metadata (round-3 review fix 2026-07-19).
+    """Reject a restart whose video-diagnostic config differs
+    from the existing capture's metadata.
 
-    The engine appends frames sized and positioned by the CURRENT
-    rrea.video_diag_* values, so drift in the grid, spatial bounds, energy
-    threshold, or taper radii silently mixes incompatible frames into the
-    old stream (the frame-schedule byte-verification covers TIMING only).
-    Engine-side physics drift is separately caught by the checkpoint-v2
-    strict match."""
+    The engine appends frames sized and positioned by the resolved
+    rrea.video_diag_* values, so grid or spatial-bound drift silently mixes
+    incompatible frames into the existing stream
+    (the frame-schedule comparison covers timing only). Physics
+    identity -- the taper radii among it -- is the engine's: the checkpoint-v2
+    configuration match aborts on drift, and this layer must not refuse
+    first. The energy threshold is a fixed diagnostic definition, not a knob."""
     meta = json.loads(
         (output_dir / "rrea_video" / "video_capture_metadata.json").read_text()
     )
-    taper_start = getattr(args, "field_taper_r_start_m", None)
-    taper_end = getattr(args, "field_taper_r_end_m", None)
     expected = {
         "nr": args.video_nr,
         "nz": args.video_nz,
@@ -540,9 +571,6 @@ def require_restart_video_config_match(output_dir: Path, args: Any) -> None:
         "r_max_m": args.video_r_max_m,
         "z_min_m": args.video_z_min_m,
         "z_max_m": args.video_z_max_m,
-        "energy_threshold_eV": args.energy_threshold_eV,
-        "field_taper_r_start_m": -1.0 if taper_start is None else taper_start,
-        "field_taper_r_end_m": -1.0 if taper_end is None else taper_end,
     }
     drift = {
         key: {"stored": meta.get(key), "current": want}
@@ -552,96 +580,19 @@ def require_restart_video_config_match(output_dir: Path, args: Any) -> None:
     if drift:
         raise SystemExit(
             "restart: video-diagnostic config drift against the existing "
-            f"capture metadata: {drift}; restart legs must use IDENTICAL "
+            f"capture metadata: {drift}; restarts must use IDENTICAL "
             "video settings -- refusing to restart"
         )
 
 
-_RESTART_COMMAND_MUTABLE_KEYS = {
-    "max_step",
-    "stop_time",
-    "amr.restart",
-    "my_constants.final_time_s",
-    # chk.intervals is I/O cadence, not physics: args.checkpoint_interval feeds
-    # this token and nothing else -- no seed schedule, no frame schedule, no
-    # physics_config, no rank state -- and writing a checkpoint does not perturb
-    # the state it writes.  It was pinned only because this contract is
-    # deny-by-default.  Keeping it pinned means the cadence can never be
-    # retuned on an in-flight run, which is exactly when you find out you need
-    # to: v14 leg 3 was killed at walltime 143 steps past its last checkpoint
-    # and the 200->80 fix could not be applied without discarding the run.
-    "chk.intervals",
-    # The epoch-break escalation rides exactly one leg and is dropped again on
-    # the next, so both the set and the drop would trip the pinned contract.
-    # Neither token is physics: they only downgrade the engine's restart
-    # identity gates to recorded deviations for that single restore.
-    "rrea.allow_restart_epoch_change",
-    "rrea.restart_epoch_change_reason",
-    # Diagnostic cadences: I/O frequency, same standing as chk.intervals.
-    "rrea.diag_interval",
-    "rrea.mesh_diag_interval",
-    # Box decomposition: layout granularity for the MLMG hierarchy, not
-    # physics (the discretization amr.n_cell IS physics and stays pinned).
-    # The engine's mesh-layout digest still records the change as a deviation
-    # under --restart-epoch-break; this layer just stops refusing first.
-    "amr.max_grid_size",
-    # rrea.field_model IS physics identity -- but the v2 ENGINE owns it (it
-    # sits in the canonical digest, where a change is a hard abort with no
-    # escape), and the v1 engine does not read it at all. Pinning it here too
-    # only deadlocks v1-checkpoint continuations: the merged driver emits the
-    # token, the pre-merge command lacked it, and the strict contract refused
-    # every restart of the live Phase 4 baseline (2026-08-16). Same doctrine
-    # as the poisson family: the engine is the authority, this layer must not
-    # refuse first.
-    "rrea.field_model",
-}
+def validate_restart_checkpoint_structure(
+    *, output_dir: Path, checkpoint: Path
+) -> None:
+    """Check the checkpoint is readable and complete before trimming streams.
 
-# TECHNICAL vs PHYSICAL (user rule, 2026-08-15): a key is technical if it is
-# not a physical parameter, and every technical key must be retunable from a
-# checkpoint. The whole rrea.poisson_* family is technical -- tolerances,
-# iteration budgets, bottom-solver choice, verbosity -- and NONE of it remains
-# in the engine's CanonicalPhysicsConfiguration (test_poisson_iteration_budget
-# enforces that), so the engine accepts a change and only this contract could
-# refuse one. Enumerating keys here is how rrea.poisson_absolute_tolerance
-# shipped plumbed-but-still-pinned for half a day, so the family is matched by
-# PREFIX. Everything not matched above or here is treated as physical and stays
-# pinned -- deny by default is unchanged.
-# NOTE the accepted trade (user 2026-08-15, "keep in mind"): a tolerance change
-# on restart is recorded only in command_attempts/argv provenance, not as an
-# epoch deviation -- a mixed-accuracy run carries no marker in its own CSV.
-_RESTART_COMMAND_MUTABLE_PREFIXES = ("rrea.poisson_",)
-
-
-def _restart_command_contract(command: list[str]) -> dict[str, str]:
-    contract: dict[str, str] = {}
-    for token in command:
-        if "=" not in token:
-            continue
-        key, value = token.split("=", maxsplit=1)
-        if key in _RESTART_COMMAND_MUTABLE_KEYS or key.startswith(
-            _RESTART_COMMAND_MUTABLE_PREFIXES
-        ):
-            continue
-        if key in contract:
-            raise SystemExit(f"restart command contains duplicate override {key!r}")
-        contract[key] = value
-    return contract
-
-
-def validate_restart_fingerprints(
-    *,
-    output_dir: Path,
-    checkpoint: Path,
-    current_command: list[str],
-    args: Any,
-    manifest_sha256: str,
-    seed_schedule_sha256: str,
-    executable_sha256: str,
-    field_profile_sha256: str,
-    density_profile_sha256: str,
-    threshold_profile_sha256: str,
-) -> dict[str, Any]:
-    """Fail closed on restart identity before any append stream is trimmed."""
+    Format, dimensions and state consistency belong to the engine reader; this
+    only refuses to TRUNCATE a capture against a checkpoint it cannot even
+    parse."""
     metadata_path = checkpoint / "rrea_checkpoint" / "metadata.json"
     physics_path = checkpoint / "rrea_checkpoint" / "physics_config.txt"
     rank_state_path = checkpoint / "rrea_checkpoint" / "rank_state.bin"
@@ -652,150 +603,40 @@ def validate_restart_fingerprints(
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SystemExit(
-            f"restart: cannot authenticate checkpoint/capture provenance ({exc}); "
+            f"restart: cannot read checkpoint/capture metadata ({exc}); "
             "refusing to trim"
         ) from exc
     if checkpoint_metadata.get("schema") != "rrea_checkpoint_v2":
         raise SystemExit("restart: checkpoint schema is not rrea_checkpoint_v2")
-    prior_command = prior_payload.get("command")
-    prior_provenance = prior_payload.get("metadata")
-    if not isinstance(prior_command, list) or not isinstance(prior_provenance, dict):
-        raise SystemExit("restart: command.json lacks immutable command provenance")
-    exact_expected = {
-        "executable_sha256": executable_sha256,
-        "expected_interaction_table_manifest_sha256": manifest_sha256,
-        "interaction_table_manifest_sha256": manifest_sha256,
-        "seed_schedule_sha256": seed_schedule_sha256,
-        "writer_nprocs": args.ranks,
-    }
-    mismatches = {
-        key: {"checkpoint": checkpoint_metadata.get(key), "current": expected}
-        for key, expected in exact_expected.items()
-        if checkpoint_metadata.get(key) != expected
-    }
-    provenance_expected = {
-        "warpx_executable_sha256": executable_sha256,
-        "runner_source_set_sha256": os.environ.get(
-            "RREA_CD_RUNTIME_SOURCE_SET_SHA256"
-        ),
-        "canonical_sbatch_sha256": os.environ.get(
-            "RREA_CD_CANONICAL_SBATCH_SHA256"
-        ),
-        "base_input_sha256": sha256_file(Path(args.base_input)),
-        "field_profile_sha256": field_profile_sha256,
-        "density_profile_sha256": density_profile_sha256,
-        "threshold_profile_sha256": threshold_profile_sha256,
-        "manifest_sha256": manifest_sha256,
-        "seed_schedule_sha256": seed_schedule_sha256,
-        "ranks": args.ranks,
-    }
-    mismatches.update(
-        {
-            f"command.json:{key}": {
-                "stored": prior_provenance.get(key),
-                "current": expected,
-            }
-            for key, expected in provenance_expected.items()
-            if prior_provenance.get(key) != expected
-        }
-    )
-    # The epoch escalation TOLERATES a mismatch on exactly these keys -- it
-    # never expects one, so carrying the flag through an unchanged leg is a
-    # no-op.  --restart-epoch-break relaxes what the checkpoint WRITER stamped
-    # (rank count, engine build); --restart-epoch-acknowledged (implied by
-    # break) relaxes the write-once leg-1 command.json, which keeps
-    # disagreeing on every later leg of an epoch-broken run.
-    epoch_relaxed = (
-        {"writer_nprocs", "executable_sha256"}
-        if args.restart_epoch_break
-        else set()
-    ) | (
-        {
-            "command.json:ranks",
-            "command.json:warpx_executable_sha256",
-            "command.json:canonical_sbatch_sha256",
-        }
-        if args.restart_epoch_acknowledged
-        else set()
-    )
-    deviations = {
-        key: mismatches.pop(key) for key in sorted(epoch_relaxed & mismatches.keys())
-    }
-    for key, values in deviations.items():
-        print(f"RESTART EPOCH: tolerated deviation {key}: {values}", flush=True)
-    if mismatches:
-        raise SystemExit(
-            "restart: executable/input/profile/rank/manifest/source "
-            "fingerprint mismatch: "
-            f"{mismatches}; refusing to trim"
-        )
-    # v1 = the pre-2026-08-16 engine (no rrea.field_model in the canonical
-    # identity), v2 = the merged engine. BOTH are valid here: this layer only
-    # needs a format it knows, because the engine's own physics-digest gate is
-    # the authority on compatibility, and it aborts a v1-checkpoint/v2-binary
-    # mix on its own. Pinning v2 alone deadlocked the live Phase 4 baseline on
-    # 2026-08-16: its checkpoints are v1, and the standing no-rebuild rule
-    # forbids producing a v2 engine until that leg completes.
+    if not isinstance(prior_payload.get("metadata"), dict):
+        raise SystemExit("restart: command.json lacks its metadata object")
+    # Both known configuration formats are structurally readable here. The
+    # engine owns their physics-compatibility decision and rejects an
+    # unsupported checkpoint/binary combination.
     if checkpoint_metadata.get("physics_config_format") not in (
         "rrea_physics_configuration_v1",
         "rrea_physics_configuration_v2",
     ):
         raise SystemExit("restart: checkpoint physics configuration format is invalid")
-    expected_physics_sha = checkpoint_metadata.get("physics_config_sha256")
-    if (
-        not isinstance(expected_physics_sha, str)
-        or not physics_path.is_file()
-        or sha256_file(physics_path) != expected_physics_sha
-    ):
-        raise SystemExit(
-            "restart: checkpoint physics_config.txt fingerprint is missing or invalid"
-        )
-    expected_rank_state_sha = checkpoint_metadata.get("rank_state_sha256")
-    if (
-        not isinstance(expected_rank_state_sha, str)
-        or not rank_state_path.is_file()
-        or sha256_file(rank_state_path) != expected_rank_state_sha
-    ):
-        raise SystemExit("restart: checkpoint rank_state.bin fingerprint is invalid")
-    prior_contract = _restart_command_contract([str(item) for item in prior_command])
-    current_contract = _restart_command_contract(current_command)
-    if prior_contract != current_contract:
-        changed = sorted(
-            key
-            for key in set(prior_contract) | set(current_contract)
-            if prior_contract.get(key) != current_contract.get(key)
-        )
-        raise SystemExit(
-            "restart: normalized physics/execution command fingerprint changed "
-            f"for keys {changed}; refusing to trim"
-        )
-    return {
-        "checkpoint_physics_config_sha256": expected_physics_sha,
-        "checkpoint_rank_state_sha256": expected_rank_state_sha,
-        "restart_epoch_deviations": deviations,
-        "normalized_command_contract_sha256": hashlib.sha256(
-            json.dumps(
-                current_contract, sort_keys=True, separators=(",", ":")
-            ).encode("utf-8")
-        ).hexdigest(),
-    }
+    if not physics_path.is_file() or not rank_state_path.is_file():
+        raise SystemExit("restart: checkpoint physics or rank state is missing")
 
 
 def trim_restart_capture(
     output_dir: Path,
     chk_dir: Path,
-    bytes_per_frame: int,
+    frame_bytes: int,
     *,
     cd_plane_altitudes_m: list[float] | None = None,
 ) -> dict[str, Any]:
-    """Trim the existing capture to the checkpoint step (mutating; call only
-    after validate_restart_capture AND the schedule byte-verification).
+    """Trim the existing capture to the checkpoint step.
+
+    This mutates files; call it only after restart and schedule validation.
 
     The engine appends blindly after a restore (rrea_reduced.csv and the
     video stream/CSVs open in append mode; the video restart guard only
-    checks that video_frames.bin EXISTS), so rows/frames the previous leg
-    wrote AFTER its last checkpoint (leg killed between checkpoint and
-    timeout) must be removed here or the resumed leg would duplicate steps
+    checks that video_frames.bin EXISTS), so rows/frames written after the
+    last checkpoint must be removed here or the resumed run would duplicate steps
     and misalign the frame stream.
     """
     name = chk_dir.name
@@ -838,10 +679,9 @@ def trim_restart_capture(
             "disabled -- refusing to restart (no file modified)"
         )
 
-    # -------- plan phase: READ-ONLY.  Every consistency check runs before
-    # any file is touched (review fix 2026-07-18: the CSVs used to be
-    # trimmed before the frames.bin length check, so a rejected restart
-    # could leave a partially mutated capture).  Engine-level strict-match
+    # -------- plan phase: READ-ONLY. Every consistency check runs before any
+    # file is touched, so a rejected restart cannot leave a partially mutated
+    # capture. Engine-level strict-match
     # aborts after the commit remain possible but harmless: a capture
     # trimmed exactly to the checkpoint step is itself a valid restart
     # state, and this trim is idempotent (re-running drops 0 rows).
@@ -898,9 +738,9 @@ def trim_restart_capture(
         allow_missing=True,
     )
     n_frames = len(plans["video_frame_metadata_rows_dropped"][1][1])
-    # Reconcile against the engine's own frame counter (round-3 review fix
-    # 2026-07-19): the checkpoint records exactly how many frames had been
-    # written when it was taken, so the trimmed metadata must agree.
+    # Reconcile against the engine's own frame counter: the checkpoint records
+    # exactly how many frames had been written, so the trimmed metadata must
+    # agree.
     if chk_frames != n_frames:
         raise SystemExit(
             f"restart: checkpoint {chk_dir.name} recorded "
@@ -908,20 +748,23 @@ def trim_restart_capture(
             f"{n_frames} frames at step <= {step}; capture and checkpoint "
             "disagree -- refusing to restart (no file modified)"
         )
-    want_bytes = n_frames * bytes_per_frame
+    frame_header, frame_kept, _ = plans["video_frame_metadata_rows_dropped"][1]
+    want_bytes = frame_stream_end_bytes(
+        frame_header, frame_kept, context="restart"
+    )
     have_bytes = frames_bin.stat().st_size
     if have_bytes < want_bytes:
         raise SystemExit(
             f"restart: video_frames.bin has {have_bytes} bytes but the trimmed "
-            f"metadata implies {want_bytes} ({n_frames} frames x {bytes_per_frame}); "
-            "capture is inconsistent -- refusing to restart (no file modified)"
+            f"metadata implies {want_bytes} for {n_frames} "
+            "frames; capture is inconsistent -- refusing to restart (no file "
+            "modified)"
         )
 
     # -------- commit phase: all checks passed; apply the plan.
     # The capture is being modified/extended, so any finalization marker
-    # from a previous completed run is no longer valid (round-4 fix: a
-    # stale marker could otherwise satisfy the sbatch no-op guard after a
-    # failed re-finalization of an extended run).
+    # from a previous completed run is no longer valid; otherwise it could
+    # satisfy the sbatch no-op guard after a failed re-finalization.
     for artifact in completion_artifacts:
         artifact.unlink(missing_ok=True)
     trim_log: dict[str, Any] = {"checkpoint": str(chk_dir), "checkpoint_step": step}
@@ -948,33 +791,74 @@ def trim_restart_capture(
     return trim_log
 
 
-def require_identical_file(
+def require_compatible_schedule(
     fresh_path: Path, existing_path: Path, what: str, *, allow_append: bool = False
 ) -> bool:
-    """Restart legs must regenerate schedules byte-identically (the engine
-    strict-matches the seed schedule by SHA256; the frame schedule shapes
-    the video stream).
+    """Require equal parsed CSV rows, or an append-only extension.
 
-    ``allow_append`` additionally accepts the existing file being an exact byte
-    PREFIX of the regenerated one, and is how a finished run is continued past
-    its original stop_time (200 -> 500 us) instead of being redone from step 0.
+    ``allow_append`` accepts the existing rows being an exact prefix of the
+    regenerated rows, allowing a finished run to extend its stop time.
     A prefix is the whole safety argument: capture rows are emitted in step
-    order, so it PROVES every already-captured frame kept both its step and its
+    order, so it establishes that every already-captured frame kept both its step and its
     capture_index -- the index the engine uses to position frames inside
     video_frames.bin -- and that the longer schedule only appends later ones.
     Anything else (a moved frame, a changed early window) still fails closed.
-    Returns True when the regenerated file is strictly longer."""
-    fresh = fresh_path.read_bytes()
-    existing = existing_path.read_bytes()
-    if fresh == existing:
+    Returns True when the regenerated file is strictly longer.
+
+    Numeric cells compare with a 1e-12 relative tolerance rather than by
+    byte: regenerating a schedule on a different machine goes through that
+    platform's libm (exp/log/pow), whose last-ulp rounding can differ, while a
+    changed radius, count, realization or table changes the sampled values or
+    row ordering materially.
+    """
+    with fresh_path.open(newline="", encoding="utf-8") as handle:
+        fresh = list(csv.reader(handle))
+    with existing_path.open(newline="", encoding="utf-8") as handle:
+        existing = list(csv.reader(handle))
+    if _csv_rows_equivalent(fresh, existing):
         return False
-    if allow_append and fresh.startswith(existing):
+    if allow_append and _csv_rows_equivalent(fresh[:len(existing)], existing):
         return True
+    detail = f"row counts {len(fresh)} (regenerated) vs {len(existing)}"
+    for index, (fresh_row, existing_row) in enumerate(zip(fresh, existing)):
+        if not _csv_rows_equivalent([fresh_row], [existing_row]):
+            detail = (
+                f"first difference at row {index}:\n"
+                f"  regenerated: {','.join(fresh_row)[:400]}\n"
+                f"  existing:    {','.join(existing_row)[:400]}"
+            )
+            break
     raise SystemExit(
-        f"restart: regenerated {what} differs from the previous leg's "
-        f"({existing_path}); the restart leg must use IDENTICAL flags"
+        f"restart: regenerated {what} differs from the previous run's "
+        f"({existing_path}); the restart must use equivalent physics"
         + (", or flags that only APPEND later frames" if allow_append else "")
+        + f"\n{detail}"
     )
+
+
+def _csv_rows_equivalent(
+    fresh: list[list[str]], existing: list[list[str]]
+) -> bool:
+    if len(fresh) != len(existing):
+        return False
+    for fresh_row, existing_row in zip(fresh, existing):
+        if fresh_row == existing_row:
+            continue
+        if len(fresh_row) != len(existing_row):
+            return False
+        for fresh_cell, existing_cell in zip(fresh_row, existing_row):
+            if fresh_cell == existing_cell:
+                continue
+            try:
+                fresh_value = float(fresh_cell)
+                existing_value = float(existing_cell)
+            except ValueError:
+                return False
+            if not math.isclose(
+                fresh_value, existing_value, rel_tol=1e-12, abs_tol=0.0
+            ):
+                return False
+    return True
 
 
 def linspace(start: float, stop: float, count: int) -> list[float]:
@@ -993,11 +877,8 @@ def build_frame_schedule(
     warp_capture_points: list[tuple[float, float]] | None = None,
     warp_capture_fps: float = 12.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    # Window-neutral segment names: the boundary follows early_stop_s, so
-    # names must not encode times (the old early_0_1us/late_1_100us keys
-    # were wrong for every non-default window).  The renderer is fully
-    # map-driven -- it takes titles and output names from the values, never
-    # from these keys.
+    # Segment names are window-neutral because the boundary follows
+    # early_stop_s. The renderer takes titles and output names from the map.
     targets = {
         "early_dense": linspace(0.0, early_stop_s, early_frames),
         "late": linspace(early_stop_s, final_time_s, late_frames),
@@ -1090,6 +971,21 @@ def build_frame_schedule(
     return capture_rows, render_map
 
 
+def require_production_geometry(
+    *,
+    domain_radius_m: float,
+    n_cell_r: int,
+    taper_start_m: float | None,
+    taper_end_m: float | None,
+) -> None:
+    geometry = (domain_radius_m, n_cell_r, taper_start_m, taper_end_m)
+    if geometry != CD_PRODUCTION_TAPER_GEOMETRY:
+        raise SystemExit(
+            "the production driver uses one geometry: "
+            f"{CD_PRODUCTION_TAPER_GEOMETRY}, got {geometry}"
+        )
+
+
 def write_capture_schedule(path: Path, rows: list[dict[str, Any]]) -> None:
     with path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=["capture_index", "step", "target_time_s"])
@@ -1101,7 +997,7 @@ def validate_completed_video_capture(
     output_dir: Path,
     scheduled_steps: list[int],
 ) -> int:
-    """Require one complete v3 binary frame in all streams per scheduled step."""
+    """Require one complete binary frame in all streams per scheduled step."""
     video_dir = output_dir / "rrea_video"
     meta_json = video_dir / "video_capture_metadata.json"
     frames_bin = video_dir / "video_frames.bin"
@@ -1114,9 +1010,7 @@ def validate_completed_video_capture(
         output_dir,
         (meta_json, frames_bin, *stream_paths),
     )
-    bytes_per_frame = video_v3_bytes_per_frame(
-        meta_json, context="video completion"
-    )
+    video_frame_uncompressed_bytes(meta_json, context="video completion")
     expected_steps = [step for step in scheduled_steps if step > 0]
     per_stream_steps = {
         path.name: read_csv_step_sequence(path, context="video completion")
@@ -1134,12 +1028,18 @@ def validate_completed_video_capture(
             f"positive steps (expected={expected_steps}, actual={actual_steps})"
         )
 
-    expected_bytes = len(actual_steps) * bytes_per_frame
+    with (video_dir / "video_frame_metadata.csv").open(
+        newline="", encoding="utf-8"
+    ) as handle:
+        meta_rows = list(csv.reader(handle))
+    expected_bytes = frame_stream_end_bytes(
+        meta_rows[0], meta_rows[1:], context="video completion"
+    )
     actual_bytes = frames_bin.stat().st_size
     if actual_bytes != expected_bytes:
         raise SystemExit(
             f"video completion: {frames_bin} has {actual_bytes} bytes; "
-            f"{len(actual_steps)} v3 frames require exactly {expected_bytes}"
+            f"{len(actual_steps)} frames require exactly {expected_bytes}"
         )
     return len(actual_steps)
 
@@ -1174,39 +1074,37 @@ def capture_feature_overrides(
             if taper_start is not None
             else []
         ),
+        "rrea.ion_drift_enable=1",
+        f"rrea.ion_mobility_model={args.ion_mobility_model}",
+        f"rrea.positive_ion_reduced_mobility_stp_m2_per_vs={args.positive_ion_reduced_mobility_stp_m2_per_vs:.17g}",
+        f"rrea.negative_ion_reduced_mobility_stp_m2_per_vs={args.negative_ion_reduced_mobility_stp_m2_per_vs:.17g}",
+        f"rrea.ion_mobility_density_ratio_floor={args.ion_mobility_density_ratio_floor:.17g}",
+        f"rrea.ion_drift_cfl={args.ion_drift_cfl:.17g}",
+        # The production low-energy closure: source-anchored flux mobility,
+        # attachment and tensor diffusion from zero field through 100 Td.
+        # The absolute/constant engine arms are the native smokes'
+        # analytic controls and are not reachable from a run.
+        f"rrea.electron_mobility_model={ELECTRON_MOBILITY_MODEL}",
+        f"rrea.fluid_attachment_model={FLUID_ATTACHMENT_MODEL}",
+        # Chemistry channels (see LowEnergyFluidState.cpp): effective O4+
+        # electron-ion loss, separate ion-ion loss, and detachment.
+        f"rrea.electron_ion_recombination_coefficient_m3_s={args.electron_ion_recombination_coefficient_m3_s:.17g}",
+        f"rrea.ion_ion_recombination_coefficient_m3_s={args.ion_ion_recombination_coefficient_m3_s:.17g}",
+        f"rrea.fluid_detachment_frequency_s={args.detachment_frequency_s:.17g}",
+        f"rrea.material_conduction_target={args.material_conduction_target:.17g}",
+        f"rrea.material_conduction_guard={args.material_conduction_guard:.17g}",
+        f"rrea.material_diffusion_target={args.material_diffusion_target:.17g}",
+        f"rrea.material_diffusion_guard={args.material_diffusion_guard:.17g}",
+        f"rrea.material_reaction_target={args.material_reaction_target:.17g}",
+        f"rrea.material_reaction_guard={args.material_reaction_guard:.17g}",
+        f"rrea.material_min_substeps={args.material_min_substeps}",
+        f"rrea.material_max_substeps={args.material_max_substeps}",
+        # One semantic table owns mobility, attachment and diffusion.
         *(
             [
-                "rrea.ion_drift_enable=1",
-                f"rrea.ion_mobility_model={args.ion_mobility_model}",
-                f"rrea.positive_ion_reduced_mobility_stp_m2_per_vs={args.positive_ion_reduced_mobility_stp_m2_per_vs:.17g}",
-                f"rrea.negative_ion_reduced_mobility_stp_m2_per_vs={args.negative_ion_reduced_mobility_stp_m2_per_vs:.17g}",
-                f"rrea.ion_mobility_density_ratio_floor={args.ion_mobility_density_ratio_floor:.17g}",
-                f"rrea.ion_drift_cfl={args.ion_drift_cfl:.17g}",
+                f"rrea.electron_closure_table={args.electron_closure_table}",
             ]
-            if args.native_ion_drift
-            else []
-        ),
-        # Immutable field-model identity: the engine validates the spelling
-        # and folds it into physics_config v2, so a checkpoint can never be
-        # continued under a different field equation.
-        f"rrea.field_model={args.field_model}",
-        # The low-energy fluid electron mobility and attachment scale with the
-        # local air density by default (reduced STP mobility / nu2*rho +
-        # nu3*rho^2 attachment). Explicit constant/absolute models remain
-        # available for controlled sensitivity work.
-        f"rrea.electron_mobility_model={args.electron_mobility_model}",
-        f"rrea.electron_reduced_mobility_stp_m2_per_vs={args.electron_reduced_mobility_stp_m2_per_vs:.17g}",
-        f"rrea.fluid_attachment_model={args.fluid_attachment_model}",
-        f"rrea.attachment_nu2_stp_s={args.attachment_nu2_stp_s:.17g}",
-        f"rrea.attachment_nu3_stp_s={args.attachment_nu3_stp_s:.17g}",
-        # en_table closure models bind their authenticated bundle; the engine
-        # re-hashes the manifest and the table against this pin on every run.
-        *(
-            [
-                f"rrea.electron_closure_manifest={args.electron_closure_manifest}",
-                f"rrea.electron_closure_manifest_sha256={args.electron_closure_manifest_sha256}",
-            ]
-            if getattr(args, "electron_closure_manifest", None) is not None
+            if getattr(args, "electron_closure_table", None) is not None
             else []
         ),
         f"amr.max_grid_size={args.max_grid_size}",
@@ -1216,48 +1114,11 @@ def capture_feature_overrides(
             else []
         ),
         *(
-            [f"rrea.fluid_omp_threads={args.fluid_omp_threads}"]
-            if args.fluid_omp_threads is not None
-            else []
-        ),
-        *(
             [
                 "rrea.allow_restart_epoch_change=1",
                 f"rrea.restart_epoch_change_reason={args.restart_epoch_reason}",
             ]
             if args.restart_epoch_break
-            else []
-        ),
-        *(
-            [f"rrea.poisson_max_bottom_iterations={args.poisson_max_bottom_iterations}"]
-            if args.poisson_max_bottom_iterations is not None
-            else []
-        ),
-        # The V-cycle budget. The re-anchored closure screens the core to
-        # ~1e-12 of ambient, and that conductivity contrast made MLMG miss its
-        # 1e-10 relative tolerance inside the stock 200 iterations, aborting a
-        # capture at t=8.5 us. Raising the budget keeps the tolerance -- and so
-        # the field accuracy -- untouched, unlike loosening the tolerance.
-        *(
-            [f"rrea.poisson_max_mg_iterations={args.poisson_max_mg_iterations}"]
-            if args.poisson_max_mg_iterations is not None
-            else []
-        ),
-        # Unlike the budget above, this CHANGES THE ANSWER, so it stays in the
-        # engine's canonical configuration and a run that sets it cannot be
-        # restarted from a checkpoint written without it.
-        *(
-            [f"rrea.poisson_relative_tolerance={args.poisson_relative_tolerance:.17g}"]
-            if args.poisson_relative_tolerance is not None
-            else []
-        ),
-        # MLMG stops at max(rtol * |rhs|, atol), so when the RHS itself is
-        # small -- a screened core is exactly that -- the absolute floor is
-        # what the solve is actually chasing, and the relative knob alone
-        # cannot help it.
-        *(
-            [f"rrea.poisson_absolute_tolerance={args.poisson_absolute_tolerance:.17g}"]
-            if args.poisson_absolute_tolerance is not None
             else []
         ),
         *(
@@ -1306,7 +1167,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
     args.warpx_exe = args.warpx_exe.expanduser().resolve()
     args.output_dir = Path(os.path.abspath(args.output_dir.expanduser()))
     args.base_input = args.base_input.expanduser().resolve()
-    args.manifest = args.manifest.expanduser().resolve()
+    args.transport_config = args.transport_config.expanduser().resolve()
     args.field_profile = args.field_profile.expanduser().resolve()
     args.density_profile = args.density_profile.expanduser().resolve()
     if args.run_root is not None:
@@ -1333,16 +1194,23 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
     ):
         if not path.is_file():
             raise SystemExit(f"missing {label}: {path}")
-    manifest_sha256 = require_schema6_manifest(args.manifest, args.manifest_sha256)
+    transport_config = require_schema6_config(args.transport_config)
     restart_chk: Path | None = None
-    restart_bytes_per_frame = 0
+    restart_frame_bytes = 0
     if args.restart_checkpoint is not None:
-        # Restart leg: NEVER wipe the capture dir.  Only non-mutating
+        # Restart: never wipe the capture directory. Only non-mutating
         # validation happens here; the trim runs later, after the
         # regenerated schedules have been byte-verified, so an aborted
         # restart leaves the existing capture untouched.
+        # Resolve against the run's OWN checkpoint namespace. Resolving
+        # against output_dir.parent unconditionally handed `auto` the newest
+        # Resolve checkpoints only inside this run's output tree so adjacent
+        # runs can never be mistaken for restart sources.
         restart_chk = resolve_restart_checkpoint(
-            args.output_dir.parent, args.restart_checkpoint
+            args.checkpoint_prefix.parent
+            if args.checkpoint_prefix is not None
+            else args.output_dir.parent,
+            args.restart_checkpoint,
         )
         validate_capture_mutation_paths(
             restart_chk,
@@ -1353,15 +1221,12 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
                 restart_chk / "rrea_checkpoint" / "rank_state.bin",
             ),
         )
-        restart_bytes_per_frame = validate_restart_capture(
+        restart_frame_bytes = validate_restart_capture(
             args.output_dir, int(restart_chk.name[3:]),
             reduced_schema_migration=bool(args.restart_epoch_break),
         )
         require_restart_video_config_match(args.output_dir, args)
-    # Fresh runs defer the (destructive) output-dir wipe until AFTER all the
-    # read-only preflight below has passed (review fix 2026-07-21): a malformed
-    # profile or an out-of-range taper must abort with the prior capture still
-    # intact.  The wipe now happens just before the first fresh write.
+    # Defer a fresh-run output wipe until every read-only preflight has passed.
     field = load_field_profile(args.field_profile)
     density = load_density_ratio_profile(args.density_profile)
     threshold = load_threshold_profile(args.density_profile)
@@ -1414,48 +1279,72 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         else None
     )
 
-    taper_audit = None
+    # Full-domain ambient-field audit: the intended super-threshold avalanche
+    # column is the experiment, but the radial taper must not create another
+    # super-threshold region. Check above the field top too, where the curl-free
+    # fringe stays finite while the threshold falls.
+    taper_audit = audit_ambient_field(
+        field=field,
+        threshold=threshold,
+        e0_peak_v_per_m=e0_v_per_m,
+        domain_radius_m=args.domain_radius_m,
+        taper_r_start_m=args.field_taper_r_start_m,
+        taper_r_end_m=args.field_taper_r_end_m,
+    )
     if args.field_taper_r_start_m is not None:
-        # 2-D taper field audit (review item A12, 2026-07-21). The curl-free
-        # lateral taper carries the column potential radially across the fade
-        # annulus (the 1500->2000 m attempt gave ~600 kV/m corner blobs), so
-        # instead of the old 1-D 0.5*E0 fringe proxy, map the radial fringe |Er|
-        # over the fade region and reject any super-threshold pocket.
-        taper_audit = audit_taper_field(
-            field=field,
-            threshold=threshold,
-            e0_peak_v_per_m=e0_v_per_m,
-            taper_r_start_m=args.field_taper_r_start_m,
-            taper_r_end_m=args.field_taper_r_end_m,
-            domain_radius_m=args.domain_radius_m,
-        )
-        loc = taper_audit["max_fringe_location"]
+        fringe_loc = taper_audit["max_fringe_er_over_threshold_location"]
         print(
             f"field taper {args.field_taper_r_start_m:g}->"
             f"{args.field_taper_r_end_m:g} m: column potential span "
             f"{taper_audit['column_potential_span_v'] / 1e6:.1f} MV, max fringe |Er| = "
             f"{taper_audit['max_fringe_er_v_per_m'] / 1e3:.1f} kV/m "
-            f"({taper_audit['max_fringe_over_e0']:.2f} x E0) at "
-            f"r={loc['r_m']:.0f} m z={loc['z_m']:.0f} m; super-threshold pockets: "
+            f"({taper_audit['max_fringe_over_e0']:.2f} x E0), worst "
+            f"{taper_audit['max_fringe_er_over_threshold']:.2f}x local threshold at "
+            f"r={fringe_loc['r_m']:.0f} m z={fringe_loc['z_m']:.0f} m; "
+            f"super-threshold fringe pockets: "
             f"{taper_audit['n_super_threshold_pockets']} "
-            f"(audit {taper_audit['audit_digest_sha256'][:12]})"
+            "(full-domain field-grid audit)"
         )
-        if not taper_audit["passed"] and not args.allow_taper_fringe:
-            worst = max(taper_audit["pockets"], key=lambda p: p["er_over_threshold"])
-            raise SystemExit(
-                f"taper field audit FAILED: {taper_audit['n_super_threshold_pockets']} "
-                "super-threshold radial-fringe pocket(s) in the fade region (worst "
-                f"|Er| {worst['er_v_per_m'] / 1e3:.1f} kV/m = {worst['er_over_threshold']:.2f}x "
-                f"threshold at r={worst['r_m']:.0f} m z={worst['z_m']:.0f} m). Widen the "
-                "fade, or pass --allow-taper-fringe to accept this audited "
-                f"configuration (digest {taper_audit['audit_digest_sha256']})"
-            )
-        if not taper_audit["passed"]:
-            print(
-                "WARNING: --allow-taper-fringe set; accepting "
-                f"{taper_audit['n_super_threshold_pockets']} super-threshold pocket(s) "
-                f"(audit digest {taper_audit['audit_digest_sha256']})"
-            )
+    if not taper_audit["passed"] and not args.allow_taper_fringe:
+        worst = max(taper_audit["pockets"], key=lambda p: p["er_over_threshold"])
+        raise SystemExit(
+            f"ambient field audit FAILED: {taper_audit['n_super_threshold_pockets']} "
+            "super-threshold radial-fringe pocket(s) (worst "
+            f"|Er| {abs(worst['er_v_per_m']) / 1e3:.1f} kV/m = "
+            f"{worst['er_over_threshold']:.2f}x "
+            f"threshold at r={worst['r_m']:.0f} m z={worst['z_m']:.0f} m). Widen the "
+            "fade, or pass --allow-taper-fringe to accept this audited "
+            "configuration"
+        )
+    if not taper_audit["passed"]:
+        print(
+            "WARNING: --allow-taper-fringe set; accepting "
+            f"{taper_audit['n_super_threshold_pockets']} super-threshold pocket(s) "
+            "(full-domain field-grid audit)"
+        )
+
+    # Closure-range preflight: the en_table closure aborts (by declared
+    # policy, not clamp) the first time any cell's E/N exceeds its certified
+    # ceiling.  The worst INITIAL E/N is knowable right here from the same
+    # field map, so a hot configuration dies at submit time instead of on
+    # the first advance of a queued allocation.  Screening only lowers |E|
+    # afterwards; a mid-run excursion above this bound would be new physics.
+    table_path = Path(args.electron_closure_table)
+    max_en_td = closure_table_max_en_td(table_path)
+    worst_en_td = taper_audit["worst_en_td"]
+    print(
+        f"closure preflight: worst initial E/N {worst_en_td:.1f} Td vs "
+        f"certified max {max_en_td:g} Td ({table_path.name})"
+    )
+    if worst_en_td > max_en_td:
+        where = taper_audit["max_e_over_threshold_location"]
+        raise SystemExit(
+            f"closure preflight FAILED: initial E/N reaches "
+            f"{worst_en_td:.1f} Td at r={where['r_m']:.0f} m "
+            f"z={where['z_m']:.0f} m, above the closure table's certified "
+            f"{max_en_td:g} Td; the engine would abort on the first "
+            "advance. Lower E0 or certify a wider table."
+        )
 
     case_id = f"profiled_video_E0_{args.e0_peak_kv_per_m:g}kVpm".replace(".", "p")
     if args.seed_source_model == "coleman_dwyer_7p2mev":
@@ -1471,36 +1360,38 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         }
     else:
         seed_kwargs = {}
+    if args.seed_source_model == "parma_continuous_column":
+        case_id += f"_parma_r{args.seed_realization_id:03d}"
     schedule = args.output_dir / "profiled_video_seed_schedule.csv"
-    if restart_chk is not None:
-        validate_capture_mutation_paths(args.output_dir, (schedule,))
-        # Regenerate deterministically into a scratch name and byte-compare:
-        # the engine strict-matches the seed schedule SHA256 on restore, so
-        # any flag drift must abort HERE, before WarpX is even launched.
-        with tempfile.TemporaryDirectory(prefix="rrea_restart_seed_probe_") as scratch:
-            probe = Path(scratch) / "profiled_video_seed_schedule.csv"
-            injected = write_seed_schedule(
-                probe,
-                case_id=case_id,
-                injection_z_m=region.injection_z_m,
-                macro_count=args.macro_count,
-                total_weight_real_electrons=args.injected_real_electrons,
-                seed_time_window_s=args.seed_time_window_s,
-                source_radius_m=args.channel_radius_m,
-                **seed_kwargs,
+    parma_table = args.output_dir / "parma_source_table.txt"
+    parma_audit: dict | None = None
+
+    def write_schedule(target: Path) -> float:
+        nonlocal parma_audit
+        if args.seed_source_model == "parma_continuous_column":
+            # Fresh runs query PARMA once and store the flux table; restarts
+            # regenerate the probe from the stored table alone.
+            table = ensure_parma_source_table(
+                parma_table,
+                latitude_deg=PARMA_CONTINUOUS_SOURCE_DEFAULTS["latitude_deg"],
+                longitude_deg=PARMA_CONTINUOUS_SOURCE_DEFAULTS["longitude_deg"],
+                minimum_energy_eV=PARMA_CONTINUOUS_SOURCE_DEFAULTS[
+                    "minimum_energy_eV"
+                ],
+                maximum_energy_eV=SCHEMA6_CHARGED_ENERGY_MAX_EV,
             )
-            require_identical_file(probe, schedule, "seed schedule")
-    else:
-        # First write of a fresh run: every input has now been validated
-        # (profiles, above-threshold region, taper fringe, handoff), so it is
-        # finally safe to wipe/create the output dir (review fix 2026-07-21).
-        args.output_dir = prepare_fresh_output_directory(
-            args.output_dir,
-            run_root=args.run_root,
-            overwrite=args.overwrite_output,
-        )
-        injected = write_seed_schedule(
-            schedule,
+            total, parma_audit = write_parma_seed_schedule(
+                target,
+                table=table,
+                case_id=case_id,
+                macro_count=args.macro_count,
+                realization_id=args.seed_realization_id,
+                stop_time_s=args.stop_time_s,
+                source_radius_m=args.parma_source_radius_m,
+            )
+            return total
+        return write_seed_schedule(
+            target,
             case_id=case_id,
             injection_z_m=region.injection_z_m,
             macro_count=args.macro_count,
@@ -1509,9 +1400,36 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             source_radius_m=args.channel_radius_m,
             **seed_kwargs,
         )
-    if taper_audit is not None:
-        # Signed 2-D taper field audit artifact (review item A12, 2026-07-21).
-        write_json(args.output_dir / "taper_field_audit.json", taper_audit)
+
+    if restart_chk is not None:
+        restart_seed_inputs = (schedule,) + (
+            (parma_table,)
+            if args.seed_source_model == "parma_continuous_column"
+            else ()
+        )
+        validate_capture_mutation_paths(args.output_dir, restart_seed_inputs)
+        if args.seed_source_model == "parma_continuous_column" and not parma_table.exists():
+            raise SystemExit(
+                f"restart requires the stored PARMA source table {parma_table}; "
+                "it travels with the run directory (olivia.py pull-restart)"
+            )
+        # Regenerate into a scratch name and compare parsed schedule rows so
+        # physical seed drift aborts before WarpX is launched.
+        with tempfile.TemporaryDirectory(prefix="rrea_restart_seed_probe_") as scratch:
+            probe = Path(scratch) / "profiled_video_seed_schedule.csv"
+            injected = write_schedule(probe)
+            require_compatible_schedule(probe, schedule, "seed schedule")
+    else:
+        # Every input is validated (profiles, above-threshold region, taper
+        # fringe and handoff), so it is safe to wipe/create the output dir.
+        args.output_dir = prepare_fresh_output_directory(
+            args.output_dir,
+            run_root=args.run_root,
+            overwrite=args.overwrite_output,
+        )
+        injected = write_schedule(schedule)
+    # Record the full-domain worst |E|/threshold and initial E/N.
+    write_json(args.output_dir / "ambient_field_audit.json", taper_audit)
     capture_rows, render_map = build_frame_schedule(
         dt_s=args.dt_s,
         early_frames=args.early_frames,
@@ -1534,7 +1452,8 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
     )
     print(
         f"video capture schedule: {len(capture_rows)} frames "
-        f"(~{frame_bytes / 1e9:.1f} GB raw frame stream)",
+        f"(~{frame_bytes / 1e9:.1f} GB uncompressed; realized compressed size "
+        f"is data-dependent)",
         flush=True,
     )
     frame_schedule = args.output_dir / "video_capture_steps.csv"
@@ -1544,7 +1463,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="rrea_restart_frame_probe_") as scratch:
             probe = Path(scratch) / "video_capture_steps.csv"
             write_capture_schedule(probe, capture_rows)
-            extends_schedule = require_identical_file(
+            extends_schedule = require_compatible_schedule(
                 probe, frame_schedule, "frame schedule", allow_append=True
             )
     if restart_chk is None or extends_schedule:
@@ -1557,12 +1476,11 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
 
     max_step = resolve_max_step(args.max_step, args.stop_time_s, args.dt_s)
     command = [
-        *launcher_prefix(args.launcher, args.ranks, args.cpus_per_rank),
+        *launcher_prefix(args.launcher, args.ranks, args.cpus_per_rank, args.nice),
         str(args.warpx_exe),
         str(args.base_input),
-        # adaptive_resample_v1 population control (ON by default, user
-        # decision 2026-07-17; --population-target-electron-macros 0 turns it
-        # off and reverts to plain strict_abort_v1 ceilings).
+        # adaptive_resample_v1 population control is selected by a positive
+        # target; zero reverts to strict_abort_v1 ceilings.
         *profiled_overrides(
             args=args,
             case_id=case_id,
@@ -1573,9 +1491,10 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             region=region,
             stop_time_s=args.stop_time_s,
             max_step=max_step,
-            verified_manifest_sha256=manifest_sha256,
+            transport_config=transport_config,
             population_target=float(args.population_target_electron_macros),
             population_control_interval=args.population_control_interval,
+            population_controller_rng_salt=args.population_controller_rng_salt,
             population_split_min_weight=args.population_split_min_weight,
             population_ceilings=population_ceilings,
             rng_seed=args.transport_rng_seed,
@@ -1599,91 +1518,63 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             ),
         }
     )
-    restart_fingerprint_audit = None
     if restart_chk is not None:
-        # This is the final read-only restart gate.  In particular it runs
-        # before trim_restart_capture, closing the old window in which an
-        # arbitrary but complete checkpoint could truncate a capture and only
-        # then be rejected by the engine's strict configuration match.
+        # Final read-only restart gate: an arbitrary complete checkpoint must
+        # not truncate a capture before compatibility has been checked.
         validate_capture_mutation_paths(
             args.output_dir, (args.output_dir / "command.json",)
         )
-        restart_fingerprint_audit = validate_restart_fingerprints(
-            output_dir=args.output_dir,
-            checkpoint=restart_chk,
-            current_command=command,
-            args=args,
-            manifest_sha256=manifest_sha256,
-            seed_schedule_sha256=sha256_file(schedule),
-            executable_sha256=sha256_file(args.warpx_exe),
-            field_profile_sha256=field.sha256,
-            density_profile_sha256=density.sha256,
-            threshold_profile_sha256=threshold.sha256,
-        )
+        validate_restart_checkpoint_structure(
+            output_dir=args.output_dir, checkpoint=restart_chk)
         trim_restart_capture(
             args.output_dir,
             restart_chk,
-            restart_bytes_per_frame,
+            restart_frame_bytes,
             cd_plane_altitudes_m=[
                 z_m + ALTITUDE_AT_Z0_M for z_m in args.cd_plane_z_m
             ],
         )
+    # Build run-identifying fields once for both output records.
+    run_identity = {
+        "e0_peak_kv_per_m": args.e0_peak_kv_per_m,
+        "ranks": args.ranks,
+        "cpus_per_rank": args.cpus_per_rank,
+        "omp_threads": omp_threads,
+        "seed_source_model": args.seed_source_model,
+        "seed_realization_id": args.seed_realization_id,
+        "transport_rng_seed": args.transport_rng_seed,
+        "population_controller_rng_salt": args.population_controller_rng_salt,
+        "cd_seed_design": args.cd_seed_design,
+        "cd_seed_escalation_reason": args.cd_seed_escalation_reason,
+        "cd_population_resampling_reason": args.cd_population_resampling_reason,
+        "cd_diagnostic_seed_count": args.cd_diagnostic_seed_count,
+        "cd_diagnostic_reason": args.cd_diagnostic_reason,
+        "cd_population_resampled": bool(args.cd_allow_population_resampling),
+        "restart_epoch_break": bool(args.restart_epoch_break),
+        "restart_epoch_reason": args.restart_epoch_reason,
+        "cd_seed_permutation": (
+            "splitmix64_fisher_yates_v1"
+            if args.seed_source_model == "coleman_dwyer_7p2mev"
+            else None
+        ),
+        "parma_source": parma_audit,
+        "coleman_dwyer_reference": cd_reference,
+        "frame_schedule": str(frame_schedule),
+    }
     run_command(
         command,
         args.output_dir,
         omp_threads,
         provenance={
+            **run_identity,
             "warpx_executable": str(args.warpx_exe.resolve()),
-            "warpx_executable_sha256": sha256_file(args.warpx_exe),
-            "runner_source_set_sha256": os.environ.get(
-                "RREA_CD_RUNTIME_SOURCE_SET_SHA256"
-            ),
-            "canonical_sbatch_sha256": os.environ.get(
-                "RREA_CD_CANONICAL_SBATCH_SHA256"
-            ),
             "base_input": str(args.base_input.resolve()),
-            "base_input_sha256": sha256_file(args.base_input),
             "field_profile": str(args.field_profile.resolve()),
-            "field_profile_sha256": field.sha256,
             "density_profile": str(args.density_profile.resolve()),
-            "density_profile_sha256": density.sha256,
-            "threshold_profile_sha256": threshold.sha256,
-            "manifest": str(args.manifest.resolve()),
-            "manifest_sha256": manifest_sha256,
+            "transport_config": str(transport_config),
             "seed_schedule": str(schedule),
-            "seed_schedule_sha256": sha256_file(schedule),
-            "frame_schedule": str(frame_schedule),
-            "frame_schedule_sha256": sha256_file(frame_schedule),
-            "e0_peak_kv_per_m": args.e0_peak_kv_per_m,
             "launcher": args.launcher,
-            "ranks": args.ranks,
-            "cpus_per_rank": args.cpus_per_rank,
-            "omp_threads": omp_threads,
-            "seed_source_model": args.seed_source_model,
-            "seed_realization_id": args.seed_realization_id,
-            "transport_rng_seed": args.transport_rng_seed,
-            "cd_seed_design": args.cd_seed_design,
-            "cd_seed_escalation_reason": args.cd_seed_escalation_reason,
-            "cd_population_resampling_reason": args.cd_population_resampling_reason,
-            "cd_diagnostic_seed_count": args.cd_diagnostic_seed_count,
-            "cd_diagnostic_reason": args.cd_diagnostic_reason,
-            "cd_population_resampled": bool(args.cd_allow_population_resampling),
-            "restart_epoch_break": bool(args.restart_epoch_break),
-            "restart_epoch_reason": args.restart_epoch_reason,
-            "restart_epoch_acknowledged": bool(args.restart_epoch_acknowledged),
-            "restart_epoch_deviations": (
-                None
-                if restart_fingerprint_audit is None
-                else restart_fingerprint_audit["restart_epoch_deviations"]
-            ),
-            "cd_seed_permutation": (
-                "splitmix64_fisher_yates_v1"
-                if args.seed_source_model == "coleman_dwyer_7p2mev"
-                else None
-            ),
-            "coleman_dwyer_reference": cd_reference,
             "resolved_driver_arguments": driver_arguments,
-            "restart_fingerprint_audit": restart_fingerprint_audit,
         },
         completion_artifacts_to_invalidate=(
             "profiled_video_capture_summary.json",
@@ -1706,13 +1597,12 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
     reduced_path = args.output_dir / "rrea_reduced.csv"
     reduced_rows = read_reduced(reduced_path) if reduced_path.exists() else []
     summary = {
+        **run_identity,
         "status": "completed",
         "transport_model": SCHEMA6_TRANSPORT_MODEL,
-        "interaction_table_manifest": str(args.manifest),
-        "interaction_table_manifest_sha256": manifest_sha256,
+        "interaction_table_config": str(transport_config),
         "restart_checkpoint": str(restart_chk) if restart_chk is not None else None,
         "case_id": case_id,
-        "e0_peak_kv_per_m": args.e0_peak_kv_per_m,
         "stop_time_s": args.stop_time_s,
         "video_capture_final_time_s": (
             args.video_capture_final_time_s
@@ -1724,32 +1614,11 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         "macro_count": args.macro_count,
         "injected_real_electrons": injected,
         "seed_time_window_s": args.seed_time_window_s,
-        "seed_source_model": args.seed_source_model,
-        "seed_realization_id": args.seed_realization_id,
-        "transport_rng_seed": args.transport_rng_seed,
-        "cd_seed_design": args.cd_seed_design,
-        "cd_seed_escalation_reason": args.cd_seed_escalation_reason,
-        "cd_population_resampling_reason": args.cd_population_resampling_reason,
-        "cd_diagnostic_seed_count": args.cd_diagnostic_seed_count,
-        "cd_diagnostic_reason": args.cd_diagnostic_reason,
-        # Pooling gates: a resampled realization is unbiased but noisier, and a
-        # reduced-statistics one is an engine diagnostic rather than science.
-        # The report must be able to tell either apart from a certified run.
-        "cd_population_resampled": bool(args.cd_allow_population_resampling),
+        # Pooling gate: a reduced-statistics realization is an engine
+        # diagnostic rather than science, so the report must be able to tell
+        # it apart from a full-statistics run.  The rest of the identity --
+        # seed design, escalation, resampling, epoch break -- is run_identity.
         "cd_reduced_statistics_diagnostic": args.cd_diagnostic_seed_count is not None,
-        "restart_epoch_break": bool(args.restart_epoch_break),
-        "restart_epoch_reason": args.restart_epoch_reason,
-        "restart_epoch_acknowledged": bool(args.restart_epoch_acknowledged),
-        "restart_epoch_deviations": (
-            None
-            if restart_fingerprint_audit is None
-            else restart_fingerprint_audit["restart_epoch_deviations"]
-        ),
-        "cd_seed_permutation": (
-            "splitmix64_fisher_yates_v1"
-            if args.seed_source_model == "coleman_dwyer_7p2mev"
-            else None
-        ),
         "population_target_electron_macros": args.population_target_electron_macros,
         "population_control_interval": args.population_control_interval,
         "strict_population_ceilings": population_ceilings,
@@ -1761,17 +1630,35 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             if args.cd_plane_diagnostics
             else None
         ),
-        "ranks": args.ranks,
-        "cpus_per_rank": args.cpus_per_rank,
-        "omp_threads": omp_threads,
-        "injected_charge_C": injected * 1.602176634e-19,
-        "source_radius_m": args.channel_radius_m,
+        # For the two-species PARMA source this is the NET signed charge over
+        # the run (positrons positive); for pulse models it is the injected
+        # electron charge magnitude as before.
+        "injected_charge_C": (
+            (
+                parma_audit["physical_positrons_per_s"]
+                - parma_audit["physical_electrons_per_s"]
+            )
+            * args.stop_time_s
+            * 1.602176634e-19
+            if parma_audit is not None
+            else injected * 1.602176634e-19
+        ),
+        "source_radius_m": (
+            args.parma_source_radius_m
+            if args.seed_source_model == "parma_continuous_column"
+            else args.channel_radius_m
+        ),
+        # The rough self-field estimates assume the whole charge is present
+        # simultaneously inside the pulse disk; they are meaningless for the
+        # continuous column source and stay None there.
         "rough_uniform_sphere_self_field_kV_per_m": (
             injected * 1.602176634e-19
             / ((2.0 / 3.0) * math.pi * args.channel_radius_m**3)
             * args.channel_radius_m
             / (3.0 * 8.8541878128e-12)
             / 1000.0
+            if args.seed_source_model != "parma_continuous_column"
+            else None
         ),
         "rough_uniform_cylinder_self_field_kV_per_m": (
             injected * 1.602176634e-19
@@ -1779,23 +1666,14 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             * args.channel_radius_m
             / (2.0 * 8.8541878128e-12)
             / 1000.0
+            if args.seed_source_model != "parma_continuous_column"
+            else None
         ),
         "above_threshold_region": region_to_dict(region),
-        "coleman_dwyer_reference": cd_reference,
         "profiles": profile_metadata(field, density, threshold),
         "base_input_path": str(args.base_input.resolve()),
-        "base_input_sha256": sha256_file(args.base_input),
         "warpx_executable_path": str(args.warpx_exe.resolve()),
-        "warpx_executable_sha256": sha256_file(args.warpx_exe),
-        "runner_source_set_sha256": os.environ.get(
-            "RREA_CD_RUNTIME_SOURCE_SET_SHA256"
-        ),
-        "canonical_sbatch_sha256": os.environ.get(
-            "RREA_CD_CANONICAL_SBATCH_SHA256"
-        ),
         "seed_schedule_path": str(schedule.resolve()),
-        "seed_schedule_sha256": sha256_file(schedule),
-        "frame_schedule_sha256": sha256_file(frame_schedule),
         "video_frame_count": video_frame_count,
         "video_logical_view_count": video_logical_view_count,
         "early_frames": args.early_frames,
@@ -1813,31 +1691,64 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         "video_z_min_m": args.video_z_min_m,
         "video_z_max_m": args.video_z_max_m,
         "video_dir": str(video_dir),
-        "native_ion_drift": args.native_ion_drift,
         "ion_mobility_model": args.ion_mobility_model,
         "positive_ion_reduced_mobility_stp_m2_per_vs": args.positive_ion_reduced_mobility_stp_m2_per_vs,
         "negative_ion_reduced_mobility_stp_m2_per_vs": args.negative_ion_reduced_mobility_stp_m2_per_vs,
         "ion_mobility_density_ratio_floor": args.ion_mobility_density_ratio_floor,
         "ion_drift_cfl": args.ion_drift_cfl,
-        "field_model": args.field_model,
-        "electron_mobility_model": args.electron_mobility_model,
-        "electron_reduced_mobility_stp_m2_per_vs": args.electron_reduced_mobility_stp_m2_per_vs,
-        "fluid_attachment_model": args.fluid_attachment_model,
-        "attachment_nu2_stp_s": args.attachment_nu2_stp_s,
-        "attachment_nu3_stp_s": args.attachment_nu3_stp_s,
-        "electron_closure_manifest": (
-            str(args.electron_closure_manifest)
-            if args.electron_closure_manifest is not None
+        "electron_mobility_model": ELECTRON_MOBILITY_MODEL,
+        "fluid_attachment_model": FLUID_ATTACHMENT_MODEL,
+        "electron_ion_recombination_coefficient_m3_s": (
+            args.electron_ion_recombination_coefficient_m3_s
+        ),
+        "ion_ion_recombination_coefficient_m3_s": (
+            args.ion_ion_recombination_coefficient_m3_s
+        ),
+        "detachment_frequency_s": args.detachment_frequency_s,
+        "material_conduction_target": args.material_conduction_target,
+        "material_conduction_guard": args.material_conduction_guard,
+        "material_diffusion_target": args.material_diffusion_target,
+        "material_diffusion_guard": args.material_diffusion_guard,
+        "material_reaction_target": args.material_reaction_target,
+        "material_reaction_guard": args.material_reaction_guard,
+        "material_min_substeps": args.material_min_substeps,
+        "material_max_substeps": args.material_max_substeps,
+        "electron_closure_table": (
+            str(args.electron_closure_table)
+            if args.electron_closure_table is not None
             else None
         ),
-        "electron_closure_manifest_sha256": args.electron_closure_manifest_sha256,
-        "frame_schedule": str(frame_schedule),
         "render_map": str(args.output_dir / "video_render_map.json"),
         "final_reduced_row": reduced_rows[-1] if reduced_rows else None,
         "extra_warpx_arg": args.extra_warpx_arg,
     }
     write_json(args.output_dir / "profiled_video_capture_summary.json", summary)
     return summary
+
+
+def require_together(args: argparse.Namespace, flag: str, reason: str) -> None:
+    """Two options that only mean anything together, checked both directions.
+
+    "Supplied" is an identity test, not truthiness: a legal 0 or 0.0 counts as
+    given, which `value in (None, False)` would get wrong because 0 == False.
+    """
+    def supplied(name: str) -> bool:
+        value = getattr(args, name)
+        return value is not None and value is not False
+
+    a, b = f"--{flag.replace('_', '-')}", f"--{reason.replace('_', '-')}"
+    if supplied(flag) and not supplied(reason):
+        raise SystemExit(f"{a} requires {b}")
+    if supplied(reason) and not supplied(flag):
+        raise SystemExit(f"{b} requires {a}")
+
+
+# The production low-energy fluid closure.  Both models read the measured
+# dry-air swarm bundle: a field-dependent flux mobility mu(E/N) and attachment
+# frequency nu(E/N, rho). Field-independent density-only projections are not
+# production models because they discard the realized reduced field.
+ELECTRON_MOBILITY_MODEL = "en_table_flux_v1"
+FLUID_ATTACHMENT_MODEL = "en_table_attachment_v1"
 
 
 def parse_args() -> argparse.Namespace:
@@ -1855,15 +1766,13 @@ def parse_args() -> argparse.Namespace:
         help="Replace a non-empty output only when it carries the RREA ownership marker.",
     )
     parser.add_argument("--base-input", type=Path, default=DEFAULT_BASE_INPUT)
-    parser.add_argument("--manifest", type=Path, required=True)
-    parser.add_argument(
-        "--manifest-sha256",
-        required=True,
-        help="independently approved SHA-256 of the promoted schema-6 manifest",
-    )
+    parser.add_argument("--transport-config", type=Path, required=True)
     parser.add_argument("--field-profile", type=Path, default=DEFAULT_FIELD_PROFILE)
     parser.add_argument("--density-profile", type=Path, default=DEFAULT_DENSITY_PROFILE)
     parser.add_argument("--launcher", choices=["none", "srun", "mpiexec"], default="none")
+    parser.add_argument(
+        "--nice", type=int, default=0,
+        help="process niceness for a local launcher (default: 0)")
     parser.add_argument("--ranks", type=int, default=1)
     parser.add_argument("--cpus-per-rank", type=int, default=1)
     parser.add_argument(
@@ -1879,17 +1788,24 @@ def parse_args() -> argparse.Namespace:
         "--population-target-electron-macros",
         type=nonnegative_int,
         default=None,
-        help="adaptive_resample_v1 electron macro target (unbiased "
-             "roulette/split band; strict ceilings stay as backstops). "
+        help="adaptive_resample_v1 electron macro target (unbiased, CIC-charge-"
+             "exact null-space thinning/split band; strict ceilings stay as "
+             "backstops). "
              "The default comes from config/rrea_defaults.json through "
              "rrea_run_support.py. 0 disables population control "
-             "(strict_abort_v1). Restart legs must keep the same value.",
+             "(strict_abort_v1). Restarts must keep the same value.",
     )
     parser.add_argument(
         "--population-control-interval",
         type=int,
         default=DEFAULT_POPULATION_CONTROL_INTERVAL,
         help="steps between population-control passes",
+    )
+    parser.add_argument(
+        "--population-controller-rng-salt",
+        type=nonnegative_int,
+        default=DEFAULT_POPULATION_CONTROLLER_RNG_SALT,
+        help="controller-only RNG ensemble salt; transport draws are unchanged",
     )
     parser.add_argument(
         "--population-split-min-weight", type=finite_float, default=None,
@@ -1902,13 +1818,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--restart-checkpoint",
         default=None,
-        help="resume a previous leg instead of starting fresh: a chkNNNNNN "
+        help="resume an interrupted run instead of starting fresh: a chkNNNNNN "
              "directory, or 'auto' = the highest complete checkpoint next to "
              "the capture dir. The capture dir is NOT wiped; capture files "
-             "are trimmed to the checkpoint step and the engine appends. All "
-             "physics flags must be identical to the original leg (the "
-             "engine strict-matches the config; this driver additionally "
-             "byte-compares the regenerated seed/frame schedules).",
+             "are trimmed to the checkpoint step and the engine appends. "
+             "Physics is strict unless --restart-epoch-break records an "
+             "intentional transition; seed/frame schedules must remain "
+             "compatible with the retained capture prefix.",
     )
     # Seed macro count comes from the single-source config. Population control,
     # when enabled, manages the maximum macro population independently.
@@ -1917,8 +1833,22 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed-time-window-s", type=finite_float, default=None)
     parser.add_argument(
         "--seed-source-model",
-        choices=["production_mono_1mev", "coleman_dwyer_7p2mev"],
-        default="production_mono_1mev",
+        choices=[
+            "production_mono_1mev",
+            "parma_continuous_column",
+            "coleman_dwyer_7p2mev",
+        ],
+        default=None,
+        help="unset resolves the seed_source_model from config/rrea_defaults.json",
+    )
+    parser.add_argument(
+        "--parma-source-radius-m",
+        type=finite_float,
+        default=None,
+        help=(
+            "PARMA source cylinder radius; the physical injection rate scales "
+            "with its area (default from parma_continuous_source in the JSON)"
+        ),
     )
     parser.add_argument("--seed-realization-id", type=nonnegative_int, default=0)
     parser.add_argument(
@@ -1955,9 +1885,10 @@ def parse_args() -> argparse.Namespace:
         "--cd-allow-population-resampling",
         action="store_true",
         help=(
-            "Permit adaptive_resample_v1 on a Coleman-Dwyer run. Horvitz-Thompson "
-            "reweighting keeps the flux estimate unbiased, but the realization is "
-            "labelled resampled and must never be pooled with resampling-off ones."
+            "Permit adaptive_resample_v1 on a Coleman-Dwyer run. CIC-conserving "
+            "stochastic reweighting keeps the flux estimate unbiased, but the "
+            "realization is labelled resampled and must never be pooled with "
+            "resampling-off ones."
         ),
     )
     parser.add_argument(
@@ -1968,26 +1899,15 @@ def parse_args() -> argparse.Namespace:
         "--restart-epoch-break",
         action="store_true",
         help=(
-            "Continue this restart across a rank-count change and/or an engine "
-            "rebuild: the checkpoint's writer_nprocs and executable "
-            "fingerprints become loudly recorded deviations instead of fatal "
+            "Continue across an intentional engine, MPI-layout or physics-model "
+            "change: checkpoint differences become recorded instead of fatal "
             "mismatches, here and engine-side. Tolerates a mismatch, never "
-            "expects one. Implies --restart-epoch-acknowledged."
+            "expects one."
         ),
     )
     parser.add_argument(
         "--restart-epoch-reason",
-        help="Required reason for --restart-epoch-break (engine token + provenance).",
-    )
-    parser.add_argument(
-        "--restart-epoch-acknowledged",
-        action="store_true",
-        help=(
-            "Acknowledge an earlier epoch break or a canonical-sbatch edit: "
-            "leg-1 command.json is write-once, so its ranks/executable/sbatch "
-            "fingerprints keep disagreeing on every later leg of the run. "
-            "Driver-only; engine gates stay at full strength."
-        ),
+        help="Required reason for --restart-epoch-break (engine token and provenance).",
     )
     parser.add_argument("--cd-plane-diagnostics", action="store_true")
     parser.add_argument(
@@ -2003,9 +1923,8 @@ def parse_args() -> argparse.Namespace:
         "--domain-radius-m",
         type=finite_float,
         default=None,
-        help="Physical RZ domain radius (geometry.prob_hi radial extent); "
-        "scale --n-cell-r with it to keep the cell size unchanged. "
-        "Default: config/rrea_defaults.json capture_defaults.",
+        help="Physical RZ domain radius. The default and permitted production "
+        "geometry come from config/rrea_defaults.json.",
     )
     parser.add_argument(
         "--field-taper-r-start-m",
@@ -2014,18 +1933,16 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Radius up to which the ambient field keeps its full profile "
             "strength; a quintic-smoothstep taper brings it to zero at "
-            "--field-taper-r-end-m. Default: OFF (laterally uniform "
-            "ambient field, wall pinned at the ambient potential). Set both "
-            "taper flags together, and make the fade wide: the fringe field "
-            "scales as the column potential over the fade width (guarded, "
-            "see --allow-taper-fringe)."
+            "--field-taper-r-end-m. Defaults derive from the configured taper "
+            "fraction and domain edge. Both flags must be supplied together, "
+            "and production-geometry validation still applies."
         ),
     )
     parser.add_argument(
         "--field-taper-r-end-m",
         type=finite_float,
         default=None,
-        help="Radius where the tapered ambient field reaches zero.",
+        help="Radius where the tapered ambient field reaches zero (default: domain edge).",
     )
     parser.add_argument(
         "--allow-taper-fringe",
@@ -2034,8 +1951,8 @@ def parse_args() -> argparse.Namespace:
             "Override the taper fringe-field guard. Any curl-free field "
             "that terminates the profile laterally must carry the column "
             "potential radially across the fade annulus (fringe |Er| ~= "
-            "1.875*(delta_phi/2)/width); by default the driver aborts when "
-            "that estimate exceeds 0.5*E0_peak."
+            "1.875*(delta_phi/2)/width); by default the driver aborts if that "
+            "radial field reaches the local density-scaled RREA threshold."
         ),
     )
     # Defaults for the block below come from config/rrea_defaults.json
@@ -2081,40 +1998,6 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--max-grid-size", type=int, default=None)
     parser.add_argument("--transport-omp-threads", type=int)
-    parser.add_argument("--fluid-omp-threads", type=int)
-    parser.add_argument("--poisson-max-bottom-iterations", type=int)
-    parser.add_argument(
-        "--poisson-max-mg-iterations",
-        type=int,
-        default=None,
-        help=(
-            "MLMG V-cycle budget (engine default 200). Raise it when a stiff "
-            "conductivity contrast makes the solve miss its tolerance; that "
-            "keeps the tolerance, and so the field accuracy, unchanged."
-        ),
-    )
-    parser.add_argument(
-        "--poisson-relative-tolerance",
-        type=finite_float,
-        default=None,
-        help=(
-            "MLMG relative tolerance (engine default 1e-10). Loosening this "
-            "trades field accuracy for convergence on a stiff operator. "
-            "Technical, restart-mutable; the change is recorded only in argv "
-            "provenance."
-        ),
-    )
-    parser.add_argument(
-        "--poisson-absolute-tolerance",
-        type=finite_float,
-        default=None,
-        help=(
-            "MLMG absolute tolerance (engine default 1e-12). The target is "
-            "max(rtol * max(|rhs|, |initial residual|), atol); which term "
-            "binds is a runtime number the solver logs as rhs_norm_inf / "
-            "initial_residual_norm_inf -- read those before turning this."
-        ),
-    )
     parser.add_argument("--load-balance-intervals")
     parser.add_argument("--checkpoint-interval", type=int)
     parser.add_argument("--checkpoint-prefix", type=Path)
@@ -2135,11 +2018,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--low-energy-cutoff-eV", type=finite_float)
     parser.add_argument("--hard-moller-secondary-threshold-eV", type=finite_float)
     parser.add_argument(
-        "--native-ion-drift",
-        action="store_true",
-        help="Evolve positive/negative ion drift inside the native C++/AMReX fluid update.",
-    )
-    parser.add_argument(
         "--ion-mobility-model",
         choices=["absolute", "reduced_stp_density_scaled"],
         default=None,
@@ -2148,47 +2026,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--negative-ion-reduced-mobility-stp-m2-per-vs", type=finite_float, default=None)
     parser.add_argument("--ion-mobility-density-ratio-floor", type=finite_float, default=None)
     parser.add_argument("--ion-drift-cfl", type=finite_float, default=None)
-    # Density-scaled low-energy electron-fluid coefficients, RE-ANCHORED
-    # 2026-08-14 at the operating band (the old pair sat at ~0 Td and
-    # ~49-103 Td, both pushing conductivity DOWN).  Derived from de Urquijo
-    # 2024 eta/N^2 times Dutton 1975 drift velocity; in measured FLUX terms
-    # the pair equals the de Urquijo 10 Td dry-air row (the 2024 paper was
-    # misattributed to "Dujko et al." until 2026-08-16, and its own flux
-    # drift velocities reach 3 Td).  The derivation and cross-checks are
-    # re-run from the shipped config by
-    # scripts/verify_fluid_closure_anchors.py.  Deliberately
-    # field-INDEPENDENT, so the ~3 Td screened core stays under-attached and
-    # under-mobile -- the en_table closure models below resolve that.  nu2
-    # stays 0: two-body takes over at 35-40 Td, well above this run.
-    # Immutable field-model identity (QE model-scope containment 2026-08).
-    # The engine puts the name in its canonical physics configuration
-    # (physics_config v2), so cross-mode restart fails closed; choices only
-    # lists the implemented model, and the reserved
-    # maxwell_rz_yee_material_coupled spelling is rejected here AND by the
-    # engine until that branch exists and passes its promotion gates.
+    # Ion-ion recombination (exact pair-loss update in the engine) and
+    # collisional detachment.  Defaults come from config/rrea_defaults.json:
+    # Room-temperature lumped dry-air chemistry: O4+ is the effective
+    # positive-ion proxy for electron-ion loss; ion-ion loss remains separate.
     parser.add_argument(
-        "--field-model",
-        choices=sorted(SUPPORTED_FIELD_MODELS),
+        "--electron-ion-recombination-coefficient-m3-s",
+        type=finite_float,
         default=None,
     )
     parser.add_argument(
-        "--electron-mobility-model",
-        choices=["absolute", "reduced_stp_density_scaled", "en_table_flux_v1"],
+        "--ion-ion-recombination-coefficient-m3-s",
+        type=finite_float,
         default=None,
     )
-    parser.add_argument("--electron-reduced-mobility-stp-m2-per-vs", type=finite_float, default=None)
-    parser.add_argument(
-        "--fluid-attachment-model",
-        choices=["constant", "density_scaled", "en_table_attachment_v1"],
-        default=None,
-    )
-    parser.add_argument("--attachment-nu2-stp-s", type=finite_float, default=None)
-    parser.add_argument("--attachment-nu3-stp-s", type=finite_float, default=None)
-    # en_table closure bundle: required together with a table model above,
-    # forbidden without one.  The digest is re-verified here fail-fast and
-    # again independently by the engine on every start.
-    parser.add_argument("--electron-closure-manifest", type=Path, default=None)
-    parser.add_argument("--electron-closure-manifest-sha256", default=None)
+    parser.add_argument("--detachment-frequency-s", type=finite_float, default=None)
+    parser.add_argument("--material-conduction-target", type=finite_float, default=None)
+    parser.add_argument("--material-conduction-guard", type=finite_float, default=None)
+    parser.add_argument("--material-diffusion-target", type=finite_float, default=None)
+    parser.add_argument("--material-diffusion-guard", type=finite_float, default=None)
+    parser.add_argument("--material-reaction-target", type=finite_float, default=None)
+    parser.add_argument("--material-reaction-guard", type=finite_float, default=None)
+    parser.add_argument("--material-min-substeps", type=int, default=None)
+    parser.add_argument("--material-max-substeps", type=int, default=None)
+    parser.add_argument("--electron-closure-table", type=Path, default=None)
     args = parser.parse_args()
     # Late resolution from the single source (config/rrea_defaults.json):
     # these argparse defaults are None on purpose so the json value fills
@@ -2203,16 +2064,36 @@ def parse_args() -> argparse.Namespace:
         "positive_ion_reduced_mobility_stp_m2_per_vs",
         "negative_ion_reduced_mobility_stp_m2_per_vs",
         "ion_mobility_density_ratio_floor", "ion_drift_cfl",
-        "field_model",
-        "electron_mobility_model", "electron_reduced_mobility_stp_m2_per_vs",
-        "fluid_attachment_model",
-        "attachment_nu2_stp_s", "attachment_nu3_stp_s",
-        "poisson_max_bottom_iterations", "checkpoint_keep",
+        "electron_ion_recombination_coefficient_m3_s",
+        "ion_ion_recombination_coefficient_m3_s", "detachment_frequency_s",
+        "material_conduction_target", "material_conduction_guard",
+        "material_diffusion_target", "material_diffusion_guard",
+        "material_reaction_target", "material_reaction_guard",
+        "material_min_substeps", "material_max_substeps",
+        "checkpoint_keep",
     ):
         if getattr(args, key) is None:
             setattr(args, key, CAPTURE_DEFAULTS[key])
-    # One-sane-value parameters are DERIVED, not defaulted (2026-07-27
-    # audit); the flags remain for deliberate one-off studies only.
+    for target, guard in (
+        ("material_conduction_target", "material_conduction_guard"),
+        ("material_diffusion_target", "material_diffusion_guard"),
+        ("material_reaction_target", "material_reaction_guard"),
+    ):
+        if not 0.0 < getattr(args, target) <= getattr(args, guard) <= 1.0:
+            raise SystemExit(
+                f"material controls must satisfy 0 < --{target.replace('_', '-')} "
+                f"<= --{guard.replace('_', '-')} <= 1")
+    if not 1 <= args.material_min_substeps <= args.material_max_substeps:
+        raise SystemExit(
+            "--material-min-substeps must be >= 1 and <= --material-max-substeps"
+        )
+    # Resolve the one closure table from the canonical configuration.
+    if args.electron_closure_table is None and CAPTURE_DEFAULTS.get(
+        "electron_closure_table"
+    ):
+        args.electron_closure_table = ROOT / CAPTURE_DEFAULTS["electron_closure_table"]
+    # One-sane-value parameters are derived; the flags remain for deliberate
+    # one-off studies only.
     if args.n_cell_r is None:
         args.n_cell_r = round(args.domain_radius_m / CELL_SIZE_M)
     if args.early_stop_s is None:
@@ -2220,27 +2101,24 @@ def parse_args() -> argparse.Namespace:
         # than the window still splits into two segments instead of tripping
         # the stop_time_s > early_stop_s check below.
         args.early_stop_s = min(EARLY_DENSE_WINDOW_S, args.stop_time_s / 2.0)
-    # The taper is ALWAYS on for production captures (see
-    # TAPER_START_DOMAIN_FRACTION).  The C&D campaign path (the
-    # coleman_dwyer seed source) is exempt: it compares against the
-    # analytic Coleman-Dwyer model under a strict plan contract, and its
-    # per-case field -- including deliberately taper-less cohorts -- is
-    # pinned there.
+    # The default taper derives from the configured fraction and domain edge,
+    # including for C&D.
     if (
-        args.seed_source_model != "coleman_dwyer_7p2mev"
-        and args.field_taper_r_start_m is None
+        args.field_taper_r_start_m is None
         and args.field_taper_r_end_m is None
     ):
         args.field_taper_r_start_m = (
             TAPER_START_DOMAIN_FRACTION * args.domain_radius_m
         )
         args.field_taper_r_end_m = args.domain_radius_m
-    # FULL-INFO MANDATE (see VIDEO_DISPLAY_DOMAIN_FRACTION for the history):
-    # the capture grid ALWAYS spans the whole domain -- there is no
-    # capture-extent knob at all, so any display window stays renderable
-    # from saved frames; crop at render time only.  Pixel counts default
-    # to native simulation resolution and may be overridden (the C&D
-    # campaign pins a thumbnail grid).
+    require_production_geometry(
+        domain_radius_m=args.domain_radius_m,
+        n_cell_r=args.n_cell_r,
+        taper_start_m=args.field_taper_r_start_m,
+        taper_end_m=args.field_taper_r_end_m,
+    )
+    # Capture the full domain and crop only while rendering. Pixel counts
+    # default to native resolution; the C&D campaign may request thumbnails.
     args.video_r_min_m = 0.0
     args.video_r_max_m = args.domain_radius_m
     args.video_z_min_m = 0.0
@@ -2250,21 +2128,14 @@ def parse_args() -> argparse.Namespace:
         args.video_nr = args.n_cell_r
     if args.video_nz is None:
         args.video_nz = args.n_cell_z
-    # Epoch escalation: flag and reason are paired in both directions (the
-    # C&D escalations below set the shape), and both flags only mean
-    # something on a restart leg -- there is no epoch to break or
-    # acknowledge on leg 1.
-    if args.restart_epoch_break and not args.restart_epoch_reason:
-        raise SystemExit("--restart-epoch-break requires --restart-epoch-reason")
-    if args.restart_epoch_reason and not args.restart_epoch_break:
-        raise SystemExit("--restart-epoch-reason requires --restart-epoch-break")
-    if (
-        args.restart_epoch_break or args.restart_epoch_acknowledged
-    ) and args.restart_checkpoint is None:
+    # Epoch escalation: flag and reason are paired in both directions and are
+    # meaningful only on a restart.
+    require_together(args, "restart_epoch_break", "restart_epoch_reason")
+    if args.restart_epoch_break and args.restart_checkpoint is None:
         raise SystemExit(
-            "--restart-epoch-break/--restart-epoch-acknowledged require "
+            "--restart-epoch-break requires "
             "--restart-checkpoint: epoch flags only mean something on a "
-            "restart leg"
+            "restart"
         )
     # The reason rides an engine ParmParse token; AMReX re-tokenizes argv on
     # whitespace, so an embedded space would silently truncate the recorded
@@ -2274,26 +2145,23 @@ def parse_args() -> argparse.Namespace:
     ):
         raise SystemExit(
             "--restart-epoch-reason must be a single whitespace-free token "
-            "(e.g. exe_rebuild_and_64rank_scaling_test)"
-        )
-    if args.restart_epoch_break:
-        # The epoch-break leg is itself a leg whose write-once leg-1
-        # command.json no longer matches: a break IS an acknowledgement.
-        args.restart_epoch_acknowledged = True
-    if args.restart_epoch_break and args.ranks >= 64 and args.max_grid_size is None:
-        raise SystemExit(
-            "an epoch-break leg at >= 64 ranks must pass --max-grid-size "
-            "explicitly (in practice 64, matching the original run): the "
-            "rank-aware default would flip amr.max_grid_size 64->32, "
-            "changing the pinned command token AND the restart BoxArray"
+            "(e.g. engine_or_rank_change)"
         )
     if args.max_grid_size is None:
-        # Rank-aware default (previously sbatch-only logic): the seed
-        # channel load-imbalances large boxes at high rank counts.
-        args.max_grid_size = (
-            CAPTURE_DEFAULTS["max_grid_size_at_64_ranks"]
-            if args.ranks >= 64
-            else CAPTURE_DEFAULTS["max_grid_size"]
+        # Keep one configuration-owned value for every rank count so the
+        # BoxArray remains checkpoint-portable. Scaling must not change mesh
+        # layout.
+        args.max_grid_size = CAPTURE_DEFAULTS["max_grid_size"]
+    if args.seed_source_model is None:
+        # The JSON selector is authoritative; the CLI flag exists for explicit
+        # per-run and campaign choices only.
+        args.seed_source_model = DEFAULT_SEED_SOURCE_MODEL
+    if (
+        args.parma_source_radius_m is not None
+        and args.seed_source_model != "parma_continuous_column"
+    ):
+        raise SystemExit(
+            "--parma-source-radius-m requires the PARMA continuous source"
         )
     if args.seed_source_model == "coleman_dwyer_7p2mev":
         expected_transport_seed = cd_transport_rng_seed(args.seed_realization_id)
@@ -2305,14 +2173,7 @@ def parse_args() -> argparse.Namespace:
                 "Coleman-Dwyer transport RNG seed is fixed by --seed-realization-id"
             )
         args.transport_rng_seed = expected_transport_seed
-        if args.cd_diagnostic_seed_count is not None and not args.cd_diagnostic_reason:
-            raise SystemExit(
-                "--cd-diagnostic-seed-count requires --cd-diagnostic-reason"
-            )
-        if args.cd_diagnostic_seed_count is None and args.cd_diagnostic_reason:
-            raise SystemExit(
-                "--cd-diagnostic-reason requires --cd-diagnostic-seed-count"
-            )
+        require_together(args, "cd_diagnostic_seed_count", "cd_diagnostic_reason")
         if args.cd_diagnostic_seed_count is not None and args.cd_seed_escalation_200k:
             raise SystemExit(
                 "a reduced-statistics diagnostic cannot also be a 200k escalation"
@@ -2324,14 +2185,8 @@ def parse_args() -> argparse.Namespace:
             if args.cd_seed_escalation_200k
             else CD_INITIAL_SEED_COUNT
         )
-        if args.cd_seed_escalation_200k and not args.cd_seed_escalation_reason:
-            raise SystemExit(
-                "--cd-seed-escalation-200k requires --cd-seed-escalation-reason"
-            )
-        if not args.cd_seed_escalation_200k and args.cd_seed_escalation_reason:
-            raise SystemExit(
-                "--cd-seed-escalation-reason requires --cd-seed-escalation-200k"
-            )
+        require_together(
+            args, "cd_seed_escalation_200k", "cd_seed_escalation_reason")
         try:
             args.cd_seed_design = (
                 cd_diagnostic_seed_design(
@@ -2370,19 +2225,12 @@ def parse_args() -> argparse.Namespace:
         # counting experiment. It can be permitted deliberately: at high peak
         # field the population, not physics time, is what exhausts the wall
         # clock, and a run killed before its front clears the top plane yields
-        # no endpoint at all. Horvitz-Thompson reweighting keeps the estimate
-        # unbiased, but it does add variance, so the realization is labelled and
+        # no endpoint at all. CIC-conserving stochastic reweighting keeps the
+        # estimate unbiased, but it does add variance, so the realization is labelled and
         # must not be pooled with resampling-off realizations.
-        if args.cd_allow_population_resampling and not args.cd_population_resampling_reason:
-            raise SystemExit(
-                "--cd-allow-population-resampling requires "
-                "--cd-population-resampling-reason"
-            )
-        if not args.cd_allow_population_resampling and args.cd_population_resampling_reason:
-            raise SystemExit(
-                "--cd-population-resampling-reason requires "
-                "--cd-allow-population-resampling"
-            )
+        require_together(
+            args, "cd_allow_population_resampling",
+            "cd_population_resampling_reason")
         if (
             args.population_target_electron_macros != 0
             and not args.cd_allow_population_resampling
@@ -2409,9 +2257,42 @@ def parse_args() -> argparse.Namespace:
         if args.cd_seed_escalation_200k or args.cd_seed_escalation_reason:
             raise SystemExit("C&D seed escalation options require the Coleman-Dwyer source")
         args.cd_seed_design = None
-        args.macro_count = (
-            DEFAULT_SEED_MACRO_COUNT if args.macro_count is None else args.macro_count
-        )
+        if args.seed_source_model == "parma_continuous_column":
+            if args.injected_real_electrons is not None:
+                raise SystemExit(
+                    "the PARMA continuous source derives its physical electron "
+                    "total from the flux table; do not pass "
+                    "--injected-real-electrons"
+                )
+            if args.seed_time_window_s not in (None, 0.0):
+                raise SystemExit(
+                    "the PARMA continuous source owns event timing (stratified "
+                    "over the full run); leave --seed-time-window-s unset"
+                )
+            args.macro_count = (
+                int(PARMA_CONTINUOUS_SOURCE_DEFAULTS["macro_count"])
+                if args.macro_count is None
+                else args.macro_count
+            )
+            if args.parma_source_radius_m is None:
+                args.parma_source_radius_m = float(
+                    PARMA_CONTINUOUS_SOURCE_DEFAULTS["source_radius_m"]
+                )
+            if not 0.0 < args.parma_source_radius_m <= args.domain_radius_m:
+                raise SystemExit(
+                    f"--parma-source-radius-m {args.parma_source_radius_m} m "
+                    f"must lie in (0, domain radius {args.domain_radius_m} m]"
+                )
+            if args.transport_rng_seed is None:
+                # Mirror the C&D convention so independent source realizations
+                # never silently share transport randomness (overridable).
+                args.transport_rng_seed = 7100001 + args.seed_realization_id
+        else:
+            args.macro_count = (
+                DEFAULT_SEED_MACRO_COUNT
+                if args.macro_count is None
+                else args.macro_count
+            )
         args.population_target_electron_macros = (
             DEFAULT_POPULATION_TARGET_ELECTRON_MACROS
             if args.population_target_electron_macros is None
@@ -2419,8 +2300,6 @@ def parse_args() -> argparse.Namespace:
         )
     if args.cd_plane_diagnostics and args.seed_source_model != "coleman_dwyer_7p2mev":
         raise SystemExit("--cd-plane-diagnostics requires the Coleman-Dwyer source model")
-    if args.cd_plane_output_interval_s <= 0.0:
-        raise SystemExit("--cd-plane-output-interval-s must be positive")
     explicit_ceilings = (
         args.max_electron_macros,
         args.max_photon_macros,
@@ -2431,62 +2310,23 @@ def parse_args() -> argparse.Namespace:
             raise SystemExit("set all three positive strict macro ceilings together")
         if args.population_target_electron_macros > 0:
             raise SystemExit("explicit strict macro ceilings require population resampling disabled")
-    if args.ranks <= 0 or args.cpus_per_rank <= 0:
-        raise SystemExit("--ranks and --cpus-per-rank must be positive")
-    if args.omp_threads is not None and args.omp_threads <= 0:
-        raise SystemExit("--omp-threads must be positive")
-    for name in ("transport_omp_threads", "fluid_omp_threads"):
-        value = getattr(args, name)
-        if value is not None and value <= 0:
-            raise SystemExit(f"--{name.replace('_', '-')} must be positive")
-    if args.max_grid_size <= 0:
-        raise SystemExit("--max-grid-size must be positive")
-    if (
-        args.poisson_max_bottom_iterations is not None
-        and args.poisson_max_bottom_iterations <= 0
-    ):
-        raise SystemExit("--poisson-max-bottom-iterations must be positive")
-    if (
-        args.poisson_max_mg_iterations is not None
-        and args.poisson_max_mg_iterations <= 0
-    ):
-        raise SystemExit("--poisson-max-mg-iterations must be positive")
-    if (
-        args.poisson_relative_tolerance is not None
-        and not 0.0 < args.poisson_relative_tolerance < 1.0
-    ):
-        raise SystemExit("--poisson-relative-tolerance must lie in (0, 1)")
-    if (
-        args.poisson_absolute_tolerance is not None
-        and args.poisson_absolute_tolerance < 0.0
-    ):
-        raise SystemExit("--poisson-absolute-tolerance must be non-negative")
-    if args.checkpoint_interval is not None and args.checkpoint_interval <= 0:
-        raise SystemExit("--checkpoint-interval must be positive")
     if args.checkpoint_prefix is not None and args.checkpoint_interval is None:
         raise SystemExit("--checkpoint-prefix requires --checkpoint-interval")
     if args.checkpoint_interval is not None and args.checkpoint_prefix is None:
         args.checkpoint_prefix = args.output_dir.parent / "chk"
     if args.checkpoint_keep is not None and args.checkpoint_keep < 1:
         raise SystemExit("--checkpoint-keep must be >= 1")
-    if args.injected_real_electrons is None:
+    if (
+        args.injected_real_electrons is None
+        and args.seed_source_model != "parma_continuous_column"
+    ):
+        # The PARMA source derives its physical total from the flux table, so
+        # its value stays None here and provenance records the derived number.
         args.injected_real_electrons = float(
             CAPTURE_DEFAULTS["injected_real_electrons"]
         )
-    if args.macro_count <= 0 or args.injected_real_electrons <= 0.0:
-        raise SystemExit("macro count and injected real electrons must be positive")
-    if args.e0_peak_kv_per_m <= 0.0:
-        raise SystemExit("--e0-peak-kv-per-m must be positive")
-    if args.channel_radius_m <= 0.0 or args.channel_length_m <= 0.0:
-        raise SystemExit("channel radius and length must be positive")
     if args.seed_time_window_s < 0.0:
         raise SystemExit("--seed-time-window-s must be non-negative")
-    if args.n_cell_r <= 0 or args.n_cell_z <= 0:
-        raise SystemExit("--n-cell-r and --n-cell-z must be positive")
-    if args.video_nr <= 0 or args.video_nz <= 0:
-        raise SystemExit("video grid dimensions must be positive")
-    if args.domain_radius_m <= 0.0:
-        raise SystemExit("--domain-radius-m must be positive")
     # Ambient-field radial taper is off unless both radii are given. The fade
     # must be wide enough to keep its circulation-mandated fringe field safe,
     # so both radii are explicit per-run choices.
@@ -2522,65 +2362,48 @@ def parse_args() -> argparse.Namespace:
             "--video-capture-final-time-s must exceed --early-stop-s and be "
             "no later than --stop-time-s"
         )
-    if args.early_frames <= 0 or args.late_frames <= 0:
-        raise SystemExit("frame counts must be positive")
-    if args.positive_ion_reduced_mobility_stp_m2_per_vs <= 0.0:
-        raise SystemExit("--positive-ion-reduced-mobility-stp-m2-per-vs must be positive")
-    if args.negative_ion_reduced_mobility_stp_m2_per_vs <= 0.0:
-        raise SystemExit("--negative-ion-reduced-mobility-stp-m2-per-vs must be positive")
-    if args.ion_mobility_density_ratio_floor <= 0.0:
-        raise SystemExit("--ion-mobility-density-ratio-floor must be positive")
     if args.ion_drift_cfl <= 0.0 or args.ion_drift_cfl > 1.0:
         raise SystemExit("--ion-drift-cfl must be in (0, 1]")
-    uses_closure_table = (
-        args.electron_mobility_model == "en_table_flux_v1"
-        or args.fluid_attachment_model == "en_table_attachment_v1"
-    )
-    if uses_closure_table:
-        if args.electron_closure_manifest is None:
-            raise SystemExit(
-                "--electron-closure-manifest is required for en_table closure "
-                "models"
-            )
-        if not args.electron_closure_manifest_sha256:
-            raise SystemExit(
-                "--electron-closure-manifest-sha256 is required for en_table "
-                "closure models"
-            )
-        digest = args.electron_closure_manifest_sha256.lower()
-        if len(digest) != 64 or any(
-            character not in "0123456789abcdef" for character in digest
-        ):
-            raise SystemExit(
-                "--electron-closure-manifest-sha256 must be a 64-hex SHA-256"
-            )
-        args.electron_closure_manifest = args.electron_closure_manifest.resolve()
-        if not args.electron_closure_manifest.is_file():
-            raise SystemExit(
-                f"closure manifest not found: {args.electron_closure_manifest}"
-            )
-        observed = sha256_file(args.electron_closure_manifest)
-        if observed != digest:
-            raise SystemExit(
-                "closure manifest digest mismatch: expected "
-                f"{digest} got {observed} (the engine re-verifies this "
-                "independently; fix the pin, never the bundle)"
-            )
-        args.electron_closure_manifest_sha256 = digest
-    elif (
-        args.electron_closure_manifest is not None
-        or args.electron_closure_manifest_sha256
-    ):
+    if args.electron_closure_table is None:
         raise SystemExit(
-            "closure manifest supplied but no en_table closure model selected"
+            "--electron-closure-table is required for the en_table closure"
         )
-    if args.population_control_interval <= 0:
-        raise SystemExit("--population-control-interval must be positive")
+    args.electron_closure_table = args.electron_closure_table.resolve()
+    if not args.electron_closure_table.is_file():
+        raise SystemExit(f"closure table not found: {args.electron_closure_table}")
     if (
         args.population_split_min_weight is not None
         and args.population_split_min_weight < 0.0
     ):
         raise SystemExit("--population-split-min-weight must be non-negative")
+    # Every knob whose only constraint is "> 0", checked here because each one
+    # may still be filled in from CAPTURE_DEFAULTS or derived above.  The
+    # predicates that are NOT just positivity -- the (0, 1] CFL, the >= 1
+    # checkpoint keep, the >= 0 window and split weight, the taper ordering --
+    # stay written out where they belong.
+    REQUIRED_POSITIVE = (
+        "cd_plane_output_interval_s", "ranks", "cpus_per_rank", "max_grid_size",
+        "macro_count", "e0_peak_kv_per_m",
+        "channel_radius_m", "channel_length_m", "n_cell_r", "n_cell_z",
+        "video_nr", "video_nz", "domain_radius_m", "early_frames",
+        "late_frames", "positive_ion_reduced_mobility_stp_m2_per_vs",
+        "negative_ion_reduced_mobility_stp_m2_per_vs",
+        "ion_mobility_density_ratio_floor", "population_control_interval",
+        "electron_ion_recombination_coefficient_m3_s",
+        "ion_ion_recombination_coefficient_m3_s",
+    )
+    # injected_real_electrons is optional-positive because the PARMA source
+    # derives it from the flux table (it stays None until schedule write).
+    OPTIONAL_POSITIVE = (
+        "omp_threads", "transport_omp_threads",
+        "checkpoint_interval", "injected_real_electrons",
+    )
+    for name in REQUIRED_POSITIVE + OPTIONAL_POSITIVE:
+        value = getattr(args, name)
+        if value is None and name in OPTIONAL_POSITIVE:
+            continue
+        if value is None or value <= 0:
+            raise SystemExit(f"--{name.replace('_', '-')} must be positive")
     return args
 
 

@@ -119,7 +119,7 @@ else
   exit 3
 fi
 
-# Askpass can now recover any one-shot override from the mode-0600 handoff.
+# Askpass recovers one-shot overrides from the mode-0600 handoff.
 # Do not let the daemonized ControlMaster inherit raw credentials.
 unset OLIVIA_PASSWORD OLIVIA_TOTP_SECRET OLIVIA_TOTP_CODE
 

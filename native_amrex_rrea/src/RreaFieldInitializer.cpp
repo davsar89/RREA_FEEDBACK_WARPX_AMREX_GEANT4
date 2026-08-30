@@ -145,8 +145,7 @@ void validate_taper(
 #endif
 }
 
-// Tapered background potential.  With the taper off this is exactly the
-// legacy z-only background (bit-identical path).
+// Tapered background potential. With the taper off, use the z-only profile.
 double background_phi(
     double r,
     double z,
@@ -336,106 +335,6 @@ void RreaFieldInitializer::InitializePhi(
     }
     if (periodic_z) {
         phi.FillBoundary(geom.periodicity());
-    }
-}
-
-void RreaFieldInitializer::ComputeBackgroundChargeDensity(
-    amrex::MultiFab& rho_background_c_per_m3,
-    amrex::MultiFab const& phi_background,
-    amrex::Geometry const& geom)
-{
-    int constexpr z_dir = axial_dir;
-    if (phi_background.nGrowVect()[z_dir] < 1) {
-        throw std::runtime_error(
-            "ComputeBackgroundChargeDensity requires phi_background to have at least one z ghost cell");
-    }
-#if (AMREX_SPACEDIM >= 2)
-    if (phi_background.nGrowVect()[0] < 1) {
-        throw std::runtime_error(
-            "ComputeBackgroundChargeDensity requires phi_background to have at least one r ghost cell");
-    }
-#endif
-
-    rho_background_c_per_m3.setVal(0.0);
-    auto const dx = geom.CellSizeArray();
-    auto const plo = geom.ProbLoArray();
-    auto const domain = geom.Domain();
-    bool const periodic_z = geom.isPeriodic(z_dir);
-
-    // background_charge_stencil_fix (EM/fluid review 2026-07): build the
-    // background charge with the SAME face-flux discretization the
-    // conductivity-Poisson operator applies, including the half-spacing
-    // Dirichlet stencil at physical boundaries (ghost values live ON the
-    // domain face per the AMReX levelbc contract) and the zero-flux axis
-    // face.  The old uniform second difference with face-valued ghosts left
-    // spurious +-eps0*E0/(2*dz) sheets in the first/last z cells (a uniform
-    // Ez bias of E0/(2*Nz)).  With this form, L(phi_bg) == rho_ext holds
-    // discretely, so a plasma-free solve reproduces phi_bg to solver
-    // tolerance.  Cells outside the domain (the inert extra row of
-    // nodal-tagged coupled grids) get rho_ext = 0.
-    for (amrex::MFIter mfi(rho_background_c_per_m3, amrex::TilingIfNotGPU());
-         mfi.isValid(); ++mfi) {
-        auto const bx = mfi.tilebox();
-        auto const rho = rho_background_c_per_m3.array(mfi);
-        auto const phi = phi_background.const_array(mfi);
-        amrex::ParallelFor(
-            bx,
-            [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                amrex::IntVect const cell(AMREX_D_DECL(i, j, k));
-                if (!domain.contains(cell)) {
-                    rho(i, j, k) = 0.0;
-                    return;
-                }
-#if (AMREX_SPACEDIM == 1)
-                int const jz = i;
-#else
-                int const jz = j;
-#endif
-                int const zlo = domain.smallEnd(z_dir);
-                int const zhi = domain.bigEnd(z_dir);
-                double const dz = dx[z_dir];
-                auto phi_z = [&](int jj) {
-#if (AMREX_SPACEDIM == 1)
-                    return static_cast<double>(phi(jj, j, k));
-#else
-                    return static_cast<double>(phi(i, jj, k));
-#endif
-                };
-                // dphi/dz at the two z faces of the cell; Dirichlet ghost
-                // values sit on the face, so the boundary flux spans dz/2.
-                double const flux_z_hi = (!periodic_z && jz == zhi)
-                    ? (phi_z(jz + 1) - phi_z(jz)) / (0.5 * dz)
-                    : (phi_z(jz + 1) - phi_z(jz)) / dz;
-                double const flux_z_lo = (!periodic_z && jz == zlo)
-                    ? (phi_z(jz) - phi_z(jz - 1)) / (0.5 * dz)
-                    : (phi_z(jz) - phi_z(jz - 1)) / dz;
-                double laplace_phi = (flux_z_hi - flux_z_lo) / dz;
-#if (AMREX_SPACEDIM >= 2)
-                int const ilo = domain.smallEnd(0);
-                int const ihi = domain.bigEnd(0);
-                double const dr = dx[0];
-                double const r_center = plo[0]
-                    + (static_cast<double>(i - ilo) + 0.5) * dr;
-                double const r_face_lo = plo[0]
-                    + static_cast<double>(i - ilo) * dr;
-                double const r_face_hi = r_face_lo + dr;
-                // dphi/dr at the radial faces: zero-flux (Neumann/axis) at the
-                // low-r domain face, half-spacing Dirichlet at the high-r face.
-                double const flux_r_hi = (i == ihi)
-                    ? (static_cast<double>(phi(i + 1, j, k)) - phi(i, j, k)) / (0.5 * dr)
-                    : (static_cast<double>(phi(i + 1, j, k)) - phi(i, j, k)) / dr;
-                double const flux_r_lo = (i == ilo)
-                    ? 0.0
-                    : (static_cast<double>(phi(i, j, k)) - phi(i - 1, j, k)) / dr;
-                if (r_center > 0.0) {
-                    laplace_phi +=
-                        (amrex::max(r_face_hi, 0.0) * flux_r_hi
-                         - amrex::max(r_face_lo, 0.0) * flux_r_lo)
-                        / (r_center * dr);
-                }
-#endif
-                rho(i, j, k) = -eps0 * laplace_phi;
-            });
     }
 }
 

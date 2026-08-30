@@ -1,19 +1,30 @@
-"""Single Python contract for the frozen compact video-v3 stream."""
+"""Single Python contract for the compact video frame stream."""
 
 from __future__ import annotations
 
 import math
+import zlib
 
 
-VIDEO_V3_FORMAT = "rrea_video_frames_binary_v3"
-VIDEO_V3_ARRAYS_PER_FRAME = (
+# The only frame-stream format.  Values are narrowed to float32 and each
+# frame is byte-shuffled and zlib-deflated independently, so a frame stays
+# individually addressable and the stream stays append-only and truncatable at
+# a frame boundary.  The per-frame byte_offset/byte_length columns of
+# video_frame_metadata.csv are the index; there is no separate index file.
+VIDEO_V4_FORMAT = "rrea_video_frames_binary_v4"
+# Compression ratio depends on the field values. Level 1 keeps each frame
+# cheap to encode while the byte shuffle exposes smooth-field redundancy.
+VIDEO_V4_ZLIB_LEVEL = 1
+VIDEO_V4_ITEMSIZE = 4
+
+VIDEO_ARRAYS_PER_FRAME = (
     "n_energetic_e_ge_threshold_m3",
     "n_positive_ion_m3",
     "abs_E_kVpm",
     "n_photon_ge_threshold_m3",
     "n_positron_ge_threshold_m3",
 )
-# The "threshold" in the array names above, part of the frozen contract:
+# The "threshold" in the array names above is a fixed diagnostic definition:
 # every downstream label (renderer panels, figure captions) says "1 MeV",
 # so this is a constant, not a knob -- a run captured at any other value
 # would silently mislabel its whole product chain.
@@ -25,10 +36,7 @@ def parse_warp_control_points(
 ) -> list[tuple[float, float]]:
     """Parse comma-separated ``sim_time_us:playback_rate_us_per_s`` points.
 
-    Shared by the capture driver and the renderer so the two cannot drift: the
-    capture parser previously accepted non-finite times and rates that the
-    renderer rejected, so a spec could pass capture and then fail at render.
-    ``flag_name`` only selects the CLI wording in the error messages.
+    Shared by capture and render; ``flag_name`` selects error-message wording.
     """
     points: list[tuple[float, float]] = []
     for part in text.split(","):
@@ -71,18 +79,78 @@ def warp_rate_us_per_s_at(
 
 
 def estimate_video_stream_bytes(
-    frame_count: int, nr: int, nz: int, real_size_bytes: int = 8
+    frame_count: int, nr: int, nz: int, real_size_bytes: int = VIDEO_V4_ITEMSIZE
 ) -> int:
-    """Return exact raw storage for the fixed five-array video-v3 layout."""
+    """Uncompressed size of the fixed five-array layout.
+
+    The realized compressed size is data-dependent and is known only after the
+    frames are written.
+    """
     if min(frame_count, nr, nz, real_size_bytes) < 0:
         raise ValueError("video stream dimensions must be non-negative")
     return (
         frame_count
-        * len(VIDEO_V3_ARRAYS_PER_FRAME)
+        * len(VIDEO_ARRAYS_PER_FRAME)
         * nr
         * nz
         * real_size_bytes
     )
+
+
+def byte_shuffle(payload: bytes, itemsize: int) -> bytes:
+    """Group byte i of every element together (the blosc SHUFFLE filter).
+
+    For N elements of ``itemsize`` S, output[j*N + i] = input[i*S + j].  Float
+    arrays of similar magnitude share exponent and high mantissa bytes, so this
+    turns a byte stream that deflate sees as noise into S runs it compresses
+    well.  Pure permutation: exactly invertible, no precision cost.
+    """
+    if itemsize <= 0:
+        raise ValueError("itemsize must be positive")
+    if len(payload) % itemsize:
+        raise ValueError(
+            f"payload of {len(payload)} bytes is not a whole number of "
+            f"{itemsize}-byte elements"
+        )
+    count = len(payload) // itemsize
+    out = bytearray(len(payload))
+    for j in range(itemsize):
+        out[j * count : (j + 1) * count] = payload[j::itemsize]
+    return bytes(out)
+
+
+def byte_unshuffle(payload: bytes, itemsize: int) -> bytes:
+    """Exact inverse of :func:`byte_shuffle`."""
+    if itemsize <= 0:
+        raise ValueError("itemsize must be positive")
+    if len(payload) % itemsize:
+        raise ValueError(
+            f"payload of {len(payload)} bytes is not a whole number of "
+            f"{itemsize}-byte elements"
+        )
+    count = len(payload) // itemsize
+    out = bytearray(len(payload))
+    for j in range(itemsize):
+        out[j::itemsize] = payload[j * count : (j + 1) * count]
+    return bytes(out)
+
+
+def encode_v4_frame(payload: bytes, *, itemsize: int = VIDEO_V4_ITEMSIZE) -> bytes:
+    """Shuffle then deflate one frame's float32 payload."""
+    return zlib.compress(byte_shuffle(payload, itemsize), VIDEO_V4_ZLIB_LEVEL)
+
+
+def decode_v4_frame(
+    blob: bytes, *, expected_bytes: int, itemsize: int = VIDEO_V4_ITEMSIZE
+) -> bytes:
+    """Inflate and unshuffle one frame, requiring the exact expected size."""
+    raw = zlib.decompress(blob)
+    if len(raw) != expected_bytes:
+        raise SystemExit(
+            f"video-v4 frame inflates to {len(raw)} bytes, expected "
+            f"{expected_bytes}; the frame stream and its metadata disagree"
+        )
+    return byte_unshuffle(raw, itemsize)
 
 
 def dedup_reduced_rows_by_step(
@@ -90,8 +158,8 @@ def dedup_reduced_rows_by_step(
 ) -> list[dict[str, str]]:
     """Order restart-stitched rrea_reduced.csv rows.
 
-    Restart legs re-append diagnostic rows, so the same step can appear more
-    than once: keep the LAST occurrence per step (the resumed leg's row),
+    A restarted capture can re-append diagnostic rows, so the same step can
+    appear more than once: keep the last occurrence per step,
     order by step, and require at least two rows whose time_s values are
     finite and strictly increasing.  Rows come back as read (string dicts);
     column policy stays with the caller.

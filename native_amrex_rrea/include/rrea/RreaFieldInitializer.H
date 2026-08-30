@@ -9,11 +9,11 @@
 namespace rrea {
 
 struct FieldInitializerConfig {
-    double ez_acceleration_v_per_m = -400000.0;
-    double acceleration_z_max_m = 400.0;
+    double ez_acceleration_v_per_m = 0.0;
+    double acceleration_z_max_m = 0.0;
     bool use_altitude_profile = false;
-    double profile_altitude_msl_at_z0_m = 9000.0;
-    double profile_phi_integration_step_m = 5.0;
+    double profile_altitude_msl_at_z0_m = 0.0;
+    double profile_phi_integration_step_m = 1.0;
     // Radial taper of the background field: full strength for r <= start,
     // quintic-smoothstep to zero at r >= end.  Applied at the potential
     // level (phi_bg(r,z) = phi_ref + f(r)*(phi_z(z) - phi_ref)) so the
@@ -49,11 +49,6 @@ public:
         amrex::MultiFab& phi,
         amrex::Geometry const& geom,
         FieldInitializerConfig const& config);
-
-    static void ComputeBackgroundChargeDensity(
-        amrex::MultiFab& rho_background_c_per_m3,
-        amrex::MultiFab const& phi_background,
-        amrex::Geometry const& geom);
 
     static void InitializeZero(amrex::MultiFab& field);
 };

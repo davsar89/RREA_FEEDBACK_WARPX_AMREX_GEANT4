@@ -1,4 +1,5 @@
 #include "rrea/RreaAltitudeProfile.H"
+#include "rrea/RreaCsvTextUtil.H"
 
 #include <algorithm>
 #include <cmath>
@@ -12,44 +13,8 @@ namespace rrea {
 
 namespace {
 
-std::string trim(std::string value)
-{
-    auto const first = std::find_if_not(value.begin(), value.end(), [](unsigned char c) {
-        return std::isspace(c) != 0;
-    });
-    auto const last = std::find_if_not(value.rbegin(), value.rend(), [](unsigned char c) {
-        return std::isspace(c) != 0;
-    }).base();
-    if (first >= last) {
-        return {};
-    }
-    return std::string(first, last);
-}
-
-amrex::Vector<std::string> split_csv_line(std::string const& line)
-{
-    amrex::Vector<std::string> cells;
-    std::string cell;
-    bool in_quotes = false;
-    for (std::size_t i = 0; i < line.size(); ++i) {
-        char const c = line[i];
-        if (c == '"') {
-            if (in_quotes && i + 1 < line.size() && line[i + 1] == '"') {
-                cell.push_back('"');
-                ++i;
-            } else {
-                in_quotes = !in_quotes;
-            }
-        } else if (c == ',' && !in_quotes) {
-            cells.push_back(trim(cell));
-            cell.clear();
-        } else {
-            cell.push_back(c);
-        }
-    }
-    cells.push_back(trim(cell));
-    return cells;
-}
+using rrea::csv_text::split_csv_line;
+using rrea::csv_text::trim;
 
 amrex::Real parse_real(std::string const& text, std::string const& column)
 {
@@ -129,8 +94,8 @@ void RreaAltitudeProfile::LoadCsv(
             throw std::runtime_error(
                 "RREA altitude profile altitudes must be strictly increasing: " + path);
         }
-        // Fail closed on nonpositive density (review fix 2026-07-21): the
-        // not-identically-zero check below uses std::abs, so an all-negative
+        // Fail on nonpositive density: the not-identically-zero check below
+        // uses std::abs, so an all-negative
         // or mixed-sign column would otherwise pass and be silently masked to
         // a positive scalar in the fluid/optical-depth consumers.
         if (require_positive && !(values[i] > amrex::Real(0.0))) {

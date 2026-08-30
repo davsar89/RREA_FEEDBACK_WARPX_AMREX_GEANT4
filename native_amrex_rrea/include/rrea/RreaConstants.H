@@ -13,8 +13,11 @@ inline constexpr double c_m_per_s = 299792458.0;
 // fluid transport density ratio is relative to.  1 Td = 1e-21 V m^2.
 inline constexpr double n_loschmidt_m3 = 2.6868e25;
 inline constexpr double townsend_v_m2 = 1.0e-21;
+// Mean energy expended per ion pair in dry air.  ICRU Report 31 (1979),
+// electron W value for air.  This is one project constant, not an optional
+// transport-table property.
+inline constexpr double mean_energy_per_ion_pair_air_eV = 33.97;
 
 }  // namespace rrea
 
 #endif
-

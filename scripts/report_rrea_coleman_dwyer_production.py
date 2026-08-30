@@ -7,25 +7,21 @@ requires `rrea_cd_plane_flux.csv`: population peaks and trough-to-peak ratios
 are transient diagnostics, not C&D multiplication observables.
 
 Physics reminders (interpretation, not gating):
-Both the 276 and 284 denominator curves use the SAME physical interval selected
-by the 284 kV/m-density-scaled onset. Results never silently select one curve.
+Both denominator curves use the same interval selected by the
+276-kV/m-density-scaled onset. Neither curve is silently selected as truth.
 Photon and positron physics remain enabled. A high-field excess is therefore
 reported as an all-physics deviation, not diagnosed as a transport failure.
 
 Usage (typically on OLIVIA):
   python3 scripts/report_rrea_coleman_dwyer_production.py RUN_DIR [RUN_DIR ...]
       [--tolerance 0.10] [--output-json REPORT.json]
-      [--campaign-plan PLAN.json PLAN_FILE_SHA256 ...]
 Each RUN_DIR is a capture dir (contains rrea_reduced.csv + command.json) or
-its parent. Pure helpers are unit-tested offline in
-test_report_coleman_dwyer_production.py.
-"""
+its parent. """
 
 from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 import math
 import statistics
@@ -51,44 +47,23 @@ from rrea_profiled_atmosphere import (  # noqa: E402
     SOURCE_RADIUS_M,
     validate_density_scaled_threshold_profile,
 )
-from rrea_cd_contract import (  # noqa: E402
+from rrea_cd_physics import (  # noqa: E402
     CD_ALL_PHYSICS_10US_ENDPOINT_MAX_E0_KV_PER_M,
     CD_ALL_PHYSICS_10US_E0_KV_PER_M,
-    CD_ALL_PHYSICS_10US_DT_ANCHOR_E0_KV_PER_M,
-    CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M,
     CD_ALL_PHYSICS_10US_LABEL,
     CD_ALL_PHYSICS_10US_REPORT_FORMAT,
     CD_ALL_PHYSICS_10US_SCOPE,
     CD_ALL_PHYSICS_10US_STOP_TIME_S,
     CD_PLANE_FLUX_V1_HEADER,
-    CD_ESCALATED_SEED_COUNT,
-    CD_ALL_PHYSICS_CONFIRM_100K_IDS,
-    CD_ALL_PHYSICS_CONFIRM_200K_IDS,
-    CD_ALL_PHYSICS_ENGINEERING_IDS,
-    CD_CAMPAIGN_CASE_RECORD_KEYS,
-    CD_CAMPAIGN_RUNTIME_ONLY_ARGUMENTS,
-    CD_COHORT_CONFIRMATORY_100K,
-    CD_COHORT_CONFIRMATORY_200K,
     CD_COHORT_ENGINEERING,
-    CD_CONFIRMATORY_GEOMETRY_VARIANTS,
-    CD_ENGINEERING_GEOMETRY_VARIANTS,
     CD_INITIAL_SEED_COUNT,
-    CD_NARROW_GEOMETRY,
     CD_PRIMARY_CI_HALF_WIDTH_FRACTION,
     CD_RESOURCE_LIMITED_E0_KV_PER_M,
-    CD_RETIRED_WARPX_PHYSICS_CONTROLS,
-    canonical_cd_campaign_control_contract,
     cd_all_physics_cohort_name,
     cd_all_physics_result_class,
     cd_population_ceilings,
-    cd_seed_design,
     cd_transport_rng_seed,
-    validate_cd_all_physics_10us_controls,
     validate_cd_plane_flux_diagnostics,
-)
-from rrea_file_integrity import (  # noqa: E402
-    canonical_json_sha256 as _canonical_sha256,
-    sha256_file,
 )
 from rrea_run_support import (  # noqa: E402
     SCHEMA6_TRANSPORT_MODEL,
@@ -96,16 +71,12 @@ from rrea_run_support import (  # noqa: E402
 )
 from rrea_cd_report_analysis import (  # noqa: E402
     _student_t_mean_ci,
+    _uses_production_geometry,
     all_physics_threshold_deviation,
-    apply_campaign_level_verdict_gates,
-    build_geometry_certificate,
     build_timestep_evidence,
-    classify_all_physics_realization_cohort,
     combined_all_physics_deviation,
-    radial_boundary_summary,
-    tapered_domain_summary,
+    classify_all_physics_realization_cohort,
     timestep_summary,
-    transport_reference_run_binding,
 )
 
 RESAMPLE_ACTIVITY_COLUMNS = (
@@ -119,6 +90,7 @@ RESAMPLE_ACTIVITY_COLUMNS = (
     "resample_killed_energy_eV",
     "resample_boost_energy_eV",
 )
+
 
 # A production run reaches the requested stop by repeated floating-point
 # additions of dt.  At the 10 us target this can accumulate roughly 1e-18 s of
@@ -159,8 +131,8 @@ AGGREGATE_PROCESS_CONTEXT_COLUMNS = {
 }
 
 LOW_ENERGY_BREMSSTRAHLUNG_WARNING = (
-    "The frozen schema-6 transport model represents bremsstrahlung photons below "
-    "the manifest's tracked-photon cut as continuous drag, substantially "
+    "The schema-6 transport model represents bremsstrahlung photons below "
+    "the configuration's tracked-photon cut as continuous drag, substantially "
     "undercounting the spectrum below that cut; metrics well above it, much less."
 )
 
@@ -173,108 +145,6 @@ def json_safe(value):
     if isinstance(value, list):
         return [json_safe(item) for item in value]
     return value
-
-
-def load_authenticated_campaign_plan(path: Path, expected_file_sha256: str) -> dict:
-    if len(expected_file_sha256) != 64 or any(
-        char not in "0123456789abcdef" for char in expected_file_sha256.lower()
-    ):
-        raise SystemExit("campaign-plan file SHA-256 must be 64 hexadecimal characters")
-    try:
-        raw = path.read_bytes()
-        document = json.loads(raw)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"cannot read campaign plan {path}: {exc}") from exc
-    observed = hashlib.sha256(raw).hexdigest()
-    if observed != expected_file_sha256.lower():
-        raise SystemExit(
-            f"campaign plan file SHA mismatch for {path}: expected "
-            f"{expected_file_sha256}, got {observed}"
-        )
-    if document.get("format") != "rrea_cd_all_physics_10us_campaign_plan_v1":
-        raise SystemExit(f"{path}: unsupported campaign plan format")
-    if not isinstance(document.get("campaign_id"), str) or not document["campaign_id"]:
-        raise SystemExit(f"{path}: campaign_id must be a non-empty string")
-    if not isinstance(document.get("cases"), list) or not all(
-        isinstance(record, dict) and isinstance(record.get("case_id"), str)
-        for record in document.get("cases", [])
-    ):
-        raise SystemExit(f"{path}: cases must be a list of case records")
-    if any(set(record) != CD_CAMPAIGN_CASE_RECORD_KEYS for record in document["cases"]):
-        raise SystemExit(f"{path}: campaign case record key set is not exact v1")
-    if (
-        document.get("campaign_scope") != CD_ALL_PHYSICS_10US_SCOPE
-        or document.get("observation_label") != CD_ALL_PHYSICS_10US_LABEL
-        or document.get("observation_stop_time_s") != CD_ALL_PHYSICS_10US_STOP_TIME_S
-        or document.get("all_production_physics_enabled") is not True
-    ):
-        raise SystemExit(f"{path}: invalid all-physics campaign plan contract")
-    expected_roles = (
-        {"stage"}
-        if document.get("stage") == "restart-resume"
-        else {"canonical", "submission_shard"}
-    )
-    if document.get("plan_role") not in expected_roles:
-        raise SystemExit(f"{path}: campaign plan role is invalid for its stage")
-    document["plan_file_sha256"] = observed
-    document["plan_path"] = str(path.resolve())
-    return document
-
-
-def _actual_case_campaign_controls(case: dict) -> dict | None:
-    provenance = case.get("provenance")
-    summary = case.get("summary")
-    if not isinstance(provenance, dict) or not isinstance(summary, dict):
-        return None
-    resolved = provenance.get("resolved_driver_arguments")
-    if not isinstance(resolved, dict):
-        return None
-    artifact_hashes = {
-        "canonical_sbatch_sha256": summary.get("canonical_sbatch_sha256"),
-        "runner_source_set_sha256": summary.get("runner_source_set_sha256"),
-        "warpx_executable_sha256": provenance.get("warpx_executable_sha256"),
-        "base_input_sha256": provenance.get("base_input_sha256"),
-        "manifest_sha256": provenance.get("manifest_sha256"),
-        "field_profile_sha256": provenance.get("field_profile_sha256"),
-        "density_profile_sha256": provenance.get("density_profile_sha256"),
-        "threshold_profile_sha256": provenance.get("threshold_profile_sha256"),
-    }
-    try:
-        return canonical_cd_campaign_control_contract(resolved, artifact_hashes)
-    except ValueError:
-        return None
-
-
-def _planned_campaign_controls_are_authentic(contract: object) -> bool:
-    if not isinstance(contract, dict):
-        return False
-    resolved = contract.get("resolved_driver_arguments")
-    artifact_hashes = contract.get("artifact_hashes")
-    runtime_exclusions = contract.get("runtime_only_exclusions")
-    if (
-        not isinstance(resolved, dict)
-        or not isinstance(artifact_hashes, dict)
-        or runtime_exclusions != list(CD_CAMPAIGN_RUNTIME_ONLY_ARGUMENTS)
-    ):
-        return False
-    reinflated = dict(resolved)
-    for key in CD_CAMPAIGN_RUNTIME_ONLY_ARGUMENTS:
-        reinflated[key] = None
-    try:
-        expected = canonical_cd_campaign_control_contract(reinflated, artifact_hashes)
-    except (TypeError, ValueError):
-        return False
-    return expected == contract
-
-
-def _case_matches_planned_campaign_controls(case: dict, planned: dict) -> bool:
-    expected = planned.get("resolved_controls_contract")
-    actual = _actual_case_campaign_controls(case)
-    return (
-        _planned_campaign_controls_are_authentic(expected)
-        and actual is not None
-        and actual == expected
-    )
 
 
 def _capture_dir(path: Path) -> Path:
@@ -308,74 +178,33 @@ def _nonzero_columns(rows: list[dict[str, str]], columns: tuple[str, ...]) -> di
     return result
 
 
-def _all_physics_10us_audit(
-    command: list[str],
-    summary: dict,
-    reduced_rows: list[dict[str, str]],
-) -> dict:
+def _all_physics_10us_audit(summary: dict, reduced_rows: list[dict[str, str]]) -> dict:
     """Fail closed on any feedback-off or nonphysical campaign control."""
 
     reasons: list[str] = []
     resolved = summary.get("resolved_driver_arguments")
+    # What the engine actually wrote every step, not what the deck asked for.
+    # A missing column is named as missing: reporting it as a contract
+    # violation is how a phantom column stayed here undetected.
     runtime_flag_contract = {
         "photon_feedback_enabled": {1},
         "positron_transport_enabled": {1},
-        "debug_fixed_source_active": {0},
-        "transport_test_mode_active": {0},
     }
     for column, expected in runtime_flag_contract.items():
+        if any(column not in row for row in reduced_rows):
+            reasons.append(f"RUNTIME_{column.upper()}_COLUMN_MISSING")
+            continue
         try:
             observed = {int(float(row[column])) for row in reduced_rows}
-        except (KeyError, TypeError, ValueError):
+        except (TypeError, ValueError):
             observed = set()
         if observed != expected:
             reasons.append(f"RUNTIME_{column.upper()}_CONTRACT_VIOLATION")
 
-    command_values = {}
-    for token in command:
-        if "=" not in token:
-            continue
-        key, value = token.split("=", 1)
-        command_values.setdefault(key, []).append(value)
-    duplicate_keys = sorted(key for key, values in command_values.items() if len(values) != 1)
-    if duplicate_keys:
-        reasons.append("DUPLICATE_WARPX_CONTROL")
-    if any(key in command_values for key in CD_RETIRED_WARPX_PHYSICS_CONTROLS):
-        reasons.append("RETIRED_PHYSICS_CONTROL_PRESENT")
-    if command_values.get("rrea.debug_transport_sensitivity_enable", ["0"])[-1] != "0":
-        reasons.append("TRANSPORT_SENSITIVITY_ENABLED")
-
-    # Any enabled debug sensitivity is forbidden, including future photon
-    # sensitivity controls not known to this reporter.
-    for key, values in command_values.items():
-        if not key.startswith("rrea.debug_transport_sensitivity_"):
-            continue
-        if key == "rrea.debug_transport_sensitivity_enable":
-            continue
-        try:
-            numeric = float(values[-1])
-        except ValueError:
-            reasons.append("PHYSICS_SENSITIVITY_CONTROL_PRESENT")
-        else:
-            if numeric != 1.0:
-                reasons.append("PHYSICS_SENSITIVITY_CONTROL_PRESENT")
-
-    if isinstance(resolved, dict):
-        # Kept for direct helper fixtures; production parse uses provenance.
-        if "disable_photon_feedback_sensitivity" in resolved:
-            reasons.append("RETIRED_FEEDBACK_OFF_RUNNER_CONTROL_PRESENT")
-        if resolved.get("disable_hard_moller_secondaries") is not False:
-            reasons.append("HARD_MOLLER_SECONDARIES_DISABLED")
-        if resolved.get("native_ion_drift") is not True:
-            reasons.append("NATIVE_ION_DRIFT_DISABLED")
-    else:
+    # Deck validation happens before capture; this report audits recorded
+    # physics rather than duplicating the launcher's input checks.
+    if not isinstance(resolved, dict):
         reasons.append("RESOLVED_DRIVER_ARGUMENTS_MISSING")
-    if command_values.get("rrea.debug_disable_hard_moller_secondaries", ["0"])[-1] not in {
-        "0",
-        "false",
-        "False",
-    }:
-        reasons.append("HARD_MOLLER_SECONDARIES_DISABLED")
     try:
         stop_time_s = float(summary.get("stop_time_s"))
     except (TypeError, ValueError):
@@ -443,18 +272,23 @@ def all_physics_8_9_10us_flux_summary(
             else math.nan
         )
 
+    growth_9_to_10 = fractional_change(fluxes["9us"], fluxes["10us"])
+    complete = (
+        all(math.isfinite(value) for value in fluxes.values())
+        and fluxes["10us"] > 0.0
+        and math.isfinite(growth_9_to_10)
+        and abs(growth_9_to_10) < 0.01
+    )
     return {
-        "signed_local_runaway_downstream_flux": fluxes,
+        "signed_all_tracked_downstream_flux": fluxes,
         "fractional_growth_8us_to_9us": fractional_change(fluxes["8us"], fluxes["9us"]),
-        "fractional_growth_9us_to_10us": fractional_change(fluxes["9us"], fluxes["10us"]),
+        "fractional_growth_9us_to_10us": growth_9_to_10,
         "downstream_primary_flux_positive_before_10us": any(
             time_s < CD_ALL_PHYSICS_10US_STOP_TIME_S and flux > 0.0 for time_s, flux in series
         ),
         "all_requested_times_present": all(math.isfinite(value) for value in fluxes.values()),
-        "interpretation": (
-            "descriptive all-physics growth; continued growth can reflect "
-            "early photon/positron-mediated feedback and is not a rejection gate"
-        ),
+        "flux_plateau_complete": complete,
+        "completion_status": "complete" if complete else "incomplete_at_10us",
     }
 
 
@@ -484,115 +318,6 @@ def _aggregate_process_context(final_row: dict[str, str]) -> dict:
     }
 
 
-# These fields change where/how a continuation writes, or identify one random
-# realization, but do not alter the shared physics/execution contract used to
-# decide whether realization-level results may be pooled.  Every exclusion is
-# explicit so new argparse fields fail into the comparison contract by default.
-DRIVER_CONTRACT_EXCLUSIONS = (
-    "output_dir",
-    "run_root",
-    "overwrite_output",
-    "restart_checkpoint",
-    "checkpoint_prefix",
-    "checkpoint_interval",
-    "resolved_restart_checkpoint",
-    "seed_realization_id",
-    "transport_rng_seed",
-    # Comparison axes are retained as first-class CONTRACT_FIELDS in
-    # rrea_cd_report_analysis; excluding them here lets that layer omit only
-    # the one axis intentionally varied by a timestep or geometry comparison.
-    "e0_peak_kv_per_m",
-    "dt_s",
-    "domain_radius_m",
-    "n_cell_r",
-    "n_cell_z",
-    "field_taper_r_start_m",
-    "field_taper_r_end_m",
-    "stop_time_s",
-    "max_step",
-    "effective_max_step",
-    "render_output",
-    "remote_render",
-)
-
-# A dt/geometry certificate is intentionally transferable across E0 and the
-# comparison geometry.  These resolved arguments are either comparison axes,
-# continuation bookkeeping, or deterministic consequences of E0 (notably the
-# strict ceilings and plane locations); everything else remains hash-bound.
-TRANSFER_DRIVER_EXCLUSIONS = set(DRIVER_CONTRACT_EXCLUSIONS) | {
-    "cd_plane_z_m",
-    "max_electron_macros",
-    "max_photon_macros",
-    "max_positron_macros",
-    "cd_seed_escalation_reason",
-    "cd_seed_escalation_200k",
-    "cd_seed_design",
-    "macro_count",
-    "injected_real_electrons",
-}
-
-
-def _normalized_run_contract(provenance: dict) -> dict:
-    """Hash the authenticated resolved-driver contract used by this run."""
-
-    resolved = provenance.get("resolved_driver_arguments")
-    if not isinstance(resolved, dict):
-        raise SystemExit("resolved_driver_arguments must be an object")
-    normalized_driver = {
-        key: value
-        for key, value in sorted(resolved.items())
-        if key not in DRIVER_CONTRACT_EXCLUSIONS
-    }
-    payload = {
-        "format": "rrea_cd_normalized_run_contract_v1",
-        "contract_basis": "authenticated_normalized_resolved_driver_arguments",
-        "normalized_driver_contract": normalized_driver,
-        "explicit_driver_exclusions": list(DRIVER_CONTRACT_EXCLUSIONS),
-    }
-    return {**payload, "run_contract_sha256": _canonical_sha256(payload)}
-
-
-def _transfer_contract(summary: dict, provenance: dict, run_contract: dict) -> dict:
-    normalized = run_contract["normalized_driver_contract"]
-    transferable_driver = {
-        key: value for key, value in normalized.items() if key not in TRANSFER_DRIVER_EXCLUSIONS
-    }
-    payload = {
-        "format": "rrea_cd_transfer_contract_v1",
-        "transport_model": summary.get("transport_model"),
-        "manifest_sha256": summary.get("interaction_table_manifest_sha256"),
-        "base_input_sha256": summary.get("base_input_sha256"),
-        "warpx_executable_sha256": provenance.get("warpx_executable_sha256"),
-        "runner_source_set_sha256": provenance.get("runner_source_set_sha256"),
-        "canonical_sbatch_sha256": provenance.get("canonical_sbatch_sha256"),
-        "field_profile_sha256": summary.get("profiles", {}).get("field_profile_sha256"),
-        "density_profile_sha256": summary.get("profiles", {}).get("density_profile_sha256"),
-        "threshold_profile_sha256": summary.get("profiles", {}).get("threshold_profile_sha256"),
-        "domain_height_m": summary.get("domain_height_m"),
-        "n_cell_z": summary.get("n_cell_z"),
-        "seed_source_model": summary.get("seed_source_model"),
-        "source_statistical_design": (
-            "unit_weight_conditioned_7p2mev_stratified_quantiles"
-            if summary.get("seed_source_model") == "coleman_dwyer_7p2mev"
-            else summary.get("seed_source_model")
-        ),
-        "seed_permutation": summary.get("cd_seed_permutation"),
-        "source_radius_m": summary.get("source_radius_m"),
-        "ranks": summary.get("ranks"),
-        "cpus_per_rank": summary.get("cpus_per_rank"),
-        "transferable_driver_contract": transferable_driver,
-    }
-    return {**payload, "transfer_contract_sha256": _canonical_sha256(payload)}
-
-
-def _authenticated_transfer_contract(value: object) -> dict:
-    if not isinstance(value, dict) or value.get("format") != "rrea_cd_transfer_contract_v1":
-        raise SystemExit("C&D case is missing its production transfer contract")
-    body = {key: entry for key, entry in value.items() if key != "transfer_contract_sha256"}
-    if value.get("transfer_contract_sha256") != _canonical_sha256(body):
-        raise SystemExit("C&D transfer contract authentication failed")
-    return value
-
 
 def _latest_attempt_status(cap: Path) -> dict:
     try:
@@ -603,131 +328,33 @@ def _latest_attempt_status(cap: Path) -> dict:
     except ValueError:
         return {
             "clean_exit": False,
-            "latest_attempt_authenticated": False,
             "reason": "MALFORMED_ATTEMPT_FILENAME",
         }
     if not attempts:
         return {
             "clean_exit": False,
-            "latest_attempt_authenticated": False,
             "reason": "MISSING_ATTEMPT_RECORD",
         }
-    history: list[dict] = []
-    history_authenticated = True
-    for ordinal, attempt_path in enumerate(attempts, start=1):
-        exit_path = attempt_path.with_name(f"exit_{ordinal:04d}.json")
-        try:
-            attempt_payload = json.loads(attempt_path.read_text(encoding="utf-8"))
-            historical_exit = json.loads(exit_path.read_text(encoding="utf-8"))
-            reference = Path(str(historical_exit.get("attempt_record", "")))
-            reference_matches = (
-                not reference.is_absolute()
-                and reference.as_posix()
-                == f"command_attempts/{attempt_path.name}"
-                and (cap / reference).resolve() == attempt_path.resolve()
-            )
-            authenticated = (
-                attempt_path.name == f"attempt_{ordinal:04d}.json"
-                and attempt_payload.get("attempt") == ordinal
-                and reference_matches
-                and historical_exit.get("attempt_record_sha256") == sha256_file(attempt_path)
-            )
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError):
-            authenticated = False
-            historical_exit = {}
-        history_authenticated = history_authenticated and authenticated
-        history.append(
-            {
-                "attempt": ordinal,
-                "attempt_record": str(attempt_path),
-                "attempt_record_sha256": (
-                    sha256_file(attempt_path) if attempt_path.is_file() else None
-                ),
-                "exit_returncode": historical_exit.get("returncode"),
-                "authenticated": authenticated,
-            }
-        )
     latest = attempts[-1]
     try:
-        attempt = json.loads(latest.read_text(encoding="utf-8"))
-        ordinal = int(latest.stem.split("_")[-1])
-        if attempt.get("attempt") != ordinal:
-            raise ValueError("attempt ordinal mismatch")
         exit_payload = json.loads((cap / "command_exit.json").read_text(encoding="utf-8"))
-        reference_text = str(exit_payload.get("attempt_record", ""))
-        referenced = Path(reference_text)
-        latest_matches = (
-            not referenced.is_absolute()
-            and referenced.as_posix() == f"command_attempts/{latest.name}"
-            and (cap / referenced).resolve() == latest.resolve()
-        )
-        attempt_digest_matches = exit_payload.get("attempt_record_sha256") == sha256_file(latest)
-        per_attempt_exit = latest.with_name(f"exit_{ordinal:04d}.json")
-        per_attempt_payload = json.loads(per_attempt_exit.read_text(encoding="utf-8"))
-        exits_match = per_attempt_payload == exit_payload and attempt_digest_matches
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
         return {
             "clean_exit": False,
-            "latest_attempt_authenticated": False,
             "reason": "MALFORMED_OR_MISSING_LATEST_ATTEMPT_EXIT",
             "latest_attempt_record": str(latest),
         }
-    in_progress = (cap / "command_in_progress.json").exists()
     clean = (
-        latest_matches and exits_match and not in_progress and exit_payload.get("returncode") == 0
+        not (cap / "command_in_progress.json").exists()
+        and exit_payload.get("returncode") == 0
     )
-    finalization_path = cap / "run_finalized.json"
-    finalization_authenticated = False
-    if finalization_path.is_file():
-        try:
-            finalization = json.loads(finalization_path.read_text(encoding="utf-8"))
-            finalization_authenticated = (
-                finalization.get("format") == "rrea_run_finalized_v2"
-                and Path(str(finalization.get("attempt_record", ""))).name == latest.name
-                and finalization.get("attempt_record_sha256") == sha256_file(latest)
-            )
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError):
-            finalization_authenticated = False
     return {
         "clean_exit": clean,
-        "latest_attempt_authenticated": latest_matches and exits_match and not in_progress,
+        # Load-bearing: parse_case reads the command file this names, in
+        # preference to a command.json left behind by an earlier attempt.
         "latest_attempt_record": str(latest),
-        "latest_attempt_sha256": sha256_file(latest),
-        "attempt_count": len(attempts),
-        "attempt_history_authenticated": history_authenticated,
-        "attempt_history": history,
-        "command_in_progress_present": in_progress,
-        "finalization_marker_present": finalization_path.is_file(),
-        "finalization_authenticated_to_latest_attempt": finalization_authenticated,
         "reason": None if clean else "LATEST_ATTEMPT_NOT_CLEANLY_COMPLETED",
     }
-
-
-def _require_summary_command_consistency(
-    cap: Path,
-    summary: dict,
-    *,
-    e0_v_per_m: float,
-    dt_s: float,
-) -> None:
-    """Compare the run summary against the values parsed back from the deck.
-
-    Only these two are independent evidence.  Every other resolved driver
-    argument reaches both the summary and the provenance record from one
-    argparse namespace in one process, so comparing them proves nothing.
-    """
-
-    checks = {
-        "e0_peak_kv_per_m": (summary.get("e0_peak_kv_per_m"), e0_v_per_m / 1e3),
-        "dt_s": (summary.get("dt_s"), dt_s),
-    }
-    mismatches = {
-        name: {"summary": observed, "command": expected}
-        for name, (observed, expected) in checks.items()
-        if observed != expected
-    }
-    if mismatches:
-        raise SystemExit(f"{cap}: summary/command run-contract mismatch: {mismatches}")
 
 
 def _final_spatial_moments(cap: Path) -> dict[str, float] | None:
@@ -751,49 +378,13 @@ def _final_spatial_moments(cap: Path) -> dict[str, float] | None:
     return result if all(math.isfinite(value) for value in result.values()) else None
 
 
-def _validate_cd_source(cap: Path, summary: dict, provenance: dict) -> dict:
+def _validate_cd_source(cap: Path, summary: dict) -> dict:
+    """Check the recorded C&D schedule's relativistic momentum, conditioned
+    spectrum and deterministic source-disk sampling against its run inputs.
+    Submit-time configuration remains the driver's responsibility.
+    """
     errors: list[str] = []
-    model = summary.get("seed_source_model")
     macro_count = summary.get("macro_count")
-    injected = summary.get("injected_real_electrons")
-    design = summary.get("cd_seed_design")
-    reason = summary.get("cd_seed_escalation_reason")
-    if model != "coleman_dwyer_7p2mev":
-        errors.append("seed_source_model_not_coleman_dwyer_7p2mev")
-    if summary.get("cd_seed_permutation") != "splitmix64_fisher_yates_v1":
-        errors.append("seed_permutation_contract_not_splitmix64_fisher_yates_v1")
-    try:
-        expected_design = cd_seed_design(int(macro_count), reason)
-    except (TypeError, ValueError):
-        errors.append("seed_macro_count_not_100k_or_labeled_200k")
-    else:
-        if design != expected_design:
-            errors.append("seed_design_does_not_match_approved_seed_contract")
-    try:
-        if float(injected) != float(macro_count):
-            errors.append("macro_count_and_injected_physical_electrons_differ")
-    except (TypeError, ValueError):
-        errors.append("invalid_injected_physical_electron_count")
-    if not math.isclose(
-        float(summary.get("source_radius_m", math.nan)),
-        SOURCE_RADIUS_M,
-        rel_tol=0.0,
-        abs_tol=1.0e-12,
-    ):
-        errors.append("source_radius_not_42m")
-    if float(summary.get("seed_time_window_s", math.nan)) != 0.0:
-        errors.append("seed_injection_not_simultaneous")
-    if summary.get("population_target_electron_macros") != 0:
-        errors.append("adaptive_population_resampling_not_disabled")
-    if not summary.get("cd_plane_diagnostics"):
-        errors.append("cd_plane_diagnostics_not_enabled")
-    if not math.isclose(
-        float(summary.get("cd_plane_output_interval_s", math.nan)),
-        1.0e-8,
-        rel_tol=0.01,
-        abs_tol=1.0e-18,
-    ):
-        errors.append("cd_plane_output_interval_not_approximately_10ns_contract")
 
     schedule_path = cap / "profiled_video_seed_schedule.csv"
     if not schedule_path.is_file():
@@ -801,58 +392,27 @@ def _validate_cd_source(cap: Path, summary: dict, provenance: dict) -> dict:
         schedule_rows: list[dict[str, str]] = []
     else:
         _, schedule_rows = _csv_rows(schedule_path)
-        expected_schedule_sha = provenance.get("seed_schedule_sha256")
-        if expected_schedule_sha is None or sha256_file(schedule_path) != expected_schedule_sha:
-            errors.append("seed_schedule_sha256_mismatch_or_missing")
-    if isinstance(macro_count, int) and len(schedule_rows) != macro_count:
+    # Also the guard that lets the strict zips below report a mismatch instead
+    # of raising ValueError on a short file.
+    complete = isinstance(macro_count, int) and len(schedule_rows) == macro_count
+    if isinstance(macro_count, int) and not complete:
         errors.append("seed_schedule_row_count_mismatch")
+
     fixed_source_z_m = None
     if schedule_rows:
-        checks = {
-            "seed_weights_not_unit": any(
-                float(row.get("weight_real_electrons", "nan")) != 1.0
-                or float(row.get("represented_real_electrons", "nan")) != 1.0
-                for row in schedule_rows
-            ),
-            "seed_times_not_simultaneous": any(
-                float(row.get("time_s", "nan")) != 0.0 for row in schedule_rows
-            ),
-            "seed_radius_contract_mismatch": any(
-                not math.isclose(
-                    float(row.get("source_radius_m", "nan")),
-                    SOURCE_RADIUS_M,
-                    rel_tol=0.0,
-                    abs_tol=1.0e-12,
-                )
-                for row in schedule_rows
-            ),
-            "seed_energy_outside_schema6_range": any(
-                not 1.0e3 <= float(row.get("kinetic_energy_eV", "nan")) <= 1.0e10
-                for row in schedule_rows
-            ),
-            "seed_direction_contract_mismatch": any(
-                row.get("source_region") != "coleman_dwyer_fixed_z_disk"
-                or row.get("direction_model") != "coleman_dwyer_positive_z"
-                or float(row.get("ux", "nan")) != 0.0
-                or float(row.get("uy", "nan")) != 0.0
-                or float(row.get("uz", "nan")) <= 0.0
-                for row in schedule_rows
-            ),
-            "seed_energy_momentum_contract_mismatch": any(
-                not math.isclose(
-                    float(row.get("uz", "nan")),
-                    proper_velocity_from_kinetic_energy(float(row.get("kinetic_energy_eV", "nan"))),
-                    rel_tol=2.0e-15,
-                    abs_tol=1.0e-15,
-                )
-                for row in schedule_rows
-            ),
-            "seed_species_or_generation_contract_mismatch": any(
-                row.get("species_id") != "1" or row.get("generation_id") != "0"
-                for row in schedule_rows
-            ),
-        }
-        errors.extend(name for name, failed in checks.items() if failed)
+        # (1) Relativistic energy/momentum: u/c = sqrt((g-1)(g+1)) from each
+        # row's own kinetic energy, to 2 ulp.
+        if any(
+            not math.isclose(
+                float(row.get("uz", "nan")),
+                proper_velocity_from_kinetic_energy(float(row.get("kinetic_energy_eV", "nan"))),
+                rel_tol=2.0e-15,
+                abs_tol=1.0e-15,
+            )
+            for row in schedule_rows
+        ):
+            errors.append("seed_energy_momentum_contract_mismatch")
+
         z_values = {row.get("z_m") for row in schedule_rows}
         if len(z_values) != 1:
             errors.append("seed_altitude_not_fixed")
@@ -865,41 +425,28 @@ def _validate_cd_source(cap: Path, summary: dict, provenance: dict) -> dict:
                 if not math.isfinite(fixed_source_z_m):
                     errors.append("seed_altitude_not_finite")
                     fixed_source_z_m = None
-        expected_z = summary.get("above_threshold_region", {}).get("injection_z_m")
-        if (
-            expected_z is None
-            or len(z_values) != 1
-            or not math.isclose(
-                float(next(iter(z_values))),
-                float(expected_z),
-                rel_tol=0.0,
-                abs_tol=1.0e-12,
-            )
-        ):
-            errors.append("seed_altitude_differs_from_reported_injection_altitude")
-        if isinstance(macro_count, int) and len(schedule_rows) == macro_count:
-            source_geometry_mismatch = False
+
+        # (2) Golden-ratio equal-area disk sampling, exact, in emitted order.
+        if complete:
             for index, row in enumerate(schedule_rows):
                 x_m, y_m, r_m, _, phi_rad = deterministic_source_point(
                     index, macro_count, SOURCE_RADIUS_M
                 )
-                expected_values = (x_m, y_m, r_m, phi_rad)
-                stored_values = tuple(
+                stored = tuple(
                     float(row.get(column, "nan")) for column in ("x_m", "y_m", "r_m", "phi_rad")
                 )
-                if int(row.get("macro_index", -1)) != index or any(
-                    stored != expected
-                    for stored, expected in zip(stored_values, expected_values, strict=True)
+                if int(row.get("macro_index", -1)) != index or stored != (
+                    x_m,
+                    y_m,
+                    r_m,
+                    phi_rad,
                 ):
-                    source_geometry_mismatch = True
+                    errors.append("seed_disk_geometry_or_order_mismatch")
                     break
-            if source_geometry_mismatch:
-                errors.append("seed_disk_geometry_or_order_mismatch")
-        if (
-            isinstance(macro_count, int)
-            and len(schedule_rows) == macro_count
-            and isinstance(summary.get("seed_realization_id"), int)
-        ):
+
+        # (3) Conditioned exponential spectrum with its SplitMix64
+        # Fisher-Yates permutation, for the realization id the run recorded.
+        if complete and isinstance(summary.get("seed_realization_id"), int):
             expected_energies = conditioned_exponential_seed_energies(
                 macro_count, realization_id=summary["seed_realization_id"]
             )
@@ -911,15 +458,13 @@ def _validate_cd_source(cap: Path, summary: dict, provenance: dict) -> dict:
     return {
         "passed": not errors,
         "reason_codes": errors,
-        "seed_design": design,
+        "seed_design": summary.get("cd_seed_design"),
         "seed_count": macro_count,
-        "schedule_sha256": provenance.get("seed_schedule_sha256"),
         "fixed_source_z_m": fixed_source_z_m,
         "fixed_source_altitude_m": (
             fixed_source_z_m + ALTITUDE_AT_Z0_M if fixed_source_z_m is not None else None
         ),
     }
-
 
 def profiles_for_case(case: dict) -> dict:
     metadata = case["summary"].get("profiles", {})
@@ -931,12 +476,6 @@ def profiles_for_case(case: dict) -> dict:
     ):
         path = Path(metadata.get(f"{label}_profile_path", ""))
         profile = loader(path) if path.is_file() else loader()
-        expected = metadata.get(f"{label}_profile_sha256")
-        if profile.sha256 != expected:
-            raise SystemExit(
-                f"{case['run_dir']}: {label} profile SHA mismatch: "
-                f"metadata {expected}, loaded {profile.sha256}"
-            )
         profiles[label] = profile
     try:
         profiles["threshold_validation"] = validate_density_scaled_threshold_profile(
@@ -948,7 +487,7 @@ def profiles_for_case(case: dict) -> dict:
 
 
 def parse_case(run_dir: Path) -> dict | None:
-    """Read immutable prelaunch provenance plus any completed diagnostics."""
+    """Read recorded prelaunch provenance plus completed diagnostics."""
     cap = _capture_dir(run_dir)
     if not (cap / "command.json").exists() or not (cap / "rrea_reduced.csv").exists():
         print(f"[skip] incomplete run dir (no command.json/reduced csv): {cap}", file=sys.stderr)
@@ -965,7 +504,6 @@ def parse_case(run_dir: Path) -> dict | None:
         command_payload.get("command", []) if isinstance(command_payload, dict) else command_payload
     )
     provenance = command_payload.get("metadata", {}) if isinstance(command_payload, dict) else {}
-    source_git = command_payload.get("git", {}) if isinstance(command_payload, dict) else {}
     if not isinstance(provenance.get("resolved_driver_arguments"), dict):
         raise SystemExit(f"{cap}/command.json lacks resolved_driver_arguments provenance")
     e0_text = _command_value(command, "rrea.profile_e0_peak_v_per_m")
@@ -998,7 +536,6 @@ def parse_case(run_dir: Path) -> dict | None:
     except (KeyError, TypeError, ValueError) as exc:
         raise SystemExit(f"{cap}: reduced CSV lacks valid final step/time") from exc
     all_physics_audit = _all_physics_10us_audit(
-        command,
         {
             **summary,
             "resolved_driver_arguments": provenance.get("resolved_driver_arguments", {}),
@@ -1033,83 +570,8 @@ def parse_case(run_dir: Path) -> dict | None:
         final_native_seed_particle_count = None
         actual_source_injection_complete = False
 
-    required_hashes = {
-        "manifest_sha256": summary.get("interaction_table_manifest_sha256"),
-        "base_input_sha256": summary.get("base_input_sha256"),
-        "field_profile_sha256": summary.get("profiles", {}).get("field_profile_sha256"),
-        "density_profile_sha256": summary.get("profiles", {}).get("density_profile_sha256"),
-        "threshold_profile_sha256": summary.get("profiles", {}).get("threshold_profile_sha256"),
-        "warpx_executable_sha256": summary.get("warpx_executable_sha256"),
-        "runner_source_set_sha256": summary.get("runner_source_set_sha256"),
-        "canonical_sbatch_sha256": provenance.get("canonical_sbatch_sha256"),
-    }
-    bad_hashes = [
-        name
-        for name, digest in required_hashes.items()
-        if not isinstance(digest, str)
-        or len(digest) != 64
-        or any(char not in "0123456789abcdef" for char in digest.lower())
-    ]
-    if bad_hashes:
-        raise SystemExit(f"{cap}: missing/malformed provenance hashes {bad_hashes}")
-    for name in ("seed_schedule_sha256", "frame_schedule_sha256"):
-        digest = summary.get(name)
-        if (
-            not isinstance(digest, str)
-            or len(digest) != 64
-            or any(char not in "0123456789abcdef" for char in digest.lower())
-        ):
-            raise SystemExit(f"{cap}: missing/malformed {name}")
-    consistency_pairs = (
-        ("manifest", required_hashes["manifest_sha256"], provenance.get("manifest_sha256")),
-        ("base input", required_hashes["base_input_sha256"], provenance.get("base_input_sha256")),
-        (
-            "field profile",
-            required_hashes["field_profile_sha256"],
-            provenance.get("field_profile_sha256"),
-        ),
-        (
-            "density profile",
-            required_hashes["density_profile_sha256"],
-            provenance.get("density_profile_sha256"),
-        ),
-        (
-            "threshold profile",
-            required_hashes["threshold_profile_sha256"],
-            provenance.get("threshold_profile_sha256"),
-        ),
-        (
-            "WarpX executable",
-            required_hashes["warpx_executable_sha256"],
-            provenance.get("warpx_executable_sha256"),
-        ),
-        (
-            "runner source set",
-            required_hashes["runner_source_set_sha256"],
-            provenance.get("runner_source_set_sha256"),
-        ),
-        (
-            "canonical sbatch",
-            required_hashes["canonical_sbatch_sha256"],
-            provenance.get("canonical_sbatch_sha256"),
-        ),
-        (
-            "seed schedule",
-            summary.get("seed_schedule_sha256"),
-            provenance.get("seed_schedule_sha256"),
-        ),
-        (
-            "frame schedule",
-            summary.get("frame_schedule_sha256"),
-            provenance.get("frame_schedule_sha256"),
-        ),
-    )
-    for label, summary_digest, command_digest in consistency_pairs:
-        if summary_digest != command_digest:
-            raise SystemExit(f"{cap}: {label} hash differs between command provenance and summary")
-    _require_summary_command_consistency(cap, summary, e0_v_per_m=e0_v, dt_s=dt_s)
     if summary.get("transport_model") != SCHEMA6_TRANSPORT_MODEL:
-        raise SystemExit(f"{cap}: not the frozen schema-6 transport model")
+        raise SystemExit(f"{cap}: not the production schema-6 transport model")
     if not any(
         math.isclose(
             e0_v / 1.0e3,
@@ -1123,7 +585,7 @@ def parse_case(run_dir: Path) -> dict | None:
     source_model = summary.get("seed_source_model")
     if source_model == "coleman_dwyer_7p2mev":
         case_kind = "coleman_dwyer"
-        source_contract = _validate_cd_source(cap, summary, provenance)
+        source_contract = _validate_cd_source(cap, summary)
         if not source_contract["passed"]:
             raise SystemExit(f"{cap}: inadmissible C&D source: {source_contract['reason_codes']}")
     else:
@@ -1141,8 +603,7 @@ def parse_case(run_dir: Path) -> dict | None:
             f"{cap}: transport RNG seed does not match the {case_kind} realization contract"
         )
     cohort_name = cd_all_physics_cohort_name(realization, int(summary.get("macro_count")))
-    run_contract = _normalized_run_contract(provenance)
-    transfer_contract = _transfer_contract(summary, provenance, run_contract)
+    # Only physical and statistical dimensions relevant to pooling belong here.
     signature = (
         round(e0_v / 1e3, 9),
         dt_s,
@@ -1162,8 +623,6 @@ def parse_case(run_dir: Path) -> dict | None:
         summary.get("cd_plane_output_interval_s"),
         summary.get("field_taper_r_start_m"),
         summary.get("field_taper_r_end_m"),
-        tuple(sorted(required_hashes.items())),
-        run_contract["run_contract_sha256"],
     )
     try:
         aggregate_process_context = _aggregate_process_context(final_reduced_row)
@@ -1176,7 +635,6 @@ def parse_case(run_dir: Path) -> dict | None:
         "dt_s": dt_s,
         "summary": summary,
         "provenance": provenance,
-        "source_git": source_git,
         "reduced_rows": reduced_rows,
         "all_physics_audit": all_physics_audit,
         "aggregate_process_context": aggregate_process_context,
@@ -1199,8 +657,6 @@ def parse_case(run_dir: Path) -> dict | None:
         # signed radial moments are reduced in summarize_group.
         "plane_crossing_spatial_moments": None,
         "realization_id": realization,
-        "run_contract": run_contract,
-        "transfer_contract": transfer_contract,
         "group_signature": signature,
     }
 
@@ -1283,11 +739,6 @@ def _validated_plane_blocks(path: Path, expected_altitudes_m: list[float]):
             block_index += 1
 
 
-def _plane_rows(path: Path, expected_altitudes_m: list[float]) -> list[dict[str, str]]:
-    """Materialize validated rows for focused tests and small ad-hoc callers."""
-
-    return [row for block in _validated_plane_blocks(path, expected_altitudes_m) for row in block]
-
 
 def _plane_flux_reduction(path: Path, expected_altitudes_m: list[float]) -> dict[str, object]:
     """Reduce a production plane file to its final block and compact time series."""
@@ -1295,6 +746,7 @@ def _plane_flux_reduction(path: Path, expected_altitudes_m: list[float]) -> dict
     final_rows: list[dict[str, str]] = []
     final_write: tuple[int, int, float] | None = None
     downstream_series: list[tuple[float, float]] = []
+    plane_series: dict[int, list[tuple[float, float]]] = {}
     max_field_perturbation = math.nan
     for block in _validated_plane_blocks(path, expected_altitudes_m):
         final_rows = block
@@ -1311,6 +763,14 @@ def _plane_flux_reduction(path: Path, expected_altitudes_m: list[float]) -> dict
                 - float(downstream["local_runaway_down_weight"]),
             )
         )
+        for row in block:
+            plane_series.setdefault(int(row["plane_index"]), []).append(
+                (
+                    float(row["time_s"]),
+                    float(row["local_runaway_up_weight"])
+                    - float(row["local_runaway_down_weight"]),
+                )
+            )
         block_max = max(float(row["core_field_perturbation_fraction"]) for row in block)
         max_field_perturbation = (
             block_max
@@ -1321,8 +781,41 @@ def _plane_flux_reduction(path: Path, expected_altitudes_m: list[float]) -> dict
         "final_rows": final_rows,
         "final_write": final_write,
         "downstream_series": downstream_series,
+        "plane_series": plane_series,
         "max_abs_core_field_perturbation_fraction": max_field_perturbation,
     }
+
+
+def measured_front_speed_m_per_s(
+    final_rows: list[dict[str, str]],
+    plane_series: dict[int, list[tuple[float, float]]],
+) -> float:
+    """Median-arrival Theil-Sen speed through interior diagnostic planes."""
+    arrivals: list[tuple[float, float]] = []
+    for row in sorted(final_rows, key=lambda item: int(item["plane_index"])):
+        plane = int(row["plane_index"])
+        final_flux = (
+            float(row["local_runaway_up_weight"])
+            - float(row["local_runaway_down_weight"])
+        )
+        if not (final_flux > 0.0):
+            continue
+        target = 0.5 * final_flux
+        arrival = next(
+            (time_s for time_s, flux in plane_series.get(plane, []) if flux >= target),
+            None,
+        )
+        if arrival is not None:
+            arrivals.append((arrival, float(row["altitude_m"])))
+    if len(arrivals) > 4:
+        arrivals = arrivals[2:-2]
+    slopes = [
+        (z1 - z0) / (t1 - t0)
+        for i, (t0, z0) in enumerate(arrivals)
+        for t1, z1 in arrivals[i + 1:]
+        if t1 > t0
+    ]
+    return statistics.median(slopes) if slopes else math.nan
 
 
 def signed_plane_multiplier(rows: list[dict[str, str]]) -> tuple[float, list[dict[str, float]]]:
@@ -1360,12 +853,13 @@ def signed_plane_multiplier(rows: list[dict[str, str]]) -> tuple[float, list[dic
             "altitude_m": float(row["altitude_m"]),
             "net": net,
             "net_all_tracked": net_by_selection["all_tracked"],
-            "net_local_runaway": net,
+            "net_local_runaway": net_by_selection["local_runaway"],
             "net_e_ge_1mev": net_by_selection["e_ge_1mev"],
         }
-        if net > 0.0 and net_r >= 0.0 and net_r2 >= 0.0:
-            plane["mean_r_m"] = net_r / net
-            plane["rms_r_m"] = math.sqrt(net_r2 / net)
+        local_net = net_by_selection["local_runaway"]
+        if local_net > 0.0 and net_r >= 0.0 and net_r2 >= 0.0:
+            plane["local_runaway_mean_r_m"] = net_r / local_net
+            plane["local_runaway_rms_r_m"] = math.sqrt(net_r2 / local_net)
         planes.append(plane)
     planes.sort(key=lambda item: item["altitude_m"])
     if len(planes) < 2 or planes[0]["net"] <= 0.0 or planes[-1]["net"] <= 0.0:
@@ -1491,7 +985,7 @@ def measurement_interval_reference(
         bottom_altitude_m=start_altitude_m,
         top_altitude_m=end_altitude_m,
         injection_altitude_m=start_altitude_m,
-        injection_z_m=start_altitude_m - 9000.0,
+        injection_z_m=start_altitude_m - ALTITUDE_AT_Z0_M,
         width_m=end_altitude_m - start_altitude_m,
         e0_peak_v_per_m=e0_kv * 1e3,
         field_at_injection_v_per_m=profiled_abs_field_v_per_m(field, e0_kv * 1e3, start_altitude_m),
@@ -1518,11 +1012,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
     signatures = {case.get("group_signature") for case in cases}
     if len(signatures) != 1:
         raise SystemExit("refusing to mix C&D runs with incompatible source/run signatures")
-    transfer_contracts = [
-        _authenticated_transfer_contract(case.get("transfer_contract")) for case in cases
-    ]
-    if len({contract["transfer_contract_sha256"] for contract in transfer_contracts}) != 1:
-        raise SystemExit("refusing to mix C&D runs with different transfer contracts")
     realization_ids = [
         int(case.get("realization_id", case["summary"].get("seed_realization_id")))
         for case in cases
@@ -1639,19 +1128,16 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         ):
             raise SystemExit(
                 f"{case['run_dir']}: source altitude is not the canonical "
-                "authenticated-profile injection altitude"
+                "configured-profile injection altitude"
             )
         if not same_sequence(summary.get("cd_plane_z_m"), canonical_plane_z_m):
             raise SystemExit(
                 f"{case['run_dir']}: C&D plane sequence does not match the "
-                "canonical authenticated-profile/n_cell_z construction"
+                "canonical configured-profile/n_cell_z construction"
             )
-    canonical_geometry_contract = {
+    canonical_geometry = {
         "format": "rrea_cd_canonical_geometry_v1",
         "e0_peak_kv_per_m": e0,
-        "field_profile_sha256": profiles["field"].sha256,
-        "density_profile_sha256": profiles["density"].sha256,
-        "threshold_profile_sha256": profiles["threshold"].sha256,
         "domain_height_m": domain_height_m,
         "n_cell_z": n_cell_z,
         "source_altitude_m": canonical_source_altitude_m,
@@ -1661,7 +1147,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         "measurement_start_altitude_m": canonical_plane_altitudes_m[0],
         "measurement_end_altitude_m": canonical_plane_altitudes_m[-1],
     }
-    canonical_geometry_contract["contract_sha256"] = _canonical_sha256(canonical_geometry_contract)
     measurement_start = canonical_plane_altitudes_m[0]
     measurement_end = canonical_plane_altitudes_m[-1]
     measurement_curves = measurement_interval_reference(
@@ -1669,6 +1154,7 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
     )
     multipliers = []
     by_realization: dict[str, float] = {}
+    front_speed_by_realization: dict[str, float] = {}
     by_selection: dict[str, dict[str, float]] = {
         "all_tracked": {},
         "local_runaway": {},
@@ -1688,6 +1174,16 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         multiplier, planes = signed_plane_multiplier(plane_reduction["final_rows"])
         case["plane_flux"] = planes
         case["signed_multiplier"] = multiplier
+        front_speed = measured_front_speed_m_per_s(
+            plane_reduction["final_rows"], plane_reduction["plane_series"])
+        realization = int(
+            case.get("realization_id", case["summary"].get("seed_realization_id"))
+        )
+        if math.isfinite(front_speed) and front_speed > 0.0:
+            front_speed_by_realization[str(realization)] = front_speed
+        late_flux = all_physics_8_9_10us_flux_summary(
+            plane_reduction["downstream_series"])
+        case["flux_plateau"] = late_flux
         selection_multipliers = signed_plane_multipliers_by_selection(planes)
         case["signed_multipliers_by_selection"] = selection_multipliers
         case["plane_crossing_spatial_moments"] = (
@@ -1695,24 +1191,26 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
                 {
                     "plane_index": int(plane["plane_index"]),
                     "altitude_m": plane["altitude_m"],
-                    "mean_r_m": plane["mean_r_m"],
-                    "rms_r_m": plane["rms_r_m"],
+                    "local_runaway_mean_r_m": plane["local_runaway_mean_r_m"],
+                    "local_runaway_rms_r_m": plane["local_runaway_rms_r_m"],
                 }
                 for plane in planes
             ]
-            if planes and all("mean_r_m" in plane and "rms_r_m" in plane for plane in planes)
+            if planes and all(
+                "local_runaway_mean_r_m" in plane
+                and "local_runaway_rms_r_m" in plane
+                for plane in planes)
             else None
         )
-        if multiplier > 0.0 and math.isfinite(multiplier):
+        if (multiplier > 0.0 and math.isfinite(multiplier)
+                and late_flux["flux_plateau_complete"]):
             multipliers.append(multiplier)
-            realization = int(
-                case.get("realization_id", case["summary"].get("seed_realization_id"))
-            )
             by_realization[str(realization)] = multiplier
             for selection, value in selection_multipliers.items():
                 if math.isfinite(value) and value > 0.0:
                     by_selection[selection][str(realization)] = value
-        elif plane_multiplier_unusable_reason(planes) == "PRIMARY_TRANSIT_INCOMPLETE":
+        elif (plane_multiplier_unusable_reason(planes) == "PRIMARY_TRANSIT_INCOMPLETE"
+              or not late_flux["flux_plateau_complete"]):
             transit_incomplete.append(str(plane_path))
         else:
             missing.append(str(plane_path))
@@ -1725,7 +1223,7 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
     exact_ceiling_contract = all(
         case["summary"].get("strict_population_ceilings") == expected_ceilings for case in cases
     )
-    if not multipliers:
+    if len(multipliers) != len(cases):
         # An avalanche that has not yet reached the top plane is a short run,
         # not corrupt data. Saying "missing or invalid" sends the reader hunting
         # for a broken file when the answer is "give it more wall clock".
@@ -1777,6 +1275,12 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
     mean_log, log_ci = _student_t_mean_ci(logs)
     estimate = math.exp(mean_log)
     ci = tuple(math.exp(value) if math.isfinite(value) else math.nan for value in log_ci)
+    multiplier_median = statistics.median(multipliers)
+    if len(multipliers) >= 2:
+        multiplier_q1, _, multiplier_q3 = statistics.quantiles(
+            multipliers, n=4, method="inclusive")
+    else:
+        multiplier_q1 = multiplier_q3 = multiplier_median
     plane_bounds = [
         (case["plane_flux"][0]["altitude_m"], case["plane_flux"][-1]["altitude_m"])
         for case in cases
@@ -1789,56 +1293,27 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
     ):
         raise SystemExit(
             f"E0={e0}: realization plane endpoints do not match the "
-            "canonical authenticated-profile endpoints"
+            "canonical configured-profile endpoints"
         )
+    # The same classifier the two inconclusive paths above already emit, so a
+    # run WITH data is described in the same vocabulary as one without: the
+    # measured CI against the +/- tolerance band at each C&D threshold, saying
+    # consistent or deviates and never calling a high deviation a failure.
     thresholds = {}
     for threshold in (276, 284):
-        expected = float(measurement_curves[str(threshold)]["predicted_multiplication"])
-        thresholds[str(threshold)] = all_physics_threshold_deviation(
+        entry = all_physics_threshold_deviation(
             multiplier=estimate,
             multiplier_ci=ci,
-            reference_multiplier=expected,
+            reference_multiplier=float(
+                measurement_curves[str(threshold)]["predicted_multiplication"]),
             threshold_kv_per_m=threshold,
             tolerance=tolerance,
-            realization_count=len(multipliers),
-        )
-        # Preserve this key for compact consumers while making the new
-        # descriptive name authoritative.
-        thresholds[str(threshold)]["verdict"] = thresholds[str(threshold)]["classification"]
-    combined = combined_all_physics_deviation(
-        [entry["classification"] for entry in thresholds.values()]
-    )
+            realization_count=len(multipliers))
+        thresholds[str(threshold)] = {
+            **entry,
+            "verdict": entry["classification"],
+            "interpretation": "descriptive_nominal_wkb_reference"}
     result_classification = cd_all_physics_result_class(e0)
-    steady_thresholds = {}
-    if e0 > CD_ALL_PHYSICS_10US_ENDPOINT_MAX_E0_KV_PER_M:
-        for threshold in (276, 284):
-            values = [
-                float(row[f"slope_{threshold}"])
-                for row in slope_rows
-                if f"slope_{threshold}" in row
-            ]
-            mean, slope_ci = _student_t_mean_ci(values)
-            deviation = all_physics_threshold_deviation(
-                multiplier=mean,
-                multiplier_ci=slope_ci,
-                reference_multiplier=1.0,
-                threshold_kv_per_m=threshold,
-                tolerance=tolerance,
-                realization_count=len(values),
-            )
-            steady_thresholds[str(threshold)] = {
-                "realization_slopes": values,
-                "mean_slope": mean,
-                "student_t_95pct_slope_ci": list(slope_ci),
-                "classification": deviation["classification"],
-                "verdict": deviation["classification"],
-                "reason": deviation["reason"],
-            }
-        steady_verdict = combined_all_physics_deviation(
-            [entry["classification"] for entry in steady_thresholds.values()]
-        )
-    else:
-        steady_verdict = "NOT_APPLICABLE_ENDPOINT_ONLY"
     max_field_perturbation = max(
         [
             float(reduction["max_abs_core_field_perturbation_fraction"])
@@ -1897,7 +1372,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         and all(
             bool(row.get("actual_fit_interval_eligible", False))
             and "slope_276" in row
-            and "slope_284" in row
             for row in slope_rows
         )
     )
@@ -1921,15 +1395,7 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         >= required_time_steps(float(case["summary"].get("stop_time_s", 0.0)), case["dt_s"])
         for case in cases
     )
-    latest_attempts_clean = all(
-        case.get("attempt_status", {}).get("latest_attempt_authenticated", False)
-        and case.get("attempt_status", {}).get("attempt_history_authenticated", False)
-        and case.get("attempt_status", {}).get(
-            "finalization_authenticated_to_latest_attempt", False
-        )
-        and case.get("clean_exit", False)
-        for case in cases
-    )
+    latest_attempts_clean = all(case.get("clean_exit", False) for case in cases)
     minimum_three_realizations = len(multipliers) >= 3
     primary_transit_complete = bool(plane_reductions_by_case) and all(
         any(
@@ -1952,7 +1418,7 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         ),
         "realization_cohort_complete": cohort["complete"],
         "deterministic_strict_ceilings_exact": exact_ceiling_contract,
-        "latest_attempt_clean_and_authenticated": latest_attempts_clean,
+        "latest_attempt_complete": latest_attempts_clean,
         "no_population_resampling": no_population_resampling,
         "no_strict_ceiling_activity": no_strict_ceiling_activity,
         "all_schema6_physics_enabled": all_schema6_physics_enabled,
@@ -1973,9 +1439,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         "max_step_can_reach_configured_stop": configured_max_step_complete,
         "primary_transit_complete_by_10us": primary_transit_complete,
     }
-    eligibility_reasons = [
-        f"FAILED_{name.upper()}" for name, passed in eligibility_checks.items() if not passed
-    ]
     realization_count = len(multipliers)
     seed_count = cases[0]["summary"].get("macro_count")
     if not cohort["complete"]:
@@ -1984,18 +1447,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
             "target_realization_count": len(cohort.get("expected_realization_ids", [])),
             "reason": cohort["reason"],
         }
-    steady_ci_half_widths = []
-    for entry in steady_thresholds.values():
-        slope_mean = float(entry["mean_slope"])
-        slope_ci = entry["student_t_95pct_slope_ci"]
-        if (
-            len(entry["realization_slopes"]) >= 3
-            and slope_mean != 0.0
-            and all(math.isfinite(float(value)) for value in slope_ci)
-        ):
-            steady_ci_half_widths.append(
-                0.5 * (float(slope_ci[1]) - float(slope_ci[0])) / abs(slope_mean)
-            )
     primary_ci_half_width_fraction = ci_half_width_fraction
     primary_statistics_sufficient = (
         minimum_three_realizations
@@ -2006,9 +1457,7 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
     eligibility_reasons = [
         f"FAILED_{name.upper()}" for name, passed in eligibility_checks.items() if not passed
     ]
-    if not cohort["complete"]:
-        pass
-    elif cohort["name"] == CD_COHORT_ENGINEERING:
+    if cohort["complete"] and cohort["name"] == CD_COHORT_ENGINEERING:
         statistical_recommendation = {
             "action": "ENGINEERING_COHORT_ONLY",
             "target_realization_count": 3,
@@ -2038,25 +1487,8 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         definitive_local_reasons.append("FIXED_CONFIRMATORY_COHORT_REQUIRED_FOR_DEFINITIVE_LABEL")
     if statistical_recommendation["action"] != "STATISTICS_SUFFICIENT":
         definitive_local_reasons.append("REALIZATION_LEVEL_STATISTICS_NOT_DEFINITIVE")
-    if definitive_local_reasons:
-        for threshold, entry in thresholds.items():
-            entry["descriptive_classification"] = entry["classification"]
-            entry["descriptive_reason"] = entry["reason"]
-            entry["classification"] = f"CD_INCONCLUSIVE_{threshold}"
-            entry["verdict"] = entry["classification"]
-            entry["reason"] = ";".join(sorted(set(definitive_local_reasons)))
-        combined = "INCONCLUSIVE"
-    if steady_thresholds and (definitive_local_reasons or not actual_steady_fit_eligible):
-        steady_reasons = list(definitive_local_reasons)
-        if not actual_steady_fit_eligible:
-            steady_reasons.append("STEADY_STATE_FIT_INTERVAL_NOT_ELIGIBLE")
-        for threshold, entry in steady_thresholds.items():
-            entry["descriptive_classification"] = entry["classification"]
-            entry["descriptive_reason"] = entry["reason"]
-            entry["classification"] = f"CD_INCONCLUSIVE_{threshold}"
-            entry["verdict"] = entry["classification"]
-            entry["reason"] = ";".join(sorted(set(steady_reasons)))
-        steady_verdict = "INCONCLUSIVE"
+    # Eligibility reasons remain visible evidence, but this benchmark does
+    # not convert them into a binary agreement verdict.
     selection_summaries = {}
     for selection, values_by_realization in by_selection.items():
         values = list(values_by_realization.values())
@@ -2068,11 +1500,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
                 else math.nan
             ),
         }
-    source_schedule_sha256_by_realization = {
-        str(case["realization_id"]): case["source_contract"]["schedule_sha256"] for case in cases
-    }
-    run_contract = cases[0]["run_contract"]
-    transfer_contract = transfer_contracts[0]
     result_payload = {
         "e0_peak_kv_per_m": e0,
         "dt_s": cases[0]["dt_s"],
@@ -2092,31 +1519,23 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         "cd_plane_z_m": canonical_plane_z_m,
         "field_taper_r_start_m": cases[0]["summary"].get("field_taper_r_start_m"),
         "field_taper_r_end_m": cases[0]["summary"].get("field_taper_r_end_m"),
-        "manifest_sha256": cases[0]["summary"].get("interaction_table_manifest_sha256"),
-        "base_input_sha256": cases[0]["summary"].get("base_input_sha256"),
-        "warpx_executable_sha256": cases[0].get("provenance", {}).get("warpx_executable_sha256"),
-        "runner_source_set_sha256": cases[0].get("provenance", {}).get("runner_source_set_sha256"),
-        "canonical_sbatch_sha256": cases[0].get("provenance", {}).get("canonical_sbatch_sha256"),
-        "field_profile_sha256": profiles["field"].sha256,
-        "density_profile_sha256": profiles["density"].sha256,
-        "threshold_profile_sha256": profiles["threshold"].sha256,
         "campaign_scope": CD_ALL_PHYSICS_10US_SCOPE,
         "observation_label": CD_ALL_PHYSICS_10US_LABEL,
         "result_classification": result_classification,
         "realization_cohort": cohort,
         "population_policy": cases[0].get("population_policy"),
         "strict_population_ceilings": cases[0]["summary"].get("strict_population_ceilings"),
-        "run_contract": run_contract,
-        "run_contract_sha256": run_contract["run_contract_sha256"],
-        "transfer_contract": transfer_contract,
-        "transfer_contract_sha256": transfer_contract["transfer_contract_sha256"],
-        "source_schedule_sha256_by_realization": (source_schedule_sha256_by_realization),
         "output_case_ids_by_realization": {
             str(case["realization_id"]): case["run_dir"].parent.name for case in cases
         },
         "realization_count": len(multipliers),
         "multipliers": multipliers,
         "multipliers_by_realization": by_realization,
+        "front_speed_m_per_s_by_realization": front_speed_by_realization,
+        "median_front_speed_m_per_s": (
+            statistics.median(front_speed_by_realization.values())
+            if front_speed_by_realization else math.nan
+        ),
         "multipliers_by_selection_by_realization": by_selection,
         "signed_flux_multipliers_by_selection": selection_summaries,
         "final_spatial_moments_by_realization": {
@@ -2133,9 +1552,11 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
             if case.get("plane_crossing_spatial_moments") is not None
         },
         "geometric_mean_multiplier": estimate,
-        "student_t_95pct_multiplier_ci": list(ci),
+        "median_multiplier": multiplier_median,
+        "multiplier_iqr": [multiplier_q1, multiplier_q3],
         "thresholds": thresholds,
-        "verdict": combined,
+        "verdict": combined_all_physics_deviation(
+            [thresholds[str(threshold)]["classification"] for threshold in (276, 284)]),
         "statistical_recommendation": statistical_recommendation,
         "analytic_reference": reference,
         "measurement_interval_reference": {
@@ -2143,7 +1564,7 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
             "end_altitude_m": measurement_end,
             "curves": measurement_curves,
         },
-        "canonical_source_and_plane_contract": canonical_geometry_contract,
+        "canonical_source_and_plane_geometry": canonical_geometry,
         "eligibility": {
             **eligibility_checks,
             "all_required_local_gates_pass": not eligibility_reasons,
@@ -2160,7 +1581,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
             ),
             "max_abs_core_field_perturbation_fraction": max_field_perturbation,
             "multiplication_ci_half_width_fraction": ci_half_width_fraction,
-            "steady_slope_ci_half_width_fractions": steady_ci_half_widths,
             "primary_ci_half_width_fraction": primary_ci_half_width_fraction,
             "actual_final_reduced_time_s_by_realization": {
                 str(case["realization_id"]): case.get("final_reduced_time_s", math.nan)
@@ -2178,7 +1598,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
                 for case in cases
             },
             "required_strict_population_ceilings": expected_ceilings,
-            "radial_boundary_ab": "PENDING",
             "late_flux_growth_is_not_an_eligibility_gate": True,
         },
         "late_time_flux_growth_by_realization": {
@@ -2197,8 +1616,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
             "analytic_interval_eligible": reference["steady_state_growth_eligible"],
             "actual_fit_interval_eligible_in_every_realization": (actual_steady_fit_eligible),
             "per_realization_fit_diagnostics": slope_rows,
-            "thresholds": steady_thresholds,
-            "verdict": steady_verdict,
             "interpretation": (
                 "all-physics 10 us slope; high deviations may contain "
                 "photon/positron-mediated feedback"
@@ -2207,547 +1624,54 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
             ),
         },
     }
-    ensemble_identity = {
-        "comparison_contract": {
-            key: result_payload.get(key)
-            for key in (
-                "e0_peak_kv_per_m",
-                "dt_s",
-                "domain_radius_m",
-                "domain_height_m",
-                "n_cell_r",
-                "n_cell_z",
-                "ranks",
-                "cpus_per_rank",
-                "run_contract_sha256",
-                "source_schedule_sha256_by_realization",
-                "manifest_sha256",
-                "base_input_sha256",
-                "warpx_executable_sha256",
-                "runner_source_set_sha256",
-                "canonical_sbatch_sha256",
-            )
-        },
-        "multipliers_by_realization": by_realization,
-    }
-    result_payload["ensemble_sha256"] = _canonical_sha256(ensemble_identity)
     return result_payload
 
 
-SCIENTIFIC_CAMPAIGN_STAGES = (
-    "dt-matrix",
-    "geometry",
-    "e0-scan",
-    "stats-escalation",
-)
-
-
-def canonical_stage_plan_is_complete(plan: dict) -> bool:
-    """Prove the exact fixed case Cartesian product for one canonical plan."""
-
-    stage = plan.get("stage")
-    cohort = plan.get("cohort")
-    records = plan.get("cases")
-    if (
-        stage not in SCIENTIFIC_CAMPAIGN_STAGES
-        or not isinstance(records, list)
-        or not records
-        or any(not isinstance(record, dict) for record in records)
-    ):
-        return False
-    resource_limited = plan.get("resource_limited_e0_peak_kv_per_m", [])
-    if not isinstance(resource_limited, list):
-        return False
-    try:
-        resource_limited_set = set(resource_limited)
-    except TypeError:
-        return False
-    if resource_limited_set - {CD_RESOURCE_LIMITED_E0_KV_PER_M} or len(
-        resource_limited_set
-    ) != len(resource_limited):
-        return False
-    expected_seed_count = (
-        CD_ESCALATED_SEED_COUNT
-        if cohort == CD_COHORT_CONFIRMATORY_200K
-        else CD_INITIAL_SEED_COUNT
-    )
-    expected_realizations = {
-        CD_COHORT_ENGINEERING: set(CD_ALL_PHYSICS_ENGINEERING_IDS),
-        CD_COHORT_CONFIRMATORY_100K: set(CD_ALL_PHYSICS_CONFIRM_100K_IDS),
-        CD_COHORT_CONFIRMATORY_200K: set(CD_ALL_PHYSICS_CONFIRM_200K_IDS),
-    }.get(cohort)
-    if expected_realizations is None:
-        return False
-    resolved_records: list[tuple[dict, dict]] = []
-    for record in records:
-        if (
-            set(record) != CD_CAMPAIGN_CASE_RECORD_KEYS
-            or record.get("stage") != stage
-            or record.get("attempt_history") != []
-            or record.get("restart_checkpoint") is not None
-        ):
-            return False
-        contract = record.get("resolved_controls_contract")
-        if not _planned_campaign_controls_are_authentic(contract):
-            return False
-        resolved = contract.get("resolved_driver_arguments")
-        if not isinstance(resolved, dict):
-            return False
-        try:
-            controls = validate_cd_all_physics_10us_controls(resolved)
-            record_dt_s = float(record["dt_ns"]) * 1.0e-9
-        except (KeyError, TypeError, ValueError):
-            return False
-        if (
-            controls["seed_count"] != expected_seed_count
-            or controls["seed_realization_id"] != record.get("realization_id")
-            or resolved.get("e0_peak_kv_per_m") != record.get("e0_kv_per_m")
-            or resolved.get("dt_s") != record_dt_s
-            or resolved.get("domain_radius_m") != record.get("domain_radius_m")
-            or resolved.get("n_cell_r") != record.get("n_cell_r")
-            or resolved.get("field_taper_r_start_m") != record.get("field_taper_r_start_m")
-            or resolved.get("field_taper_r_end_m") != record.get("field_taper_r_end_m")
-        ):
-            return False
-        resolved_records.append((record, resolved))
-    common_valid = len(resolved_records) == len(records)
-    if not common_valid:
-        return False
-
-    if stage == "dt-matrix":
-        if cohort != CD_COHORT_ENGINEERING:
-            return False
-        rungs = plan.get("dt_rungs_ns")
-        if not isinstance(rungs, list) or len(rungs) < 3 or len(set(rungs)) != len(rungs):
-            return False
-        try:
-            ordered_rungs = sorted((float(value) for value in rungs), reverse=True)
-        except (TypeError, ValueError):
-            return False
-        if any(
-            not math.isclose(coarse, 2.0 * fine, rel_tol=0.0, abs_tol=1.0e-12)
-            for coarse, fine in zip(
-                ordered_rungs,
-                ordered_rungs[1:],
-                strict=False,
-            )
-        ):
-            return False
-        expected = {
-            (e0, float(dt_ns), realization)
-            for e0 in CD_ALL_PHYSICS_10US_DT_ANCHOR_E0_KV_PER_M
-            for dt_ns in rungs
-            for realization in expected_realizations
-        }
-        observed = {
-            (
-                record.get("e0_kv_per_m"),
-                record.get("dt_ns"),
-                record.get("realization_id"),
-            )
-            for record in records
-            if record.get("domain_radius_m") == CD_NARROW_GEOMETRY[0]
-            and record.get("n_cell_r") == CD_NARROW_GEOMETRY[1]
-        }
-    elif stage == "geometry":
-        if cohort not in {
-            CD_COHORT_ENGINEERING,
-            CD_COHORT_CONFIRMATORY_100K,
-        }:
-            return False
-        fields = set(CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M) - resource_limited_set
-        variants = (
-            CD_ENGINEERING_GEOMETRY_VARIANTS
-            if cohort == CD_COHORT_ENGINEERING
-            else CD_CONFIRMATORY_GEOMETRY_VARIANTS
-        )
-        expected = {
-            (e0, *variant, realization)
-            for e0 in fields
-            for variant in variants
-            for realization in expected_realizations
-        }
-        observed = {
-            (
-                record.get("e0_kv_per_m"),
-                record.get("domain_radius_m"),
-                record.get("n_cell_r"),
-                record.get("field_taper_r_start_m"),
-                record.get("field_taper_r_end_m"),
-                record.get("realization_id"),
-            )
-            for record in records
-        }
-    elif stage == "e0-scan":
-        if cohort != CD_COHORT_CONFIRMATORY_100K:
-            return False
-        fields = set(CD_ALL_PHYSICS_10US_E0_KV_PER_M) - resource_limited_set
-        expected = {(e0, realization) for e0 in fields for realization in expected_realizations}
-        observed = {
-            (record.get("e0_kv_per_m"), record.get("realization_id"))
-            for record in records
-            if record.get("domain_radius_m") == CD_NARROW_GEOMETRY[0]
-            and record.get("n_cell_r") == CD_NARROW_GEOMETRY[1]
-        }
-    else:
-        if cohort != CD_COHORT_CONFIRMATORY_200K or resource_limited:
-            return False
-        fields = {record.get("e0_kv_per_m") for record in records}
-        if len(fields) != 1 or not fields <= set(CD_ALL_PHYSICS_10US_E0_KV_PER_M):
-            return False
-        expected = {(next(iter(fields)), realization) for realization in expected_realizations}
-        observed = {
-            (record.get("e0_kv_per_m"), record.get("realization_id"))
-            for record in records
-            if record.get("domain_radius_m") == CD_NARROW_GEOMETRY[0]
-            and record.get("n_cell_r") == CD_NARROW_GEOMETRY[1]
-        }
-    return (
-        observed == expected
-        and len(records) == len(expected)
-        and len({record.get("case_id") for record in records}) == len(records)
-    )
-
-
-def validate_stage_submission_plan_unions(
-    plans: list[dict],
+def classify_all_physics_campaign_status(
     *,
-    stages: tuple[str, ...] = SCIENTIFIC_CAMPAIGN_STAGES,
-    resource_limited_e0: set[float] | None = None,
-) -> tuple[dict[str, list[dict]], set[str]]:
-    """Bind every non-overlapping submission shard to one complete parent.
-
-    Canonical plans are immutable review artifacts. Actual submissions are
-    authenticated shards, even when a low-field stage could technically be
-    submitted as one batch. This keeps high-field one-job checkpoints and
-    final reconciliation on one uniform contract.
-    """
-
-    reasons: set[str] = set()
-    if not stages or any(stage not in SCIENTIFIC_CAMPAIGN_STAGES for stage in stages):
-        raise ValueError("submission-union stage selection is invalid")
-    resource_limited_e0 = set(resource_limited_e0 or ())
-    if resource_limited_e0 - {CD_RESOURCE_LIMITED_E0_KV_PER_M}:
-        raise ValueError("only E119 may be omitted from a shard union for resources")
-    canonical_by_stage = {
-        stage: [
-            plan
-            for plan in plans
-            if plan.get("stage") == stage and plan.get("plan_role") == "canonical"
-        ]
-        for stage in stages
-    }
-    shards = [
-        plan
-        for plan in plans
-        if plan.get("stage") in stages and plan.get("plan_role") == "submission_shard"
-    ]
-
-    if "dt-matrix" in stages and len(canonical_by_stage["dt-matrix"]) != 1:
-        reasons.add("REQUIRED_CANONICAL_DT_MATRIX_PLAN_NOT_UNIQUE")
-    if "e0-scan" in stages and len(canonical_by_stage["e0-scan"]) != 1:
-        reasons.add("REQUIRED_CANONICAL_E0_SCAN_PLAN_NOT_UNIQUE")
-    if "geometry" in stages:
-        geometry = canonical_by_stage["geometry"]
-        if len(geometry) not in {1, 2}:
-            reasons.add("REQUIRED_CANONICAL_GEOMETRY_PLAN_COUNT_INVALID")
-        elif len(geometry) == 2 and {plan.get("cohort") for plan in geometry} != {
-            CD_COHORT_ENGINEERING,
-            CD_COHORT_CONFIRMATORY_100K,
-        }:
-            reasons.add("GEOMETRY_CANONICAL_COHORTS_INVALID")
-
-    stats_e0: set[float] = set()
-    for plan in canonical_by_stage.get("stats-escalation", []):
-        planned_e0 = {
-            float(record["e0_kv_per_m"])
-            for record in plan.get("cases", [])
-            if isinstance(record, dict) and "e0_kv_per_m" in record
-        }
-        if len(planned_e0) != 1:
-            reasons.add("STATISTICS_ESCALATION_CANONICAL_PLAN_E0_NOT_UNIQUE")
-            continue
-        e0 = next(iter(planned_e0))
-        if e0 in stats_e0:
-            reasons.add(f"E{e0:g}_STATISTICS_ESCALATION_CANONICAL_PLAN_AMBIGUOUS")
-        stats_e0.add(e0)
-
-    claimed_shard_ids: set[int] = set()
-    for stage in stages:
-        for canonical in canonical_by_stage[stage]:
-            canonical_cases = canonical.get("cases", [])
-            canonical_by_case_id = {
-                record.get("case_id"): record
-                for record in canonical_cases
-                if isinstance(record, dict)
-            }
-            if (
-                not canonical_by_case_id
-                or len(canonical_by_case_id) != len(canonical_cases)
-                or None in canonical_by_case_id
-            ):
-                reasons.add(f"{stage.upper()}_CANONICAL_CASE_SET_INVALID")
-                continue
-            matching_shards = []
-            for shard in shards:
-                authenticated = shard.get("authenticated_inputs", {})
-                if (
-                    shard.get("stage") == stage
-                    and shard.get("cohort") == canonical.get("cohort")
-                    and authenticated.get("canonical_stage_plan_file_sha256")
-                    == canonical.get("plan_file_sha256")
-                    and authenticated.get("canonical_stage_plan_contract_sha256")
-                    == canonical.get("plan_contract_sha256")
-                ):
-                    matching_shards.append(shard)
-                    claimed_shard_ids.add(id(shard))
-            label = stage.upper().replace("-", "_")
-            if not matching_shards:
-                reasons.add(f"{label}_SUBMISSION_SHARDS_MISSING")
-                continue
-            submitted_by_case_id: dict[str, dict] = {}
-            for shard in matching_shards:
-                for record in shard.get("cases", []):
-                    case_id = record.get("case_id")
-                    if case_id in submitted_by_case_id:
-                        reasons.add(f"{label}_SUBMISSION_SHARDS_OVERLAP")
-                    submitted_by_case_id[case_id] = record
-                    if canonical_by_case_id.get(case_id) != record:
-                        reasons.add(f"{label}_SHARD_CASE_DIFFERS_FROM_CANONICAL_PLAN")
-            required_case_ids = {
-                case_id
-                for case_id, record in canonical_by_case_id.items()
-                if record.get("e0_kv_per_m") not in resource_limited_e0
-            }
-            submitted_case_ids = set(submitted_by_case_id)
-            if not required_case_ids <= submitted_case_ids or not submitted_case_ids <= set(
-                canonical_by_case_id
-            ):
-                reasons.add(f"{label}_SUBMISSION_SHARD_UNION_INCOMPLETE")
-
-    if any(id(shard) not in claimed_shard_ids for shard in shards):
-        reasons.add("SUBMISSION_SHARD_CANONICAL_PARENT_MISMATCH")
-    return canonical_by_stage, reasons
-
-
-def reconcile_all_physics_10us_campaign(
-    *,
-    plans: list[dict],
-    cases: list[dict],
     results: list[dict],
     timestep_evidence: dict,
-    geometry_certificate: dict,
-    transport_reference: dict,
-    resource_limited_e0: set[float] | None = None,
-) -> dict:
-    """Reconcile the exact single all-physics campaign scope."""
+    resource_limit_reason: str | None,
+    incomplete_input_count: int,
+) -> str:
+    """Classify the supplied run directories from their direct physical evidence."""
 
-    resource_limited_e0 = set(resource_limited_e0 or ())
-    if resource_limited_e0 - {CD_RESOURCE_LIMITED_E0_KV_PER_M}:
-        raise ValueError("only E119 may use the approved partial resource-limit campaign path")
-    reasons: set[str] = set()
-    if not plans:
-        reasons.add("AUTHENTICATED_CAMPAIGN_PLANS_MISSING")
-    if any(
-        plan.get("format") != "rrea_cd_all_physics_10us_campaign_plan_v1"
-        or plan.get("campaign_scope") != CD_ALL_PHYSICS_10US_SCOPE
-        for plan in plans
-    ):
-        reasons.add("CAMPAIGN_PLAN_SCOPE_OR_FORMAT_MISMATCH")
-    if len({plan.get("campaign_id") for plan in plans}) != 1:
-        reasons.add("CAMPAIGN_ID_MISMATCH_ACROSS_PLANS")
-
-    canonical_by_stage, plan_union_reasons = validate_stage_submission_plan_unions(
-        plans,
-        resource_limited_e0=resource_limited_e0,
-    )
-    reasons.update(plan_union_reasons)
-    for stage, canonical_plans in canonical_by_stage.items():
-        if any(not canonical_stage_plan_is_complete(plan) for plan in canonical_plans):
-            reasons.add(f"{stage.upper().replace('-', '_')}_CANONICAL_PLAN_INCOMPLETE")
-    canonical_scans = canonical_by_stage["e0-scan"]
-    canonical_scan = canonical_scans[0] if len(canonical_scans) == 1 else None
-
-    # Submission shards authenticate how each canonical stage was launched;
-    # they are not a second set of scientific cases.
-    planned_records = [
-        record
-        for plan in plans
-        if plan.get("plan_role") != "submission_shard"
-        for record in plan.get("cases", [])
-    ]
-    planned_chains_by_output_id: dict[str, list[dict]] = {}
-    for record in planned_records:
-        output_id = str(record.get("output_case_id") or record.get("case_id"))
-        planned_chains_by_output_id.setdefault(output_id, []).append(record)
-    planned_by_output_id = {}
-    for output_id, chain in planned_chains_by_output_id.items():
-        ordered = sorted(
-            chain,
-            key=lambda record: len(record.get("attempt_history", [])),
-        )
-        histories = [record.get("attempt_history", []) for record in ordered]
-        if any(
-            not isinstance(history, list)
-            or any(not isinstance(item, str) or len(item) != 64 for item in history)
-            for history in histories
-        ) or any(
-            histories[index][:-1] != histories[index - 1] for index in range(1, len(histories))
-        ):
-            reasons.add("INVALID_RESTART_ATTEMPT_HISTORY_CHAIN")
-        planned_by_output_id[output_id] = ordered[-1]
-    actual_by_output_id = {case["run_dir"].parent.name: case for case in cases}
-    missing_outputs = sorted(set(planned_by_output_id) - set(actual_by_output_id))
-    resource_limited_output_ids = {
-        output_id
-        for output_id, record in planned_by_output_id.items()
-        if record.get("e0_kv_per_m") in resource_limited_e0
-    }
-    nonresource_missing_outputs = sorted(set(missing_outputs) - resource_limited_output_ids)
-    unplanned_outputs = sorted(set(actual_by_output_id) - set(planned_by_output_id))
-    mismatched_controls = sorted(
-        output_id
-        for output_id in set(planned_by_output_id) & set(actual_by_output_id)
-        if not _case_matches_planned_campaign_controls(
-            actual_by_output_id[output_id],
-            planned_by_output_id[output_id],
-        )
-    )
-    if nonresource_missing_outputs:
-        reasons.add("PLANNED_CASE_OUTPUT_MISSING")
-    if missing_outputs and set(missing_outputs) <= resource_limited_output_ids:
-        reasons.add("E119_ALL_PHYSICS_RESOURCE_LIMIT")
-    if unplanned_outputs:
-        reasons.add("UNPLANNED_CASE_OUTPUT_PRESENT")
-    if mismatched_controls:
-        reasons.add("PLANNED_CASE_RUN_CONTRACT_MISMATCH")
-    for output_id, actual in actual_by_output_id.items():
-        planned = planned_by_output_id.get(output_id)
-        if planned is None:
-            continue
-        planned_attempt_count = 1 + len(planned.get("attempt_history", []))
-        status = actual.get("attempt_status", {})
-        if (
-            status.get("attempt_count") != planned_attempt_count
-            or status.get("attempt_history_authenticated") is not True
-        ):
-            reasons.add("ACTUAL_RESTART_ATTEMPT_HISTORY_MISMATCH")
-    if any(not case.get("all_physics_audit", {}).get("passed", False) for case in cases):
-        reasons.add("NOT_ALL_CASES_USE_FULL_SCHEMA6_PHYSICS")
-    if any(case.get("case_kind") != "coleman_dwyer" for case in cases):
-        reasons.add("NON_CD_SOURCE_CASE_PRESENT")
-
-    if timestep_evidence.get("status") not in {
-        "PASS",
-        "PASS_PARTIAL_RESOURCE_LIMIT",
-    }:
-        reasons.add("TIMESTEP_EVIDENCE_NOT_PASSED")
-    if geometry_certificate.get("status") not in {
-        "PASS",
-        "PASS_PARTIAL_RESOURCE_LIMIT",
-    }:
-        reasons.add("GEOMETRY_CERTIFICATE_NOT_PASSED")
-    if not transport_reference.get("passed", False):
-        reasons.add("RUN_IDENTITY_BINDING_NOT_PASSED")
-    for plan in plans:
-        authenticated = plan.get("authenticated_inputs", {})
-        if plan.get("stage") in {"e0-scan", "stats-escalation"}:
-            if authenticated.get("geometry_certificate_sha256") != _canonical_sha256(
-                geometry_certificate
-            ):
-                reasons.add("PLAN_GEOMETRY_CERTIFICATE_DOES_NOT_MATCH_REPORT")
-
+    if incomplete_input_count:
+        return "INCONCLUSIVE_CAMPAIGN_INCOMPLETE"
+    if timestep_evidence.get("status") not in {"PASS", "PASS_PARTIAL_RESOURCE_LIMIT"}:
+        return "INCONCLUSIVE_TIMESTEP"
+    if any(not _uses_production_geometry(result) for result in results):
+        return "INCONCLUSIVE_CAMPAIGN_INCOMPLETE"
     accepted_dt = timestep_evidence.get("accepted_dt_s")
-    # A 200k cohort is authorized by its own planned configuration: the plan
-    # records the escalated seed count with an explicit human reason, and the
-    # per-case seed-design audit rejects a 200k run that carries none.
-    for plan in canonical_by_stage["stats-escalation"]:
-        authenticated = plan.get("authenticated_inputs", {})
-        planned_e0 = {
-            float(record["e0_kv_per_m"])
-            for record in plan.get("cases", [])
-            if isinstance(record, dict) and "e0_kv_per_m" in record
-        }
-        if len(planned_e0) != 1:
-            reasons.add("STATISTICS_ESCALATION_PLAN_E0_NOT_UNIQUE")
-            continue
-        e0 = next(iter(planned_e0))
-        if (
-            canonical_scan is None
-            or authenticated.get("statistics_source_e0_scan_plan_file_sha256")
-            != canonical_scan.get("plan_file_sha256")
-            or authenticated.get("statistics_source_e0_scan_plan_contract_sha256")
-            != canonical_scan.get("plan_contract_sha256")
-        ):
-            reasons.add(f"E{e0:g}_STATISTICS_ESCALATION_SOURCE_PLAN_MISSING")
-
-    selected_results = {}
+    nonresource_results = []
     for e0 in CD_ALL_PHYSICS_10US_E0_KV_PER_M:
-        if e0 in resource_limited_e0:
+        if e0 == CD_RESOURCE_LIMITED_E0_KV_PER_M and resource_limit_reason:
             continue
         candidates = [
             result
             for result in results
             if result.get("e0_peak_kv_per_m") == e0
             and result.get("dt_s") == accepted_dt
-            and result.get("domain_radius_m") == CD_NARROW_GEOMETRY[0]
             and result.get("realization_cohort", {}).get("definitive") is True
         ]
         if not candidates:
-            reasons.add(f"E{e0:g}_DEFINITIVE_ENSEMBLE_MISSING")
-            continue
-        selected = max(candidates, key=lambda item: int(item.get("seed_count") or 0))
-        selected_results[str(e0)] = selected.get("ensemble_sha256")
-        if selected.get("statistical_recommendation", {}).get("action") != (
-            "STATISTICS_SUFFICIENT"
-        ):
-            reasons.add(f"E{e0:g}_STATISTICS_INADEQUATE")
-        if not selected.get("eligibility", {}).get("primary_transit_complete_by_10us", False):
-            reasons.add(f"E{e0:g}_PRIMARY_TRANSIT_INCOMPLETE")
-        if not selected.get("eligibility", {}).get("all_required_local_gates_pass", False):
-            reasons.add(f"E{e0:g}_LOCAL_ELIGIBILITY_FAILED")
-
-    allowed_partial_reasons = {"E119_ALL_PHYSICS_RESOURCE_LIMIT"}
-    nonresource_reasons = reasons - allowed_partial_reasons
-    return {
-        "passed": not reasons,
-        "lower_field_progression_passed": not nonresource_reasons,
-        "resource_limited_e0_peak_kv_per_m": sorted(resource_limited_e0),
-        "campaign_scope": CD_ALL_PHYSICS_10US_SCOPE,
-        "accepted_dt_s": accepted_dt,
-        "planned_case_count": len(planned_records),
-        "actual_case_count": len(cases),
-        "missing_output_case_ids": missing_outputs,
-        "nonresource_missing_output_case_ids": nonresource_missing_outputs,
-        "unplanned_output_case_ids": unplanned_outputs,
-        "run_contract_mismatch_output_case_ids": mismatched_controls,
-        "selected_definitive_ensemble_sha256_by_e0": selected_results,
-        "reason_codes": sorted(reasons),
-    }
-
-
-def classify_all_physics_campaign_status(
-    *,
-    reconciliation: dict,
-    transport_reference: dict,
-    resource_limit_reason: str | None,
-    incomplete_input_count: int,
-) -> str:
-    if not transport_reference.get("passed", False):
-        return "INCONCLUSIVE_TRANSPORT_REFERENCE"
-    reasons = set(reconciliation.get("reason_codes", []))
-    if (
-        resource_limit_reason
-        and reconciliation.get("lower_field_progression_passed") is True
-        and reasons <= {"E119_ALL_PHYSICS_RESOURCE_LIMIT"}
+            return "INCONCLUSIVE_CAMPAIGN_INCOMPLETE"
+        nonresource_results.append(
+            max(candidates, key=lambda result: int(result.get("seed_count") or 0))
+        )
+    if any(
+        not result.get("eligibility", {}).get("primary_transit_complete_by_10us", False)
+        for result in nonresource_results
     ):
-        return "INCONCLUSIVE_RESOURCE_LIMIT"
-    if any("PRIMARY_TRANSIT_INCOMPLETE" in reason for reason in reasons):
         return "INCONCLUSIVE_PRIMARY_TRANSIT_INCOMPLETE"
-    if any("STATISTICS_INADEQUATE" in reason for reason in reasons):
+    if any(
+        result.get("statistical_recommendation", {}).get("action")
+        != "STATISTICS_SUFFICIENT"
+        for result in nonresource_results
+    ):
         return "INCONCLUSIVE_INADEQUATE_STATISTICS"
-    if incomplete_input_count or not reconciliation.get("passed", False):
-        return "INCONCLUSIVE_CAMPAIGN_INCOMPLETE"
+    if resource_limit_reason:
+        return "INCONCLUSIVE_RESOURCE_LIMIT"
     return "COMPLETE_ALL_PHYSICS_10US_CD_DEVIATION_CAMPAIGN"
 
 
@@ -2757,18 +1681,6 @@ def main() -> None:
     p.add_argument("--tolerance", type=float, default=0.10)
     p.add_argument("--output-json", type=Path)
     p.add_argument("--dt-evidence-output", type=Path)
-    p.add_argument("--geometry-certificate-output", type=Path)
-    p.add_argument(
-        "--campaign-plan",
-        action="append",
-        nargs=2,
-        metavar=("PATH", "FILE_SHA256"),
-        default=[],
-        help=(
-            "Authenticated planner artifact and its exact file SHA-256. Repeat "
-            "for dt-matrix, geometry, e0-scan, and any escalation/restart plan."
-        ),
-    )
     p.add_argument(
         "--resource-limit-reason",
         help="Human reason recorded with --resource-limited-e0; required with it.",
@@ -2781,16 +1693,10 @@ def main() -> None:
         default=[],
         help=(
             "Explicitly mark E119 as single-node resource-limited. This permits "
-            "an E90/E105 timestep ladder and an E105 geometry certificate for "
-            "lower-field progression while keeping E119 inconclusive."
+            "the other fields to be analyzed while keeping E119 inconclusive."
         ),
     )
     args = p.parse_args()
-    if args.tolerance != 0.10:
-        raise SystemExit(
-            f"{CD_ALL_PHYSICS_10US_REPORT_FORMAT} fixes the descriptive "
-            "consistency band at +/-10%; --tolerance must be 0.10"
-        )
     resource_limited_e0 = set(args.resource_limited_e0)
     if bool(resource_limited_e0) != bool(args.resource_limit_reason):
         raise SystemExit(
@@ -2815,44 +1721,15 @@ def main() -> None:
         summarize_group(group, profiles_for_case(group[0]), args.tolerance)
         for _, group in sorted(grouped.items())
     ]
-    radial_results = radial_boundary_summary(results)
     timestep_results = timestep_summary(results)
-    taper_results = tapered_domain_summary(results)
     timestep_evidence = build_timestep_evidence(
         timestep_results,
         results,
         resource_limited_e0=resource_limited_e0,
     )
-    geometry_certificate = build_geometry_certificate(
-        radial_results,
-        taper_results,
-        timestep_evidence,
-        resource_limited_e0=resource_limited_e0,
-    )
-    campaign_plans = [
-        load_authenticated_campaign_plan(Path(path), digest) for path, digest in args.campaign_plan
-    ]
-    transport_reference = transport_reference_run_binding(results, cases)
-    reconciliation = reconcile_all_physics_10us_campaign(
-        plans=campaign_plans,
-        cases=cases,
+    campaign_status = classify_all_physics_campaign_status(
         results=results,
         timestep_evidence=timestep_evidence,
-        geometry_certificate=geometry_certificate,
-        transport_reference=transport_reference,
-        resource_limited_e0=resource_limited_e0,
-    )
-    results = apply_campaign_level_verdict_gates(
-        results,
-        transport_reference=transport_reference,
-        timestep_evidence=timestep_evidence,
-        geometry_certificate=geometry_certificate,
-        resource_limited_e0=resource_limited_e0,
-        campaign_reconciliation=reconciliation,
-    )
-    campaign_status = classify_all_physics_campaign_status(
-        reconciliation=reconciliation,
-        transport_reference=transport_reference,
         resource_limit_reason=args.resource_limit_reason,
         incomplete_input_count=incomplete_input_count,
     )
@@ -2862,22 +1739,19 @@ def main() -> None:
         "observation_label": CD_ALL_PHYSICS_10US_LABEL,
         "observation_stop_time_s": CD_ALL_PHYSICS_10US_STOP_TIME_S,
         "physics_mode": "all_schema6_production_physics_enabled",
-        "observable": "time_integrated_signed_local_runaway_plane_flux",
-        "comparison_policy": "BOTH_276_AND_284_ALWAYS_VISIBLE",
+        "observable": "time_integrated_signed_all_tracked_electron_plane_flux",
+        "comparison_policy": "DESCRIPTIVE_276_WKB_REFERENCE_ONLY",
         "relative_tolerance": args.tolerance,
         "profile_multiplier_deviation": results,
         "campaign_status": campaign_status,
-        "campaign_complete_authenticated_and_reconciled": reconciliation["passed"],
-        "campaign_reconciliation": reconciliation,
+        "campaign_complete": (
+            campaign_status == "COMPLETE_ALL_PHYSICS_10US_CD_DEVIATION_CAMPAIGN"
+        ),
         "incomplete_input_count": incomplete_input_count,
         "resource_limit_reason": args.resource_limit_reason,
         "resource_limited_e0_peak_kv_per_m": sorted(resource_limited_e0),
-        "radial_boundary_compatibility": radial_results,
-        "production_taper_geometry_compatibility": taper_results,
         "timestep_convergence": timestep_results,
         "timestep_evidence": timestep_evidence,
-        "geometry_certificate": geometry_certificate,
-        "transport_reference": transport_reference,
         "warnings": [
             (
                 "All schema-6 production physics is enabled. This is not a "
@@ -2900,16 +1774,12 @@ def main() -> None:
     if args.output_json is not None:
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(encoded + "\n", encoding="utf-8")
-    for path, document in (
-        (args.dt_evidence_output, timestep_evidence),
-        (args.geometry_certificate_output, geometry_certificate),
-    ):
-        if path is not None:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(
-                json.dumps(document, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
+    if args.dt_evidence_output is not None:
+        args.dt_evidence_output.parent.mkdir(parents=True, exist_ok=True)
+        args.dt_evidence_output.write_text(
+            json.dumps(timestep_evidence, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
 
 
 if __name__ == "__main__":

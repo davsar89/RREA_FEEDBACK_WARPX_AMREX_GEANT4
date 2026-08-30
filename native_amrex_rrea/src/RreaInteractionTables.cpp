@@ -1,4 +1,6 @@
 #include "rrea/RreaInteractionTables.H"
+#include "rrea/RreaCsvTextUtil.H"
+#include "rrea/RreaTableContainer.H"
 #include "rrea/RreaConstants.H"
 #include "rrea/RreaUniformStream.H"
 #include "rrea/RreaDebugOptions.H"
@@ -26,7 +28,6 @@
 
 namespace rrea {
 
-std::string rrea_sha256_bytes(std::string data);
 
 namespace {
 
@@ -64,16 +65,9 @@ amrex::Real sample_annihilation_photon_energy_fraction(
     amrex::Real draw_energy,
     amrex::Real draw_accept)
 {
-    // 2026-07 scattering-review fix (annihilation_heitler_sampler_fix, audit
-    // F11).  The previous version had two defects: (a) the support used the
-    // LAB beta instead of the CM beta, so half of the draws were
-    // kinematically impossible and were clamped downstream (breaking
-    // momentum conservation), and (b) the rejection kernel collapsed
-    // algebraically to the constant 1+2*gamma (1/(e(1-e)) == 1/e + 1/(1-e)),
-    // so the acceptance test never fired and the sampled spectrum was a pure
-    // 1/eps distribution instead of Heitler.
-    //
-    // This version samples the exact Heitler spectrum
+    // Exact Heitler spectrum. The support uses the CM beta; using the lab beta
+    // admits kinematically impossible draws. The nonconstant rejection kernel
+    // is required in addition to the 1/eps proposal:
     //   f(eps) ~ (1/eps) * g(eps),  g(eps) = 1 + 2g/(g+1)^2 - eps
     //                                        - 1/((g+1)^2 eps)
     // over the physical support eps in [.5(1-b_cm), .5(1+b_cm)],
@@ -116,58 +110,6 @@ amrex::Real sample_annihilation_photon_energy_fraction(
     return std::max(eps_min, std::min(eps_max, amrex::Real(0.5) * (lo + hi)));
 }
 
-std::pair<amrex::Real, amrex::Real> beta_pc_MeV_local(amrex::Real kinetic_energy_eV)
-{
-    amrex::Real const t_mev = amrex::max(kinetic_energy_eV, amrex::Real(0.0))
-        * amrex::Real(1.0e-6);
-    amrex::Real const m_mev = kElectronRestEnergyEv * amrex::Real(1.0e-6);
-    amrex::Real const total_mev = t_mev + m_mev;
-    amrex::Real const pc_mev = std::sqrt(std::max(
-        amrex::Real(0.0),
-        t_mev * (t_mev + amrex::Real(2.0) * m_mev)));
-    amrex::Real const beta = total_mev > amrex::Real(0.0) ? pc_mev / total_mev : amrex::Real(0.0);
-    return {beta, pc_mev};
-}
-
-amrex::Real moliere_core_theta_rms_from_transport_mfp(
-    amrex::Real kinetic_energy_eV,
-    amrex::Real ds_m,
-    amrex::Real density_ratio,
-    amrex::Real transport_mfp_m_stp)
-{
-    if (ds_m <= amrex::Real(0.0)
-        || density_ratio <= amrex::Real(0.0)
-        || transport_mfp_m_stp <= amrex::Real(0.0)) {
-        return amrex::Real(0.0);
-    }
-    amrex::Real const x_over_lambda = ds_m * density_ratio / transport_mfp_m_stp;
-    if (x_over_lambda <= amrex::Real(0.0)) {
-        return amrex::Real(0.0);
-    }
-    // 2026-07 scattering-review fix (highland_log_argument_fix, audit F10):
-    // sqrt(x/lambda1) is exactly the projected Highland theta0
-    // (13.6 MeV/(beta p c)) sqrt(x_eff/X0), but the Lynch-Dahl log correction
-    // must be evaluated at x_eff/(X0 beta^2), NOT at x/lambda1.  Since
-    // lambda1 = (beta p c / 13.6 MeV)^2 X0, the correct argument is
-    //   x_eff/(X0 beta^2) = (x/lambda1) * (p c / 13.6 MeV)^2.
-    // The wrong argument made angular diffusion 25-40 percent too strong at
-    // 0.3-1 MeV and ~14 percent too weak at 100 MeV (validated against
-    // GEANT4 Goudsmit-Saunderson slab benchmarks, harness stage B4).
-    auto const beta_pc = beta_pc_MeV_local(kinetic_energy_eV);
-    amrex::Real const pc_mev = beta_pc.second;
-    amrex::Real const log_arg = x_over_lambda
-        * (pc_mev / amrex::Real(13.6)) * (pc_mev / amrex::Real(13.6));
-    amrex::Real const log_correction = amrex::max(
-        amrex::Real(0.25),
-        amrex::Real(1.0)
-            + amrex::Real(0.038)
-                * std::log(std::max(log_arg, amrex::Real(1.0e-30))));
-    // Gaussian small-angle multiple scattering is invalid once the step rms
-    // approaches a radian (e.g. ~100 keV electrons over production substeps);
-    // cap at 1 rad as an isotropization guard.
-    return std::min(std::sqrt(x_over_lambda) * log_correction, amrex::Real(1.0));
-}
-
 amrex::Real mean_free_path_from_inverse_length(amrex::Real inverse_length_per_m)
 {
     if (!std::isfinite(static_cast<double>(inverse_length_per_m))
@@ -193,44 +135,8 @@ void normalize_local_direction(amrex::Real& x, amrex::Real& y, amrex::Real& z)
     z /= norm;
 }
 
-std::string trim(std::string value)
-{
-    auto const first = std::find_if_not(value.begin(), value.end(), [](unsigned char c) {
-        return std::isspace(c) != 0;
-    });
-    auto const last = std::find_if_not(value.rbegin(), value.rend(), [](unsigned char c) {
-        return std::isspace(c) != 0;
-    }).base();
-    if (first >= last) {
-        return {};
-    }
-    return std::string(first, last);
-}
-
-amrex::Vector<std::string> split_csv_line(std::string const& line)
-{
-    amrex::Vector<std::string> cells;
-    std::string cell;
-    bool in_quotes = false;
-    for (std::size_t i = 0; i < line.size(); ++i) {
-        char const c = line[i];
-        if (c == '"') {
-            if (in_quotes && i + 1 < line.size() && line[i + 1] == '"') {
-                cell.push_back('"');
-                ++i;
-            } else {
-                in_quotes = !in_quotes;
-            }
-        } else if (c == ',' && !in_quotes) {
-            cells.push_back(trim(cell));
-            cell.clear();
-        } else {
-            cell.push_back(c);
-        }
-    }
-    cells.push_back(trim(cell));
-    return cells;
-}
+using rrea::csv_text::split_csv_line;
+using rrea::csv_text::trim;
 
 template <typename T>
 T parse_number(std::string const& text, std::string const& column)
@@ -260,15 +166,15 @@ std::string json_string(std::string const& object, std::string const& key)
     std::string const quoted_key = "\"" + key + "\"";
     std::size_t pos = object.find(quoted_key);
     if (pos == std::string::npos) {
-        throw std::runtime_error("Missing manifest string key: " + key);
+        throw std::runtime_error("Missing transport configuration string key: " + key);
     }
     pos = object.find(':', pos + quoted_key.size());
     if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed manifest string key: " + key);
+        throw std::runtime_error("Malformed transport configuration string key: " + key);
     }
     pos = object.find('"', pos);
     if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed manifest string value: " + key);
+        throw std::runtime_error("Malformed transport configuration string value: " + key);
     }
     ++pos;
     std::string value;
@@ -286,7 +192,7 @@ std::string json_string(std::string const& object, std::string const& key)
             value.push_back(c);
         }
     }
-    throw std::runtime_error("Unterminated manifest string value: " + key);
+    throw std::runtime_error("Unterminated transport configuration string value: " + key);
 }
 
 std::string json_string_or_empty(std::string const& object, std::string const& key)
@@ -303,11 +209,11 @@ std::string json_string_or_number(std::string const& object, std::string const& 
     std::string const quoted_key = "\"" + key + "\"";
     std::size_t pos = object.find(quoted_key);
     if (pos == std::string::npos) {
-        throw std::runtime_error("Missing manifest key: " + key);
+        throw std::runtime_error("Missing transport configuration key: " + key);
     }
     pos = object.find(':', pos + quoted_key.size());
     if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed manifest key: " + key);
+        throw std::runtime_error("Malformed transport configuration key: " + key);
     }
     ++pos;
     while (pos < object.size() && std::isspace(static_cast<unsigned char>(object[pos])) != 0) {
@@ -328,7 +234,7 @@ std::string json_string_or_number(std::string const& object, std::string const& 
         }
     }
     if (end == pos) {
-        throw std::runtime_error("Malformed manifest numeric value: " + key);
+        throw std::runtime_error("Malformed transport configuration numeric value: " + key);
     }
     return trim(object.substr(pos, end - pos));
 }
@@ -346,7 +252,7 @@ bool json_bool_or_default(
     }
     pos = object.find(':', pos + quoted_key.size());
     if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed manifest boolean key: " + key);
+        throw std::runtime_error("Malformed transport configuration boolean key: " + key);
     }
     ++pos;
     while (pos < object.size() && std::isspace(static_cast<unsigned char>(object[pos])) != 0) {
@@ -358,7 +264,7 @@ bool json_bool_or_default(
     if (object.compare(pos, 5, "false") == 0) {
         return false;
     }
-    throw std::runtime_error("Malformed manifest boolean value: " + key);
+    throw std::runtime_error("Malformed transport configuration boolean value: " + key);
 }
 
 amrex::Real json_number_or_default(
@@ -373,7 +279,7 @@ amrex::Real json_number_or_default(
     }
     pos = object.find(':', pos + quoted_key.size());
     if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed manifest numeric key: " + key);
+        throw std::runtime_error("Malformed transport configuration numeric key: " + key);
     }
     ++pos;
     while (pos < object.size() && std::isspace(static_cast<unsigned char>(object[pos])) != 0) {
@@ -390,7 +296,7 @@ amrex::Real json_number_or_default(
         }
     }
     if (end == pos) {
-        throw std::runtime_error("Malformed manifest numeric value: " + key);
+        throw std::runtime_error("Malformed transport configuration numeric value: " + key);
     }
     return parse_number<amrex::Real>(object.substr(pos, end - pos), key);
 }
@@ -402,22 +308,22 @@ std::array<amrex::Real, 2> json_number_pair(
     std::string const quoted_key = "\"" + key + "\"";
     std::size_t pos = object.find(quoted_key);
     if (pos == std::string::npos) {
-        throw std::runtime_error("Missing manifest numeric-pair key: " + key);
+        throw std::runtime_error("Missing transport configuration numeric-pair key: " + key);
     }
     pos = object.find(':', pos + quoted_key.size());
     if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed manifest numeric-pair key: " + key);
+        throw std::runtime_error("Malformed transport configuration numeric-pair key: " + key);
     }
     std::size_t const begin = object.find('[', pos);
     std::size_t const end = begin == std::string::npos
         ? std::string::npos
         : object.find(']', begin + 1);
     if (begin == std::string::npos || end == std::string::npos) {
-        throw std::runtime_error("Malformed manifest numeric-pair value: " + key);
+        throw std::runtime_error("Malformed transport configuration numeric-pair value: " + key);
     }
     auto const cells = split_csv_line(object.substr(begin + 1, end - begin - 1));
     if (cells.size() != 2U) {
-        throw std::runtime_error("Manifest numeric-pair must have exactly two values: " + key);
+        throw std::runtime_error("Transport configuration numeric-pair must have exactly two values: " + key);
     }
     std::array<amrex::Real, 2> result{
         parse_number<amrex::Real>(cells[0], key),
@@ -427,7 +333,7 @@ std::array<amrex::Real, 2> json_number_pair(
         || !(result[0] > amrex::Real(0.0))
         || !(result[1] > result[0])) {
         throw std::runtime_error(
-            "Manifest numeric-pair must be finite, positive, and increasing: " + key);
+            "Transport configuration numeric-pair must be finite, positive, and increasing: " + key);
     }
     return result;
 }
@@ -441,11 +347,11 @@ std::string json_object_or_empty(std::string const& object, std::string const& k
     }
     pos = object.find(':', pos + quoted_key.size());
     if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed manifest object key: " + key);
+        throw std::runtime_error("Malformed transport configuration object key: " + key);
     }
     pos = object.find('{', pos);
     if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed manifest object value: " + key);
+        throw std::runtime_error("Malformed transport configuration object value: " + key);
     }
 
     int depth = 0;
@@ -477,10 +383,10 @@ std::string json_object_or_empty(std::string const& object, std::string const& k
             }
         }
         if (depth < 0) {
-            throw std::runtime_error("Malformed manifest object braces: " + key);
+            throw std::runtime_error("Malformed transport configuration object braces: " + key);
         }
     }
-    throw std::runtime_error("Unterminated manifest object value: " + key);
+    throw std::runtime_error("Unterminated transport configuration object value: " + key);
 }
 
 amrex::Vector<std::string> json_array_objects(
@@ -578,13 +484,8 @@ amrex::Vector<std::string> table_objects(std::string const& text)
     return json_array_objects(text, "tables");
 }
 
-std::uint32_t rotr(std::uint32_t value, int bits)
-{
-    return (value >> bits) | (value << (32 - bits));
-}
-
 RreaInteractionTable load_table(
-    std::filesystem::path const& manifest_dir,
+    std::filesystem::path const& config_dir,
     std::string const& object,
     std::string const& x_column = "energy_eV")
 {
@@ -594,8 +495,7 @@ RreaInteractionTable load_table(
     }
     RreaInteractionTable table;
     table.name = json_string(object, "name");
-    table.path = (manifest_dir / json_string(object, "path")).string();
-    table.sha256 = json_string(object, "sha256");
+    table.path = (config_dir / json_string(object, "path")).string();
     table.value_column = json_string_or_empty(object, "value_column");
     if (table.value_column.empty()) {
         table.value_column = json_string(object, "primary_value_column");
@@ -632,49 +532,11 @@ RreaInteractionTable load_table(
             + table.name);
     }
 
-    std::string const actual_sha = RreaSha256File(table.path);
-    if (actual_sha != table.sha256) {
-        throw std::runtime_error(
-            "Interaction table SHA256 mismatch for " + table.name
-            + ": expected " + table.sha256 + " got " + actual_sha);
-    }
-
-    std::ifstream input(table.path);
-    if (!input) {
-        throw std::runtime_error("Could not open interaction table: " + table.path);
-    }
-    std::string header_line;
-    if (!std::getline(input, header_line)) {
-        throw std::runtime_error("Empty interaction table: " + table.path);
-    }
-    auto const headers = split_csv_line(header_line);
-    auto const energy_it = std::find(headers.begin(), headers.end(), actual_x_column);
-    auto const value_it = std::find(headers.begin(), headers.end(), table.value_column);
-    if (energy_it == headers.end()) {
-        throw std::runtime_error("Interaction table missing " + actual_x_column + " column: " + table.path);
-    }
-    if (value_it == headers.end()) {
-        throw std::runtime_error(
-            "Interaction table missing value column " + table.value_column + ": " + table.path);
-    }
-    int const energy_col = static_cast<int>(std::distance(headers.begin(), energy_it));
-    int const value_col = static_cast<int>(std::distance(headers.begin(), value_it));
-
-    std::string line;
-    int line_number = 1;
-    while (std::getline(input, line)) {
-        ++line_number;
-        if (trim(line).empty() || trim(line).front() == '#') {
-            continue;
-        }
-        auto const row = split_csv_line(line);
-        if (static_cast<int>(row.size()) <= std::max(energy_col, value_col)) {
-            throw std::runtime_error(
-                "Short row in interaction table " + table.path + " at line "
-                + std::to_string(line_number));
-        }
-        table.energy_eV.push_back(parse_number<amrex::Real>(row[energy_col], actual_x_column));
-        table.values.push_back(parse_number<amrex::Real>(row[value_col], table.value_column));
+    auto const container = rrea::table_container::Read(table.path);
+    table.energy_eV = rrea::table_container::Column(container, actual_x_column);
+    table.values = rrea::table_container::Column(container, table.value_column);
+    if (table.energy_eV.size() != table.values.size()) {
+        throw std::runtime_error("Interaction table columns differ in length: " + table.path);
     }
     if (table.energy_eV.size() < 2) {
         throw std::runtime_error("Interaction table needs at least two rows: " + table.path);
@@ -705,60 +567,27 @@ RreaInteractionTable load_table(
 }
 
 amrex::Vector<RreaConditionalCdfGroup> load_conditional_cdf(
-    std::filesystem::path const& manifest_dir,
+    std::filesystem::path const& config_dir,
     std::string const& object,
     std::string const& primary_column,
     std::string const& value_column)
 {
     std::string const table_name = json_string(object, "name");
-    std::filesystem::path const path = manifest_dir / json_string(object, "path");
-    std::string const expected_sha = json_string(object, "sha256");
-    std::string const actual_sha = RreaSha256File(path.string());
-    if (actual_sha != expected_sha) {
+    std::filesystem::path const path = config_dir / json_string(object, "path");
+    auto const container = rrea::table_container::Read(path.string());
+    auto const primaries = rrea::table_container::Column(container, primary_column);
+    auto const cdfs = rrea::table_container::Column(container, "cdf_u");
+    auto const values = rrea::table_container::Column(container, value_column);
+    if (primaries.size() != cdfs.size() || primaries.size() != values.size()) {
         throw std::runtime_error(
-            "Interaction table SHA256 mismatch for " + table_name
-            + ": expected " + expected_sha + " got " + actual_sha);
+            "Conditional CDF columns differ in length: " + path.string());
     }
-
-    std::ifstream input(path);
-    if (!input) {
-        throw std::runtime_error("Could not open conditional CDF table: " + path.string());
-    }
-    std::string header_line;
-    if (!std::getline(input, header_line)) {
-        throw std::runtime_error("Empty conditional CDF table: " + path.string());
-    }
-    auto const headers = split_csv_line(header_line);
-    auto const primary_it = std::find(headers.begin(), headers.end(), primary_column);
-    auto const cdf_it = std::find(headers.begin(), headers.end(), "cdf_u");
-    auto const value_it = std::find(headers.begin(), headers.end(), value_column);
-    if (primary_it == headers.end() || cdf_it == headers.end() || value_it == headers.end()) {
-        throw std::runtime_error(
-            "Conditional CDF table requires " + primary_column + ",cdf_u,"
-            + value_column + " columns: " + path.string());
-    }
-    int const primary_col = static_cast<int>(std::distance(headers.begin(), primary_it));
-    int const cdf_col = static_cast<int>(std::distance(headers.begin(), cdf_it));
-    int const value_col = static_cast<int>(std::distance(headers.begin(), value_it));
 
     amrex::Vector<RreaConditionalCdfGroup> groups;
-    std::string line;
-    int line_number = 1;
-    while (std::getline(input, line)) {
-        ++line_number;
-        if (trim(line).empty() || trim(line).front() == '#') {
-            continue;
-        }
-        auto const row = split_csv_line(line);
-        if (static_cast<int>(row.size()) <= std::max({primary_col, cdf_col, value_col})) {
-            throw std::runtime_error(
-                "Short row in conditional CDF table " + path.string() + " at line "
-                + std::to_string(line_number));
-        }
-        amrex::Real const primary =
-            parse_number<amrex::Real>(row[primary_col], primary_column);
-        amrex::Real const cdf = parse_number<amrex::Real>(row[cdf_col], "cdf_u");
-        amrex::Real const value = parse_number<amrex::Real>(row[value_col], value_column);
+    for (std::size_t row_index = 0; row_index < primaries.size(); ++row_index) {
+        amrex::Real const primary = primaries[row_index];
+        amrex::Real const cdf = cdfs[row_index];
+        amrex::Real const value = values[row_index];
         if (!std::isfinite(static_cast<double>(primary))
             || !(primary > amrex::Real(0.0))) {
             throw std::runtime_error(
@@ -802,8 +631,6 @@ amrex::Vector<RreaConditionalCdfGroup> load_conditional_cdf(
 // --- GS / Wentzel elastic table loaders and samplers -------------------------
 
 // Strict semi-log-x interpolation for the elastic MFP tables.
-// (The former name "loglog" was a misnomer -- y is linear, only x is logarithmic;
-// numerics unchanged.)
 amrex::Real interp_semilogx_strict(
     amrex::Vector<amrex::Real> const& x,
     amrex::Vector<amrex::Real> const& y,
@@ -823,53 +650,28 @@ amrex::Real interp_semilogx_strict(
     // Node-exact fast path (every other interpolator here has one).  Without
     // it a query at the nextafter side of a sub-ulp anchor pair (the exact
     // 1e8 GS/Wentzel transition rows in the elastic tables) divides by a
-    // ZERO log-segment width -- log(1e8) and log(nextafter(1e8)) are the
-    // same double -- and returned -nan (v10 bundles 1553068/69).
+    // zero log-segment width because log(1e8) and log(nextafter(1e8)) are the
+    // same double.
     if (x[hi] == q) return y[hi];
     amrex::Real const t = (std::log(q) - std::log(x[lo])) / (std::log(x[hi]) - std::log(x[lo]));
     return y[lo] + t * (y[hi] - y[lo]);
 }
 
 RreaElasticMfpTable load_elastic_mfp_table(
-    std::filesystem::path const& manifest_dir, std::string const& object)
+    std::filesystem::path const& config_dir, std::string const& object)
 {
     std::string const table_name = json_string(object, "name");
-    std::filesystem::path const path = manifest_dir / json_string(object, "path");
-    std::string const expected_sha = json_string(object, "sha256");
-    std::string const actual_sha = RreaSha256File(path.string());
-    if (actual_sha != expected_sha) {
-        throw std::runtime_error("Interaction table SHA256 mismatch for " + table_name
-            + ": expected " + expected_sha + " got " + actual_sha);
-    }
-    std::ifstream input(path);
-    if (!input) throw std::runtime_error("Could not open elastic MFP table: " + path.string());
-    std::string header_line;
-    if (!std::getline(input, header_line)) {
-        throw std::runtime_error("Empty elastic MFP table: " + path.string());
-    }
-    auto const headers = split_csv_line(header_line);
-    auto col = [&](char const* name) {
-        auto it = std::find(headers.begin(), headers.end(), name);
-        if (it == headers.end()) {
-            throw std::runtime_error(std::string("Elastic MFP table missing column ") + name
-                + ": " + path.string());
-        }
-        return static_cast<int>(std::distance(headers.begin(), it));
-    };
-    int const e_col = col("primary_energy_eV");
-    int const l_col = col("elastic_mfp_m_stp");
-    int const eta_col = col("screening_eta");
-    int const t_col = col("transport_mfp_m_stp");
+    std::filesystem::path const path = config_dir / json_string(object, "path");
+    auto const container = rrea::table_container::Read(path.string());
     RreaElasticMfpTable tab;
-    std::string line;
-    while (std::getline(input, line)) {
-        if (trim(line).empty() || trim(line).front() == '#') continue;
-        auto const row = split_csv_line(line);
-        if (static_cast<int>(row.size()) <= std::max({e_col, l_col, eta_col, t_col})) continue;
-        tab.energy_eV.push_back(parse_number<amrex::Real>(row[e_col], "primary_energy_eV"));
-        tab.elastic_mfp_m_stp.push_back(parse_number<amrex::Real>(row[l_col], "elastic_mfp_m_stp"));
-        tab.screening_eta.push_back(parse_number<amrex::Real>(row[eta_col], "screening_eta"));
-        tab.transport_mfp_m_stp.push_back(parse_number<amrex::Real>(row[t_col], "transport_mfp_m_stp"));
+    tab.energy_eV = rrea::table_container::Column(container, "primary_energy_eV");
+    tab.elastic_mfp_m_stp = rrea::table_container::Column(container, "elastic_mfp_m_stp");
+    tab.screening_eta = rrea::table_container::Column(container, "screening_eta");
+    tab.transport_mfp_m_stp = rrea::table_container::Column(container, "transport_mfp_m_stp");
+    if (tab.elastic_mfp_m_stp.size() != tab.energy_eV.size()
+        || tab.screening_eta.size() != tab.energy_eV.size()
+        || tab.transport_mfp_m_stp.size() != tab.energy_eV.size()) {
+        throw std::runtime_error("Elastic MFP columns differ in length: " + path.string());
     }
     if (tab.energy_eV.size() < 2) {
         throw std::runtime_error("Elastic MFP table needs at least two rows: " + path.string());
@@ -893,47 +695,25 @@ RreaElasticMfpTable load_elastic_mfp_table(
 }
 
 RreaGsAngleTable load_gs_angle_table(
-    std::filesystem::path const& manifest_dir, std::string const& object)
+    std::filesystem::path const& config_dir, std::string const& object)
 {
     std::string const table_name = json_string(object, "name");
-    std::filesystem::path const path = manifest_dir / json_string(object, "path");
-    std::string const expected_sha = json_string(object, "sha256");
-    std::string const actual_sha = RreaSha256File(path.string());
-    if (actual_sha != expected_sha) {
-        throw std::runtime_error("Interaction table SHA256 mismatch for " + table_name
-            + ": expected " + expected_sha + " got " + actual_sha);
+    std::filesystem::path const path = config_dir / json_string(object, "path");
+    auto const container = rrea::table_container::Read(path.string());
+    auto const energies = rrea::table_container::Column(container, "primary_energy_eV");
+    auto const paths = rrea::table_container::Column(container, "path_over_elastic_mfp");
+    auto const us = rrea::table_container::Column(container, "cdf");
+    auto const xs = rrea::table_container::Column(container, "one_minus_cos_theta");
+    if (paths.size() != energies.size() || us.size() != energies.size()
+        || xs.size() != energies.size()) {
+        throw std::runtime_error(
+            "Elastic angle CDF columns differ in length: " + path.string());
     }
-    std::ifstream input(path);
-    if (!input) throw std::runtime_error("Could not open elastic angle CDF table: " + path.string());
-    std::string header_line;
-    if (!std::getline(input, header_line)) {
-        throw std::runtime_error("Empty elastic angle CDF table: " + path.string());
-    }
-    auto const headers = split_csv_line(header_line);
-    auto col = [&](char const* name) {
-        auto it = std::find(headers.begin(), headers.end(), name);
-        if (it == headers.end()) {
-            throw std::runtime_error(std::string("Elastic angle CDF table missing column ") + name
-                + ": " + path.string());
-        }
-        return static_cast<int>(std::distance(headers.begin(), it));
-    };
-    int const e_col = col("primary_energy_eV");
-    int const p_col = col("path_over_elastic_mfp");
-    int const u_col = col("cdf");
-    int const x_col = col("one_minus_cos_theta");
     // energy -> path -> ordered (u, one_minus_cos)
     std::map<amrex::Real, std::map<amrex::Real, std::vector<std::pair<amrex::Real, amrex::Real>>>> by_ep;
-    std::string line;
-    while (std::getline(input, line)) {
-        if (trim(line).empty() || trim(line).front() == '#') continue;
-        auto const row = split_csv_line(line);
-        if (static_cast<int>(row.size()) <= std::max({e_col, p_col, u_col, x_col})) continue;
-        amrex::Real const e = parse_number<amrex::Real>(row[e_col], "primary_energy_eV");
-        amrex::Real const p = parse_number<amrex::Real>(row[p_col], "path_over_elastic_mfp");
-        amrex::Real const u = parse_number<amrex::Real>(row[u_col], "cdf");
-        amrex::Real const x = parse_number<amrex::Real>(row[x_col], "one_minus_cos_theta");
-        by_ep[e][p].emplace_back(u, x);
+    for (std::size_t row_index = 0; row_index < energies.size(); ++row_index) {
+        by_ep[energies[row_index]][paths[row_index]].emplace_back(
+            us[row_index], xs[row_index]);
     }
     if (by_ep.size() < 2) {
         throw std::runtime_error("Elastic angle CDF needs >= 2 energy groups: " + path.string());
@@ -949,7 +729,7 @@ RreaGsAngleTable load_gs_angle_table(
         throw std::runtime_error("Elastic angle CDF needs >= 2 path and u nodes: " + path.string());
     }
     // The sampler indexes one_minus_cos positionally across u-nodes, so every
-    // (E,n) group MUST share the same, strictly-increasing u grid (F8); a group
+    // (E,n) group MUST share the same, strictly-increasing u grid; a group
     // with the right COUNT but different u-values would silently mis-map.
     for (int iu = 1; iu < nu; ++iu) {
         if (!(tab.cdf_u[iu] > tab.cdf_u[iu - 1])) {
@@ -1079,7 +859,7 @@ amrex::Real sample_gs_angle_cos(
                              + (1 - te) * tn * lc + te * tn * ld;
         return amrex::Real(1.0) - std::exp(lx);
     };
-    // gs_tail_interpolation_2026_07_24: u nodes 0 and nu-1 are hard bounds, not
+    // u nodes 0 and nu-1 are hard bounds, not
     // samples -- every one of the table's (E, n) groups stores exactly
     // one_minus_cos = 2.0 at u = 0 and 1e-15 at u = 1.  Interpolating linearly
     // in cos(theta) from the u = 0 bound smeared a full backward hemisphere
@@ -1131,85 +911,44 @@ amrex::Real sample_gs_angle_cos(
 }
 
 amrex::Vector<RreaPhotoelectricSubshellCdfGroup> load_photoelectric_subshell_cdf(
-    std::filesystem::path const& manifest_dir,
+    std::filesystem::path const& config_dir,
     std::string const& object)
 {
     std::string const table_name = json_string(object, "name");
-    std::filesystem::path const path = manifest_dir / json_string(object, "path");
-    std::string const expected_sha = json_string(object, "sha256");
-    std::string const actual_sha = RreaSha256File(path.string());
-    if (actual_sha != expected_sha) {
+    std::filesystem::path const path = config_dir / json_string(object, "path");
+    auto const container = rrea::table_container::Read(path.string());
+    auto const primaries = rrea::table_container::Column(container, "primary_energy_eV");
+    auto const cdfs = rrea::table_container::Column(container, "cdf_u");
+    auto const probabilities =
+        rrea::table_container::Column(container, "subshell_probability");
+    auto const atomic_numbers = rrea::table_container::Column(container, "element_Z");
+    auto const bindings = rrea::table_container::Column(container, "binding_energy_eV");
+    auto const relaxations =
+        rrea::table_container::Column(container, "relaxation_energy_eV");
+    auto const symbols = rrea::table_container::TextColumn(container, "element_symbol");
+    auto const shells = rrea::table_container::TextColumn(container, "shell_id");
+    std::size_t const row_count = primaries.size();
+    if (cdfs.size() != row_count || probabilities.size() != row_count
+        || atomic_numbers.size() != row_count || bindings.size() != row_count
+        || relaxations.size() != row_count || symbols.size() != row_count
+        || shells.size() != row_count) {
         throw std::runtime_error(
-            "Interaction table SHA256 mismatch for " + table_name
-            + ": expected " + expected_sha + " got " + actual_sha);
+            "Photoelectric subshell CDF columns differ in length: " + path.string());
     }
-
-    std::ifstream input(path);
-    if (!input) {
-        throw std::runtime_error("Could not open photoelectric subshell CDF table: " + path.string());
-    }
-    std::string header_line;
-    if (!std::getline(input, header_line)) {
-        throw std::runtime_error("Empty photoelectric subshell CDF table: " + path.string());
-    }
-    auto const headers = split_csv_line(header_line);
-    auto const primary_it = std::find(headers.begin(), headers.end(), "primary_energy_eV");
-    auto const cdf_it = std::find(headers.begin(), headers.end(), "cdf_u");
-    auto const prob_it = std::find(headers.begin(), headers.end(), "subshell_probability");
-    auto const z_it = std::find(headers.begin(), headers.end(), "element_Z");
-    auto const symbol_it = std::find(headers.begin(), headers.end(), "element_symbol");
-    auto const shell_it = std::find(headers.begin(), headers.end(), "shell_id");
-    auto const binding_it = std::find(headers.begin(), headers.end(), "binding_energy_eV");
-    auto const relaxation_it = std::find(headers.begin(), headers.end(), "relaxation_energy_eV");
-    if (primary_it == headers.end() || cdf_it == headers.end() || prob_it == headers.end()
-        || z_it == headers.end() || symbol_it == headers.end() || shell_it == headers.end()
-        || binding_it == headers.end() || relaxation_it == headers.end()) {
-        throw std::runtime_error(
-            "Photoelectric subshell CDF table requires primary_energy_eV,cdf_u,"
-            "subshell_probability,element_Z,element_symbol,shell_id,binding_energy_eV,"
-            "relaxation_energy_eV columns: " + path.string());
-    }
-    int const primary_col = static_cast<int>(std::distance(headers.begin(), primary_it));
-    int const cdf_col = static_cast<int>(std::distance(headers.begin(), cdf_it));
-    int const prob_col = static_cast<int>(std::distance(headers.begin(), prob_it));
-    int const z_col = static_cast<int>(std::distance(headers.begin(), z_it));
-    int const symbol_col = static_cast<int>(std::distance(headers.begin(), symbol_it));
-    int const shell_col = static_cast<int>(std::distance(headers.begin(), shell_it));
-    int const binding_col = static_cast<int>(std::distance(headers.begin(), binding_it));
-    int const relaxation_col = static_cast<int>(std::distance(headers.begin(), relaxation_it));
-    int const max_col = std::max({
-        primary_col,
-        cdf_col,
-        prob_col,
-        z_col,
-        symbol_col,
-        shell_col,
-        binding_col,
-        relaxation_col});
 
     amrex::Vector<RreaPhotoelectricSubshellCdfGroup> groups;
-    std::string line;
-    int line_number = 1;
-    while (std::getline(input, line)) {
-        ++line_number;
-        if (trim(line).empty() || trim(line).front() == '#') {
-            continue;
-        }
-        auto const row = split_csv_line(line);
-        if (static_cast<int>(row.size()) <= max_col) {
-            throw std::runtime_error(
-                "Short row in photoelectric subshell CDF table " + path.string()
-                + " at line " + std::to_string(line_number));
-        }
-        amrex::Real const primary = parse_number<amrex::Real>(row[primary_col], "primary_energy_eV");
+    for (std::size_t line_number = 0; line_number < row_count; ++line_number) {
+        amrex::Real const primary = primaries[line_number];
         RreaPhotoelectricSubshellCdfRow entry;
-        entry.cdf_u = parse_number<amrex::Real>(row[cdf_col], "cdf_u");
-        entry.subshell_probability = parse_number<amrex::Real>(row[prob_col], "subshell_probability");
-        entry.element_Z = parse_number<int>(row[z_col], "element_Z");
-        entry.element_symbol = row[symbol_col];
-        entry.shell_id = row[shell_col];
-        entry.binding_energy_eV = parse_number<amrex::Real>(row[binding_col], "binding_energy_eV");
-        entry.relaxation_energy_eV = parse_number<amrex::Real>(row[relaxation_col], "relaxation_energy_eV");
+        entry.cdf_u = cdfs[line_number];
+        entry.subshell_probability = probabilities[line_number];
+        // element_Z is 6/7/8/18, exact in a double, so the round trip is exact.
+        entry.element_Z = static_cast<int>(std::lround(
+            static_cast<double>(atomic_numbers[line_number])));
+        entry.element_symbol = symbols[line_number];
+        entry.shell_id = shells[line_number];
+        entry.binding_energy_eV = bindings[line_number];
+        entry.relaxation_energy_eV = relaxations[line_number];
         if (primary <= amrex::Real(0.0) || entry.element_Z <= 0
             || entry.binding_energy_eV < amrex::Real(0.0)
             || entry.relaxation_energy_eV < amrex::Real(0.0)
@@ -1267,6 +1006,13 @@ amrex::Vector<RreaPhotoelectricSubshellCdfGroup> load_photoelectric_subshell_cdf
     return groups;
 }
 
+// Shared inverse-CDF primitive under the brems-quantile, Moller and Bhabha
+// samplers.  CONVENTION THAT MUST NOT BE CONFUSED WITH GS: here the u = 0 and
+// u = 1 nodes ARE data -- the exact kinematic endpoints of each conditional
+// spectrum (brems: k_cut/E and ~1; Moller: T_cut and E/2; Bhabha: T_cut and
+// E) -- and are interpolated like any interior node.  The GS angle table is
+// the opposite (its endpoints are BOUNDS, clamped, never interpolated;
+// see sample_gs_angle_cos).
 amrex::Real sample_conditional_cdf(
     amrex::Vector<RreaConditionalCdfGroup> const& groups,
     amrex::Real primary_energy_eV,
@@ -1343,52 +1089,45 @@ amrex::Real sample_conditional_cdf(
     return y0 + t * (y1 - y0);
 }
 
-std::uint16_t read_u16_le(std::string const& bytes, std::size_t offset)
+amrex::Real mean_conditional_cdf(
+    amrex::Vector<RreaConditionalCdfGroup> const& groups,
+    amrex::Real primary_energy_eV)
 {
-    if (offset + 2U > bytes.size()) {
-        throw std::runtime_error("pair final-state binary is truncated (u16)");
+    auto group_mean = [](RreaConditionalCdfGroup const& group) {
+        amrex::Real mean = group.cdf_u.front() * group.values.front();
+        for (std::size_t i = 1; i < group.cdf_u.size(); ++i) {
+            mean += amrex::Real(0.5)
+                * (group.values[i - 1] + group.values[i])
+                * (group.cdf_u[i] - group.cdf_u[i - 1]);
+        }
+        mean += (amrex::Real(1.0) - group.cdf_u.back())
+            * group.values.back();
+        return mean;
+    };
+    if (groups.empty()
+        || primary_energy_eV < groups.front().primary_energy_eV
+        || primary_energy_eV > groups.back().primary_energy_eV) {
+        amrex::Abort("RREA conditional-CDF mean query is outside its range");
     }
-    return static_cast<std::uint16_t>(
-        static_cast<unsigned char>(bytes[offset])
-        | (static_cast<std::uint16_t>(static_cast<unsigned char>(bytes[offset + 1U])) << 8U));
-}
-
-std::uint32_t read_u32_le(std::string const& bytes, std::size_t offset)
-{
-    if (offset + 4U > bytes.size()) {
-        throw std::runtime_error("pair final-state binary is truncated (u32)");
-    }
-    std::uint32_t value = 0;
-    for (unsigned i = 0; i < 4U; ++i) {
-        value |= static_cast<std::uint32_t>(
-            static_cast<unsigned char>(bytes[offset + i])) << (8U * i);
-    }
-    return value;
-}
-
-std::uint64_t read_u64_le(std::string const& bytes, std::size_t offset)
-{
-    if (offset + 8U > bytes.size()) {
-        throw std::runtime_error("pair final-state binary is truncated (u64)");
-    }
-    std::uint64_t value = 0;
-    for (unsigned i = 0; i < 8U; ++i) {
-        value |= static_cast<std::uint64_t>(
-            static_cast<unsigned char>(bytes[offset + i])) << (8U * i);
-    }
-    return value;
-}
-
-double read_f64_le(std::string const& bytes, std::size_t offset)
-{
-    std::uint64_t const bits = read_u64_le(bytes, offset);
-    double value = 0.0;
-    static_assert(sizeof(value) == sizeof(bits));
-    std::memcpy(&value, &bits, sizeof(value));
-    if (!std::isfinite(value)) {
-        throw std::runtime_error("pair final-state binary contains non-finite f64");
-    }
-    return value;
+    auto const upper = std::lower_bound(
+        groups.begin(), groups.end(), primary_energy_eV,
+        [](RreaConditionalCdfGroup const& group, amrex::Real energy) {
+            return group.primary_energy_eV < energy;
+        });
+    if (upper == groups.begin()) return group_mean(*upper);
+    if (upper == groups.end()) return group_mean(groups.back());
+    if (upper->primary_energy_eV == primary_energy_eV) return group_mean(*upper);
+    std::size_t const hi = static_cast<std::size_t>(std::distance(groups.begin(), upper));
+    std::size_t const lo = hi - 1U;
+    amrex::Real const y0 = group_mean(groups[lo]);
+    amrex::Real const y1 = group_mean(groups[hi]);
+    amrex::Real const t =
+        (std::log(primary_energy_eV) - std::log(groups[lo].primary_energy_eV))
+        / (std::log(groups[hi].primary_energy_eV)
+           - std::log(groups[lo].primary_energy_eV));
+    return y0 > amrex::Real(0.0) && y1 > amrex::Real(0.0)
+        ? std::exp(std::log(y0) + t * (std::log(y1) - std::log(y0)))
+        : y0 + t * (y1 - y0);
 }
 
 RreaPhotonChannel parse_pair_channel(std::string const& value)
@@ -1470,24 +1209,58 @@ amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
     std::filesystem::path const& binary_path,
     std::filesystem::path const& index_path)
 {
-    std::string const bytes = file_text(binary_path.string());
-    if (bytes.size() < 64U || bytes.compare(0U, 8U, "RREAPAIR") != 0
-        || read_u32_le(bytes, 8U) != 1U
-        || read_u32_le(bytes, 12U) != 0x01020304U
-        || read_u32_le(bytes, 16U) != 64U
-        || read_u32_le(bytes, 20U) != 144U) {
+    // The 144-byte record is stored as twenty named columns; the field names
+    // are the container header, not offset arithmetic repeated on both sides.
+    auto const bank = rrea::table_container::Read(binary_path.string());
+    if (rrea::json_text::value(bank.header, "kind", "pair final-state") != "records"
+        || rrea::json_text::value(bank.header, "record_bytes", "pair final-state")
+            != "144") {
         throw std::runtime_error(
-            "pair final-state binary header is incompatible (requires RREAPAIR v1, "
-            "little endian, 64-byte header, 144-byte records)");
+            "pair final-state container is not a 144-byte record set");
     }
-    std::uint64_t const record_count = read_u64_le(bytes, 24U);
-    if (record_count > (std::numeric_limits<std::size_t>::max() - 64U) / 144U
-        || bytes.size() != 64U + static_cast<std::size_t>(record_count) * 144U) {
-        throw std::runtime_error("pair final-state binary record_count/size mismatch");
+    auto column = [&bank](char const* name) {
+        return rrea::table_container::Column(bank, name);
+    };
+    auto const col_target_Z = column("target_Z");
+    auto const col_channel_code = column("channel_code");
+    auto const col_lepton_count = column("lepton_count");
+    auto const col_flags = column("flags");
+    auto const col_primary_energy = column("primary_energy_eV");
+    auto const col_recoil = column("local_recoil_fraction");
+    std::array<amrex::Vector<amrex::Real>, 3> col_pdg;
+    std::array<amrex::Vector<amrex::Real>, 3> col_reserved;
+    std::array<amrex::Vector<amrex::Real>, 3> col_fraction;
+    std::array<amrex::Vector<amrex::Real>, 3> col_dir_x;
+    std::array<amrex::Vector<amrex::Real>, 3> col_dir_y;
+    std::array<amrex::Vector<amrex::Real>, 3> col_dir_z;
+    for (int slot = 0; slot < 3; ++slot) {
+        std::string const prefix = "p" + std::to_string(slot) + "_";
+        col_pdg[slot] = column((prefix + "pdg").c_str());
+        col_reserved[slot] = column((prefix + "reserved").c_str());
+        col_fraction[slot] = column((prefix + "kinetic_fraction").c_str());
+        col_dir_x[slot] = column((prefix + "dir_x").c_str());
+        col_dir_y[slot] = column((prefix + "dir_y").c_str());
+        col_dir_z[slot] = column((prefix + "dir_z").c_str());
     }
-    // No payload re-hash here: Load() SHA256s this whole file against the
-    // manifest before calling us, so the header's self-declared payload digest
-    // would only buy a second pass over 39 MB plus a copy of it.
+    std::uint64_t const record_count =
+        static_cast<std::uint64_t>(rrea::table_container::Rows(bank));
+    if (col_target_Z.size() != record_count || col_channel_code.size() != record_count
+        || col_lepton_count.size() != record_count || col_flags.size() != record_count
+        || col_primary_energy.size() != record_count || col_recoil.size() != record_count) {
+        throw std::runtime_error("pair final-state columns differ from the row count");
+    }
+    for (int slot = 0; slot < 3; ++slot) {
+        if (col_pdg[slot].size() != record_count
+            || col_reserved[slot].size() != record_count
+            || col_fraction[slot].size() != record_count
+            || col_dir_x[slot].size() != record_count
+            || col_dir_y[slot].size() != record_count
+            || col_dir_z[slot].size() != record_count) {
+            throw std::runtime_error("pair final-state columns differ from the row count");
+        }
+    }
+    // Size and record-count validation above catch malformed payloads; the
+    // physical distribution is checked by independent train/holdout tests.
     std::string const index_text = file_text(index_path.string());
     // The producer's own failure ledger: the one index field that can report a
     // real problem instead of restating the schema.
@@ -1535,17 +1308,18 @@ amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
         block.primary_energy_eV = primary_energy_eV;
         block.training_records.reserve(static_cast<std::size_t>(count));
         for (std::uint64_t i = 0; i < count; ++i) {
-            std::size_t const base = 64U
-                + static_cast<std::size_t>(record_offset + i) * 144U;
+            std::size_t const row = static_cast<std::size_t>(record_offset + i);
             RreaPairEmpiricalRecord record;
-            record.target_Z = static_cast<int>(read_u16_le(bytes, base));
-            std::uint8_t const channel_code =
-                static_cast<std::uint8_t>(bytes[base + 2U]);
-            record.lepton_count = static_cast<int>(
-                static_cast<std::uint8_t>(bytes[base + 3U]));
-            std::uint32_t const flags = read_u32_le(bytes, base + 4U);
-            record.primary_energy_eV = read_f64_le(bytes, base + 8U);
-            record.local_recoil_fraction = read_f64_le(bytes, base + 16U);
+            record.target_Z = static_cast<int>(std::llround(
+                static_cast<double>(col_target_Z[row])));
+            auto const channel_code = static_cast<std::uint32_t>(std::llround(
+                static_cast<double>(col_channel_code[row])));
+            record.lepton_count = static_cast<int>(std::llround(
+                static_cast<double>(col_lepton_count[row])));
+            auto const flags = static_cast<std::uint32_t>(std::llround(
+                static_cast<double>(col_flags[row])));
+            record.primary_energy_eV = col_primary_energy[row];
+            record.local_recoil_fraction = col_recoil[row];
             if (channel_code != 1U && channel_code != 2U) {
                 throw std::runtime_error("pair final-state record channel code is invalid");
             }
@@ -1554,19 +1328,15 @@ amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
                 : RreaPhotonChannel::PairTriplet;
             std::array<std::uint32_t, 3> reserved_words{};
             for (int slot = 0; slot < 3; ++slot) {
-                std::size_t const slot_base = base + 24U
-                    + static_cast<std::size_t>(slot) * 40U;
-                std::uint32_t const pdg_bits = read_u32_le(bytes, slot_base);
-                std::int32_t pdg = 0;
-                std::memcpy(&pdg, &pdg_bits, sizeof(pdg));
-                record.particles[slot].pdg = static_cast<int>(pdg);
+                record.particles[slot].pdg = static_cast<int>(std::llround(
+                    static_cast<double>(col_pdg[slot][row])));
                 reserved_words[static_cast<std::size_t>(slot)] =
-                    read_u32_le(bytes, slot_base + 4U);
-                record.particles[slot].kinetic_fraction =
-                    read_f64_le(bytes, slot_base + 8U);
-                record.particles[slot].dir_x = read_f64_le(bytes, slot_base + 16U);
-                record.particles[slot].dir_y = read_f64_le(bytes, slot_base + 24U);
-                record.particles[slot].dir_z = read_f64_le(bytes, slot_base + 32U);
+                    static_cast<std::uint32_t>(std::llround(
+                        static_cast<double>(col_reserved[slot][row])));
+                record.particles[slot].kinetic_fraction = col_fraction[slot][row];
+                record.particles[slot].dir_x = col_dir_x[slot][row];
+                record.particles[slot].dir_y = col_dir_y[slot][row];
+                record.particles[slot].dir_z = col_dir_z[slot][row];
             }
             validate_pair_empirical_record_contract(
                 record, channel, primary_energy_eV, flags, reserved_words);
@@ -1621,17 +1391,6 @@ amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
 }
 
 }  // namespace
-
-void ValidateRreaPairEmpiricalRecordContract(
-    RreaPairEmpiricalRecord const& record,
-    RreaPhotonChannel expected_channel,
-    amrex::Real expected_primary_energy_eV,
-    std::uint32_t flags,
-    std::array<std::uint32_t, 3> const& reserved_words)
-{
-    validate_pair_empirical_record_contract(
-        record, expected_channel, expected_primary_energy_eV, flags, reserved_words);
-}
 
 bool RreaPairChannelHasPhaseSpace(
     amrex::Real photon_energy_eV,
@@ -1839,112 +1598,6 @@ void ValidateRreaConditionalCdfGroups(
     }
 }
 
-std::string rrea_sha256_bytes(std::string data)
-{
-    static constexpr std::array<std::uint32_t, 64> k = {
-        0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
-        0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
-        0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
-        0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
-        0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
-        0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
-        0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
-        0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
-        0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
-        0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
-        0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
-        0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
-        0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
-        0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
-        0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
-        0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U,
-    };
-
-    std::uint64_t const bit_length = static_cast<std::uint64_t>(data.size()) * 8U;
-    data.push_back(static_cast<char>(0x80));
-    while ((data.size() % 64U) != 56U) {
-        data.push_back('\0');
-    }
-    for (int shift = 56; shift >= 0; shift -= 8) {
-        data.push_back(static_cast<char>((bit_length >> shift) & 0xffU));
-    }
-
-    std::array<std::uint32_t, 8> h = {
-        0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
-        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U,
-    };
-
-    for (std::size_t offset = 0; offset < data.size(); offset += 64U) {
-        std::array<std::uint32_t, 64> w{};
-        for (int i = 0; i < 16; ++i) {
-            std::size_t const j = offset + static_cast<std::size_t>(i) * 4U;
-            w[static_cast<std::size_t>(i)] =
-                (static_cast<std::uint32_t>(static_cast<unsigned char>(data[j])) << 24)
-                | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[j + 1])) << 16)
-                | (static_cast<std::uint32_t>(static_cast<unsigned char>(data[j + 2])) << 8)
-                | static_cast<std::uint32_t>(static_cast<unsigned char>(data[j + 3]));
-        }
-        for (int i = 16; i < 64; ++i) {
-            std::uint32_t const s0 = rotr(w[static_cast<std::size_t>(i - 15)], 7)
-                ^ rotr(w[static_cast<std::size_t>(i - 15)], 18)
-                ^ (w[static_cast<std::size_t>(i - 15)] >> 3);
-            std::uint32_t const s1 = rotr(w[static_cast<std::size_t>(i - 2)], 17)
-                ^ rotr(w[static_cast<std::size_t>(i - 2)], 19)
-                ^ (w[static_cast<std::size_t>(i - 2)] >> 10);
-            w[static_cast<std::size_t>(i)] = w[static_cast<std::size_t>(i - 16)]
-                + s0 + w[static_cast<std::size_t>(i - 7)] + s1;
-        }
-
-        std::uint32_t a = h[0];
-        std::uint32_t b = h[1];
-        std::uint32_t c = h[2];
-        std::uint32_t d = h[3];
-        std::uint32_t e = h[4];
-        std::uint32_t f = h[5];
-        std::uint32_t g = h[6];
-        std::uint32_t hh = h[7];
-
-        for (int i = 0; i < 64; ++i) {
-            std::uint32_t const s1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-            std::uint32_t const ch = (e & f) ^ ((~e) & g);
-            std::uint32_t const temp1 = hh + s1 + ch + k[static_cast<std::size_t>(i)]
-                + w[static_cast<std::size_t>(i)];
-            std::uint32_t const s0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-            std::uint32_t const maj = (a & b) ^ (a & c) ^ (b & c);
-            std::uint32_t const temp2 = s0 + maj;
-            hh = g;
-            g = f;
-            f = e;
-            e = d + temp1;
-            d = c;
-            c = b;
-            b = a;
-            a = temp1 + temp2;
-        }
-
-        h[0] += a;
-        h[1] += b;
-        h[2] += c;
-        h[3] += d;
-        h[4] += e;
-        h[5] += f;
-        h[6] += g;
-        h[7] += hh;
-    }
-
-    std::ostringstream output;
-    output << std::hex << std::setfill('0');
-    for (std::uint32_t value : h) {
-        output << std::setw(8) << value;
-    }
-    return output.str();
-}
-
-std::string RreaSha256File(std::string const& path)
-{
-    return rrea_sha256_bytes(file_text(path));
-}
-
 amrex::Real RreaInteractionTable::Interpolate(amrex::Real energy_eV_query) const
 {
     if (energy_eV.empty() || values.empty() || energy_eV.size() != values.size()) {
@@ -2001,18 +1654,18 @@ amrex::Real RreaInteractionTable::Interpolate(amrex::Real energy_eV_query) const
     return values[lo] + t * (values[hi] - values[lo]);
 }
 
-void RreaInteractionTables::Load(std::string const& manifest_path)
+void RreaInteractionTables::Load(std::string const& config_path)
 {
-    if (manifest_path.empty()) {
-        throw std::runtime_error("rrea.interaction_table_manifest is required");
+    if (config_path.empty()) {
+        throw std::runtime_error("rrea.interaction_table_config is required");
     }
-    std::filesystem::path const manifest_fs(manifest_path);
-    std::filesystem::path const manifest_dir = manifest_fs.parent_path();
-    std::string const text = file_text(manifest_path);
+    std::filesystem::path const config_fs(config_path);
+    std::filesystem::path const config_dir = config_fs.parent_path();
+    std::string const text = file_text(config_path);
     std::string const schema = json_string_or_number(text, "schema_version");
     if (schema != "6") {
         throw std::runtime_error(
-            "Unsupported interaction manifest schema_version: " + schema
+            "Unsupported interaction transport configuration schema_version: " + schema
             + " (only production schema 6 is supported)");
     }
     amrex::Real gs_wentzel_transition_energy_eV = amrex::Real(0.0);
@@ -2022,7 +1675,7 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
         json_object_or_empty(text, "elastic_scattering_model");
     if (scattering.empty()) {
         throw std::runtime_error(
-            "schema-6 manifest is missing elastic_scattering_model");
+            "schema-6 transport configuration is missing elastic_scattering_model");
     }
     gs_wentzel_transition_energy_eV = json_number_or_default(
         scattering, "transition_energy_eV", amrex::Real(-1.0));
@@ -2030,7 +1683,7 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
         scattering, "few_collision_threshold_n", amrex::Real(-1.0));
     schema6_gs_isotropic_above_n = json_number_or_default(
         scattering, "isotropic_above_path_n", amrex::Real(-1.0));
-    // The manifest owns the GS/WentzelVI split energy; the engine binds to it
+    // The transport configuration owns the GS/WentzelVI split energy; the engine binds to it
     // (branch selection, and the per-table coverage bounds below) and requires
     // only that it is usable.  The per-table branch/model contract enforced by
     // require_scattering_table_contract is what ties each loaded angle table to
@@ -2043,7 +1696,6 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
     }
 
     std::map<std::string, RreaInteractionTable> tables;
-    std::map<std::string, std::string> table_sha256s;
     amrex::Vector<RreaMollerCdfGroup> moller_cdf;
     std::map<std::string, amrex::Vector<RreaConditionalCdfGroup>> conditional_cdfs;
     std::map<std::string, std::string> conditional_active_rate_tables;
@@ -2060,12 +1712,12 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
         std::string const table_name = json_string(object, "name");
         if (!declared_table_names.emplace(table_name).second) {
             throw std::runtime_error(
-                "Duplicate interaction table name in manifest: " + table_name);
+                "Duplicate interaction table name in transport configuration: " + table_name);
         }
         std::string const table_kind = json_string_or_empty(object, "table_kind");
         if (table_kind == "gs_angle_cdf_2d"
             || table_kind == "wentzel_vi_angle_cdf_2d") {
-            auto angle = load_gs_angle_table(manifest_dir, object);
+            auto angle = load_gs_angle_table(config_dir, object);
             if (table_name == "electron_gs_angle_cdf_air") {
                 if (table_kind != "gs_angle_cdf_2d") {
                     throw std::runtime_error(
@@ -2106,17 +1758,15 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
                 throw std::runtime_error(
                     "Unexpected elastic angle CDF table: " + table_name);
             }
-            table_sha256s.emplace(table_name, json_string(object, "sha256"));
             continue;
         }
         if (table_name == "electron_elastic_mfp_air" || table_name == "positron_elastic_mfp_air") {
-            auto em = load_elastic_mfp_table(manifest_dir, object);
+            auto em = load_elastic_mfp_table(config_dir, object);
             if (table_name == "electron_elastic_mfp_air") {
                 electron_elastic_mfp = std::move(em);
             } else {
                 positron_elastic_mfp = std::move(em);
             }
-            table_sha256s.emplace(table_name, json_string(object, "sha256"));
             continue;
         }
         if (table_kind == "conditional_cdf") {
@@ -2125,7 +1775,7 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
                 value_column = json_string(object, "primary_value_column");
             }
             auto groups = load_conditional_cdf(
-                manifest_dir,
+                config_dir,
                 object,
                 "primary_energy_eV",
                 value_column);
@@ -2135,7 +1785,6 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
             if (!active_rate_table.empty()) {
                 conditional_active_rate_tables.emplace(table_name, active_rate_table);
             }
-            table_sha256s.emplace(table_name, json_string(object, "sha256"));
             if (table_name == "electron_moller_secondary_cdf_air") {
                 // Keep the v2 sampler contract alive for shared electron-side code.
                 auto const& generic = conditional_cdfs.at(table_name);
@@ -2157,17 +1806,15 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
                     "schema-6 photoelectric subshell CDF must declare the exact "
                     "low-side/high-side duplicate shell-edge policy");
             }
-            photoelectric_subshell_cdf = load_photoelectric_subshell_cdf(manifest_dir, object);
-            table_sha256s.emplace(table_name, json_string(object, "sha256"));
+            photoelectric_subshell_cdf = load_photoelectric_subshell_cdf(config_dir, object);
             continue;
         }
         std::string x_column = "energy_eV";
-        auto table = load_table(manifest_dir, object, x_column);
+        auto table = load_table(config_dir, object, x_column);
         auto const [_, inserted] = tables.emplace(table.name, table);
         if (!inserted) {
             throw std::runtime_error("Duplicate interaction table name: " + table.name);
         }
-        table_sha256s.emplace(table.name, table.sha256);
     }
 
     for (auto const& required : {
@@ -2235,33 +1882,19 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
                 + required);
         }
     }
-    std::map<std::string, std::string> artifact_hashes;
-    for (std::string const& object :
-         json_array_objects(text, "final_state_artifacts")) {
-        std::string const path = json_string(object, "path");
-        std::string const hash = json_string(object, "sha256");
-        artifact_hashes.emplace(path, hash);
-    }
     for (char const* relative : {
-             "final_state/pair_final_state_samples_air.bin",
+             "final_state/pair_final_state_samples_air.bin.rtb",
              "final_state/pair_final_state_samples_air.index.json"}) {
-        auto const it = artifact_hashes.find(relative);
-        if (it == artifact_hashes.end()) {
+        if (!std::filesystem::is_regular_file(config_dir / relative)) {
             throw std::runtime_error(
-                std::string("schema-6 manifest is missing final-state artifact: ")
-                + relative);
-        }
-        std::filesystem::path const path = manifest_dir / relative;
-        if (RreaSha256File(path.string()) != it->second) {
-            throw std::runtime_error(
-                std::string("schema-6 final-state artifact SHA256 mismatch: ")
+                std::string("schema-6 final-state artifact is missing: ")
                 + relative);
         }
     }
     pair_empirical_blocks = load_pair_empirical_blocks(
-        manifest_dir / "final_state/pair_final_state_samples_air.bin",
-        manifest_dir / "final_state/pair_final_state_samples_air.index.json");
-    // positron_brems_spectrum_fix: Geant4-measured positron photon-energy CDF.
+        config_dir / "final_state/pair_final_state_samples_air.bin.rtb",
+        config_dir / "final_state/pair_final_state_samples_air.index.json");
+    // Geant4-measured positron photon-energy CDF.
     if (conditional_cdfs.find("positron_brems_photon_energy_cdf_air") == conditional_cdfs.end()) {
         throw std::runtime_error(
             "Missing required schema-6 CDF table: "
@@ -2282,14 +1915,12 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
     if (!json_bool_or_default(text, "photon_feedback_enabled", false)
         || !json_bool_or_default(text, "positron_transport_enabled", false)) {
         throw std::runtime_error(
-            "schema-6 manifest must explicitly enable photon feedback and positron transport");
+            "schema-6 transport configuration must explicitly enable photon feedback and positron transport");
     }
     m_photon_feedback_enabled =
         json_bool_or_default(text, "photon_feedback_enabled", false);
     m_positron_transport_enabled =
         json_bool_or_default(text, "positron_transport_enabled", false);
-    m_w_air_eV_per_ion_pair =
-        json_number_or_default(text, "w_air_eV_per_ion_pair", amrex::Real(33.97));
     m_hard_moller_secondary_threshold_eV =
         json_number_or_default(text, "hard_moller_secondary_threshold_eV", amrex::Real(0.0));
     m_brems_absolute_cutoff_eV =
@@ -2304,10 +1935,10 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
     if (!std::isfinite(static_cast<double>(m_reference_density_kg_m3))
         || !(m_reference_density_kg_m3 > amrex::Real(0.0))) {
         throw std::runtime_error(
-            "schema-6 manifest must declare a finite positive "
+            "schema-6 transport configuration must declare a finite positive "
             "reference_density_kg_m3");
     }
-    // The manifest owns both cuts; the engine requires only that they are
+    // The transport configuration owns both cuts; the engine requires only that they are
     // usable, never given values.  Both are flat energies -- there is no
     // parent-dependent fraction -- so there is nothing else to validate.
     if (!(m_hard_moller_secondary_threshold_eV > amrex::Real(0.0))
@@ -2318,9 +1949,7 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
             "schema-6 hard-secondary threshold and tracked-brems cutoff must be "
             "finite and positive");
     }
-    m_manifest_sha256 = RreaSha256File(manifest_path);
     m_tables = std::move(tables);
-    m_table_sha256s = std::move(table_sha256s);
     m_moller_cdf = std::move(moller_cdf);
     m_conditional_cdfs = std::move(conditional_cdfs);
     m_photoelectric_subshell_cdf = std::move(photoelectric_subshell_cdf);
@@ -2341,7 +1970,7 @@ void RreaInteractionTables::Load(std::string const& manifest_path)
         throw std::runtime_error(
             "elastic scattering path thresholds must be finite, positive, and increasing");
     }
-    // The manifest owns the certified windows.  json_number_pair already
+    // The transport configuration owns the certified windows.  json_number_pair already
     // rejects a non-finite, non-positive, or non-increasing pair, and
     // require_coverage below proves the shipped CSV grids actually span what is
     // declared -- the cross-file half of this check.
@@ -2718,18 +2347,6 @@ amrex::Real RreaInteractionTables::ElectronCollisionLoss(
             DebugTransportSensitivityOptions().electron_collision_loss);
 }
 
-amrex::Real RreaInteractionTables::ElectronEffectiveDrag(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    amrex::Real const drag_stp_eV_per_m =
-        Require("electron_collision_stopping_air").Interpolate(energy_eV);
-    return drag_stp_eV_per_m * density_ratio;
-}
-
 amrex::Real RreaInteractionTables::ElectronHardMollerMeanFreePath(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
@@ -2921,6 +2538,13 @@ amrex::Real RreaInteractionTables::SamplePositronBremsstrahlungPhotonEnergy(
     return sample_conditional_cdf(it->second, primary_energy_eV, cdf_u, /*log_interp=*/true);
 }
 
+// ===== Hard Moller / Bhabha secondary-energy samplers =====
+// Conditional CDFs from the Geant4-generated bundle.  Endpoint kinematics
+// (data, not bounds): Moller spans [T_cut, E/2] -- identical particles, the
+// faster lepton is primary by convention, so the channel opens only at
+// E > 2 T_cut; Bhabha spans [T_cut, E] (distinguishable) and opens at
+// E > T_cut.  The zero-phase-space band below each opening carries an
+// infinite MFP in the rate tables, not a clamp.
 amrex::Real RreaInteractionTables::SampleMollerSecondaryEnergy(
     amrex::Real primary_energy_eV,
     amrex::Real cdf_u) const
@@ -3017,6 +2641,26 @@ amrex::Real RreaInteractionTables::ElectronBremsstrahlungMeanFreePath(
             * density_ratio);
 }
 
+amrex::Real RreaInteractionTables::ElectronTrackedBremsEnergyLoss(
+    amrex::Real energy_eV,
+    amrex::Real density_ratio) const
+{
+    if (density_ratio <= amrex::Real(0.0)) {
+        amrex::Abort("density_ratio must be positive");
+    }
+    auto const it = m_conditional_cdfs.find("brems_photon_energy_cdf_air");
+    if (it == m_conditional_cdfs.end()) {
+        amrex::Abort("brems_photon_energy_cdf_air is not loaded");
+    }
+    amrex::Real const inverse_length =
+        Require("electron_tracked_brems_inverse_length_air").Interpolate(energy_eV)
+        * density_ratio;
+    if (!(inverse_length > amrex::Real(0.0))) {
+        return amrex::Real(0.0);
+    }
+    return inverse_length * mean_conditional_cdf(it->second, energy_eV);
+}
+
 amrex::Real RreaInteractionTables::SampleBremsstrahlungPhotonEnergy(
     amrex::Real primary_energy_eV,
     amrex::Real cdf_u) const
@@ -3042,14 +2686,11 @@ amrex::Real RreaInteractionTables::SampleBremsstrahlungCosTheta(
         "charged-lepton",
         m_charged_certified_range,
         primary_energy_eV);
-    // Geant4/Tsai two-component contract (brems_tsai_angle_sampler_fix,
-    // audit F8).  The table contract is
+    // Geant4/Tsai two-component model:
     //   f(u) = C [ u exp(-a u) + d u exp(-3 a u) ],  a = 0.625, d = 27,
     //   theta = u * m_e c^2 / E_total,
     // i.e. a 0.25/0.75 mixture of Gamma(2, a) and Gamma(2, 3a) in u
-    // (component weights 1/a^2 : d/(9 a^2) = 9 : d).  The previous
-    // runtime used a plain exponential theta = -(1/gamma) ln(1-u), whose
-    // mean and rms are 1.6x too forward.  Sampled here by deterministic
+    // (component weights 1/a^2 : d/(9 a^2) = 9 : d). Sampled by deterministic
     // bisection of the closed-form mixture CDF
     //   CDF(u) = w1 G(u; a) + w2 G(u; 3a),
     //   G(u; L) = 1 - (1 + L u) exp(-L u).
@@ -3093,6 +2734,11 @@ amrex::Real RreaInteractionTables::PhotonFeedbackMeanFreePath(
         PhotonProcessInverseLengths(energy_eV, density_ratio).TotalPerM());
 }
 
+// ===== Photon channel selection =====
+// Partitions ONE uniform draw by the same per-channel inverse lengths that
+// form the total photon MFP (photoelectric / Compton / pair nuclear / pair
+// triplet), so selection and hazard rate cannot disagree; the density ratio
+// cancels in the branching fractions, which is why none is passed here.
 RreaPhotonChannel RreaInteractionTables::SamplePhotonChannel(
     amrex::Real energy_eV,
     amrex::Real cdf_u) const
@@ -3134,23 +2780,17 @@ RreaComptonFinalState RreaInteractionTables::SampleComptonKleinNishinaFinalState
     if (primary_energy_eV <= amrex::Real(0.0)) {
         amrex::Abort("Compton sampler requires positive photon energy");
     }
-    // khan_klein_nishina_rejection_2026_07:
     // Exact free-electron Klein-Nishina final state via Khan's rejection method
-    // (the algorithm used by G4KleinNishinaCompton).  This replaces the old
-    // fixed 128-point uniform-mu trapezoid + bisection inverse-CDF, which
-    // under-resolved the forward peak (width ~1/alpha) above ~30 MeV and cost
-    // ~6000 pdf evaluations per event.  Khan is O(1) per event and resolves the
-    // forward peak exactly at all energies.
+    // (the algorithm used by G4KleinNishinaCompton). Khan is O(1) per event and
+    // resolves the narrow high-energy forward peak.
     //
     // The runtime hands this sampler two coupled uniforms (channels
     // ComptonRecoil=53, ComptonScatter=54).  Khan's accept/reject loop needs
-    // more: round 0 consumes the two pre-drawn uniforms directly (so single-round
-    // events keep today's RNG provenance) and the accept draw plus every later
-    // round pull from a shared deterministic stream seeded from them (RNG
-    // policy) -- the call-site RNG-stream layout is preserved exactly.
+    // more: round 0 consumes the two pre-drawn uniforms directly, while the
+    // accept draw and later rounds use a deterministic stream seeded from them.
     //
     // Deliberate rate/final-state mismatch: photon_compton_inverse_length_air
-    // carries GEANT4's incoherent scattering function (-4.4% vs free KN at
+    // carries Geant4's incoherent scattering function (-4.4% vs free KN at
     // 50 keV) while this final state does not, so MFP, channel split, photon
     // count and per-event energy stay binding-correct and only the
     // differential is free-electron (+0.030 in <cos theta> at the 50 keV
@@ -3197,6 +2837,11 @@ RreaComptonFinalState RreaInteractionTables::SampleComptonKleinNishinaFinalState
     return state;
 }
 
+// ===== Photoelectric final state =====
+// Subshell selection by tabulated per-shell probabilities (summing to one at
+// load), photoelectron energy = E_gamma - E_binding of the selected shell,
+// with the residual binding booked through atomic relaxation; the emission
+// angle is Sauter-Gavrila (its own documented sampler below).
 RreaPhotoelectricFinalState RreaInteractionTables::SamplePhotoelectricFinalState(
     amrex::Real photon_energy_eV,
     amrex::Real cdf_u) const
@@ -3278,7 +2923,6 @@ amrex::Real RreaInteractionTables::SamplePhotoelectronCosTheta(
         m_charged_certified_range,
         photoelectron_energy_eV,
         /*allow_exact_zero=*/true);
-    // sauter_gavrila_photoelectron_angle_2026_07:
     // Sample the polar cos(theta) of the photoelectron relative to the incident
     // photon momentum from the relativistic Sauter-Gavrila K-shell distribution
     // (the model G4LivermorePhotoElectricModel / SauterGavrila uses in option4),
@@ -3291,9 +2935,8 @@ amrex::Real RreaInteractionTables::SamplePhotoelectronCosTheta(
     //   C = beta^2-1.
     //
     // Its analytic primitive is monotone on [1-beta,1+beta], so a bracketed
-    // inversion consumes exactly the one PhotoelectricAngle uniform.  This
-    // removes the old bounded rejection loop, whose last rejected proposal was
-    // returned after 128 attempts and severely biased MeV--GeV photoelectrons.
+    // inversion consumes exactly one PhotoelectricAngle uniform and avoids
+    // bounded-rejection bias at high energy.
     long double const u = static_cast<long double>(clamp_unit(draw_polar));
     if (u <= 0.0L) {
         return amrex::Real(-1.0);
@@ -3310,8 +2953,8 @@ amrex::Real RreaInteractionTables::SamplePhotoelectronCosTheta(
 
     if (beta < 1.0e-4L) {
         // The exact beta->0 limit is f(mu) = 3/4 (1-mu^2), with
-        // F(mu) = (2+3mu-mu^3)/4.  Invert it monotonically instead of using
-        // the isotropic fallback that previously changed the limiting model.
+        // F(mu) = (2+3mu-mu^3)/4. Invert it monotonically to preserve that
+        // limiting distribution.
         long double lo = -1.0L;
         long double hi = 1.0L;
         for (int iter = 0; iter < 96; ++iter) {
@@ -3368,6 +3011,13 @@ amrex::Real RreaInteractionTables::SamplePhotoelectronCosTheta(
     return static_cast<amrex::Real>(mu);
 }
 
+// ===== Pair-production final state =====
+// This is a BANK REPLAY, not a distribution sampler: draw_invariant indexes
+// the stored Geant4 final-state records and draw_pair_polar picks between
+// adjacent energy blocks, so comparing its output to the bank validates the
+// LOADER, not a sampled distribution.  The lepton polar/azimuth draws are
+// deliberately unused (counter-based RNG: discarding them perturbs nothing);
+// energy closure against the record is a hard abort at build time.
 RreaPairFinalState RreaInteractionTables::SamplePairFinalState(
     amrex::Real photon_energy_eV,
     RreaPhotonChannel channel,
@@ -3445,17 +3095,6 @@ RreaPairFinalState RreaInteractionTables::SamplePairFinalState(
 }
 
 amrex::Real RreaInteractionTables::PositronCollisionLoss(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    return Require("positron_collision_stopping_air").Interpolate(energy_eV)
-        * density_ratio;
-}
-
-amrex::Real RreaInteractionTables::PositronEffectiveDrag(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
@@ -3607,190 +3246,140 @@ amrex::Real RreaInteractionTables::PositronElasticTransportMeanFreePath(
 }
 
 LowEnergyElectronClosure LowEnergyElectronClosure::Load(
-    std::string const& manifest_path,
-    std::string const& expected_manifest_sha256)
+    std::string const& table_path)
 {
-    auto lower_hex = [](std::string value) {
-        for (char& c : value) {
-            c = static_cast<char>(
-                std::tolower(static_cast<unsigned char>(c)));
-        }
-        return value;
-    };
-    std::string const expected = lower_hex(expected_manifest_sha256);
-    if (expected.size() != 64U
-        || !std::all_of(expected.begin(), expected.end(), [](char c) {
-               return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-           })) {
-        throw std::runtime_error(
-            "electron closure requires a 64-hex expected manifest sha256");
-    }
-    std::string const actual = lower_hex(RreaSha256File(manifest_path));
-    if (actual != expected) {
-        throw std::runtime_error(
-            "electron closure manifest digest mismatch for " + manifest_path
-            + ": expected " + expected + " got " + actual);
-    }
-
-    std::string const text = file_text(manifest_path);
-    if (json_number_or_default(text, "schema_version", amrex::Real(-1.0))
-        != amrex::Real(1.0)) {
-        throw std::runtime_error(
-            "electron closure manifest schema_version must be 1");
-    }
     LowEnergyElectronClosure closure;
-    closure.m_manifest_sha256 = actual;
-    closure.m_model_id = json_string(text, "model_id");
-    if (closure.m_model_id.empty()) {
-        throw std::runtime_error(
-            "electron closure manifest model_id must be nonempty");
-    }
-    double const reference_density = static_cast<double>(
-        json_number_or_default(
-            text, "reference_number_density_m3", amrex::Real(0.0)));
-    if (std::abs(reference_density - n_loschmidt_m3)
-        > 1.0e-9 * n_loschmidt_m3) {
-        throw std::runtime_error(
-            "electron closure reference density must be the Loschmidt "
-            "density the fluid density ratio is relative to");
-    }
-    auto const certified_range =
-        json_number_pair(text, "en_certified_range_td");
-    std::string const interpolation =
-        json_object_or_empty(text, "interpolation");
-    if (interpolation.empty()) {
-        throw std::runtime_error(
-            "electron closure manifest is missing its interpolation block");
-    }
-    closure.m_interpolation_id = "piecewise_log_linear_positive";
-    for (char const* key : {"mobility", "three_body_frequency"}) {
-        if (json_string(interpolation, key) != closure.m_interpolation_id) {
-            throw std::runtime_error(
-                std::string("electron closure interpolation.") + key
-                + " must be " + closure.m_interpolation_id);
-        }
-    }
-    if (json_string(interpolation, "below_range_policy")
-        != "hold_lowest_node") {
-        throw std::runtime_error(
-            "electron closure below_range_policy must be hold_lowest_node");
-    }
-    if (json_string(interpolation, "above_range_policy") != "forbidden") {
-        throw std::runtime_error(
-            "electron closure above_range_policy must be forbidden");
-    }
-
-    constexpr char const* csv_name =
-        "electron_flux_mobility_and_attachment.csv";
-    std::filesystem::path const manifest_dir =
-        std::filesystem::path(manifest_path).parent_path();
-    std::string csv_path;
-    for (auto const& artifact : json_array_objects(text, "artifacts")) {
-        if (json_string(artifact, "path") != csv_name) {
-            continue;
-        }
-        csv_path = (manifest_dir / csv_name).string();
-        std::string const csv_expected =
-            lower_hex(json_string(artifact, "sha256"));
-        std::string const csv_actual = lower_hex(RreaSha256File(csv_path));
-        if (csv_actual != csv_expected) {
-            throw std::runtime_error(
-                "electron closure table digest mismatch for " + csv_path
-                + ": expected " + csv_expected + " got " + csv_actual);
-        }
-    }
-    if (csv_path.empty()) {
-        throw std::runtime_error(
-            std::string("electron closure manifest artifacts must include ")
-            + csv_name);
-    }
+    closure.m_model_id = "dry_air_swarm_hybrid_v3_flux_attachment_diffusion";
+    closure.m_interpolation_id =
+        "piecewise_log_linear_positive_with_nonnegative_onset";
 
     constexpr char const* expected_header =
         "en_td,flux_drift_velocity_m_per_s,"
-        "reduced_flux_mobility_ref_m2_per_v_s,eta_over_n2_cm5,"
+        "reduced_flux_mobility_ref_m2_per_v_s,"
+        "longitudinal_diffusion_ref_m2_per_s,"
+        "transverse_diffusion_ref_m2_per_s,eta_over_n2_cm5,"
         "three_body_rate_cm6_per_s,three_body_frequency_ref_s,"
+        "eta_over_n_cm2,two_body_rate_cm3_per_s,"
         "two_body_frequency_ref_s,relative_uncertainty_mobility,"
-        "relative_uncertainty_three_body,source_row";
-    std::istringstream csv(file_text(csv_path));
+        "relative_uncertainty_three_body,relative_uncertainty_two_body,"
+        "source_row";
+    std::istringstream csv(file_text(table_path));
     std::string line;
-    if (!std::getline(csv, line) || trim(line) != expected_header) {
+    while (std::getline(csv, line)) {
+        std::string const cleaned = trim(line);
+        if (!cleaned.empty() && cleaned.front() != '#') {
+            break;
+        }
+    }
+    if (trim(line) != expected_header) {
         throw std::runtime_error(
-            "electron closure table header must exactly match the v1 schema");
+            "electron closure table header must exactly match schema 3");
     }
     double const n0_cm3 = n_loschmidt_m3 * 1.0e-6;
     while (std::getline(csv, line)) {
-        if (trim(line).empty()) {
+        if (trim(line).empty() || trim(line).front() == '#') {
             continue;
         }
         auto const cells = split_csv_line(line);
-        if (cells.size() != 10U) {
+        if (cells.size() != 15U) {
             throw std::runtime_error(
-                "electron closure table row must have exactly 10 columns");
+                "electron closure table row must have exactly 15 columns");
         }
         double const en_td = parse_number<double>(cells[0], "en_td");
         double const w_m_s = parse_number<double>(
             cells[1], "flux_drift_velocity_m_per_s");
         double const k0 = parse_number<double>(
             cells[2], "reduced_flux_mobility_ref_m2_per_v_s");
+        double const longitudinal_diffusion_ref = parse_number<double>(
+            cells[3], "longitudinal_diffusion_ref_m2_per_s");
+        double const transverse_diffusion_ref = parse_number<double>(
+            cells[4], "transverse_diffusion_ref_m2_per_s");
         double const eta_cm5 =
-            parse_number<double>(cells[3], "eta_over_n2_cm5");
+            parse_number<double>(cells[5], "eta_over_n2_cm5");
         double const k3 = parse_number<double>(
-            cells[4], "three_body_rate_cm6_per_s");
+            cells[6], "three_body_rate_cm6_per_s");
         double const nu3_ref = parse_number<double>(
-            cells[5], "three_body_frequency_ref_s");
+            cells[7], "three_body_frequency_ref_s");
+        double const eta2_cm2 = parse_number<double>(
+            cells[8], "eta_over_n_cm2");
+        double const k2 = parse_number<double>(
+            cells[9], "two_body_rate_cm3_per_s");
         double const nu2_ref = parse_number<double>(
-            cells[6], "two_body_frequency_ref_s");
-        for (double value : {en_td, w_m_s, k0, eta_cm5, k3, nu3_ref}) {
+            cells[10], "two_body_frequency_ref_s");
+        for (double value : {
+                 en_td,
+                 w_m_s,
+                 k0,
+                 longitudinal_diffusion_ref,
+                 transverse_diffusion_ref,
+                 eta_cm5,
+                 k3,
+                 nu3_ref}) {
             if (!std::isfinite(value) || !(value > 0.0)) {
                 throw std::runtime_error(
                     "electron closure table values must be finite and "
                     "positive: " + line);
             }
         }
-        if (nu2_ref != 0.0) {
+        for (double value : {eta2_cm2, k2, nu2_ref}) {
+            if (!std::isfinite(value) || value < 0.0) {
+                throw std::runtime_error(
+                    "electron closure two-body values must be finite and "
+                    "non-negative: " + line);
+            }
+        }
+        if ((eta2_cm2 == 0.0) != (k2 == 0.0)
+            || (k2 == 0.0) != (nu2_ref == 0.0)) {
             throw std::runtime_error(
-                "the v1 electron closure data product declares a zero "
-                "two-body channel; two_body_frequency_ref_s must be 0");
+                "electron closure two-body columns must become positive together");
         }
         if (!closure.m_en_td.empty() && !(en_td > closure.m_en_td.back())) {
             throw std::runtime_error(
                 "electron closure E/N nodes must be strictly increasing");
         }
-        if (cells[9].empty()) {
+        if (cells[14].empty()) {
             throw std::runtime_error(
                 "electron closure table rows must carry a source_row id");
         }
         // Re-derive the physics chain so a hand-edited coefficient cannot
-        // load: k3 = W_F*eta/N^2 (paper definition), nu3_ref = k3*N0^2,
-        // K0 = W_F/(E/N * N0).
+        // load: k2 = W_F*eta/N, nu2_ref = k2*N0,
+        // k3 = W_F*eta/N^2, nu3_ref = k3*N0^2, K0 = W_F/(E/N*N0).
+        double const k2_expected = (w_m_s * 100.0) * eta2_cm2;
+        double const nu2_expected = k2_expected * n0_cm3;
         double const k3_expected = (w_m_s * 100.0) * eta_cm5;
         double const nu3_expected = k3_expected * n0_cm3 * n0_cm3;
         double const k0_expected =
             w_m_s / (en_td * townsend_v_m2 * n_loschmidt_m3);
-        if (std::abs(k3 - k3_expected) > 1.0e-9 * k3_expected
+        if (std::abs(k2 - k2_expected) > 1.0e-9 * std::max(k2_expected, 1.0e-300)
+            || std::abs(nu2_ref - nu2_expected)
+                > 1.0e-9 * std::max(nu2_expected, 1.0e-300)
+            || std::abs(k3 - k3_expected) > 1.0e-9 * k3_expected
             || std::abs(nu3_ref - nu3_expected) > 1.0e-9 * nu3_expected
             || std::abs(k0 - k0_expected) > 1.0e-9 * k0_expected) {
             throw std::runtime_error(
                 "electron closure row fails its derivation identity "
-                "(k3 = W_F*eta/N^2, nu3_ref = k3*N0^2, K0 = W_F/(E/N*N0)): "
+                "(two-/three-body rates, frequencies, and K0): "
                 + line);
         }
         closure.m_en_td.push_back(en_td);
         closure.m_log_en_td.push_back(std::log(en_td));
         closure.m_k0_flux_ref.push_back(k0);
         closure.m_log_k0_flux_ref.push_back(std::log(k0));
+        closure.m_nu2_ref.push_back(nu2_ref);
         closure.m_nu3_ref.push_back(nu3_ref);
         closure.m_log_nu3_ref.push_back(std::log(nu3_ref));
+        closure.m_longitudinal_diffusion_ref.push_back(
+            longitudinal_diffusion_ref);
+        closure.m_log_longitudinal_diffusion_ref.push_back(
+            std::log(longitudinal_diffusion_ref));
+        closure.m_transverse_diffusion_ref.push_back(
+            transverse_diffusion_ref);
+        closure.m_log_transverse_diffusion_ref.push_back(
+            std::log(transverse_diffusion_ref));
     }
     if (closure.m_en_td.size() < 2U) {
         throw std::runtime_error(
             "electron closure table needs at least two E/N nodes");
-    }
-    if (closure.m_en_td.front() != static_cast<double>(certified_range[0])
-        || closure.m_en_td.back() != static_cast<double>(certified_range[1])) {
-        throw std::runtime_error(
-            "electron closure en_certified_range_td must equal the table "
-            "endpoints");
     }
     return closure;
 }
@@ -3818,7 +3407,12 @@ RreaElectronClosureCoefficients LowEnergyElectronClosure::Evaluate(
     if (node < m_en_td.size()) {
         out.k0_flux_ref_m2_per_vs =
             static_cast<amrex::Real>(m_k0_flux_ref[node]);
+        out.nu2_ref_per_s = static_cast<amrex::Real>(m_nu2_ref[node]);
         out.nu3_ref_per_s = static_cast<amrex::Real>(m_nu3_ref[node]);
+        out.longitudinal_diffusion_ref_m2_per_s = static_cast<amrex::Real>(
+            m_longitudinal_diffusion_ref[node]);
+        out.transverse_diffusion_ref_m2_per_s = static_cast<amrex::Real>(
+            m_transverse_diffusion_ref[node]);
         return out;
     }
     status = RreaClosureRangeStatus::InRange;
@@ -3830,7 +3424,12 @@ RreaElectronClosureCoefficients LowEnergyElectronClosure::Evaluate(
         // Exact interior node: return the stored value, not exp(log(value)).
         out.k0_flux_ref_m2_per_vs =
             static_cast<amrex::Real>(m_k0_flux_ref[lo]);
+        out.nu2_ref_per_s = static_cast<amrex::Real>(m_nu2_ref[lo]);
         out.nu3_ref_per_s = static_cast<amrex::Real>(m_nu3_ref[lo]);
+        out.longitudinal_diffusion_ref_m2_per_s = static_cast<amrex::Real>(
+            m_longitudinal_diffusion_ref[lo]);
+        out.transverse_diffusion_ref_m2_per_s = static_cast<amrex::Real>(
+            m_transverse_diffusion_ref[lo]);
         return out;
     }
     double const f = (std::log(en_td) - m_log_en_td[lo])
@@ -3838,8 +3437,24 @@ RreaElectronClosureCoefficients LowEnergyElectronClosure::Evaluate(
     out.k0_flux_ref_m2_per_vs = static_cast<amrex::Real>(std::exp(
         m_log_k0_flux_ref[lo]
         + f * (m_log_k0_flux_ref[hi] - m_log_k0_flux_ref[lo])));
+    double const nu2_lo = m_nu2_ref[lo];
+    double const nu2_hi = m_nu2_ref[hi];
+    out.nu2_ref_per_s = static_cast<amrex::Real>(
+        nu2_lo > 0.0 && nu2_hi > 0.0
+            ? std::exp(std::log(nu2_lo) + f * std::log(nu2_hi / nu2_lo))
+            : nu2_lo + f * (nu2_hi - nu2_lo));
     out.nu3_ref_per_s = static_cast<amrex::Real>(std::exp(
         m_log_nu3_ref[lo] + f * (m_log_nu3_ref[hi] - m_log_nu3_ref[lo])));
+    out.longitudinal_diffusion_ref_m2_per_s = static_cast<amrex::Real>(
+        std::exp(
+            m_log_longitudinal_diffusion_ref[lo]
+            + f * (m_log_longitudinal_diffusion_ref[hi]
+                   - m_log_longitudinal_diffusion_ref[lo])));
+    out.transverse_diffusion_ref_m2_per_s = static_cast<amrex::Real>(
+        std::exp(
+            m_log_transverse_diffusion_ref[lo]
+            + f * (m_log_transverse_diffusion_ref[hi]
+                   - m_log_transverse_diffusion_ref[lo])));
     return out;
 }
 
@@ -3851,7 +3466,7 @@ RreaElectronClosureCoefficients LowEnergyElectronClosure::EvaluateHost(
     if (status == RreaClosureRangeStatus::AboveRange) {
         std::ostringstream message;
         message << std::setprecision(17)
-                << "electron closure evaluated above its certified range: "
+                << "electron closure evaluated above its valid range: "
                 << en_td << " Td > " << MaxEnTd() << " Td";
         throw std::runtime_error(message.str());
     }

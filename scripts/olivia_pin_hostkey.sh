@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# One-time: pin OLIVIA's SSH host key so olivia_open_socket.sh can use
-# StrictHostKeyChecking=yes instead of accept-new (review fix 2026-07-21).
+# One-time: pin OLIVIA's SSH host key so olivia_open_socket.sh can require
+# StrictHostKeyChecking=yes without accept-new.
 #
 # Run this ONCE from a trusted network. VERIFY the printed fingerprints
 # out-of-band against Sigma2/NRIS documentation before relying on the pin --

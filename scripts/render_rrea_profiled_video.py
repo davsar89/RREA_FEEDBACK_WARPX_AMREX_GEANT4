@@ -20,8 +20,9 @@ from numpy.lib.stride_tricks import sliding_window_view
 from rrea_cloud_scattering import OBSERVER_ALTITUDE_M_MSL
 from rrea_run_support import VIDEO_DISPLAY_DOMAIN_FRACTION
 from rrea_video_contract import (
-    VIDEO_V3_ARRAYS_PER_FRAME,
-    VIDEO_V3_FORMAT,
+    VIDEO_ARRAYS_PER_FRAME,
+    VIDEO_V4_FORMAT,
+    decode_v4_frame,
     parse_warp_control_points,
     warp_rate_us_per_s_at,
 )
@@ -31,7 +32,7 @@ PANEL_CHOICES = ("abs", "fraction", "delta", "both", "all")
 PREVIEW_TIMES_S = [0.0, 0.25e-6, 0.5e-6, 1.0e-6, 10.0e-6, 50.0e-6, 100.0e-6]
 # Pooled samples retained per colour-limit accumulator (see compute_limits).
 # 8e6 resolves the 99.7th percentile far finer than the +0.2 dex pad the
-# window itself applies, and caps the pass near 0.4 GB at any capture length.
+# window itself applies while bounding memory independently of capture length.
 LIMITS_SAMPLE_BUDGET = 8_000_000
 # Default nonlinear playback: brisk through sparse growth, slower around the
 # active interval, then accelerating through a long relaxation tail.
@@ -48,28 +49,91 @@ def load_frame_metadata(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def dtype_from_real_size(real_size: int) -> np.dtype:
-    if real_size == 4:
-        return np.dtype("<f4")
-    if real_size == 8:
-        return np.dtype("<f8")
-    raise SystemExit(f"unsupported AMReX Real size in frame file: {real_size}")
-
-
-def require_video_v3_metadata(capture_meta: dict[str, Any]) -> tuple[str, ...]:
-    """Fail closed when a current capture loses or drifts its binary contract."""
-    if capture_meta.get("format") != VIDEO_V3_FORMAT:
+def require_video_metadata(capture_meta: dict[str, Any]) -> tuple[str, ...]:
+    """Fail closed when a capture loses or drifts its binary contract."""
+    if capture_meta.get("format") != VIDEO_V4_FORMAT:
         raise SystemExit(
-            "video renderer requires format "
-            f"{VIDEO_V3_FORMAT!r}; got {capture_meta.get('format')!r}"
+            f"video renderer requires {VIDEO_V4_FORMAT}; "
+            f"got {capture_meta.get('format')!r}"
         )
     arrays = capture_meta.get("arrays_per_frame")
-    if not isinstance(arrays, list) or tuple(arrays) != VIDEO_V3_ARRAYS_PER_FRAME:
+    if not isinstance(arrays, list) or tuple(arrays) != VIDEO_ARRAYS_PER_FRAME:
         raise SystemExit(
-            "video renderer requires the exact video-v3 five-array order; "
+            "video renderer requires the exact five-array order; "
             f"got {arrays!r}"
         )
-    return VIDEO_V3_ARRAYS_PER_FRAME
+    return VIDEO_ARRAYS_PER_FRAME
+
+
+class CompressedFrameStream:
+    """Lazy [frame, array, z, r] view over a video-v4 stream.
+
+    v4 frames are individually deflated and variable length, so they cannot be
+    memory-mapped as one array.  This presents the same indexing surface the
+    render loop already uses and inflates one frame at a time, keeping the most
+    recent few: the loop walks frames in order and touches several arrays of the
+    same frame per iteration, so a tiny cache removes essentially all repeats.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        frame_meta: list[dict[str, Any]],
+        *,
+        n_arrays: int,
+        nz: int,
+        nr: int,
+        cache: int = 2,
+    ) -> None:
+        self._path = path
+        self._n_arrays, self._nz, self._nr = n_arrays, nz, nr
+        self._raw_bytes = n_arrays * nz * nr * 4
+        self._cache: dict[int, np.ndarray] = {}
+        self._cache_max = max(1, cache)
+        self._index: list[tuple[int, int]] = []
+        for row_number, row in enumerate(frame_meta, start=2):
+            try:
+                self._index.append(
+                    (int(row["byte_offset"]), int(row["byte_length"]))
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise SystemExit(
+                    f"{path}: video-v4 frame metadata row {row_number} lacks a "
+                    f"usable byte_offset/byte_length ({exc})"
+                ) from exc
+        self.shape = (len(self._index), n_arrays, nz, nr)
+        # Array consumers inspect these before indexing.
+        self.ndim = 4
+        self.dtype = np.dtype("<f4")
+
+    def __len__(self) -> int:
+        return len(self._index)
+
+    def _frame(self, index: int) -> np.ndarray:
+        cached = self._cache.get(index)
+        if cached is not None:
+            return cached
+        offset, length = self._index[index]
+        with self._path.open("rb") as handle:
+            handle.seek(offset)
+            blob = handle.read(length)
+        if len(blob) != length:
+            raise SystemExit(
+                f"{self._path}: frame {index} is truncated "
+                f"({len(blob)} of {length} bytes at offset {offset})"
+            )
+        values = np.frombuffer(
+            decode_v4_frame(blob, expected_bytes=self._raw_bytes), dtype="<f4"
+        ).reshape(self._n_arrays, self._nz, self._nr)
+        if len(self._cache) >= self._cache_max:
+            self._cache.pop(next(iter(self._cache)))
+        self._cache[index] = values
+        return values
+
+    def __getitem__(self, key):
+        if not isinstance(key, tuple):
+            return self._frame(int(key))
+        return self._frame(int(key[0]))[key[1:]]
 
 
 def compact_npz_candidates(input_dir: Path) -> list[Path]:
@@ -89,35 +153,14 @@ def load_frames(input_dir: Path) -> tuple[np.ndarray, list[dict[str, Any]], dict
         frame_meta = load_frame_metadata(video_dir / "video_frame_metadata.csv")
         nr = int(capture_meta["nr"])
         nz = int(capture_meta["nz"])
-        dtype = dtype_from_real_size(int(capture_meta["real_size_bytes"]))
-        frame_count = len(frame_meta)
-        arrays = require_video_v3_metadata(capture_meta)
-        expected_values = frame_count * len(arrays) * nr * nz
-        data = np.memmap(raw_path, dtype=dtype, mode="r")
-        values_per_frame = len(arrays) * nr * nz
-        complete_in_bin = int(data.size // values_per_frame)
-        if data.size != expected_values:
-            # Tolerate a live or truncated capture: render the frames that are
-            # complete in BOTH the binary stream and the metadata csv (a
-            # trailing partially-flushed frame or metadata row is dropped)
-            # (capture_index_row_mapping_2026_07).
-            usable = min(frame_count, complete_in_bin)
-            if usable <= 0:
-                raise SystemExit(
-                    f"frame binary has {data.size} values, expected {expected_values} "
-                    f"({frame_count} frames, {nr}x{nz}, {len(arrays)} arrays)"
-                )
-            print(
-                f"frame binary/metadata mismatch: using first {usable} complete frames "
-                f"(bin holds {complete_in_bin}, metadata lists {frame_count})",
-                file=sys.stderr,
-            )
-            frame_count = usable
-            frame_meta = frame_meta[:usable]
-            data = data[: usable * values_per_frame]
-        frames = data.reshape((frame_count, len(arrays), nz, nr))
-        render_map = load_json(render_map_path)
-        return frames, frame_meta, capture_meta, render_map
+        arrays = require_video_metadata(capture_meta)
+        # A live capture can be one frame ahead of its metadata (or behind it,
+        # between the two appends); the index only covers complete pairs, so
+        # trailing partial work is simply not addressable and is skipped.
+        frames = CompressedFrameStream(
+            raw_path, frame_meta, n_arrays=len(arrays), nz=nz, nr=nr
+        )
+        return frames, frame_meta, capture_meta, load_json(render_map_path)
 
     for npz_path in compact_npz_candidates(input_dir):
         if not npz_path.exists():
@@ -127,7 +170,7 @@ def load_frames(input_dir: Path) -> tuple[np.ndarray, list[dict[str, Any]], dict
             frame_meta = json.loads(str(archive["frame_metadata"]))
             capture_meta = json.loads(str(archive["capture_metadata"]))
             render_map = json.loads(str(archive["render_map"]))
-        arrays = require_video_v3_metadata(capture_meta)
+        arrays = require_video_metadata(capture_meta)
         if frames.ndim != 4 or frames.shape[1] != len(arrays):
             raise SystemExit(f"invalid compact frame archive shape: {frames.shape}")
         return frames, frame_meta, capture_meta, render_map
@@ -207,6 +250,51 @@ def display_array(values: np.ndarray, *, symmetric_radius_display: bool) -> np.n
     return np.concatenate((values[:, ::-1], values), axis=1)
 
 
+def field_profile_curves(
+    values: np.ndarray,
+    *,
+    symmetric_radius_display: bool,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return (radial mean, user-labelled r=0 slice) of displayed |E|(z,r).
+
+    The captured field is cell-centred, so the ``r = 0`` curve is the first
+    radial cell. In a mirrored display it is the centre-right column.
+    """
+    field = np.asarray(values, dtype=float)
+    if field.ndim != 2 or field.shape[1] == 0:
+        raise ValueError("field profile input must be a nonempty 2-D array")
+    axis_column = field.shape[1] // 2 if symmetric_radius_display else 0
+    return np.nanmean(field, axis=1), field[:, axis_column]
+
+
+def field_profile_x_max(*profiles: np.ndarray) -> float:
+    """One fixed |E| scale with 50% headroom for every profile curve."""
+    finite = [
+        values[np.isfinite(values)]
+        for values in (np.asarray(profile, dtype=float) for profile in profiles)
+    ]
+    finite = [values for values in finite if values.size]
+    peak = max((float(np.max(values)) for values in finite), default=0.0)
+    return 1.5 * peak if peak > 0.0 else 1.0
+
+
+def shared_strip_time_limits_us(*time_arrays: np.ndarray) -> tuple[float, float]:
+    """Union of finite source-time records drawn in the bottom strips."""
+    finite = [
+        np.asarray(values, dtype=float)[np.isfinite(values)]
+        for values in time_arrays
+        if values is not None
+    ]
+    finite = [values for values in finite if values.size]
+    if not finite:
+        raise ValueError("shared strip time limits require finite samples")
+    lo = min(float(np.min(values)) for values in finite)
+    hi = max(float(np.max(values)) for values in finite)
+    if not hi > lo:
+        raise ValueError("shared strip time limits require a positive span")
+    return lo, hi
+
+
 def display_extent_and_xlabel(
     extent: list[float],
     *,
@@ -220,10 +308,10 @@ def display_extent_and_xlabel(
 
 
 def frame_array_indices(capture_meta: dict[str, Any], frames: np.ndarray) -> dict[str, int | None]:
-    arrays = require_video_v3_metadata(capture_meta)
+    arrays = require_video_metadata(capture_meta)
     if frames.ndim != 4 or frames.shape[1] != len(arrays):
         raise SystemExit(
-            "frame tensor does not match the video-v3 five-array contract: "
+            "frame tensor does not match the five-array contract: "
             f"shape={frames.shape}"
         )
     names = {str(name): index for index, name in enumerate(arrays)}
@@ -234,9 +322,8 @@ def frame_array_indices(capture_meta: dict[str, Any], frames: np.ndarray) -> dic
         index = names.get(name)
         return None if index is None else int(index)
 
-    # The photon and positron density grids have been captured since 5f33be8
-    # and were never read.  Both are >= the capture energy threshold (1 MeV),
-    # like the electron grid -- not the full populations.
+    # Photon and positron grids use the same energy threshold as electrons;
+    # they are not total-population grids.
     return {
         "electron": int(electron_index),
         "positive_ion": optional("n_positive_ion_m3"),
@@ -255,9 +342,8 @@ class DensityPanel(NamedTuple):
 
 # Every density panel renders identically (log10 of a per-volume density), so
 # they share one code path rather than each growing a slot of its own -- but
-# the LABELS and COLOURS are per-kind and must travel with the source key.
-# Keeping them apart is what let 2060626 title the photon and positron panels
-# "Positive ions on AMReX mesh"; the shared path had no way to know better.
+# labels and colours travel with each source key to prevent cross-species
+# mislabelling.
 # Only the ion grid is unthresholded: photon/positron are the >= 1 MeV
 # populations, the same cut as the electron map.
 #
@@ -326,16 +412,16 @@ def compute_limits(
     tuple[float, float],
     tuple[float, float],
     tuple[float, float],
+    float,
 ]:
     electron_logs: list[np.ndarray] = []
     density_logs: dict[str, list[np.ndarray]] = {kind: [] for kind in DENSITY_PANELS}
     field_values: list[np.ndarray] = []
     fraction_values: list[np.ndarray] = []
+    field_profile_limit_kvpm = 1.0
     initial_field = None
-    # Only percentiles come out of this pass, but it used to retain every cell
-    # of every frame in six accumulators -- O(frames x cells), which is what put
-    # a full-length render near 99 GB and OOM-killed a 24 GB job.  A fixed
-    # sample budget makes the pass frame-count independent.  Sampling, not
+    # Only percentiles come out of this pass, so a fixed sample budget makes its
+    # memory independent of frame count.  Sampling, not
     # binning: a fixed-range histogram would quantise |fraction-1| against its
     # own 1e-6 clamp and visibly distort the delta panel in the quiet regime,
     # while decimation is unbiased and has no resolution floor.
@@ -374,6 +460,12 @@ def compute_limits(
         # above zero, so both isfinite masks were all-True and each allocated a
         # full-size copy per frame for nothing; nanpercentile ignores NaN anyway.
         field_values.append(thin(field.ravel()))
+        profile_mean, profile_axis = field_profile_curves(
+            field, symmetric_radius_display=False)
+        field_profile_limit_kvpm = max(
+            field_profile_limit_kvpm,
+            field_profile_x_max(profile_mean, profile_axis),
+        )
         if initial_field is None:
             initial_field = np.array(field, copy=True)
         fraction_values.append(
@@ -386,8 +478,7 @@ def compute_limits(
         lo = max(float(np.nanpercentile(flat, 30.0)), hi - decades)
         return (lo, hi)
 
-    # Release each accumulator as it is reduced: they used to stay live through
-    # the whole tail, coexisting with the concatenation and the partition copy.
+    # Release each accumulator before allocating the next concatenation.
     def drain(chunks: list[np.ndarray]) -> np.ndarray:
         flat = np.concatenate(chunks)
         chunks.clear()
@@ -416,7 +507,14 @@ def compute_limits(
         half_width = 1.0e-3
     fraction_limits = (1.0 - half_width, 1.0 + half_width)
     delta_percent_limits = (-100.0 * half_width, 100.0 * half_width)
-    return electron_limits, density_limits, field_limits, fraction_limits, delta_percent_limits
+    return (
+        electron_limits,
+        density_limits,
+        field_limits,
+        fraction_limits,
+        delta_percent_limits,
+        field_profile_limit_kvpm,
+    )
 
 
 def panel_names(field_panel: str) -> list[str]:
@@ -497,6 +595,19 @@ def panel_config(
     }
 
 
+def draw_panel(axis, array, *, cmap, limits, extent):
+    """One density or field image, on the contract every panel shares.
+
+    Six call sites spelled out the same origin/aspect/extent/interpolation
+    kwargs, so the preview still and the encoded frame could drift apart on
+    colormap or limits while looking like the same picture.
+    """
+    return axis.imshow(
+        array, origin="lower", aspect="auto", extent=extent, cmap=cmap,
+        vmin=limits[0], vmax=limits[1], interpolation="bilinear",
+    )
+
+
 def make_frame_plot(
     *,
     electron_density: np.ndarray,
@@ -544,16 +655,8 @@ def make_frame_plot(
         figsize=(21.5, 6.2) if has_ion_panel else (15.5, 6.4),
         constrained_layout=True,
     )
-    im0 = axes[0].imshow(
-        electron_log,
-        origin="lower",
-        aspect="auto",
-        extent=extent,
-        cmap=cmap_e,
-        vmin=electron_log_limits[0],
-        vmax=electron_log_limits[1],
-        interpolation="bilinear",
-    )
+    im0 = draw_panel(axes[0], electron_log, cmap=cmap_e,
+                     limits=electron_log_limits, extent=extent)
     axes[0].set_title(f"Energetic electrons, E >= 1 MeV\nN_view = {total_e:.3e}")
     axes[0].set_xlabel(x_label)
     axes[0].set_ylabel("altitude MSL (km)")
@@ -562,32 +665,16 @@ def make_frame_plot(
 
     field_axis = axes[2] if has_ion_panel else axes[1]
     if has_ion_panel:
-        im1 = axes[1].imshow(
-            ion_log,
-            origin="lower",
-            aspect="auto",
-            extent=extent,
-            cmap=cmap_i,
-            vmin=ion_log_limits[0],
-            vmax=ion_log_limits[1],
-            interpolation="bilinear",
-        )
+        im1 = draw_panel(axes[1], ion_log, cmap=cmap_i,
+                         limits=ion_log_limits, extent=extent)
         axes[1].set_title(DENSITY_PANELS["ion"].title)
         axes[1].set_xlabel(x_label)
         axes[1].set_ylabel("altitude MSL (km)")
         cb1 = fig.colorbar(im1, ax=axes[1])
         cb1.set_label(f"log10 {DENSITY_PANELS['ion'].quantity} density (m^-3)")
 
-    im2 = field_axis.imshow(
-        field_plot,
-        origin="lower",
-        aspect="auto",
-        extent=extent,
-        cmap=config["cmap"],
-        vmin=config["limits"][0],
-        vmax=config["limits"][1],
-        interpolation="bilinear",
-    )
+    im2 = draw_panel(field_axis, field_plot, cmap=config["cmap"],
+                     limits=config["limits"], extent=extent)
     field_axis.set_title(field_title)
     field_axis.set_xlabel(x_label)
     field_axis.set_ylabel("altitude MSL (km)")
@@ -631,21 +718,9 @@ def electron_log_for_plot(electron_density: np.ndarray) -> np.ma.MaskedArray:
 def field_for_panel(field: np.ndarray, initial_field: np.ndarray, panel: str) -> np.ndarray:
     """Field grid as the named panel draws it. One definition, three callers.
 
-    The fraction and delta panels normalise the field CHANGE by the PEAK
-    initial field -- one scalar for the whole frame -- not by each cell's own
-    initial field. A per-cell ratio divides by ~0 wherever the ambient
-    profile has no field, which on this geometry is everything above ~14 km
-    and everything outside the r taper: the panel filled with saturated red
-    and row-to-row stripes there, and every bit of it was division noise
-    rather than screening. AT THE PEAK-FIELD CELL the cell's own initial field
-    IS the peak, so there this is exactly the quantity the panel always
-    showed; the +1 keeps the colour scale centred on no-change. Elsewhere it
-    deliberately is not: a cell whose ambient is half the peak now reads half
-    the screening FRACTION it used to, because the denominator no longer
-    varies with altitude and radius. That is the intent -- the per-cell
-    denominator is what made the taper and the field-free top of the domain
-    unreadable -- but magnitudes are NOT comparable with videos rendered
-    before this change.
+    Fraction and delta panels divide field change by the peak initial field,
+    one scalar for the frame. This avoids division by near-zero ambient cells
+    in the taper and field-free domain top; +1 centres fraction on no change.
     """
     if panel == "abs":
         return field
@@ -663,8 +738,7 @@ def build_segment_plan(segment: dict[str, Any], frame_meta: list[dict[str, Any]]
     # capture_index. The two differ whenever a scheduled capture was skipped
     # (band-boundary steps that coalesce) or the capture is still in flight
     # (mid-run preview), so map capture_index -> row position and drop schedule
-    # entries that were never captured instead of indexing positionally
-    # (capture_index_row_mapping_2026_07).
+    # entries that were never captured; do not index positionally.
     row_by_capture_index = {
         int(row["capture_index"]): position for position, row in enumerate(frame_meta)
     }
@@ -805,81 +879,7 @@ def start_ffmpeg_rawvideo(
     return subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
 
-def radio_waveform_series(input_dir: Path) -> tuple[np.ndarray, np.ndarray, str] | None:
-    """Band-limited far-field radio waveform for the bottom strip panel.
-
-    Reuses the exact recorded-current pipeline
-    (compute_rrea_radio_waveform.py, Dwyer & Cummer 2013 method) on the
-    capture directory's own CSVs. Returns (times_us, E_band_V_per_m, label)
-    or None when the run has no valid reduced CSV or too few samples.
-    Fixed presentation choices: R = 100 km, theta = 90 deg, PEC ground image
-    x2, 1-500 kHz band, 0.5 us derivative smoothing.
-    """
-    try:
-        from compute_rrea_radio_waveform import (
-            boxcar,
-            butterworth_band_mask,
-            current_moment_series,
-            qe_validity,
-            radiated_field,
-            source_context,
-        )
-    except ImportError as exc:
-        print(f"radio waveform panel disabled (import failed: {exc})", file=sys.stderr)
-        return None
-    if not (input_dir / "rrea_reduced.csv").exists():
-        return None
-    try:
-        series = current_moment_series(input_dir, 10)
-    except SystemExit as exc:
-        print(f"radio waveform panel disabled: {exc}", file=sys.stderr)
-        return None
-    dt = float(series["dt_s"])
-    m_smooth = boxcar(series["m_moment"], dt, 0.5e-6)
-    e_raw = radiated_field(m_smooth, dt, 100.0e3, np.pi / 2.0, 2.0)
-    freq = np.fft.rfftfreq(len(e_raw), dt)
-    e_band = np.fft.irfft(
-        np.fft.rfft(e_raw) * butterworth_band_mask(freq, 1.0e3, 5.0e5), n=len(e_raw)
-    )
-    # The fixed band straddles the source-size corner, so state where it falls
-    # for this capture rather than leaving the strip to imply 500 kHz is real.
-    corner_hz = source_context(series, 100.0e3, np.pi / 2.0)["corner_hz"]
-    corner_note = (
-        f"; point-source corner {corner_hz / 1e3:.0f} kHz"
-        if math.isfinite(corner_hz)
-        else ""
-    )
-    # The strip is a radio product, so it carries the field-model scope as a
-    # permanent LABEL rather than the figure scripts' fail-closed gate: the
-    # video deliberately spans the collapse phase, so a gate here would just
-    # be an always-on override baked into the render sbatch.  Report-only and
-    # defensive -- the scope tag must never fail a cluster render.
-    scope_note = ""
-    extents = series.get("capture_extents")
-    if extents:
-        try:
-            qe = qe_validity(
-                series["reduced"], series["source_geometry"],
-                extents["z_max_m"], extents["r_max_m"],
-            )
-        except ValueError:
-            qe = {"available": False}
-        if qe.get("available") and qe["overall_status"] != "WITHIN_QE_ORDERING":
-            scope_note = (
-                "; QE MODEL-SCOPE OUTPUT (collapse-phase timing not established)"
-            )
-    label = (
-        "radio sferic E (V/m): 1-500 kHz, R=100 km, theta=90 deg, ground image x2; "
-        "recorded currents (kinetic e- + positrons + fluid); Dwyer & Cummer 2013"
-        + corner_note
-        + scope_note
-    )
-    return np.asarray(series["t_s"]) * 1.0e6, e_band, label
-
-
-# Which population the video's top strip tracks.  Both species are THIN SLABS
-# (user 2026-08-02: "I always meant for the lightcurves to be thin slabs"),
-# read from the very same CSVs the multiband figure's photon panel draws, so
+# The video's top strip uses the same thin-slab CSVs as the multiband figure, so
 # the two deliverables cannot disagree.  The slab altitudes are per species and
 # live in extract_rrea_band_series.BAND_SPECIES, not here, so there is one
 # owner and no transcribed altitude to drift.
@@ -887,12 +887,7 @@ LIGHTCURVE_SPECIES = ("photon", "electron")
 DEFAULT_LIGHTCURVE_SPECIES = "photon"
 
 
-# A band series that stops short of the frames is as wrong as a missing one,
-# and far harder to see: the strip just ends early while the radio and optical
-# strips -- rebuilt from rrea_reduced.csv every render -- run to the last frame.
-# v14 drew three videos that way, the series frozen 48 us behind the frames,
-# because nothing re-reduced it between renders.  The render sbatch now always
-# does; this is the guard for every other caller.  The tolerance is 1% of the
+# A band series stopping short of the frames is stale. The tolerance is 1% of the
 # rendered span, which absorbs the only legitimate shortfall (a live capture
 # writing a frame or two between the reduction and the render) while rejecting
 # staleness that would misinform.
@@ -907,9 +902,7 @@ def lightcurve_strip_series(
     """Thin-slab population lightcurve for the top strip panel.
 
     Returns (times_us, population, title, y_label), or None when the capture
-    has no slab series -- in which case the strip is DROPPED rather than
-    quietly refilled from some other quantity, which is what made the video
-    and the figure look like they disagreed.  Linear scale (user rule).
+    has no slab series; a missing strip is not replaced with another quantity.
 
     ``frames_end_s`` is the last frame time this render will draw; pass it and
     a series that does not reach it is dropped too, for the same reason.
@@ -961,18 +954,16 @@ def optical_strip_series(
     """337.1 / 777.4 nm optical series for the video's strip panel.
 
     Reuses compute_rrea_optical_emissions.optical_series on the capture
-    directory's own CSVs (same single implementation as the multiband
-    figures). Returns (times_us, blue_337, red_777, label) or None when
-    the capture has no reduced/particle-moment CSVs (synthetic smokes).
+    directory's own CSV. Returns (times_us, blue_337, red_777, label) or None
+    when the capture has no reduced CSV (synthetic smokes).
     Presentation: 337 = degradation term (the solid curve of the figures),
     777 = x/3-band center; the strip is drawn on a LINEAR y scale.
 
     With cloud_scattering the panel switches from source rate (ph/s) to the
     irradiance an observer at observer_alt_m actually records (uW/m^2) after
     cloudscat transport, which is a different quantity on a different scale --
-    the label says which one is being drawn.  The cloud smears the source by
-    O(100 us), so the strip no longer tracks the electron lightcurve frame by
-    frame; that is the physical point of showing it.
+    the label says which one is being drawn. The transported curve uses its
+    absolute observer-arrival time axis.
     """
     try:
         from compute_rrea_optical_emissions import (
@@ -983,7 +974,7 @@ def optical_strip_series(
     if not (input_dir / "rrea_reduced.csv").exists():
         return None
     try:
-        series = optical_series(input_dir, min_frame_macros=10, verbose=False)
+        series = optical_series(input_dir, verbose=False)
     except SystemExit as exc:
         print(f"optical panel disabled: {exc}", file=sys.stderr)
         return None
@@ -994,7 +985,7 @@ def optical_strip_series(
             verbose=False)
         if scattered is not None:
             return (
-                times_us,
+                np.asarray(scattered["t_s"]) * 1.0e6,
                 np.asarray(scattered["irr337_lo"]),
                 np.asarray(scattered["irr777"]),
                 f"optical irradiance at {observer_alt_m/1e3:.0f} km MSL "
@@ -1033,6 +1024,7 @@ def render_plan_to_mp4(
     field_limits: tuple[float, float],
     fraction_limits: tuple[float, float],
     delta_percent_limits: tuple[float, float],
+    field_profile_limit_kvpm: float,
     electron_smooth_sigma: float,
     field_smooth_sigma: float,
     crf: int,
@@ -1041,7 +1033,6 @@ def render_plan_to_mp4(
     style: str,
     lightcurve_inset: bool,
     repair_field_spikes: bool,
-    radio_series: tuple[np.ndarray, np.ndarray, str] | None = None,
     optical_strip: tuple[np.ndarray, np.ndarray, np.ndarray, str] | None = None,
     lightcurve_strip: tuple[np.ndarray, np.ndarray, str] | None = None,
 ) -> None:
@@ -1150,21 +1141,17 @@ def render_plan_to_mp4(
         base_w = 21.5 if ncols == 3 else (15.5 if ncols == 2 else 7.6 * ncols)
         figsize = (base_w + 3.4, 6.2 if ncols == 3 else 6.4)
     else:
-        # Wide per-column budget: the r-z maps are aspect="auto", so extra
-        # width goes straight into the panels (user 2026-07-16: the four
-        # colorbar maps were too narrow / too much dark canvas).
+        # Wide per-column budget because aspect="auto" gives extra width to maps.
         figsize = (10.0 * ncols + 2.6, 6.1 * nrows)
     n_strips = (
         (1 if lightcurve_strip is not None else 0)
-        + (1 if radio_series is not None else 0)
         + (1 if optical_strip is not None else 0)
     )
     lightcurve_axis = None
-    radio_axis = None
     optical_axis = None
     if n_strips:
-        # Extra full-width strips along the bottom, time-synced: N(>=1 MeV)
-        # lightcurve, radio waveform, optical (337.1/777.4 nm) source rates.
+        # Extra full-width strips along the bottom, time-synced: the selected
+        # thin-slab population and optical (337.1/777.4 nm) source rates.
         figsize = (figsize[0], figsize[1] + 1.9 * n_strips)
         fig = plt.figure(figsize=figsize, dpi=dpi, constrained_layout=True)
         gs = fig.add_gridspec(
@@ -1176,9 +1163,6 @@ def render_plan_to_mp4(
         strip_row = nrows
         if lightcurve_strip is not None:
             lightcurve_axis = fig.add_subplot(gs[strip_row, :])
-            strip_row += 1
-        if radio_series is not None:
-            radio_axis = fig.add_subplot(gs[strip_row, :])
             strip_row += 1
         if optical_strip is not None:
             optical_axis = fig.add_subplot(gs[strip_row, :])
@@ -1200,16 +1184,9 @@ def render_plan_to_mp4(
                 continue
             kind = row[j]
             if kind == "electron":
-                im = axis.imshow(
-                    panel_data(kind, electron, densities, field),
-                    origin="lower",
-                    aspect="auto",
-                    extent=extent,
-                    cmap=cmap_e,
-                    vmin=electron_log_limits[0],
-                    vmax=electron_log_limits[1],
-                    interpolation="bilinear",
-                )
+                im = draw_panel(
+                    axis, panel_data(kind, electron, densities, field),
+                    cmap=cmap_e, limits=electron_log_limits, extent=extent)
                 title_obj = axis.set_title(
                     f"Energetic electrons, E >= 1 MeV\nN_view = {first['n_view']:.3e}"
                 )
@@ -1218,32 +1195,20 @@ def render_plan_to_mp4(
             elif kind in DENSITY_PANELS:
                 kind_limits = density_log_limits[kind]
                 panel = DENSITY_PANELS[kind]
-                im = axis.imshow(
-                    panel_data(kind, electron, densities, field),
-                    origin="lower",
-                    aspect="auto",
-                    extent=extent,
-                    cmap=density_cmaps[kind],
-                    vmin=kind_limits[0],
-                    vmax=kind_limits[1],
-                    interpolation="bilinear",
-                )
+                im = draw_panel(
+                    axis, panel_data(kind, electron, densities, field),
+                    cmap=density_cmaps[kind], limits=kind_limits,
+                    extent=extent)
                 axis.set_title(panel.title)
                 title_obj = None
                 fig.colorbar(im, cax=axis.inset_axes([1.012, 0.0, 0.022, 1.0])).set_label(
                     f"log10 {panel.quantity} density (m^-3)")
             else:
                 config = config_by_kind[kind]
-                im = axis.imshow(
-                    panel_data(kind, electron, densities, field),
-                    origin="lower",
-                    aspect="auto",
-                    extent=extent,
-                    cmap=config["cmap"],
-                    vmin=config["limits"][0],
-                    vmax=config["limits"][1],
-                    interpolation="bilinear",
-                )
+                im = draw_panel(
+                    axis, panel_data(kind, electron, densities, field),
+                    cmap=config["cmap"], limits=config["limits"],
+                    extent=extent)
                 title_obj = axis.set_title(
                     f"{config['title_prefix']}\ntime = {first['time_us']:.3f} us"
                 )
@@ -1252,45 +1217,61 @@ def render_plan_to_mp4(
             axis.set_ylabel("altitude MSL (km)")
             artists.append((kind, im, title_obj))
 
-    # Field profile panel: |E|(z) summed along the displayed radius and
-    # normalized by the column count (a radial mean, so the axis stays in
-    # kV/m). With symmetric display the mirrored half duplicates the
-    # physical columns, which leaves the mean unchanged.
-    def radial_profile(values: np.ndarray) -> np.ndarray:
-        return np.nanmean(np.asarray(values, dtype=float), axis=1)
-
+    # Field profile panel: the radial mean and the user-labelled r=0 slice
+    # share one |E| scale. With symmetric display the mirrored half duplicates
+    # the physical columns, leaving the mean unchanged; field_profile_curves
+    # selects the centre-right copy of the first physical radial cell.
     nz_display = field.shape[0]
     dz_km = (extent[3] - extent[2]) / nz_display
     alt_centers_km = extent[2] + (np.arange(nz_display) + 0.5) * dz_km
-    profile_initial = radial_profile(initial_field)
+    profile_initial, profile_axis_initial = field_profile_curves(
+        initial_field,
+        symmetric_radius_display=symmetric_radius_display,
+    )
+    profile_now, profile_axis_now = field_profile_curves(
+        field,
+        symmetric_radius_display=symmetric_radius_display,
+    )
     dark_style = style == "dark"
     profile_axis.plot(
-        profile_initial, alt_centers_km, lw=0.9, ls="--", color="0.6", label="t = 0"
+        profile_initial,
+        alt_centers_km,
+        lw=0.9,
+        ls="--",
+        color="0.6",
+        label="t = 0 radial mean",
     )
     (profile_line,) = profile_axis.plot(
-        radial_profile(field),
+        profile_now,
         alt_centers_km,
         lw=1.4,
         color="#40c4ff" if dark_style else "tab:blue",
-        label="now",
+        label="radial mean now",
     )
-    # The radial mean stays near the ambient large-r field, so the initial
-    # profile sets the scale; 1.5x headroom absorbs transient compression
-    # fronts without a second pass over the frame file.
-    profile_x_max = 1.5 * (float(np.nanmax(profile_initial)) if profile_initial.size else 0.0)
-    profile_axis.set_xlim(0.0, profile_x_max if profile_x_max > 0.0 else 1.0)
+    (axis_profile_line,) = profile_axis.plot(
+        profile_axis_now,
+        alt_centers_km,
+        lw=1.4,
+        color="#ff5252" if dark_style else "tab:red",
+        label="r = 0 now",
+    )
+    # One fixed scale, measured over every captured profile before rendering,
+    # prevents late compression fronts from clipping or making the axis shift.
+    profile_axis.set_xlim(
+        0.0,
+        field_profile_limit_kvpm,
+    )
     profile_axis.set_ylim(extent[2], extent[3])
-    profile_axis.set_xlabel("mean over r of |E| (kV/m)")
+    profile_axis.set_xlabel("|E| (kV/m)")
     profile_axis.set_ylabel("altitude MSL (km)")
-    profile_axis.set_title("Field profile, summed along r\n(shown as radial mean)")
+    profile_axis.set_title("Field magnitude profiles |E|(z)")
     profile_axis.legend(loc="lower right", fontsize=7, framealpha=0.4)
 
     suptitle = fig.suptitle(suptitle_for(first), fontsize=13)
 
     cursor_min_us = None
     cursors: list[Any] = []
-    # The full-width lightcurve strip supersedes the electron-panel inset
-    # (user rule 2026-07-16): draw the inset only when the strip is absent.
+    # Draw the inset only when the full-width lightcurve strip is absent.
     if lightcurve_inset and lightcurve_strip is None:
         times_us = np.array([float(row["time_s"]) * 1.0e6 for row in frame_meta], dtype=float)
         dark = style == "dark"
@@ -1349,15 +1330,21 @@ def render_plan_to_mp4(
             )
         finish_inset(inset, "N >= 1 MeV (linear)")
 
+    strip_time_xlim_us = shared_strip_time_limits_us(
+        None if lightcurve_strip is None else lightcurve_strip[0],
+        None if optical_strip is None else optical_strip[0],
+    ) if lightcurve_strip is not None or optical_strip is not None else None
+
     if lightcurve_axis is not None and lightcurve_strip is not None:
         lc_t_us, lc_n, lc_label, lc_y_label = lightcurve_strip
         dark = style == "dark"
         lightcurve_axis.plot(
             lc_t_us, lc_n, lw=0.8, color="#40c4ff" if dark else "tab:blue"
         )
-        lightcurve_axis.set_xlim(float(lc_t_us[0]), float(lc_t_us[-1]))
+        assert strip_time_xlim_us is not None
+        lightcurve_axis.set_xlim(*strip_time_xlim_us)
         lightcurve_axis.set_ylim(bottom=0.0)
-        if radio_axis is None and optical_axis is None:
+        if optical_axis is None:
             lightcurve_axis.set_xlabel("t (us)", fontsize=8)
         lightcurve_axis.set_ylabel(lc_y_label, fontsize=8)
         lightcurve_axis.tick_params(labelsize=7)
@@ -1366,38 +1353,13 @@ def render_plan_to_mp4(
         cursors.append(
             (
                 lightcurve_axis.axvline(
-                    min(max(first["time_us"], float(lc_t_us[0])), float(lc_t_us[-1])),
+                    min(max(first["time_us"], strip_time_xlim_us[0]), strip_time_xlim_us[1]),
                     lw=0.9,
                     color="white" if dark else "black",
                     alpha=0.85,
                 ),
-                float(lc_t_us[0]),
-                float(lc_t_us[-1]),
-            )
-        )
-
-    if radio_axis is not None and radio_series is not None:
-        radio_t_us, radio_e, radio_label = radio_series
-        dark = style == "dark"
-        radio_axis.plot(radio_t_us, radio_e, lw=0.7, color="#ff7043" if dark else "tab:red")
-        radio_axis.axhline(0.0, lw=0.5, color="0.5", alpha=0.6)
-        radio_axis.set_xlim(float(radio_t_us[0]), float(radio_t_us[-1]))
-        if optical_axis is None:
-            radio_axis.set_xlabel("t (us)", fontsize=8)
-        radio_axis.set_ylabel("E (V/m)", fontsize=8)
-        radio_axis.tick_params(labelsize=7)
-        radio_axis.set_title(radio_label, fontsize=8)
-        radio_axis.grid(alpha=0.2)
-        cursors.append(
-            (
-                radio_axis.axvline(
-                    min(max(first["time_us"], float(radio_t_us[0])), float(radio_t_us[-1])),
-                    lw=0.9,
-                    color="white" if dark else "black",
-                    alpha=0.85,
-                ),
-                float(radio_t_us[0]),
-                float(radio_t_us[-1]),
+                strip_time_xlim_us[0],
+                strip_time_xlim_us[1],
             )
         )
 
@@ -1412,7 +1374,8 @@ def render_plan_to_mp4(
             opt_t_us, opt_777, lw=0.8,
             color="#ef5350" if dark else "tab:red", label="777.4 nm",
         )
-        optical_axis.set_xlim(float(opt_t_us[0]), float(opt_t_us[-1]))
+        assert strip_time_xlim_us is not None
+        optical_axis.set_xlim(*strip_time_xlim_us)
         optical_axis.set_ylim(bottom=0.0)
         optical_axis.set_xlabel("t (us)", fontsize=8)
         optical_axis.set_ylabel("ph/s", fontsize=8)
@@ -1423,22 +1386,17 @@ def render_plan_to_mp4(
         cursors.append(
             (
                 optical_axis.axvline(
-                    min(max(first["time_us"], float(opt_t_us[0])), float(opt_t_us[-1])),
+                    min(max(first["time_us"], strip_time_xlim_us[0]), strip_time_xlim_us[1]),
                     lw=0.9,
                     color="white" if dark else "black",
                     alpha=0.85,
                 ),
-                float(opt_t_us[0]),
-                float(opt_t_us[-1]),
+                strip_time_xlim_us[0],
+                strip_time_xlim_us[1],
             )
         )
 
     fig.canvas.draw()
-    # Do NOT freeze the layout engine here.  Calling fig.set_layout_engine("none")
-    # after this first draw looks like an easy win -- constrained_layout nominally
-    # re-solves the axes tree every draw -- but measured on this render path
-    # (6 panels, dpi 140, 24 frames, 3 interleaved reps after a warmup) it is
-    # 448 -> 560 ms/frame, i.e. 25% SLOWER.  Measure before reinstating it.
     buffer = np.asarray(fig.canvas.buffer_rgba())
     height, width = buffer.shape[0], buffer.shape[1]
     encoder = start_ffmpeg_rawvideo(
@@ -1454,7 +1412,12 @@ def render_plan_to_mp4(
         encoder.stdin.write(buffer.data)
         for entry in plan[1:]:
             electron, densities, field = compose(entry)
-            profile_line.set_data(radial_profile(field), alt_centers_km)
+            profile_now, profile_axis_now = field_profile_curves(
+                field,
+                symmetric_radius_display=symmetric_radius_display,
+            )
+            profile_line.set_data(profile_now, alt_centers_km)
+            axis_profile_line.set_data(profile_axis_now, alt_centers_km)
             for kind, im, title_obj in artists:
                 im.set_data(panel_data(kind, electron, densities, field))
                 if title_obj is None:
@@ -1481,8 +1444,8 @@ def render_plan_to_mp4(
             encoder.stdin.write(buffer.data)
     except BrokenPipeError:
         # ffmpeg exited early; fall through to wait() so its real exit code
-        # (surfaced below) is what the user sees -- not this pipe write, and
-        # not a second BrokenPipeError from close() (review fix 2026-07-21).
+        # (surfaced below) is what the user sees -- not this pipe write or a
+        # second BrokenPipeError from close().
         pass
     finally:
         try:
@@ -1524,9 +1487,8 @@ def _render_output_job(
         for kind, value in (spec.get("density_log_limits")
                             or {"ion": ion_limits}).items()
     }
-    # Built once in render() and carried on the spec; recomputing them here ran
-    # the cloudscat transport once per output job.
-    radio_series = spec.get("radio_series")
+    # The spec carries strips built once in render(), avoiding duplicate
+    # cloudscat work across output jobs.
     optical_strip = spec.get("optical_strip")
     lightcurve_strip = spec.get("lightcurve_strip")
     render_plan_to_mp4(
@@ -1547,6 +1509,7 @@ def _render_output_job(
         field_limits=tuple(spec["field_limits"]),
         fraction_limits=tuple(spec["fraction_limits"]),
         delta_percent_limits=tuple(spec["delta_percent_limits"]),
+        field_profile_limit_kvpm=float(spec["field_profile_limit_kvpm"]),
         electron_smooth_sigma=float(spec["electron_smooth_sigma"]),
         field_smooth_sigma=float(spec["field_smooth_sigma"]),
         crf=int(spec["crf"]),
@@ -1555,7 +1518,6 @@ def _render_output_job(
         style=spec["style"],
         lightcurve_inset=bool(spec["lightcurve_inset"]),
         repair_field_spikes=bool(spec["repair_field_spikes"]),
-        radio_series=radio_series,
         optical_strip=optical_strip,
         lightcurve_strip=lightcurve_strip,
     )
@@ -1685,11 +1647,11 @@ def render(
     field_limits_kvpm_override: tuple[float, float] | None,
     field_fraction_limits_override: tuple[float, float] | None,
     field_delta_percent_limits_override: tuple[float, float] | None,
+    field_profile_limit_kvpm_override: float | None,
 ) -> dict[str, Any]:
     frames, frame_meta, capture_meta, render_map = load_frames(input_dir)
     if cloud_scattering is None:
-        # Derived default (user 2026-07-27): the cloudscat transport costs
-        # ~15 min per uncached case, so mid-run preview snapshots skip it and
+        # Cloud transport is expensive, so mid-run preview snapshots skip it and
         # show the raw source rate; a COMPLETE capture (simulation finished,
         # final render) gets the ER-2 irradiance panel.  Force either way
         # with --cloud-scattering / --no-cloud-scattering.
@@ -1700,12 +1662,8 @@ def render(
                else "OFF (mid-run preview; --cloud-scattering forces it)"),
             file=sys.stderr,
         )
-    # The three strip series depend only on input_dir and cloud_scattering, both
-    # settled by now, but used to be rebuilt inside every render job.  With the
-    # default two segments that ran the ~15 min cloudscat transport twice, and
-    # since run_cached is check-then-act with no lock, two concurrent workers
-    # both missed the cache and wrote the same digest directory.  Compute once.
-    radio_series = radio_waveform_series(input_dir)
+    # The strip series depend only on input_dir and cloud_scattering. Compute
+    # them once before per-segment work; the external cache has no writer lock.
     optical_strip = optical_strip_series(input_dir, cloud_scattering=cloud_scattering)
     lightcurve_strip = lightcurve_strip_series(
         input_dir,
@@ -1714,10 +1672,9 @@ def render(
     )
     output_dir.mkdir(parents=True, exist_ok=True)
     if r_max_display_m is None:
-        # Default display crop (user 2026-07-27): the capture spans the
-        # full domain (full-info mandate), the strong-field region sits
-        # inside the display fraction.  Pass --r-max-display-m (up to the
-        # captured radius) for any other window -- re-render, never rerun.
+        # The capture spans the full domain; the default display crop focuses
+        # on the strong-field region. Pass --r-max-display-m (up to the
+        # captured radius) for another window -- re-render, never rerun.
         r_max_display_m = VIDEO_DISPLAY_DOMAIN_FRACTION * float(
             capture_meta["r_max_m"]
         )
@@ -1750,9 +1707,17 @@ def render(
         or ("abs" in needed_field_kinds and field_limits_kvpm_override is None)
         or ("fraction" in needed_field_kinds and field_fraction_limits_override is None)
         or ("delta" in needed_field_kinds and field_delta_percent_limits_override is None)
+        or field_profile_limit_kvpm_override is None
     )
     if missing_limits:
-        electron_limits, density_limits, field_limits, fraction_limits, delta_percent_limits = compute_limits(
+        (
+            electron_limits,
+            density_limits,
+            field_limits,
+            fraction_limits,
+            delta_percent_limits,
+            field_profile_limit_kvpm,
+        ) = compute_limits(
             frames,
             indices,
             r_slice,
@@ -1766,6 +1731,7 @@ def render(
         field_limits = (0.0, 1.0)
         fraction_limits = (0.9, 1.1)
         delta_percent_limits = (-10.0, 10.0)
+        field_profile_limit_kvpm = 1.0
     if electron_log_limits_override is not None:
         electron_limits = electron_log_limits_override
     if positive_ion_log_limits_override is not None:
@@ -1779,6 +1745,8 @@ def render(
         fraction_limits = field_fraction_limits_override
     if field_delta_percent_limits_override is not None:
         delta_percent_limits = field_delta_percent_limits_override
+    if field_profile_limit_kvpm_override is not None:
+        field_profile_limit_kvpm = field_profile_limit_kvpm_override
     fps = int(render_map.get("fps", 24))
     peak_energetic = max(
         (float(row["total_energetic_weight"]) for row in frame_meta),
@@ -1817,6 +1785,7 @@ def render(
             "field_limits": list(field_limits),
             "fraction_limits": list(fraction_limits),
             "delta_percent_limits": list(delta_percent_limits),
+            "field_profile_limit_kvpm": field_profile_limit_kvpm,
             "electron_smooth_sigma": electron_smooth_sigma,
             "field_smooth_sigma": field_smooth_sigma,
             "crf": crf,
@@ -1826,7 +1795,6 @@ def render(
             "lightcurve_inset": lightcurve_inset,
             "repair_field_spikes": repair_field_spikes,
             "cloud_scattering": cloud_scattering,
-            "radio_series": radio_series,
             "optical_strip": optical_strip,
             "lightcurve_strip": lightcurve_strip,
         }
@@ -1834,9 +1802,7 @@ def render(
     density_row = [kind for kind in density_panels
                    if indices.get(DENSITY_PANELS[kind].source) is not None]
     if layout == "grid":
-        # Wrap into the squarest grid that holds every panel.  With the historic
-        # single ion map that is exactly the old 2x2; adding photon and positron
-        # gives a balanced 3x2 instead of a 4-wide row over two empty cells.
+        # Wrap all selected density and field panels into the nearest-square grid.
         ordered = ["electron"] + density_row + ["abs", "fraction"]
         ncols_grid = math.ceil(math.sqrt(len(ordered)))
         grid_rows = [ordered[start:start + ncols_grid]
@@ -1853,7 +1819,7 @@ def render(
     if not preview_only:
         for panel_name, panels_grid_for_job in panel_jobs:
             if not warp_only:
-                # A video is ONE file (AGENTS.md, "Deliverable outputs"): the
+                # A video is ONE file (deliverable-outputs rule): the
                 # segments concatenate in map order into a single output whose
                 # playback rate follows the capture schedule.  Rendering each
                 # segment to its own file as well drew every frame twice to
@@ -1986,7 +1952,9 @@ def render(
                 "field_limits_kVpm": field_limits_kvpm_override,
                 "field_fraction_limits": field_fraction_limits_override,
                 "field_delta_percent_limits": field_delta_percent_limits_override,
+                "field_profile_limit_kVpm": field_profile_limit_kvpm_override,
             },
+            "field_profile_limit_kVpm": field_profile_limit_kvpm,
         },
         "display_extent": extent,
         "base_display_extent": base_extent,
@@ -2017,16 +1985,10 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input_dir", type=Path)
     parser.add_argument("--output-dir", type=Path)
-    # Opt-in, not opt-out: this DEFLATEs the whole frame stream single-threaded
-    # (60-115 min on a full 137.5 GB capture) and only duplicates data that
-    # video_frames.bin already holds.  As a default it silently tripled the cost
-    # of any hand-run render that forgot to suppress it.
+    # Opt-in because this duplicates the existing compressed frame stream.
     parser.add_argument("--compact-npz", action="store_true")
-    # Default None = VIDEO_DISPLAY_DOMAIN_FRACTION x the captured domain
-    # (user 2026-07-27: the capture always spans the full domain, so the
-    # default display shows the strong-field region; pass any explicit
-    # radius up to the full domain for a different window -- re-render,
-    # never rerun).
+    # None shows VIDEO_DISPLAY_DOMAIN_FRACTION of the captured domain; an
+    # explicit radius changes only the render window.
     parser.add_argument("--r-max-display-m", type=float, default=None)
     parser.add_argument(
         "--symmetric-radius-display",
@@ -2039,16 +2001,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--density-panels", default="ion,photon,positron",
         help="comma-separated density maps to render from "
-        f"{sorted(DENSITY_PANELS)} (default: ion). photon and positron "
+        f"{sorted(DENSITY_PANELS)} (default: %(default)s). photon and positron "
         "are the >= 1 MeV populations, same threshold as the electron map.")
     parser.add_argument(
         "--layout",
         choices=("grid", "row"),
         default="grid",
-        help="Video panel layout. 'grid' (default): one MP4 per segment with a 2x2 "
-        "grid -- electrons and positive ions on top, |E| and field fraction on the "
-        "bottom (--field-panel then only affects preview stills). 'row': legacy "
-        "1x3 row with one MP4 per --field-panel choice.",
+        help="Video panel layout. 'grid' (default) packs the electron map, all "
+        "selected density maps, |E| and field fraction into one near-square MP4 "
+        "per segment. 'row' writes one horizontal MP4 per --field-panel choice.",
     )
     parser.add_argument("--crf", type=int, default=14)
     parser.add_argument("--preset", default="slow")
@@ -2064,16 +2025,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--cloud-scattering", dest="cloud_scattering", action="store_true",
         help="force the optical strip to the irradiance an ER-2 observer "
-             "records after cloudscat cloud transport (uW/m2; ~15 min per "
-             "uncached case)")
+             "records after cloudscat cloud transport (uW/m2)")
     parser.add_argument(
         "--no-cloud-scattering", dest="cloud_scattering", action="store_false",
         help="force the optical strip to the raw source photon rate (ph/s)")
     # Neither flag: derived in render() -- ON when the capture is complete
     # (final render), OFF for a mid-run preview snapshot.
     parser.set_defaults(cloud_scattering=None)
-    # Dark style, light-curve inset, and static-spike repair are the canonical
-    # rendering style.
     parser.add_argument(
         "--time-warp",
         action="store_true",
@@ -2125,6 +2083,14 @@ def parse_args() -> argparse.Namespace:
         "--field-delta-percent-limits",
         help="Fixed percent-change color limits, e.g. '-0.05,0.05'.",
     )
+    parser.add_argument(
+        "--field-profile-limit-kvpm",
+        type=float,
+        help=(
+            "Fixed upper x-axis limit for the |E|(z) profile in kV/m. "
+            "By default it is measured over every captured frame with 50%% headroom."
+        ),
+    )
     args = parser.parse_args()
     if args.output_dir is None:
         args.output_dir = args.input_dir / "rendered_video"
@@ -2138,6 +2104,11 @@ def parse_args() -> argparse.Namespace:
         raise SystemExit("--dpi must be positive")
     if args.jobs < 1:
         raise SystemExit("--jobs must be >= 1")
+    if (
+        args.field_profile_limit_kvpm is not None
+        and args.field_profile_limit_kvpm <= 0.0
+    ):
+        raise SystemExit("--field-profile-limit-kvpm must be positive")
     if args.warp_only:
         args.time_warp = True
     parse_warp_control_points(args.warp_spec, flag_name="--warp-spec")
@@ -2190,6 +2161,7 @@ def main() -> None:
         field_limits_kvpm_override=args.field_limits_kvpm,
         field_fraction_limits_override=args.field_fraction_limits,
         field_delta_percent_limits_override=args.field_delta_percent_limits,
+        field_profile_limit_kvpm_override=args.field_profile_limit_kvpm,
     )
     print(json.dumps(summary, indent=2))
 

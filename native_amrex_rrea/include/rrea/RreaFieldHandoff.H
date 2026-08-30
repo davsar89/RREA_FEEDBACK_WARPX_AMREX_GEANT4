@@ -12,8 +12,8 @@ namespace rrea {
 // Construct the physical face-E fields used by the carrier discretization
 // from cell-centered Er/Ez.  This is the single initialization/recovery path
 // for both the coupled advance and the standalone fluid compatibility API.
-// Evolution solves subsequently replace these values with MLMG's
-// coefficient-consistent physical face fields.
+// The Maxwell advance subsequently replaces these values with its own
+// committed physical face fields; there is no elliptic solve on this path.
 inline void InitializePhysicalFaceElectricField(
     amrex::Array<amrex::MultiFab*, AMREX_SPACEDIM> const& face_field,
     amrex::MultiFab const& er_cell,

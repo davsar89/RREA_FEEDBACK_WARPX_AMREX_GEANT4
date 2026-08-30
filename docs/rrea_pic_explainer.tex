@@ -11,7 +11,6 @@
 \usepackage{booktabs}
 \usepackage{float}
 \usepackage{caption}
-\usepackage{pdflscape}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta,positioning,fit,calc,decorations.pathmorphing}
 \usepackage{hyperref}
@@ -20,11 +19,10 @@
   colorlinks=true,
   linkcolor=blue,
   urlcolor=blue,
-  pdftitle={Simulating RREA with Feedback in an RZ Particle-in-Cell Code,
-    and Getting Radio and Optical Signals Out of It},
+  pdftitle={Simulating RREA with Feedback in an RZ Particle-in-Cell Code},
   pdfauthor={RREA WarpX/AMReX project},
   pdfkeywords={RREA, relativistic feedback, TGF, WarpX, AMReX,
-    particle-in-cell, sferic, photometer}
+    particle-in-cell, photometer}
 }
 
 \setlength{\parindent}{0pt}
@@ -42,12 +40,9 @@
 \colorlet{nativefill}{green!10}
 \colorlet{nativeedge}{green!45!black}
 
-\title{Simulating RREA with Feedback in an RZ Particle-in-Cell Code,\\
-and Getting Radio and Optical Signals Out of It}
+\title{Simulating RREA with Feedback in an RZ Particle-in-Cell Code}
 \author{RREA WarpX/AMReX project}
-\date{August 2026. Describes the E125 capture stopped at
-$172.5\,\mathrm{\mu s}$ on 2026-08-14, the day its low-energy closure was
-re-anchored (Section~\ref{sec:checked}); a corrected rerun is in progress.}
+\date{}
 
 \begin{document}
 \maketitle
@@ -59,14 +54,12 @@ relativistic runaway electron avalanches in a realistic thundercloud field, and
 the pipeline that turns its output into the quantities instruments record.
 Kinetic runaway electrons, positrons and photons are coupled to a low-energy
 fluid whose conductivity discharges the field driving the avalanche, in
-cylindrical symmetry, on the open-source WarpX and AMReX frameworks. Because the
-field solve is electrostatic, radio emission is absent from the simulation and
-is reconstructed afterwards from recorded source currents; about $89\,\%$ of
-that source measures as conduction current in the plasma the avalanche creates,
-not the runaway beam --- a share the closure correction described inside only
-strengthens. Optical emission in the photometer bands is estimated from
-the same low-energy population and transported to the observer through the
-cloud. The scope of this document is that RREA and relativistic feedback are
+cylindrical symmetry, on the open-source WarpX and AMReX frameworks. The field
+solve is Maxwell at finite propagation speed. A closed inset field record
+supports direct off-axis free-space propagation; its exact-axis output is only
+a longitudinal-field diagnostic. Optical emission in the photometer bands is
+driven by the native ion-pair source and transported to the observer through
+the cloud. The scope of this document is that RREA and relativistic feedback are
 assumed familiar; particle-in-cell methods are not. The architecture guide
 remains the reference.
 \end{abstract}
@@ -101,7 +94,7 @@ others every time step.
     \node[box, fill=nativefill, draw=nativeedge, right=11.5mm of ion] (sigma)
       {conductivity $\sigma$\\and current $J$};
     \node[box, fill=warpxfill, draw=warpxedge, right=11.5mm of sigma] (field)
-      {field responds\\(Poisson solve)};
+      {field responds\\(Maxwell solve)};
 
     \draw[arr] (aval) -- (ion);
     \draw[arr] (ion) -- (sigma);
@@ -125,9 +118,9 @@ others every time step.
   \label{fig:loop}
 \end{figure}
 
-In one sentence: \textbf{this is a hybrid kinetic/fluid, electrostatic
+In one sentence: \textbf{this is a hybrid kinetic/fluid, electromagnetic
 particle-in-cell model in cylindrical symmetry}, built on the open-source
-WarpX/AMReX stack, with Monte Carlo photon and electron transport from
+WarpX/AMReX stack, with Monte Carlo charged-particle and photon transport from
 Geant4-anchored interaction tables.
 
 \section{How you solve a physics problem with a PIC code}
@@ -149,8 +142,8 @@ so a simulated particle is never one electron but a weighted sample
     nearby mesh points. The mesh now holds the charge density $\rho$ and the
     current density $J$.
   \item \textbf{Solve.} A field equation is solved \emph{on the mesh}: here,
-    Poisson's equation for the electrostatic potential. This is the global
-    calculation, and where the collective physics happens.
+    Maxwell's equations at finite propagation speed (Section~\ref{sec:hybrid}).
+    This is the global calculation, and where the collective physics happens.
   \item \textbf{Gather.} The field is interpolated from the mesh back to each
     particle's position.
   \item \textbf{Push.} Each particle is advanced by the equation of motion under
@@ -170,19 +163,16 @@ added on top of PIC, it is what PIC \emph{is}, and the work lies in getting all
 the other physics (transport, ionisation, conductivity, feedback carriers) to
 live inside the same loop.
 
-Two constraints come with the method and set the run cost. The cell must resolve
+Two constraints come with the method and set the run cost. The mesh must resolve
 the structures of interest, since anything smaller is invisible to the field
-solve; here the mesh is 5--7\,m, comfortably below the
-$\sim\!100\,\mathrm{m}$ avalanche length at these altitudes. And the time step
-must be small enough that a particle does not cross many cells in one step: at
-2.5\,ns a relativistic electron moves 0.75\,m, well inside a cell. The result is
-that a $200\,\mathrm{\mu s}$ event costs of order $10^4$ core-hours, about two
-weeks of wall-clock on 32 cores, rather than minutes. The causality runs the
-other way round, though, and it is worth being blunt about it: the
-macroparticle budget was chosen so that a run would finish in one to two weeks
-on 32 cores, and everything else follows. That is why this run starts from
-$1000$ seed macroparticles and lets the population grow to a ceiling a little
-above $10^{6}$. Section~\ref{sec:macro} returns to what that choice costs.
+solve; its scale must be compared with the characteristic avalanche length.
+The outer time step
+must likewise keep $c\Delta t$ below the mesh spacing, and quantitative claims
+still require spatial and temporal convergence. Source resolution and the
+electron population-control target are resolved from
+\path{config/rrea_defaults.json}; exact-CIC constraints
+can leave the live count above target when no removable support group exists.
+Section~\ref{sec:macro} returns to what that sampling choice costs.
 
 What PIC is good at: self-consistent collective behaviour, and kinetic
 populations far from thermal equilibrium, both essential here. What it is bad
@@ -192,59 +182,71 @@ Section~\ref{sec:hybrid}.
 
 \section{AMReX and WarpX}
 
-AMReX provides the mesh, its distribution across MPI ranks, and a fast iterative
-(multigrid) solver for Poisson-type equations, which is what a spatially varying
-conductivity needs.
+AMReX provides the mesh, its distribution across MPI ranks, and the array and
+communication primitives used by the explicit Maxwell update.
 WarpX is a PIC code built on AMReX, developed for laser-plasma and accelerator
 modelling, which is why it may be unfamiliar in this field; it supplies the loop
 of Section~\ref{sec:pic} and a well-tested cylindrical (RZ) mode. The RREA
-physics (the Monte Carlo air interactions, the low-energy fluid, the
-conductivity--Poisson solve, the atmosphere profile) is added on top without
+physics (the Monte Carlo air interactions, the low-energy fluid, the field
+solve, the atmosphere profile) is added on top without
 forking either, so both stay upgradeable.
+
+A word on why the field solve is ours rather than WarpX's own electromagnetic
+solver, since that is the obvious question. WarpX's EM loop is bound to its own
+particle push and current deposition, and this model deliberately replaces the
+push: the runaway transport owns each particle's trajectory, so WarpX would
+deposit a path nobody flew. Its RZ material (conductive-medium) update is also
+absent, and conduction is precisely the physics here. What we need instead is
+small: axisymmetry with poloidal currents leaves exactly three field
+components, so the solver is a few hundred lines that read the same face
+currents the fluid already builds.
 
 \section{The macroparticle, and why the population must be managed}
 \label{sec:macro}
 
 A simulated ``particle'' is not one electron. It is a \emph{macroparticle}: a
-sample of phase space carrying a weight, the number of real electrons it
-represents. In the run below, $10^{12}$ real electrons are injected as $1000$
-macroparticles, so one macroparticle stands for about $10^{9}$ real ones.
+sample of phase space carrying a weight, the number of physical particles it
+represents. The production source is a continuous PARMA electron/positron
+column plus its initial stationary population; the schedule assigns weights so
+the sampled macros represent the integrated physical fluence. The selectable
+monoenergetic pulse and Coleman--Dwyer cohort use different normalizations, so
+weights must always be read from the resolved run rather than inferred from a
+remembered seed count.
 
 This is Monte Carlo sampling, not a fudge factor: the macroparticle follows the
 equations of a single real electron, and the weight enters only when quantities
 are summed. Weighting is not a convenience either, it is the only reason the
 problem is computable. TGF, FGF and glow production involve of order $10^{16}$
-runaway electrons and upward, and this run's recorded current moment
-(Section~\ref{sec:radio}) implies about $1.8\times10^{18}$. Following those individually is beyond any foreseeable
+runaway electrons and upward. Following those individually is beyond any foreseeable
 machine by many orders of magnitude: at a few tens of bytes of state each,
 $10^{18}$ particles would occupy tens of exabytes before a single step is taken.
-Sampling the same population with $10^{6}$ macroparticles, each standing for
-$\sim\!10^{12}$ real electrons by late times, is what brings it into reach. The
+Sampling the same population with a finite macroparticle ensemble, each becoming
+much heavier as multiplication proceeds, is what brings it into reach. The
 cost is statistical resolution, since with fewer, heavier macroparticles the
 noise is larger. What weighting does to the physics is a genuine assumption and
 worth stating as one: for quantities that are simply sums over the population
-the mean is unaffected, and that is the limit of what is guaranteed. Once the
-sampled population feeds the nonlinear charge--conductivity--field loop, the
-average of a function is not the function of the average, so the expectation
-that heavy macroparticles leave the answer alone is a hope, checked where it can
-be and assumed where it cannot. Convergence is demonstrated for the seed phase;
-for the collapse phase, which is what the figures below mostly show, it is not.
-The direction is at least unambiguous, since more macroparticles at lower weight
-can only improve the approximation. What is unclear is the level. The budget
-used here is the wall-clock choice of Section~\ref{sec:pic}, nothing more
-principled. Whether sampling at that level reproduces the behaviour of the real $10^{16}$ to
-$10^{19}$ electrons is not known, and no budget has been shown to be
-\emph{sufficient} for the collapse phase. Nor can the question be settled by brute force: those
-populations sit many orders of magnitude beyond the largest machines in
+the estimator can be unbiased, and that is the limit of what is guaranteed.
+Once the sampled population feeds the nonlinear charge--conductivity--field
+loop, the average of a function is not the function of the average. Increasing
+the macro count is expected to reduce sampling error, but sufficiency must be
+established separately for each observable with population-resolution and
+ensemble ladders. No configured target is a universal convergence certificate.
+Nor can the question be settled by brute force: the physical populations sit
+many orders of magnitude beyond the largest machines in
 existence, not merely beyond the one used here, so some level of weighting will
 always stand between the simulation and the real system.
 
 The complication specific to an avalanche is that the population
 \emph{multiplies}, so macroparticle count would grow until memory ran out. When
-the population reaches its ceiling the code performs a \textbf{Russian-roulette
-thinning}, randomly discarding particles and raising the survivors' weights so
-the expected total weight is preserved, rather than aborting. Thinning costs
-statistics; aborting costs the run.
+the population reaches its control band the code performs a
+\textbf{charge-exact stochastic thinning}.  It adjusts weights along the null
+space of the four-cell CIC deposit, eliminating particles while leaving every
+deposited cell charge unchanged in that realization.  Each particle's expected
+weight is preserved, so thinning costs particle/spectral statistics without
+injecting charge noise into the Maxwell field; aborting costs the run. The
+planner groups supports globally over live survivors and staged charged births,
+then validates both charged species and the hard ceilings before changing any
+resampling weight.
 
 One consequence when reading figures: because the sampled population is finite,
 the apparent ``first arrival'' of particles in a thin slab is a sampling floor,
@@ -258,32 +260,26 @@ every quantity is independent of azimuth. The mesh is therefore
 two-dimensional, while the physics (volumes, densities, the field solve) stays
 fully three-dimensional, since each cell is a ring of revolution.
 
-What this buys is decisive. A $10\,\mathrm{km}$-radius, $7\,\mathrm{km}$-tall
-domain at this resolution is a three-dimensional problem of order
-$10^{10}$ cells, out of reach for a $200\,\mathrm{\mu s}$ run with full
-transport. In RZ the same domain is $2000\times1000$ cells, the difference
-between impossible and about two weeks on 32 cores.
+What this buys is decisive. Resolving the same radial extent with a full
+three-dimensional mesh adds the missing azimuthal cells and makes kinetic
+transport impractical. RZ replaces those cells by physically weighted rings,
+making the production calculation tractable.
 
 What it forbids is real: no azimuthal structure, no tilted or off-axis geometry,
 no filamentary channels that break symmetry. The model describes an axisymmetric
 avalanche column.
 
-There is also a consequence that Section~\ref{sec:radio} collects on. Radio
-emission, as that section shows, is set by the net \emph{dipole moment} of the
-currents. In an axisymmetric configuration the radial currents point outward in
-every azimuthal direction at once, so their horizontal dipole moments cancel
-exactly, leaving only the vertical current to radiate at dipole order. (The
-residual ring radiates first at quadrupole order, outside the dipole treatment
-used here.)
+Axisymmetry also makes the exact symmetry axis a radiation null: the transverse
+field components and outward Poynting flux vanish there. This is why the
+on-axis observer diagnostic in Section~\ref{sec:radio} is longitudinal field,
+not radio.
 
 \section{The hybrid: kinetic runaways, fluid low-energy plasma}
 \label{sec:hybrid}
 
 Section~\ref{sec:pic} noted that PIC is bad at carrying enormous numbers of
-low-energy particles. An RREA produces exactly that: at the peak of
-the run below there are $\sim\!10^{5}$ low-energy electrons and $\sim\!10^{7}$
-ions of each sign for every runaway above $1\,\mathrm{MeV}$ (as counted on
-that capture's pre-correction closure --- Section~\ref{sec:checked}). Representing those
+low-energy particles. An RREA produces many more low-energy carriers than
+runaways. Representing those
 as macroparticles would swamp the run, and would be wasteful, because they
 matter almost entirely through the \emph{conductivity} they provide.
 
@@ -313,284 +309,83 @@ photon energy and on the question being asked, so the code privileges none of
 them.
 
 The transport is table-driven: cross sections and secondary-particle
-distributions are precomputed into a frozen table set anchored to Geant4 and
+distributions are precomputed into a versioned table set anchored to Geant4 and
 loaded at run time. One table set serves every altitude because the tables are
 built at a reference density and scaled by the local air density.
 
-\textbf{The field solve.} The fluid's conductivity enters a Poisson solve for
-the electrostatic potential with spatially varying $\sigma$. Two things follow.
-First, this is where the self-limiting behaviour lives: as $\sigma$ rises, the
-current it carries drains the field driving the avalanche, and the avalanche
-self-quenches. Second, and Section~\ref{sec:radio} depends on this,
-\textbf{the simulation is electrostatic} and contains no radiation fields at
-all. The quasi-electrostatic treatment is adequate for the
-\emph{energetics}, and full Maxwell would be far more expensive; but the model's
-own diagnostic shows that during collapse it is well outside the formal
-quasi-electrostatic regime for field \emph{communication} timescales, so
-collapse-phase redistribution timing is model-conditioned rather than
-demonstrated. Either way, the radio signal cannot simply be read off the mesh.
+\textbf{The field solve.} This is where the self-limiting behaviour lives: as
+$\sigma$ rises, the current it carries drains the field driving the avalanche,
+and the avalanche self-quenches. The supported production field equation is
+Maxwell's equations at finite propagation speed. Because the
+avalanche is axisymmetric and every current is poloidal ($J_r$, $J_z$), the
+complete field content is the three-component TM set $(E_r, E_z, B_\theta)$,
+advanced on a staggered Yee mesh by an explicit leapfrog:
+\begin{itemize}
+  \item field changes propagate at $c$, so the collapse timing is computed
+        rather than assumed;
+  \item $B_\theta$ exists and completes the Maxwell TM field state;
+  \item conduction enters through the same face currents that move the fluid
+        carriers, so the screening current in the field equation and the
+        continuity current are one object; both subcycle together when
+        conductivity shortens the screening time, while the outer step stays fixed.
+\end{itemize}
+Three practical points. The solver advances the \emph{scattered} field over
+the static thundercloud background, so the imposed ambient profile need not be
+re-established every step. The outer boundaries are
+first-order Silver--M\"uller absorbers, so outgoing waves leave rather than
+reflect. And Gauss's law is monitored, not enforced: with continuity-consistent
+currents the discrete $\nabla\!\cdot\!(\nabla\times)$ vanishes identically, so
+any drift in the monitor is a real unclosed charge channel and is reported as
+such. There is no selectable quasi-static production branch.
 
-\textbf{A standing rule about profiles.} Fields and densities always follow a
-realistic atmospheric profile, here an NRLMSISE-00 sounding, never a constant.
+\textbf{A standing rule about profiles.} Scientific production and campaign
+captures use the altitude-dependent field and NRLMSISE-00 density profiles,
+never a constant-atmosphere substitute. Small component tests may use constant
+fields or densities to isolate a known limit.
 Avalanche length and multiplication vary strongly with altitude, so a
 constant-density, constant-field calculation answers a different question.
 
-\section{The worked example run}
+\section{How to read a production capture}
 \label{sec:run}
 
-Everything below comes from a single production capture. It was stopped,
-deliberately, at $172.5$ of its planned $200\,\mathrm{\mu s}$, when its
-low-energy closure was shown to be mis-anchored (Section~\ref{sec:checked});
-continuing would have compounded a known error. Its figures remain the best
-complete record of the event's arc; a rerun on the corrected closure is in
-progress.
+Every capture is an evolving numerical experiment, not a reference answer.
+The resolved source, geometry, profiles, population policy and numerical
+controls are recorded with the run; \path{config/rrea_defaults.json} owns the
+fresh-run defaults. Interpret population, current, field and observer
+diagnostics together, and check conservation, convergence and the stated model
+scope rather than comparing with a historical capture.
 
-\begin{center}
-\begin{tabular}{@{}ll@{}}
-\toprule
-Peak ambient field $E_0$ & $125\,\mathrm{kV/m}$, tapered radially from
-  $2$ to $10\,\mathrm{km}$ \\
-Peak field vs local threshold & $\approx 1.8\times E_{\mathrm{th}}$ at
-  $13\,\mathrm{km}$ ($1.6\times$ at 12, $2.0\times$ at 14; 284 convention) \\
-Domain & $r \le 10\,\mathrm{km}$ ($2000$ cells), $z$ spanning
-  $9$--$16\,\mathrm{km}$ MSL ($1000$ cells) \\
-Atmosphere & NRLMSISE-00 sounding; density-scaled transport \\
-Time step / stop time & $2.5\,\mathrm{ns}$ / $200\,\mathrm{\mu s}$ \\
-Reached & $172.5\,\mathrm{\mu s}$ of $200$ (stopped 2026-08-14; see text) \\
-Seeding & $1000$ macroparticles at $1\,\mathrm{MeV}$, $10^{12}$ real
-  electrons \\
-Population control & target $10^{6}$ electron macroparticles, roulette above
-  $1.25\times10^{6}$ \\
-Execution & 32 MPI ranks in checkpointed $12\,\mathrm{h}$ legs;
-  of order $10^{4}$ core-hours \\
-\bottomrule
-\end{tabular}
-\end{center}
+The standard video places six $r$--$z$ maps beside one altitude profile axis.
+The gray dashed curve is the initial radial-mean $|E|$, blue is the current
+radial mean, and red is the current first-cell curve labelled $r=0$. The maps show energetic
+electrons, positive ions, photons, positrons, absolute field magnitude and
+field change relative to the ambient peak. Fixed colour/profile scales make
+the temporal evolution directly comparable.
 
-Figure~\ref{fig:frames} shows three moments. Read together they give the arc of
-the event: the avalanche builds along the high-field column, the ion population
-and its conductivity accumulate behind it, and the field is visibly eroded where
-that conductivity is greatest. The record ends mid-quench, and two facts
-should not be conflated: the avalanche is genuinely consuming the field that
-drives it --- nothing in the physics was switched off --- but the record ends
-at $172.5\,\mathrm{\mu s}$ because the run was stopped. It is a quench in
-progress, not a completed collapse: at the last captured sample the runaway
-population is still falling on trend and the conduction current is still a
-third of its peak.
-
-\begin{figure}[p]
-  \centering
-  \includegraphics[width=\textwidth]{figures/frame_early.png}\\[2pt]
-  \includegraphics[width=\textwidth]{figures/frame_peak.png}\\[2pt]
-  \includegraphics[width=\textwidth]{figures/frame_late.png}
-  \caption{The same diagnostics at $t = 4.03$, $45.17$ and
-  $150.10\,\mathrm{\mu s}$ (top to bottom). Far left: the radially averaged
-  field plotted against altitude, with the dashed curve the initial profile and
-  the solid curve the current one, the clearest view of the field being eroded.
-  Then, left to right: runaway electrons, positive ions, photons (top row);
-  positrons, $|E|$, and the field change relative to the ambient peak (bottom
-  row). The four species maps are $\log_{10}$ densities; all panels share
-  their colour scales across the three times, which is what makes them
-  comparable. In the
-  field-change panel blue is depletion and the red lobe beneath it is the
-  compensating enhancement pushed ahead of the discharged region. Display is
-  cropped to $r \le 4\,\mathrm{km}$; the domain extends to $10\,\mathrm{km}$.}
-  \label{fig:frames}
-\end{figure}
-
-\section{Radio: getting a waveform out of an electrostatic simulation}
+\section{Radio and field-change observables}
 \label{sec:radio}
 
-This is the step with the least precedent, so it is built up rather than quoted.
+The existing Maxwell TM solver records the scattered
+$(E_r,E_z,B_\theta)$ field on a closed surface inside its absorbing boundary.
+\path{scripts/compute_rrea_em_radio.py} evaluates that surface at an observer
+on the symmetry axis. The result is useful, but it is \emph{not radio}: for an
+axisymmetric source, $E_r=B_\theta=0$ on the axis and the outward Poynting flux
+there is exactly zero. The surviving $E_z$ is a longitudinal Coulomb/induction
+field suitable for a nadir field-mill diagnostic.
 
-\subsection*{The puzzle}
+For a nonzero horizontal observer offset the same script evaluates the full
+vector Love-equivalence surface integral by azimuthal quadrature and reports
+$\mathbf E$, $\mathbf B$, Poynting flux, an EFCM plate projection and optional
+unit-gain nominal channel responses. This is the direct finite-source
+free-space observable; ground, ionosphere, terrain and calibrated antenna gain
+are outside scope.
 
-The simulation solves Poisson's equation. There are no radiation fields in it
-anywhere, no propagating wave, nothing falling off as $1/R$. Yet we want to say
-what a VLF/LF receiver on the ground, or an instrument on an aircraft, would
-have recorded. Where can that come from?
-
-\subsection*{The resolution}
-
-A receiver does not detect ``the simulation''. It detects the field produced by
-\emph{source currents}, propagated to where the receiver sits. Those currents
-are exactly what the simulation records, not reconstructed or inferred but
-written out as a diagnostic at every step. So the radiation can be built
-afterwards, without ever putting radiation into the simulation. This is the
-standard post-hoc source-current estimate (Dwyer \& Cummer, \emph{JGR} 118,
-3769, 2013).
-
-Nor is it circular. The energy leaving as radiation is utterly negligible for
-the dynamics, which is precisely why the electrostatic solve is
-legitimate, while being enormous compared with what a receiver
-$100\,\mathrm{km}$ away needs to detect. Neglecting it in the solve and
-reconstructing it afterwards are consistent for that reason.
-
-\subsection*{What quantity to use: the current moment}
-
-For a compact source the radiated field does not depend on the detailed current
-distribution, only on its integral. The relevant quantity is the \textbf{current
-moment}
-\[
-  M(t) \;=\; \int J_z \, \mathrm{d}V \qquad [\mathrm{A\,m}],
-\]
-the current times the length over which it flows. Here
-Section~\ref{sec:rz} pays off: axisymmetry cancels the radial contribution, so
-one scalar function of time carries the entire radio source. $M(t)$ is recorded
-separated into its physical contributions: runaway electrons, positrons, and
-fluid conduction current.
-
-``Compact'' means two separate things, and both bite below: small compared with
-the \emph{distance} to the observer (geometric), and small compared with the
-\emph{wavelength} of interest (spectral).
-
-\subsection*{What actually radiates}
-
-That decomposition gives a result worth stating on its own. At the peak of the
-event, \textbf{about $89\,\%$ of the current moment is fluid conduction
-current}, not the runaway beam. The runaway electrons are the engine; the radio
-signature is dominated by conduction current in the plasma they created, which
-is why the low-energy fluid of Section~\ref{sec:hybrid} carries the radio
-observable and not just the particle budget. The share is closure-dependent:
-at matched early times it rises from $\sim\!85\,\%$ here to $\sim\!96\,\%$ on
-the corrected anchors (Section~\ref{sec:checked}); the corrected peak-phase
-share is not yet measured.
-
-\subsection*{The geometry, stated once}
-
-Three observers appear below, and they are all the same campaign.
-$R$ is the source-to-observer distance and $\theta$ the angle from the vertical
-(dipole) axis. The emission-weighted source altitude is $12.6\,\mathrm{km}$
-MSL (the column spans several kilometres about it), and every distance and
-angle below follows from that one number. The aircraft
-is the ER-2 at $20\,\mathrm{km}$ MSL: directly overhead ($\theta = 0$,
-$R = 7.4\,\mathrm{km}$) for the field mills and the optical panels, and
-$5\,\mathrm{km}$ ahead along its heading ($\theta = 34^\circ$,
-$R = 8.9\,\mathrm{km}$) for the field-change meter. The third is a ground
-receiver $100\,\mathrm{km}$ away ($\theta \approx 97^\circ$).
-
-\subsection*{Near field and far field}
-
-Writing $p(t) = \int M \,\mathrm{d}t$ for the accumulated charge moment,
-evaluated at the retarded time $t - R/c$:
-\begin{align*}
-  E_\theta &= \frac{\sin\theta}{4\pi\epsilon_0}
-    \left[\underbrace{\frac{p}{R^3}}_{\text{electrostatic}}
-     + \underbrace{\frac{M}{cR^2}}_{\text{induction}}\right]
-    + \underbrace{\frac{\mu_0\sin\theta}{4\pi R}\dot M}_{\text{radiation}}, &
-  E_r &= \frac{2\cos\theta}{4\pi\epsilon_0}
-    \left[\frac{p}{R^3} + \frac{M}{cR^2}\right].
-\end{align*}
-The three terms fall off at different rates, so which dominates depends on
-distance \emph{measured in wavelengths}, on $R/c$ against the timescale of the
-feature, not on $R$ alone:
-
-\begin{itemize}\itemsep2pt
-  \item The ground receiver at $100\,\mathrm{km}$ is far field for everything in
-    this record. It sees the radiation term, following $\dot M$, the
-    \emph{rate of change} of the current moment. Its field is also augmented by
-    an exact factor of two, because a perfectly conducting ground provides an
-    image dipole that is co-directed and equidistant, so the two add in phase.
-  \item The aircraft at $R \approx 9\,\mathrm{km}$ has $R/c = 30\,\mathrm{\mu
-    s}$, comparable with the event's own timescales. Its slow channel is
-    dominated by the electrostatic term, following the \emph{accumulated} charge
-    moment $p$, physically the build-up and collapse of charge rather than a
-    pulse, while the fast channel retains real induction and radiation content.
-\end{itemize}
-
-These are genuinely different calculations, not one evaluated at two distances,
-and both are served by a single implementation so they cannot drift apart.
-
-\subsection*{Where a point dipole stops being acceptable}
-
-The expressions assume a source small compared with $R$. At $100\,\mathrm{km}$
-that is comfortable. For an aircraft at $R \approx 9\,\mathrm{km}$ observing a
-column several kilometres long it is not: the point-dipole error parameter
-$(L/R)^2$ is of \emph{order unity}, $0.61$ here. Since the electrostatic term
-varies as $R^{-3}$, and $R$ ranges over roughly $6.4$--$12\,\mathrm{km}$ across
-the source, that term varies by a factor of about seven from one end of the
-column to the other.
-
-The aircraft panels therefore resolve the source along the vertical axis into
-bins, each with its own distance, angle and retardation. We call this a
-$z$-resolved line dipole; the name is ours, not a standard model. It is still
-\emph{collapsed radially}, with each bin's current placed on the axis, and that
-radial collapse is the binding approximation, accounting for most of the
-residual source-size smearing. Resolving $z$ removes the largest error; it does
-not remove the limiting one.
-
-\subsection*{Instrument models}
-
-Two aircraft instruments are modelled explicitly, because a raw field is not what
-an instrument records:
-
-\begin{itemize}\itemsep2pt
-  \item The \textbf{electric-field-change meter (EFCM)} of the ALOFT campaign,
-    whose slow and fast channels are single-pole RC high-passes with different
-    time constants, applied causally. What is plotted is a field-equivalent
-    instrument response with unit gain, not volts or counts. The sensor is a
-    flat plate whose normal points along the aircraft heading (Kochkin et al.,
-    \emph{JGR Atmospheres} 126, 2021), which has an \emph{exact null} for a
-    vertical dipole directly below it: a nadir reading of zero is geometry, not
-    a prediction of no signal.
-  \item \textbf{Field mills} (part of the Lightning Instrument Package, LIP),
-    which read the vertical field at nadir, where the radiation term vanishes
-    identically and a $50$-sample-per-second instrument records the whole
-    event as a single quasi-static step.
-\end{itemize}
-
-\subsection*{Saying which part of the answer to trust}
-
-A reconstruction is only as good as its assumptions, and these fail at
-predictable places, so the figures compute and print their own limits:
-
-\begin{itemize}\itemsep2pt
-  \item \textbf{The fully contributing interval.} Different parts of the source
-    have different travel times, so near the start and end of the record the sum
-    is incomplete. Outside the interval over which every part of the source has
-    contributed, the traces are \emph{masked} rather than extrapolated:
-    $10.6$--$164.2\,\mathrm{\mu s}$ for the field-change channels, which is why
-    those panels span a shorter time axis than the rest.
-  \item \textbf{The source-size corner}, meaning the frequency above which the
-    source is no longer compact against a wavelength and a point-source
-    treatment overestimates the emission. Computed from the run's own measured
-    source dimensions, it is about $15\,\mathrm{kHz}$ at the aircraft, far below
-    the instrument's nominal bandwidth. The honest statement is that the model,
-    not the instrument, sets the usable band.
-  \item \textbf{The record floor.} Nothing slower than one over the record
-    length is resolved, so a long instrument time constant is metadata about the
-    hardware, not a demonstrated measurement.
-\end{itemize}
-
-Two caveats on the ground panels specifically: propagation is idealised as free
-space plus a perfect-conductor image, with no Earth--ionosphere waveguide and no
-finite ground conductivity, which is the dominant limitation there; and the
-common axis in Figure~\ref{fig:radio} is \emph{source} time, with light travel
-not applied, so panels are aligned at the source and not at their arrivals
-($R/c$ is $30\,\mathrm{\mu s}$ for the aircraft against $336\,\mathrm{\mu s}$ for
-the ground receiver).
-
-\begin{landscape}
-\begin{figure}[p]
-  \centering
-  % lscape already swaps \textwidth/\textheight inside the rotated page, so
-  % \linewidth IS the full 9 in here.  Do not "fix" it to \textheight.
-  \includegraphics[width=\linewidth]{figures/radio_multiband_print.png}
-  \caption{Radio and optical observables from the worked run, all against
-  \emph{source} time. Left column: the runaway-electron and photon populations
-  in a thin slab at $13\,\mathrm{km}$, then the optical source rates and the
-  irradiance at the aircraft (free-space and cloud-scattered). Right column: the
-  two field-change channels, the field mill, the ground LF and VLF waveforms,
-  and the amplitude spectrum. Each panel title carries the geometry and the band
-  over which that panel is trustworthy; the bottom-left block carries the
-  method and normalisation notes. Note the two field-change panels span a
-  shorter time axis than the rest: that is the fully contributing interval, not
-  missing data. Absolute amplitudes scale with this run's seed normalisation,
-  which implies $1.8\times10^{18}$ runaways, $4$--$5$ times the
-  $4\times10^{17}$ of an average TGF (Dwyer \& Cummer 2013).}
-  \label{fig:radio}
-\end{figure}
-\end{landscape}
+The standard multiband figure is a complementary model-scope product. It draws
+thin-slab electron/photon populations, optical source rates, z-resolved
+line-source EFCM/LIP fields and current-moment ground LF/VLF curves. The
+remaining radial-collapse error is captioned on the figure; samples outside the
+supported retardation window are blanked rather than drawn, and that window is
+reported on stdout. It must not be confused with the direct Huygens field.
 
 \section{Optical: where the 337.1 and 777.4\,nm light comes from}
 
@@ -610,15 +405,17 @@ is cross-checked against the independently tallied transport energy loss.
 
 \textbf{The field-driven term} is an enhancement: fluid electrons re-accelerated
 by the local field excite N$_2$ directly. It is a \emph{scenario, not a bound},
-and the reason is worth stating: the published table anchoring it does not
-extend down to the reduced fields this simulation actually operates at, so
-essentially all of the applied enhancement comes from interpolating between zero
-and the table's lowest point, a range the source data does not constrain. The
-error runs both ways: averaging a steeply rising function over a mixture of
-fields understates it, while a sharp turn-on near threshold would make it an
-overestimate. The correction of Section~\ref{sec:checked} raises the fluid
-electron density roughly sevenfold and this term with it; the degradation
-term, tied to the kinetic ion-pair tally, is untouched.
+and the reason is worth stating: the published table anchoring it barely
+overlaps the reduced fields this simulation actually operates at. Rather than
+invent an anchor below the table, the code switches the enhancement off there
+--- below the table's lowest point the factor is exactly one, with no
+extrapolation. Whether the enhancement matters is therefore measured from each
+capture's realized $E/N$ and source weighting rather than carried forward from
+another field amplitude. Where it does apply, the error runs both ways:
+averaging a steeply rising function over a mixture of fields understates it,
+while a sharp turn-on near threshold would make it an overestimate. The
+degradation term, tied to the kinetic ion-pair tally, is independent of all
+this.
 
 \textbf{777.4\,nm must not be read as a TGF prediction.} There is no leader in
 this simulation, and real instruments see strong 777.4\,nm emission from hot
@@ -626,62 +423,37 @@ leader channels. What the model produces is a cold-discharge floor. (The line
 itself is atomic oxygen, produced here by dissociative excitation of O$_2$ and
 heavily quenched at these altitudes; it is not a nitrogen band.)
 
-\textbf{Getting the light to the observer} needs one step the radio side does
-not: the atmosphere is not transparent to it. Photons are transported from
+\textbf{Getting the light to the observer} requires atmospheric transport.
+Photons are transported from
 source to observer through the thundercloud by Monte Carlo radiative transfer
-(\emph{cloudscat}), projected by default to the ER-2 at $20\,\mathrm{km}$
-overhead. \textbf{The assumed cloud top dominates this result and must always be
-quoted}: the figures here use $16\,\mathrm{km}$, which buries the
-$12.6\,\mathrm{km}$ source some $3.5\,\mathrm{km}$ deep. A
-$12\,\mathrm{km}$ top instead would give roughly six times the peak irradiance
-and a delay of microseconds rather than the $\sim\!150\,\mathrm{\mu s}$ seen
-here. The scattered light being delayed is therefore a property of the assumed
-cloud, not a bare physical fact; that the scattered fluence can \emph{exceed}
-the free-space value is genuinely physical, since scattering redirects into the
-line of sight light that would otherwise have missed the observer.
+(\emph{cloudscat}) to the configured observer. \textbf{The assumed cloud top dominates this result and must always be
+quoted} together with the capture's measured emission-weighted source
+altitude. Their separation sets the optical depth, delay and pulse width; no
+lag or peak ratio from another capture is portable. The scattered light being
+delayed is therefore a property of the assumed cloud, not a bare physical fact;
+that the scattered fluence can \emph{exceed} the free-space value is genuinely
+physical, since scattering redirects into the line of sight light that would
+otherwise have missed the observer.
 
 \section{What is checked, and what is not}
 \label{sec:checked}
 
-\textbf{What is checked.} A test suite pins the numerical pipeline, though it
-should be said plainly that those tests are internal-consistency checks (that
-the code implements the intended expressions, and that algebraic identities such
-as rotation invariance hold), not comparisons against nature. Two checks reach
-further. The scattering samplers are verified against closed forms evaluated
-in the check itself (M\o ller CDF, full Bhabha cross-section, Heitler
-spectrum, Klein--Nishina moments, Sauter--Gavrila quadrature), with
-bremsstrahlung against a Geant4 holdout never used to fit the shipped tables.
-And the low-energy closure's two constants are locked by a regression gate
-that re-derives its target from published swarm data at check time --- de
-Urquijo et al.'s measured drift and attachment data (\emph{J. Phys.\ D} 57,
-125205; the shipped pair is its $10\,\mathrm{Td}$ dry-air row), with
-Dutton's drift tables (\emph{J.\ Phys.\ Chem.\ Ref.\ Data} 4, 577, 1975;
-theory-flagged below $26\,\mathrm{Td}$) and Dwyer \& Cummer corroborating
-from outside that lineage --- rather than comparing the configuration against
-a copy of itself.
+\textbf{What is checked.} The focused tests pin governing equations,
+dimensions, conservation, causality, limiting cases and production-path
+wiring. Transport samplers are compared with analytic distributions and
+independent Geant4 holdouts not used to fit the runtime tables. The low-energy
+closure checks primary-source dry-air rows from Milloy, Hegerberg--Reid,
+Morrow--Lowke, Dutton and de~Urquijo, including the thermal limit, tensor
+diffusion and the exclusion of humid attachment values.
 
-That gate exists because it failed. The closure this capture ran on carried an
-attachment rate anchored at zero field and a mobility anchored near
-$50\,\mathrm{Td}$, both applied to a plasma operating at
-$3$--$18\,\mathrm{Td}$ --- together suppressing the electron conductivity by
-roughly an order of magnitude, one-signed. That is why the capture was stopped
-(Section~\ref{sec:run}). The corrected constants (attachment
-$1.0\times10^{8} \to 1.5\times10^{7}\,\mathrm{s^{-1}}$ at STP, reduced
-mobility $0.05 \to 0.076\,\mathrm{m^2/V\,s}$) quench the driving field
-substantially harder, and the rerun now in progress carries a sensitivity scan
-over the published anchor ranges.
-
-\textbf{What is not checked.} There is no comparison anywhere against measured
-data: no observed TGF lightcurve, photometer trace or sferic. A framework
-exists for comparing the model's multiplication against the classical
-Coleman--Dwyer avalanche-length prescription (\emph{GRL} 33, L21813, 2006),
-integrated over the real altitude
-profile and benchmarked against both threshold conventions in circulation
-($276$ and $284\,\mathrm{kV/m}$). That campaign covers fields below
-$120\,\mathrm{kV/m}$ over the first $10\,\mathrm{\mu s}$, so \textbf{the run
-shown here has not been benchmarked against it}, and where feedback matters the
-model is expected to exceed a pure-RREA prescription anyway, so agreement would
-not be the right success criterion.
+\textbf{What is not checked.} No observed TGF lightcurve, calibrated
+photometer trace or measured sferic is treated as ground truth. The
+Coleman--Dwyer avalanche-length prescription provides an independent
+pure-RREA comparison over the real altitude profile and both 276/284-kV/m
+threshold conventions, but feedback-enabled results need not reproduce it.
+Confidence in the unexplored full system comes from conservation, convergence,
+causality, parameter sensitivity and agreement in the sub-regimes that do have
+external anchors.
 
 \textbf{What the model does not contain}, stated plainly:
 
@@ -689,34 +461,29 @@ not be the right success criterion.
   \item No leader and no streamer-scale channel, which bounds the optical
     interpretation above.
   \item No geomagnetic field, and no azimuthal structure (Section~\ref{sec:rz}).
-  \item A low-energy fluid closure with constant (field-independent)
-    mobilities, no diffusion and no detachment. With the anchor error of
-    Section~\ref{sec:checked} corrected, the remaining structure --- the
-    missing field dependence (worth $\sim\!1.8\times$ on mobility over the
-    operating band, and up to $\sim\!9\times$ on attachment in the screened
-    core) and the untested ion coefficients --- is the leading uncertainty on
-    the headline result, which the sensitivity scan is intended to bound.
-    The figures in \emph{this} document predate the correction.
-  \item Quasi-electrostatic field communication, which the model's own
-    diagnostic shows is violated during collapse.
-  \item A dipole reconstruction that collapses the source radially, with an
-    open-boundary closure for charge leaving the domain.
-  \item A $\sim\!2\,\%$ bias in multiplication rate from the finite time step,
-    and macroparticle convergence demonstrated for the seed phase but not yet
-    for the collapse phase.
+  \item No coherent Rayleigh scattering in the kinetic gamma-ray
+    transport: it is excluded deliberately, so near-cut angular transport and
+    the relativistic-feedback path carry that scope. This is separate from the
+    optional optical CloudScat calculation, which includes atmospheric
+    Rayleigh scattering unless explicitly disabled.
+  \item Cold-cloud and humidity corrections to the room-temperature dry-air
+    electron closure, and species-resolved ion chemistry. The production table
+    spans the zero-field asymptote through 100~Td for mobility, two-/three-body
+    attachment and tensor diffusion; the two ion mobilities remain lumped,
+    detachment is zero, and $E/N>100$~Td is forbidden because low-energy
+    field ionisation is absent. The material advance selects internal substeps
+    from conduction, diffusion and reaction stiffness and uses symmetric
+    half-reaction/transport--Maxwell/half-reaction ordering with midpoint-field
+    Joule work.
+  \item Charged transport is first order in the outer particle step, and no
+    single macroparticle target is known to converge every nonlinear collapse
+    observable. Timestep, population-resolution and ensemble ladders remain
+    necessary for quantitative claims.
   \item Apparent onsets in thin-slab lightcurves are sampling floors, not
     physical arrival fronts; and those curves are populations inside a slab,
     never a flux through it.
-  \item Absolute amplitudes scale with a run's seed normalisation. Ratios,
-    timing and shapes are the robust outputs; a quoted current moment is not a
-    prediction of any particular observed event.
+  \item Absolute optical amplitudes scale with a run's seed normalisation.
 \end{itemize}
-
-A modulation of the runaway population on a few-microsecond scale is present in
-the records, visible as the ripple on the electron lightcurve in
-Figure~\ref{fig:radio}, and is under investigation. It is not an artefact of
-the population control, but its mechanism is not established and none is
-asserted here.
 
 \vspace{0.5em}
 \hrule

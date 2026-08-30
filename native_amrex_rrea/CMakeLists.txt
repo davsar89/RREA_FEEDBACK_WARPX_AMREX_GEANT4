@@ -8,6 +8,11 @@ if(NOT TARGET AMReX::amrex)
     find_package(AMReX REQUIRED)
 endif()
 
+# The production transport tables ship as RREATBL containers (see
+# include/rrea/RreaTableContainer.H); inflating them is the only use.  The
+# WarpX overlay already links zlib for the video-v4 frame codec.
+find_package(ZLIB REQUIRED)
+
 option(
     RREA_AMREX_ENABLE_IPO
     "Build the standalone RREA library/probes with interprocedural optimization"
@@ -51,7 +56,6 @@ function(rrea_require_target_ipo target_name)
 endfunction()
 
 add_library(rrea_amrex_field_solver STATIC
-    src/ConductivityPoissonSolver.cpp
     src/RreaAltitudeProfile.cpp
     src/RreaEventAccumulator.cpp
     src/RreaFieldInitializer.cpp
@@ -73,6 +77,7 @@ target_include_directories(rrea_amrex_field_solver
 target_link_libraries(rrea_amrex_field_solver
     PUBLIC
         AMReX::amrex
+        ZLIB::ZLIB
 )
 
 target_compile_features(rrea_amrex_field_solver PUBLIC cxx_std_17)
@@ -88,20 +93,19 @@ option(RREA_AMREX_BUILD_TESTS "Build lightweight RREA AMReX smoke tests" OFF)
 option(RREA_AMREX_INSTALL "Install the RREA AMReX overlay library" ON)
 
 if(RREA_AMREX_BUILD_TESTS)
-    # Register the smokes with ctest. Before this they were build-only targets
-    # that nothing invoked -- not CMake, not a script, not the cluster launchers
-    # -- so they protected the code only when a human remembered to run them by
-    # hand. That is how a sampler with a 40x error shipped.
+    # Register equation- and component-level native smokes.  The prepared
+    # WarpX top level enables CTest and separately registers a real
+    # production-executable continuity test.
     enable_testing()
 
-    set(RREA_SMOKE_MANIFEST
-        "${CMAKE_CURRENT_SOURCE_DIR}/../rrea_transport_tables/schema6/production/manifest.json"
+    set(RREA_SMOKE_CONFIG
+        "${CMAKE_CURRENT_SOURCE_DIR}/../rrea_transport_tables/schema6/production/transport_physics.json"
         CACHE FILEPATH
-        "Frozen schema-6 manifest handed to the smokes that load transport tables")
+        "Schema-6 transport configuration handed to table-loading smokes")
 
-    # These two read the manifest from argv[1]; every other smoke takes no
+    # These two read transport_physics.json from argv[1]; every other smoke takes no
     # arguments and treats an unexpected one as a usage error.
-    set(RREA_MANIFEST_SMOKES
+    set(RREA_CONFIG_SMOKES
         rrea_interaction_tables_smoke
         rrea_scattering_sampler_smoke
     )
@@ -119,33 +123,67 @@ if(RREA_AMREX_BUILD_TESTS)
                 rrea_amrex_field_solver
         )
         target_compile_features(${name} PRIVATE cxx_std_17)
-        if(${name} IN_LIST RREA_MANIFEST_SMOKES)
-            add_test(NAME ${name} COMMAND ${name} "${RREA_SMOKE_MANIFEST}")
+        if(${name} IN_LIST RREA_CONFIG_SMOKES)
+            add_test(NAME ${name} COMMAND ${name} "${RREA_SMOKE_CONFIG}")
         else()
             add_test(NAME ${name} COMMAND ${name})
         endif()
     endfunction()
 
     rrea_add_smoke(rrea_seed_schedule_smoke src/RreaSeedScheduleSmoke.cpp)
+    rrea_add_smoke(rrea_table_container_smoke src/RreaTableContainerSmoke.cpp)
     rrea_add_smoke(rrea_interaction_tables_smoke src/RreaInteractionTablesSmoke.cpp)
-    rrea_add_smoke(rrea_pair_empirical_contract_smoke src/RreaPairEmpiricalContractSmoke.cpp)
     rrea_add_smoke(rrea_transport_path_smoke src/RreaTransportPathSmoke.cpp)
     rrea_add_smoke(rrea_gauss_legendre8_smoke src/RreaGaussLegendre8Smoke.cpp)
     rrea_add_smoke(rrea_altitude_profile_smoke src/RreaAltitudeProfileSmoke.cpp)
     rrea_add_smoke(rrea_field_gather_stencil_smoke src/RreaFieldGatherStencilSmoke.cpp)
-    rrea_add_smoke(rrea_field_handoff_smoke src/RreaFieldHandoffSmoke.cpp)
     rrea_add_smoke(rrea_secondary_group_smoke src/RreaSecondaryGroupSmoke.cpp)
-    rrea_add_smoke(rrea_transport_work_graph_smoke
-        warpx_overlay/Source/Rrea/RreaTransportWorkGraphSmoke.cpp)
     rrea_add_smoke(rrea_charged_interleave_smoke
         warpx_overlay/Source/Rrea/RreaChargedInterleaveSmoke.cpp)
     rrea_add_smoke(rrea_low_energy_fluid_smoke src/LowEnergyFluidStateSmoke.cpp)
-    rrea_add_smoke(rrea_conductivity_poisson_smoke src/ConductivityPoissonSolverSmoke.cpp)
-    rrea_add_smoke(rrea_periodic_conductivity_poisson_smoke
-        src/PeriodicConductivityPoissonSmoke.cpp)
+    rrea_add_smoke(rrea_low_energy_face_transport_smoke
+        src/LowEnergyFluidFaceTransportSmoke.cpp)
+    rrea_add_smoke(rrea_segment_deposition_smoke src/RreaSegmentDepositionSmoke.cpp)
+    rrea_add_smoke(rrea_maxwell_tm_rz_smoke src/RreaMaxwellTMRZSmoke.cpp)
     rrea_add_smoke(rrea_amrex_advance_smoke src/RreaAmrexAdvanceSmoke.cpp)
     rrea_add_smoke(rrea_scattering_sampler_smoke src/RreaScatteringSamplerSmoke.cpp)
     rrea_add_smoke(rrea_event_accumulator_smoke src/RreaEventAccumulatorSmoke.cpp)
+    rrea_add_smoke(rrea_reduced_observables_smoke src/RreaReducedObservablesSmoke.cpp)
+
+    if(AMReX_MPI AND MPIEXEC_EXECUTABLE)
+        add_test(
+            NAME rrea_low_energy_face_transport_mpi4
+            COMMAND
+                ${MPIEXEC_EXECUTABLE} --map-by :OVERSUBSCRIBE
+                ${MPIEXEC_NUMPROC_FLAG} 4
+                ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:rrea_low_energy_face_transport_smoke>
+                ${MPIEXEC_POSTFLAGS}
+        )
+        set_tests_properties(
+            rrea_low_energy_face_transport_mpi4
+            PROPERTIES
+                ENVIRONMENT "OMP_NUM_THREADS=1"
+                PROCESSORS 4
+                TIMEOUT 120
+        )
+        add_test(
+            NAME rrea_amrex_advance_mpi4
+            COMMAND
+                ${MPIEXEC_EXECUTABLE} --map-by :OVERSUBSCRIBE
+                ${MPIEXEC_NUMPROC_FLAG} 4
+                ${MPIEXEC_PREFLAGS}
+                $<TARGET_FILE:rrea_amrex_advance_smoke>
+                ${MPIEXEC_POSTFLAGS}
+        )
+        set_tests_properties(
+            rrea_amrex_advance_mpi4
+            PROPERTIES
+                ENVIRONMENT "OMP_NUM_THREADS=1"
+                PROCESSORS 4
+                TIMEOUT 120
+        )
+    endif()
 
     # A CLI printer rather than a test: it asserts nothing, so it is built and
     # carries the representative IPO check but is never registered with ctest.
@@ -173,25 +211,21 @@ if(RREA_AMREX_BUILD_TESTS)
     target_compile_features(rrea_rng_endpoint_smoke PRIVATE cxx_std_17)
     add_test(NAME rrea_rng_endpoint_smoke COMMAND rrea_rng_endpoint_smoke)
 
-    # Checkpoint JSON scanners: standalone (no AMReX) like the RNG endpoint
-    # smoke, so the restart-gate parser pins run anywhere.
-    add_executable(rrea_checkpoint_json_smoke src/RreaCheckpointJsonSmoke.cpp)
-    target_include_directories(rrea_checkpoint_json_smoke
+    # Charge-exact population thinning is another standalone primitive.  Link
+    # only the counter RNG used for endpoint selection; no AMReX state is
+    # needed to test the four deposited CIC moments and estimator contract.
+    add_executable(rrea_cic_resample_smoke
+        src/RreaCicResampleSmoke.cpp
+        warpx_overlay/Source/Rrea/RreaRng.cpp
+    )
+    target_include_directories(rrea_cic_resample_smoke
         PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/warpx_overlay/Source/Rrea
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
-    target_compile_features(rrea_checkpoint_json_smoke PRIVATE cxx_std_17)
-    add_test(NAME rrea_checkpoint_json_smoke COMMAND rrea_checkpoint_json_smoke)
+    target_compile_features(rrea_cic_resample_smoke PRIVATE cxx_std_17)
+    add_test(NAME rrea_cic_resample_smoke COMMAND rrea_cic_resample_smoke)
 
-    # Rank-count fold behind the restart-epoch escalation: standalone (no
-    # AMReX) like the JSON smoke, so the fold arithmetic pins run anywhere.
-    add_executable(rrea_checkpoint_relayout_smoke src/RreaCheckpointRelayoutSmoke.cpp)
-    target_include_directories(rrea_checkpoint_relayout_smoke
-        PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/warpx_overlay/Source/Rrea
-    )
-    target_compile_features(rrea_checkpoint_relayout_smoke PRIVATE cxx_std_17)
-    add_test(NAME rrea_checkpoint_relayout_smoke COMMAND rrea_checkpoint_relayout_smoke)
 endif()
 
 if(RREA_AMREX_INSTALL)

@@ -4,8 +4,8 @@
 This script is intentionally deterministic and refuses to modify the pristine
 upstream WarpX checkout.  It copies WarpX into a build source directory, copies
 native_amrex_rrea/warpx_overlay/Source/Rrea into that tree, and applies
-small CMake/source hooks so the custom conductivity-Poisson solve can replace
-WarpX's default electrostatic Poisson update when rrea.enable=1.
+small CMake/source hooks so RREA's Maxwell field evolution owns the WarpX
+field callback when rrea.enable=1.
 """
 
 from __future__ import annotations
@@ -30,6 +30,15 @@ def parse_args() -> argparse.Namespace:
         "--force",
         action="store_true",
         help="Remove an existing prepared output directory before copying.",
+    )
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help=(
+            "Re-copy Source/Rrea and re-apply the (idempotent) hook patches "
+            "onto an existing prepared tree without re-copying WarpX, so an "
+            "incremental cmake --build suffices."
+        ),
     )
     return parser.parse_args()
 
@@ -77,6 +86,9 @@ def patch_top_cmake(cmake_path: Path) -> None:
     overlay_block = f"""{BEGIN_MARKER}
 set(RREA_AMREX_OVERLAY "" CACHE PATH "Path to native_amrex_rrea overlay")
 if(RREA_AMREX_OVERLAY)
+    if(RREA_AMREX_BUILD_TESTS)
+        enable_testing()
+    endif()
     set(RREA_AMREX_INSTALL OFF CACHE BOOL "Install standalone RREA package" FORCE)
     add_subdirectory(${{RREA_AMREX_OVERLAY}} ${{CMAKE_BINARY_DIR}}/rrea_amrex_overlay)
 endif()
@@ -86,6 +98,21 @@ endif()
     if BEGIN_MARKER not in text:
         needle = "add_subdirectory(Source/ablastr)\n"
         replace_once(cmake_path, needle, overlay_block + needle)
+
+    # enable_testing() in a subdirectory alone leaves root ctest reporting
+    # zero tests, so expose native tests at the WarpX top level.
+    text = cmake_path.read_text(encoding="utf-8")
+    old_overlay_start = """if(RREA_AMREX_OVERLAY)
+    set(RREA_AMREX_INSTALL OFF CACHE BOOL "Install standalone RREA package" FORCE)
+"""
+    new_overlay_start = """if(RREA_AMREX_OVERLAY)
+    if(RREA_AMREX_BUILD_TESTS)
+        enable_testing()
+    endif()
+    set(RREA_AMREX_INSTALL OFF CACHE BOOL "Install standalone RREA package" FORCE)
+"""
+    if old_overlay_start in text:
+        replace_once(cmake_path, old_overlay_start, new_overlay_start)
 
     text = cmake_path.read_text(encoding="utf-8")
     source_block = f"""    {BEGIN_MARKER}
@@ -97,6 +124,96 @@ endif()
     if "add_subdirectory(Source/Rrea)" not in text:
         needle = "    add_subdirectory(Source/FieldSolver)\n"
         replace_once(cmake_path, needle, needle + source_block)
+
+    text = cmake_path.read_text(encoding="utf-8")
+    runtime_test_marker = "# BEGIN RREA PRODUCTION EXECUTABLE TEST"
+    runtime_test_end_marker = "# END RREA PRODUCTION EXECUTABLE TEST"
+    runtime_test_block = f"""
+{runtime_test_marker}
+if(RREA_AMREX_OVERLAY AND RREA_AMREX_BUILD_TESTS)
+    set(RREA_PROJECT_ROOT "${{RREA_AMREX_OVERLAY}}/..")
+    set(
+        RREA_PRODUCTION_TRANSPORT_CONFIG
+        "${{RREA_PROJECT_ROOT}}/rrea_transport_tables/schema6/production/transport_physics.json"
+        CACHE FILEPATH "Transport configuration for the production Apply test")
+    set(RREA_WARPX_TEST_DIR "${{CMAKE_BINARY_DIR}}/rrea_warpx_test")
+    file(MAKE_DIRECTORY
+        "${{RREA_WARPX_TEST_DIR}}/actual_continuity"
+        "${{RREA_WARPX_TEST_DIR}}/transport_apply")
+    add_test(
+        NAME rrea_warpx_actual_continuity
+        COMMAND ${{CMAKE_COMMAND}}
+            "-DWARPX_EXE=$<TARGET_FILE:app_rz>"
+            "-DINPUT=${{RREA_PROJECT_ROOT}}/cases/rrea/amrex_smoke/actual_continuity/inputs"
+            "-DOUTPUT_DIR=${{RREA_WARPX_TEST_DIR}}/actual_continuity"
+            "-DWORKING_DIR=${{RREA_PROJECT_ROOT}}"
+            "-DPASS_REGEX=RREA_ACTUAL_CONTINUITY_FIXTURE_PASS"
+            -P "${{RREA_AMREX_OVERLAY}}/cmake/RunWarpXSmoke.cmake"
+    )
+    set_tests_properties(
+        rrea_warpx_actual_continuity
+        PROPERTIES
+            WORKING_DIRECTORY "${{RREA_PROJECT_ROOT}}"
+            ENVIRONMENT "OMP_NUM_THREADS=2"
+            TIMEOUT 120
+    )
+    if(WarpX_MPI AND MPIEXEC_EXECUTABLE)
+        add_test(
+            NAME rrea_warpx_actual_continuity_mpi4
+            COMMAND ${{CMAKE_COMMAND}}
+                "-DWARPX_EXE=$<TARGET_FILE:app_rz>"
+                "-DINPUT=${{RREA_PROJECT_ROOT}}/cases/rrea/amrex_smoke/actual_continuity/inputs"
+                "-DOUTPUT_DIR=${{RREA_WARPX_TEST_DIR}}/actual_continuity_mpi4"
+                "-DWORKING_DIR=${{RREA_PROJECT_ROOT}}"
+                "-DPASS_REGEX=RREA_ACTUAL_CONTINUITY_FIXTURE_PASS"
+                "-DMPIEXEC=${{MPIEXEC_EXECUTABLE}}"
+                "-DMPI_NUMPROC_FLAG=${{MPIEXEC_NUMPROC_FLAG}}"
+                "-DMPI_NUMPROCS=4"
+                -P "${{RREA_AMREX_OVERLAY}}/cmake/RunWarpXSmoke.cmake"
+        )
+        set_tests_properties(
+            rrea_warpx_actual_continuity_mpi4
+            PROPERTIES
+                WORKING_DIRECTORY "${{RREA_PROJECT_ROOT}}"
+                ENVIRONMENT "OMP_NUM_THREADS=1"
+                PROCESSORS 4
+                TIMEOUT 120
+        )
+    endif()
+    add_test(
+        NAME rrea_warpx_transport_apply
+        COMMAND ${{CMAKE_COMMAND}}
+            "-DWARPX_EXE=$<TARGET_FILE:app_rz>"
+            "-DINPUT=${{RREA_PROJECT_ROOT}}/cases/rrea/amrex_smoke/transport_apply/inputs"
+            "-DOUTPUT_DIR=${{RREA_WARPX_TEST_DIR}}/transport_apply"
+            "-DWORKING_DIR=${{RREA_PROJECT_ROOT}}"
+            "-DPASS_REGEX=RREA Maxwell field advance"
+            "-DTRANSPORT_CONFIG=${{RREA_PRODUCTION_TRANSPORT_CONFIG}}"
+            "-DSEED_SCHEDULE=${{RREA_PROJECT_ROOT}}/cases/rrea/amrex_smoke/transport_apply/one_seed.csv"
+            -P "${{RREA_AMREX_OVERLAY}}/cmake/RunWarpXSmoke.cmake"
+    )
+    set_tests_properties(
+        rrea_warpx_transport_apply
+        PROPERTIES
+            WORKING_DIRECTORY "${{RREA_PROJECT_ROOT}}"
+            ENVIRONMENT "OMP_NUM_THREADS=2"
+            TIMEOUT 120
+    )
+endif()
+{runtime_test_end_marker}
+"""
+    text = cmake_path.read_text(encoding="utf-8")
+    if runtime_test_marker not in text:
+        cmake_path.write_text(text + runtime_test_block, encoding="utf-8")
+    else:
+        begin = text.index(runtime_test_marker)
+        end = text.index(runtime_test_end_marker, begin) + len(
+            runtime_test_end_marker
+        )
+        cmake_path.write_text(
+            text[:begin] + runtime_test_block.strip() + text[end:],
+            encoding="utf-8",
+        )
 
 
 def patch_space_charge_solver(path: Path) -> None:
@@ -214,7 +331,7 @@ def patch_evolve(path: Path) -> None:
         position = text.find(marker)
         if position < 0:
             raise SystemExit(
-                f"Could not certify RREA evolution ordering in {path}: "
+                f"Could not verify RREA evolution ordering in {path}: "
                 f"missing {marker!r}"
             )
         positions.append(position)
@@ -337,6 +454,40 @@ def patch_checkpoint_reader(path: Path) -> None:
     replace_once(path, needle, replacement)
 
 
+# The RZ staggering of E/J is the foundation every Maxwell-side mapping is
+# designed against; the
+# facts were verified directly in the pinned 26.06 source (WarpX.cpp, the
+# WARPX_DIM_XZ/RZ branch) and the fluid faces are built by surroundingNodes,
+# so fluid radial flux sits at Jz's staggering and axial at Jr's. If an
+# upstream bump ever moves these, source preparation must fail loudly, not
+# build a subtly misaligned coupling.
+RZ_STAGGERING_MARKER = "defined(WARPX_DIM_XZ) || defined(WARPX_DIM_RZ)"
+RZ_STAGGERING_PINS = (
+    "Ex_nodal_flag = IntVect(0,1);",
+    "Ey_nodal_flag = IntVect(1,1);",
+    "Ez_nodal_flag = IntVect(1,0);",
+    "jx_nodal_flag = IntVect(0,1);",
+    "jy_nodal_flag = IntVect(1,1);",
+    "jz_nodal_flag = IntVect(1,0);",
+)
+
+
+def verify_rz_staggering(warpx_source: Path) -> None:
+    source = warpx_source / "Source" / "WarpX.cpp"
+    text = source.read_text(encoding="utf-8", errors="replace")
+    if RZ_STAGGERING_MARKER not in text:
+        raise SystemExit(f"RZ staggering branch not found in {source}")
+    start = text.index(RZ_STAGGERING_MARKER)
+    block = text[start:start + 900]
+    for pin in RZ_STAGGERING_PINS:
+        if pin not in block:
+            raise SystemExit(
+                f"upstream RZ staggering changed ({pin!r} not found in "
+                f"{source}); every RREA field mapping was designed against "
+                "the pinned layout -- re-verify before building"
+            )
+
+
 def copy_overlay(overlay_dir: Path, output_dir: Path) -> None:
     overlay_source = overlay_dir / "warpx_overlay" / "Source" / "Rrea"
     if not overlay_source.is_dir():
@@ -357,6 +508,7 @@ def main() -> None:
         raise SystemExit(f"Not a WarpX source tree: {warpx_source}")
     if not (overlay_dir / "CMakeLists.txt").is_file():
         raise SystemExit(f"Not a native_amrex_rrea overlay tree: {overlay_dir}")
+    verify_rz_staggering(warpx_source)
 
     # --force removes output_dir recursively; never allow it to contain (or
     # live inside) an input tree, or the pristine sources would be deleted or
@@ -374,7 +526,13 @@ def main() -> None:
                 f"Refusing --output-dir {output_dir}: it is nested inside the {label} tree"
             )
 
-    copy_tree(warpx_source, output_dir, args.force)
+    if args.refresh:
+        if not (output_dir / "CMakeLists.txt").is_file():
+            raise SystemExit(
+                f"--refresh needs an existing prepared tree at {output_dir}"
+            )
+    else:
+        copy_tree(warpx_source, output_dir, args.force)
     copy_overlay(overlay_dir, output_dir)
     patch_top_cmake(output_dir / "CMakeLists.txt")
     patch_warpx_header(output_dir / "Source" / "WarpX.H")

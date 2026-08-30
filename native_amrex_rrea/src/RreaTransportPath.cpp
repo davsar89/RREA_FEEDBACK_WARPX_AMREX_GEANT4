@@ -154,16 +154,7 @@ RreaTransportPathSegment ClipRzTransportPath(
     if (a > amrex::Real(0.0)) {
         amrex::Real const b = amrex::Real(2.0)
             * (result.start_x_m * dx + result.start_y_m * dy);
-        // radial_exit_root_classification_2026_07: the previous logic probed
-        // the point 128 eps of FRACTION past each root and required it to be
-        // outside by more than the absolute position tolerance.  The radial
-        // excess that develops over 128 eps of fraction is |d r/d f| * 128 eps
-        // — for any chord whose radial extent is much smaller than the domain
-        // scale this is orders below tol, so NO radial exit was ever retained:
-        // chords sailed through r_hi with in_domain_end_fraction = 1 and
-        // interaction points were sampled outside the domain (observed as an
-        // out-of-domain Compton continuation start in the photon-absorption
-        // fixture).  Classify each root exactly instead: d(r^2)/df = 2 a f + b
+        // Classify each root from d(r^2)/df = 2 a f + b, which
         // is positive when the chord moves outward, so a crossing of the outer
         // cylinder is an exit iff the derivative is positive there (and of an
         // inner cylinder iff negative).  A grazing tangency (zero derivative)

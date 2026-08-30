@@ -1,107 +1,22 @@
-"""Optical emissions (337.1 nm N2 2P and 777.4 nm OI) from a profiled-video capture.
+"""Optical source and CloudScat observer curves for one RREA capture.
 
-Physics (Xu, Celestin & Pasko, JGR 120, 1355, 2015, doi:10.1002/2014JA020425;
-repo copy docs/papers/optical_emissions_Xu.pdf): TGF-scale electron avalanches excite air
-molecules mainly through the huge population of low-energy secondary
-electrons.  Two source terms:
+The 337.1-nm baseline is the Rosado dry-air fluorescence yield, scaled by
+local pressure and temperature.  Xu et al.'s 300--430-nm enhancement is kept
+only as a heuristic scenario inside its published domain (E/N >= 16 Td);
+below 16 Td the baseline is used unchanged.  The 777.4-nm estimate remains an
+order-of-magnitude cold-air scenario.
 
-* DEGRADATION term (dominant in this simulation's regime): every ionizing
-  collision cascade converts a fixed fraction of the deposited energy into
-  fluorescence, independent of the ambient field.  This is exactly the
-  air-fluorescence yield measured for cosmic-ray showers: for the 337.1 nm
-  band (N2 C3Pi_u -> B3Pi_g, 2P(0,0)) the world average is
-  7.04 +/- 0.24 photons/MeV at 800 hPa, 293 K, dry air (Rosado et al.,
-  arXiv:1103.2022; AIRFLY absolute measurement 7.9 +/- 2.0, arXiv:0812.3649),
-  with collisional quenching FY(P,T) = Y0 / (1 + P/P'(T)), P'(293 K) =
-  15.9 hPa and P'(T) ~ T^0.86 (AIRFLY; see fy337_ph_per_mev).  Water-vapour
-  quenching is strong (P'_H2O = 1.28 hPa) but negligible above ~5 km and is
-  not modeled.  The engine's reduced CSV records the cumulative
-  ion-pair count (N_cumulative_e_created) every diag interval; deposited
-  energy = pairs * W_air (33.97 eV/pair) -- verified against the engine's own
-  transport_energy_loss_eV ledger (~39 eV/pair incl. bremsstrahlung; the
-  script prints the ratio and warns if it drifts).
+The native positive-ion creation source supplies both the ion-pair rate and
+its source-weighted altitude.  Positive-ion density changes are deliberately
+not used: drift or recombination can change a density without creating light.
 
-* FIELD-DRIVEN term: fluid electrons re-accelerated by the local field excite
-  N2(C3Pi_u) directly (threshold 11.03 eV).  Xu et al. quantify the total
-  (field + degradation) yield per runaway electron per meter at ground
-  pressure: 6.2, 10.7, 38.3 photons/m (300-430 nm) at E/N = 16, 46.5, 70 Td.
-  Dividing by the pure degradation floor (dE/dx = 0.22 MeV/m at STP times the
-  quenched 300-430 nm yield) gives an enhancement factor f(E/N) that this
-  script interpolates and applies as a field-enhancement ESTIMATE for the
-  337 nm band, with E/N built from the capture's recorded ambient peak field
-  (profile_e0_peak_v_per_m in the reduced CSV) times the ne_low-weighted
-  screened-field fraction.
-
-  r337_lo/r337_hi are SCENARIOS, not rigorous bounds, and the error runs BOTH
-  ways.  Xu integrates local EEDF-dependent excitation and quenched
-  excited-state populations in space; this script multiplies the global
-  transient pair-deposition rate by the steady homogeneous-RREA yield ratio
-  at ONE mean E/N and ONE mean altitude.
-    - UNDER: f is convex, so evaluating at the mean field understates the
-      mean of f over a field mixture (Jensen): a 50/50 mix of 0 and 69.9 Td
-      has mean enhancement 6.0 while f(34.95 Td) = 2.5.
-    - OVER: the 0 Td anchor is our normalization convenience, NOT a Xu
-      calculation.  Xu's lowest RREA point is 16 Td while production E/N
-      sits near 12-15 Td, so essentially ALL of the applied enhancement
-      comes from log-linear interpolation across the unconstrained 0-16 Td
-      segment.  The runaway threshold is 10.4 Td (Xu's 2.8 kV/cm at ground
-      density); a steep turn-on near it would make log-linear overstate f.
-  E/N also mixes two spatial reductions: the field fraction is ne_low-weighted
-  over the whole profile_active z-band, while n_m3 is a point value at the
-  beam mean altitude.  If the capture lacks the ne_low-weighted field-fraction
-  diagnostic the enhancement is NOT applied (f = 1, r337_hi = r337_lo) rather
-  than assuming an unscreened field.
-
-* 777.4 nm (OI 3p5P -> 3s5S, the second ASIM/MMIA photometer band) is NOT a
-  nitrogen fluorescence band and is NOT covered by Xu et al. -- this is an
-  independent order-of-magnitude model: in cold (leaderless) discharges the
-  band comes from dissociative excitation of O2, sigma = 4.23e-18 cm^2 at
-  100 eV (Erdman & Zipf, JGR 92, 1987).  Excitations per ion pair ~ x_O2 *
-  sigma_777 / sigma_ion_air ~ 3.5e-3, heavily quenched (A = 3.69e7 1/s vs
-  collisional quenching at ~5.9e-10 / 9.4e-10 cm^3/s by N2/O2 -- O(3p3P)
-  TALIF proxies from Niemi et al. 2005, standing in for the target O(3p5P)
-  state).  The displayed x/3 band is a NOMINAL spread: the single-energy
-  (100 eV) cross-section ratio applied to the broad degradation spectrum and
-  the proxy quenching coefficients carry uncertainty that may exceed it.
-  A weak 777.4 nm output relative to 337 nm is still the expected physics:
-  MMIA sees strong 777.4 only from hot leader channels, which this RREA
-  simulation does not contain (Heumesser et al., GRL 48, 2021).
-
-Emission altitude: quenching/density/E-over-N are evaluated at the mean z of
-the ENERGETIC electrons (the video diagnostic's energy threshold), while the
-337 nm emitters follow the low-energy ionization volume (Xu Fig. 5: half of
-N2(C) production is by electrons below ~13 eV).  The two are cross-checked at
-runtime against the instantaneous ionization-weighted altitude derived from the
-recorded positive-ion center of mass (positive ions sit where ionization
-happened).  A warning is printed if the offset exceeds 300 m.
-
-Radiative transfer to the observer IS modelled, by default: the source rates
-are handed to cloudscat (scripts/rrea_cloud_scattering.py) for Mie + Rayleigh
-transport through the ALOFT thundercloud, and the irradiance panel shows that
-beside the free-space source/(4 pi d^2) reference.  This is where the model
-departs from Xu et al., who stop at the source (their section 2.2).
-
-How much it matters depends steeply on where the source sits relative to
-cloud top, which is therefore a flag (--cloud-top-km) and is printed on the
-figure.  E125 emits at 12.0-12.4 km.  Against cloudscat's shipped 12 km top
-the source is essentially OUTSIDE the cloud, the direct beam survives, and
-the effect is small (+3 to +7 us delay, FWHM 25 -> 30 us).  The default here
-is a 16 km top, ordinary for the deep convection ALOFT flew over, which puts
-the source ~4 km inside: the Mie mean free path is ~16 m, so that is a few
-hundred optical depths, the direct beam is extinguished and the observed
-pulse becomes a diffusion tail.  Neither is "the" answer -- state the top.
-
-Both irradiance curves are plotted on SOURCE time: the geometric light travel
-(25 us at the ER-2, four times the scattering delay) is removed from the
-transported curve so it is comparable to the free-space one and to the radio
-panels, and any residual lag is genuinely scattering.
---no-cloud-scattering restores the free-space-only panel.  Sub-eV and
-quenching caveats are unchanged.
+CloudScat is used unchanged.  Its observer timeline is retained as absolute
+arrival time, including each source bin's own propagation delay.  No global
+emission-weighted travel-time shift is applied.
 """
 
 from __future__ import annotations
 
-import argparse
 import csv
 import json
 import math
@@ -122,10 +37,13 @@ from compute_rrea_radio_waveform import (
     read_csv_rows,
 )
 from rrea_video_contract import dedup_reduced_rows_by_step
+from rrea_profiled_atmosphere import ALTITUDE_AT_Z0_M
 
 # ---------------------------------------------------------------------------
 # Constants (provenance in the module docstring)
-W_AIR_EV = 33.97  # eV per ion pair in air (ICRU 31)
+# Keep numerically identical to rrea::mean_energy_per_ion_pair_air_eV; the
+# native constant owns the physics and this analysis copy only converts units.
+W_AIR_EV = 33.97  # eV per ion pair in dry air, ICRU Report 31 (1979)
 K_BOLTZ = 1.380649e-23  # J/K
 X_N2 = 0.7809
 X_O2 = 0.2095
@@ -144,11 +62,9 @@ FRACTION_337_OF_300_430 = 0.353
 DEDX_STP_MEV_PER_M = 0.220
 
 # Xu et al. (2015) section 4.1: total fluorescence photons (300-430 nm,
-# quenched, ground pressure) per runaway electron per meter in steady RREA at
-# E/N = 16, 46.5, 70 Td.  The 0 Td anchor is the field-free degradation floor
-# dE/dx(STP) * FY_300-430(1013 hPa), derived from this script's own 337 nm
-# yield model below so the two cannot drift apart (~3.48 ph/m).
-XU_EN_TD = np.array([0.0, 16.0, 46.5, 69.9])
+# quenched, ground pressure) per runaway electron per meter in steady RREA.
+# Xu's first point is 16 Td; there is deliberately no invented 0-Td anchor.
+XU_EN_TD = np.array([16.0, 46.5, 69.9])
 
 # 777.4 nm OI multiplet
 SIGMA_777_CM2 = 4.23e-18  # e + O2 -> O(3p5P), 100 eV (Erdman & Zipf 1987)
@@ -168,22 +84,38 @@ def load_reduced(path: Path) -> dict:
     def col(key: str) -> np.ndarray:
         return np.nan_to_num(np.array([as_float(r, key, 0.0) for r in ordered]))
 
+    required_source_columns = (
+        "ion_pair_source_weight_cumulative",
+        "ion_pair_source_z_weighted_m_cumulative",
+    )
+    missing = [key for key in required_source_columns if key not in ordered[0]]
+    if missing:
+        raise SystemExit(
+            f"{path} predates the native optical source observable; missing "
+            + ", ".join(missing)
+        )
+    source_weight = np.array([
+        as_float(row, "ion_pair_source_weight_cumulative") for row in ordered
+    ])
+    source_z_weighted = np.array([
+        as_float(row, "ion_pair_source_z_weighted_m_cumulative")
+        for row in ordered
+    ])
+    if (not np.all(np.isfinite(source_weight))
+            or np.any(np.diff(source_weight) < 0.0)
+            or not np.all(np.isfinite(source_z_weighted))):
+        raise SystemExit(f"{path}: cumulative native ion-pair source is invalid")
+
     out = {
         "time_s": time_s,
-        "n_pairs_cum": col("N_cumulative_e_created"),
+        "ion_pair_source_weight_cumulative": source_weight,
+        "ion_pair_source_z_weighted_m_cumulative": source_z_weighted,
         "n_ge1MeV": col("N_kinetic_e_ge_1MeV_real"),
         "energy_loss_eV_cum": col("transport_energy_loss_eV"),
         "photon_absorbed_eV_cum": col("photon_absorbed_energy_eV"),
         "positron_loss_eV_cum": col("positron_transport_energy_loss_eV"),
         "soft_brems_eV_cum": col("photon_continuous_soft_brems_energy_eV"),
     }
-    # The pair counter drives every yield here, and restart legs stitch CSVs:
-    # a counter reset would be silently clipped to a zero rate downstream, so
-    # fail closed instead.
-    if np.any(np.diff(out["n_pairs_cum"]) < 0.0):
-        raise SystemExit(
-            "N_cumulative_e_created decreases (restart-leg stitch or counter "
-            "reset); the ion-pair rate would be silently clipped to zero")
     # ne_low-weighted |E|/E0_peak: prefer the largest recorded channel radius.
     # Missing column -> None: the caller must NOT assume an unscreened field.
     frac_key = None
@@ -199,27 +131,7 @@ def load_reduced(path: Path) -> dict:
     # Ambient peak field as the engine recorded it (0/absent -> None).
     e0 = as_float(ordered[-1], "profile_e0_peak_v_per_m", 0.0)
     out["e0_peak_v_per_m"] = e0 if e0 > 0.0 else None
-    # Ionization-weighted altitude cross-check inputs (may be absent).
-    out["positive_ion_center_z_m"] = (
-        col("positive_ion_center_z_m")
-        if "positive_ion_center_z_m" in ordered[0] else None)
     return out
-
-
-def load_beam_altitude(path: Path, min_macros: int) -> tuple[np.ndarray, np.ndarray]:
-    """Return (t_s, mean_z_m) for frames with a valid energetic population."""
-    rows = read_csv_rows(path)
-    t, mean_z = [], []
-    for row in rows:
-        w = as_float(row, "energetic_weight", 0.0)
-        macros = as_float(row, "energetic_macro_count", 0.0)
-        if not (w > 0.0) or macros < min_macros:
-            continue
-        t.append(as_float(row, "time_s"))
-        mean_z.append(as_float(row, "mean_z_m"))
-    if len(t) < 1:
-        raise SystemExit(f"{path}: no frames pass the min-macros filter")
-    return np.array(t), np.array(mean_z)
 
 
 def load_profile(path: Path) -> dict:
@@ -238,8 +150,8 @@ def capture_altitude_z0_m(capture_dir: Path, override: float | None) -> float:
     meta = capture_dir / "rrea_video" / "video_capture_metadata.json"
     if meta.exists():
         return float(json.loads(meta.read_text())["altitude_msl_at_z0_m"])
-    print("WARN: no --z0-altitude-m and no video_capture_metadata.json; assuming 9000 m")
-    return 9000.0
+    print(f"WARN: no capture altitude metadata; using configured z=0 altitude {ALTITUDE_AT_Z0_M:g} m")
+    return ALTITUDE_AT_Z0_M
 
 
 def fy337_ph_per_mev(p_hpa: np.ndarray, temp_k: np.ndarray) -> np.ndarray:
@@ -247,9 +159,8 @@ def fy337_ph_per_mev(p_hpa: np.ndarray, temp_k: np.ndarray) -> np.ndarray:
 
     Quenching rate ~ N sigma v ~ P sigma(T) T^-0.5, so P'(T) ~ T^(0.5 - alpha)
     for sigma ~ T^alpha.  AIRFLY measured alpha_337.1 = -0.36 +/- 0.08 (Ave et
-    al., NIM A 597, 50, 2008, Table 1), giving P' ~ T^0.86.  The sqrt(T) this
-    replaced was the alpha = 0 assumption that paper refutes, and it
-    overestimated the yield at altitude (their Fig. 4).
+    al., NIM A 597, 50, 2008, Table 1), giving P' ~ T^0.86. A sqrt(T) law
+    assumes alpha = 0 and overestimates the yield at altitude (their Fig. 4).
     """
     y0 = FY337_REF_PH_PER_MEV * (1.0 + FY337_REF_P_HPA / P_PRIME_337_HPA)
     p_prime = P_PRIME_337_HPA * (temp_k / FY337_REF_T_K) ** 0.86
@@ -262,7 +173,7 @@ XU_FLOOR_PH_PER_M = float(
     DEDX_STP_MEV_PER_M
     * fy337_ph_per_mev(np.array([1013.25]), np.array([FY337_REF_T_K]))[0]
     / FRACTION_337_OF_300_430)
-XU_YIELD_PH_PER_M = np.array([XU_FLOOR_PH_PER_M, 6.2, 10.7, 38.3])
+XU_YIELD_PH_PER_M = np.array([6.2, 10.7, 38.3])
 
 
 def quench_factor_777(n_m3: np.ndarray) -> np.ndarray:
@@ -271,103 +182,60 @@ def quench_factor_777(n_m3: np.ndarray) -> np.ndarray:
 
 
 def enhancement_337(en_td: np.ndarray) -> np.ndarray:
-    """Field-driven/degradation total-yield ratio, log-interpolated from the
-    Xu et al. anchors; clamped at the last anchor (we never exceed ~70 Td)."""
+    """Xu heuristic in its published domain; baseline below 16 Td."""
     ratio = XU_YIELD_PH_PER_M / XU_FLOOR_PH_PER_M
-    en = np.clip(en_td, 0.0, XU_EN_TD[-1])
-    return np.exp(np.interp(en, XU_EN_TD, np.log(ratio)))
+    en = np.asarray(en_td, dtype=float)
+    result = np.ones_like(en)
+    valid = en >= XU_EN_TD[0]
+    result[valid] = np.exp(np.interp(
+        np.clip(en[valid], XU_EN_TD[0], XU_EN_TD[-1]),
+        XU_EN_TD,
+        np.log(ratio),
+    ))
+    return result
 
 
-def deposition_weighted_enhancement(
-    n_ion_m3: np.ndarray,
-    abs_e_kvpm: np.ndarray,
-    t_frames_s: np.ndarray,
-    cell_volume_m3: np.ndarray,
-    n_z_m3: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, dict]:
-    """Pure core of the frame-local Xu enhancement (closed-form testable).
-
-    Per frame interval: deposition = clip(delta n_positive_ion, >= 0) * cell
-    volume (ion drift/recombination makes raw deltas negative, which would
-    unbound the ratio), local E/N from |E| and the row air density, and
-    f_local = sum(dep * f(E/N)) / sum(dep).  Returns (interval midpoints,
-    f_local series, stats) where stats carries the two deposition-weighted
-    summaries whose difference IS the spatial Jensen gap:
-    f_of_mean_en = f(<E/N>) vs f_local_mean = <f(E/N)>.
-    """
-    t_mid: list[float] = []
-    f_local: list[float] = []
-    dep_sum = f_num = en_num = 0.0
-    for k in range(1, n_ion_m3.shape[0]):
-        dep = (np.clip(np.asarray(n_ion_m3[k], dtype=float)
-                       - np.asarray(n_ion_m3[k - 1], dtype=float), 0.0, None)
-               * cell_volume_m3[None, :])
-        total = float(np.sum(dep))
-        if total <= 0.0:
-            continue
-        en_td = (np.asarray(abs_e_kvpm[k], dtype=float) * 1e3
-                 / n_z_m3[:, None] / 1e-21)
-        f_cell = enhancement_337(en_td)
-        t_mid.append(0.5 * float(t_frames_s[k - 1] + t_frames_s[k]))
-        f_local.append(float(np.sum(dep * f_cell)) / total)
-        dep_sum += total
-        f_num += float(np.sum(dep * f_cell))
-        en_num += float(np.sum(dep * en_td))
-    if not t_mid:
-        return np.array([]), np.array([]), {}
-    stats = {
-        "f_local_mean": f_num / dep_sum,
-        "f_of_mean_en": float(enhancement_337(np.array([en_num / dep_sum]))[0]),
-    }
-    return np.array(t_mid), np.array(f_local), stats
-
-
-def frame_local_enhancement(
-    capture_dir: Path,
-    profile: dict,
-    verbose: bool = True,
-) -> tuple[np.ndarray, np.ndarray, dict] | None:
-    """Frame-derived local enhancement, or None without a frame stream.
-
-    Import is function-local in BOTH directions: the renderer imports this
-    module the same way, so a module-level import here would be a cycle.
-    """
-    try:
-        from render_rrea_profiled_video import (
-            frame_array_indices,
-            load_frames,
-        )
-    except ImportError as exc:  # pragma: no cover - environment-dependent
-        if verbose:
-            print(f"note: frame reader unavailable ({exc}); "
-                  "scalar enhancement kept")
-        return None
-    try:
-        frames, frame_meta, capture_meta, _ = load_frames(capture_dir)
-    except SystemExit as exc:
-        if verbose:
-            print(f"note: no frame stream ({exc}); scalar enhancement kept")
-        return None
-    idx = frame_array_indices(capture_meta, frames)
-    if idx["positive_ion"] is None:
-        if verbose:
-            print("note: frames lack n_positive_ion_m3; "
-                  "scalar enhancement kept")
-        return None
-    nz, nr = frames.shape[2], frames.shape[3]
-    r_min = float(capture_meta["r_min_m"])
-    dr = (float(capture_meta["r_max_m"]) - r_min) / nr
-    z_min = float(capture_meta["z_min_m"])
-    dz = (float(capture_meta["z_max_m"]) - z_min) / nz
-    r_centers = r_min + (np.arange(nr) + 0.5) * dr
-    vol = 2.0 * math.pi * r_centers * dr * dz
-    alt = (float(capture_meta["altitude_msl_at_z0_m"]) + z_min
-           + (np.arange(nz) + 0.5) * dz)
-    n_z = np.interp(alt, profile["alt_m"], profile["n_m3"])
-    t_frames = np.array([float(m["time_s"]) for m in frame_meta])
-    return deposition_weighted_enhancement(
-        frames[:, idx["positive_ion"]], frames[:, idx["field"]],
-        t_frames, vol, n_z)
+def native_pair_source_series(
+    t_s: np.ndarray,
+    cumulative_weight: np.ndarray,
+    cumulative_z_weighted_m: np.ndarray,
+    smooth_s: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return source rate and mean z from cumulative native event moments."""
+    t = np.asarray(t_s, dtype=float)
+    weight = np.asarray(cumulative_weight, dtype=float)
+    z_weighted = np.asarray(cumulative_z_weighted_m, dtype=float)
+    if not (t.shape == weight.shape == z_weighted.shape) or t.size < 2:
+        raise ValueError("native pair-source arrays must share a shape of at least two")
+    dt_interval = np.diff(t)
+    delta_weight = np.diff(weight)
+    delta_z_weighted = np.diff(z_weighted)
+    if (not np.all(np.isfinite(t)) or not np.all(dt_interval > 0.0)
+            or not np.all(np.isfinite(weight))
+            or not np.all(np.isfinite(z_weighted))
+            or np.any(delta_weight < 0.0)):
+        raise ValueError("native cumulative pair-source moments are invalid")
+    midpoint = 0.5 * (t[:-1] + t[1:])
+    interval_rate = delta_weight / dt_interval
+    valid = delta_weight > 0.0
+    if not np.any(valid):
+        raise SystemExit("capture contains no positive native ion-pair source")
+    mean_z_interval = delta_z_weighted[valid] / delta_weight[valid]
+    mean_z = np.interp(
+        t,
+        midpoint[valid],
+        mean_z_interval,
+        left=mean_z_interval[0],
+        right=mean_z_interval[-1],
+    )
+    rate = np.interp(
+        t,
+        midpoint,
+        interval_rate,
+        left=interval_rate[0],
+        right=interval_rate[-1],
+    )
+    return np.clip(boxcar(rate, float(np.median(dt_interval)), smooth_s), 0.0, None), mean_z
 
 
 def optical_series(
@@ -377,7 +245,6 @@ def optical_series(
     z0_altitude_m: float | None = None,
     e0_peak_kv_per_m: float | None = None,
     smooth_us: float = 1.0,
-    min_frame_macros: float = 10.0,
     verbose: bool = True,
 ) -> dict:
     """Compute the 337.1 / 777.4 nm source-rate series for one capture.
@@ -388,8 +255,8 @@ def optical_series(
 
     Returns a dict with t_s, pairs_rate, dep_mev_s, n_ge1MeV, alt_m, n_m3,
     p_hpa, fy337, q777, en_td, f_enh, r337_lo/hi, r777_lo/mid/hi and the
-    field-fraction column name.  Importable by the multiband/video plot
-    scripts so optical panels share this single implementation.
+    field-fraction column name. The video renderer imports this function so
+    optical outputs share one implementation.
     """
     if profile_csv is None:
         profile_csv = (Path(__file__).resolve().parent.parent
@@ -398,69 +265,54 @@ def optical_series(
     z0_m = capture_altitude_z0_m(capture_dir, z0_altitude_m)
 
     reduced = load_reduced(capture_dir / "rrea_reduced.csv")
-    frame_t, frame_mean_z = load_beam_altitude(
-        capture_dir / "rrea_video" / "particle_moments.csv", min_frame_macros)
 
     t = reduced["time_s"]
     dt = float(np.median(np.diff(t)))
 
-    # Ion-pair rate (the fluorescence driver) from the cumulative counter.
-    pairs_cum = boxcar(reduced["n_pairs_cum"], dt, smooth_us * 1e-6)
-    pairs_rate = np.clip(np.gradient(pairs_cum, t), 0.0, None)
+    # The native source is already a rate.  It is created at the interaction
+    # point before fluid drift/recombination and is therefore the optical
+    # driver; no state difference appears anywhere in this calculation.
+    pairs_rate, source_mean_z_m = native_pair_source_series(
+        t,
+        reduced["ion_pair_source_weight_cumulative"],
+        reduced["ion_pair_source_z_weighted_m_cumulative"],
+        smooth_us * 1e-6,
+    )
     dep_mev_s = pairs_rate * W_AIR_EV * 1e-6
 
-    # Ledger cross-check: engine energy-loss counter vs pairs * W.
-    ev_per_pair = (reduced["energy_loss_eV_cum"][-1]
-                   / max(reduced["n_pairs_cum"][-1], 1.0))
+    # Compact scalar bookkeeping check; it does not define the source.
+    pair_count = float(np.trapezoid(pairs_rate, t))
+    energy_loss = float(
+        reduced["energy_loss_eV_cum"][-1] - reduced["energy_loss_eV_cum"][0]
+    )
+    ev_per_pair = energy_loss / max(pair_count, 1.0)
     if verbose:
-        print(f"ledger check: transport_energy_loss / N_cumulative_e_created = "
+        print(f"ledger check: transport energy loss / native ion-pair source = "
               f"{ev_per_pair:.2f} eV/pair (physical W = {W_AIR_EV}; "
               f"excess ~ bremsstrahlung share)")
-    if not (25.0 < ev_per_pair < 60.0):
-        print("WARN: eV/pair outside 25-60 -- pair counting or energy ledger "
-              "changed; yields may be biased")
     # Absorbed photons are already folded into the pair count; brems below the
-    # manifest cut is continuous drag, never re-deposited, so it is the one channel
+    # table-defined cut is continuous drag, never re-deposited, so it is the one channel
     # genuinely MISSING from the fluorescence driver.
-    total_loss_eV = max(reduced["energy_loss_eV_cum"][-1], 1.0)
-    photon_share = reduced["photon_absorbed_eV_cum"][-1] / total_loss_eV
-    soft_brems_share = reduced["soft_brems_eV_cum"][-1] / total_loss_eV
+    total_loss_eV = max(energy_loss, 1.0)
+    photon_share = (
+        reduced["photon_absorbed_eV_cum"][-1]
+        - reduced["photon_absorbed_eV_cum"][0]
+    ) / total_loss_eV
+    soft_brems_share = (
+        reduced["soft_brems_eV_cum"][-1]
+        - reduced["soft_brems_eV_cum"][0]
+    ) / total_loss_eV
     if verbose:
         print(f"photon-deposited share of energy: {photon_share:.2e} "
               f"(folded into pairs); soft-brems drag share: "
               f"{soft_brems_share:.2e} (radiated, never re-deposited -- "
               f"yields are low by at most this much)")
 
-    # Emission altitude: beam mean z (energetic electrons trace the cascade).
-    alt_m = z0_m + np.interp(t, frame_t, frame_mean_z,
-                             left=frame_mean_z[0], right=frame_mean_z[-1])
+    # Source altitude is the native positive-ion creation-rate centroid.
+    alt_m = z0_m + source_mean_z_m
     n_m3 = np.interp(alt_m, profile["alt_m"], profile["n_m3"])
     temp_k = np.interp(alt_m, profile["alt_m"], profile["temp_k"])
     p_hpa = n_m3 * K_BOLTZ * temp_k / 100.0
-
-    # Cross-check: the 337 nm emitters follow the low-energy ionization
-    # volume, not the energetic beam.  Positive ions sit where ionization
-    # happened, so d(N*zbar_ion)/dt / dN/dt is the instantaneous
-    # ionization-weighted z; compare it (deposition-weighted) to alt_m.
-    zi = reduced["positive_ion_center_z_m"]
-    if zi is not None and np.max(reduced["n_pairs_cum"]) > 0.0:
-        d_num = np.gradient(boxcar(reduced["n_pairs_cum"] * zi, dt, 5e-6), t)
-        d_den = np.gradient(boxcar(reduced["n_pairs_cum"], dt, 5e-6), t)
-        valid = d_den > 0.01 * np.max(d_den)
-        if np.any(valid):
-            z_ion = z0_m + d_num[valid] / d_den[valid]
-            offs = np.abs(z_ion - alt_m[valid])
-            w_dep = dep_mev_s[valid]
-            off_m = (float(np.average(offs, weights=w_dep))
-                     if float(np.sum(w_dep)) > 0.0 else float(np.mean(offs)))
-            if verbose:
-                print(f"emission-altitude cross-check: ionization-weighted z "
-                      f"vs energetic mean z offset = {off_m:.0f} m "
-                      f"(deposition-weighted)")
-            if off_m > 300.0:
-                print(f"WARN: ionization volume trails the energetic beam by "
-                      f"{off_m:.0f} m (>300 m ~ 4% density) -- quenching/E-over-N "
-                      f"altitude proxy is getting inaccurate")
 
     fy337 = fy337_ph_per_mev(p_hpa, temp_k)
     q777 = quench_factor_777(n_m3)
@@ -498,27 +350,7 @@ def optical_series(
         en_td = np.zeros_like(t)
         f_enh = np.ones_like(t)
 
-    # Frame-local enhancement replaces the single-mean-E/N scalar whenever
-    # the capture still carries its frame stream: the deposition-weighted
-    # integral of f(E/N(r,z)) is exactly the quantity the scalar path
-    # approximates with one number (the spatial mixture was the review's
-    # unmeasured gap; Jensen bounds it inside f's [1.0, 1.8] range).
     f_enh_source = "scalar " + reduced["field_fraction_column"]
-    local = frame_local_enhancement(capture_dir, profile, verbose=verbose)
-    if local is not None:
-        t_mid, f_series, stats = local
-        if t_mid.size:
-            w_dep = np.clip(dep_mev_s, 0.0, None)
-            f_scalar = (float(np.average(f_enh, weights=w_dep))
-                        if float(np.sum(w_dep)) > 0.0 else float(np.mean(f_enh)))
-            f_enh = np.interp(t, t_mid, f_series,
-                              left=f_series[0], right=f_series[-1])
-            f_enh_source = "frame-local deposition-weighted f(E/N)"
-            if verbose:
-                print(f"337 enhancement: scalar-column f = {f_scalar:.3f}, "
-                      f"frame f(<E/N>) = {stats['f_of_mean_en']:.3f}, "
-                      f"frame-local <f> = {stats['f_local_mean']:.3f} "
-                      "(2nd vs 3rd isolates the spatial Jensen gap)")
 
     r337_lo = dep_mev_s * fy337  # degradation term only
     r337_hi = r337_lo * f_enh  # x Xu field-enhancement estimate (not a bound)
@@ -563,19 +395,15 @@ def scattered_irradiance(
     """Observed irradiance [uW/m^2] at the observer through cloud transport.
 
     Hands the source rates to scripts/rrea_cloud_scattering.py (cloudscat) and
-    returns {irr337_lo, irr337_hi, irr777, captured, label} on the series' own
-    time axis, or None when cloudscat is unavailable -- callers then fall back
-    to the geometric 1/(4 pi d^2) panel rather than failing.
+    returns {t_s, irr337_lo, irr337_hi, irr777, label} on CloudScat's absolute
+    observer-arrival timeline, or None when CloudScat is unavailable.
 
     This REPLACES the geometric curve rather than correcting it: cloudscat's
     next-event estimator already carries the direct term through exp(-tau).
 
-    Two Monte Carlo runs, not three: the 337 upper edge is the lower edge times
-    a slowly varying f_enh(t) ~ 1.5-1.7, and the cloud smears everything over
-    O(100 us), so transporting it separately would cost a third of the runtime
-    to resolve a difference the smearing erases.  It is scaled by the
-    emission-weighted mean enhancement instead -- consistent with r337_hi being
-    a declared scenario rather than a bound.
+    The 337 upper scenario is the transported baseline multiplied by the
+    source-weighted mean Xu factor, avoiding an unnecessary third Monte Carlo
+    run for a deliberately heuristic correction.
     """
     try:
         from rrea_cloud_scattering import ALOFT_CLOUD, scattered_flux
@@ -586,17 +414,20 @@ def scattered_irradiance(
         cloud = {**(cloud or {}), "top_m": float(cloud_top_m)}
     t, alt_m = series["t_s"], series["alt_m"]
     out = {}
-    captured = 1.0
+    arrival_t = None
     try:
         for key, rate, band, photon_j in (
             ("irr337_lo", series["r337_lo"], "337", E_PHOTON_337_J),
             ("irr777", series["r777_mid"], "777", E_PHOTON_777_J),
         ):
-            _, flux, frac = scattered_flux(
+            t_obs, flux, _ = scattered_flux(
                 t, rate, alt_m, band=band, observer_alt_m=observer_alt_m,
                 n_photons=n_photons, seed=seed, cloud=cloud)
+            if arrival_t is None:
+                arrival_t = t_obs
+            elif not np.array_equal(arrival_t, t_obs):
+                raise SystemExit("CloudScat band timelines do not match")
             out[key] = flux * photon_j * 1e6  # ph m^-2 s^-1 -> uW/m^2
-            captured = min(captured, frac)
     except SystemExit as exc:
         # Default-on must degrade to the geometric panel, not kill the figure.
         print(f"cloud scattering skipped: {exc}")
@@ -605,30 +436,20 @@ def scattered_irradiance(
     mean_enh = (float(np.average(series["f_enh"], weights=weight))
                 if float(np.sum(weight)) > 0.0 else 1.0)
     out["irr337_hi"] = out["irr337_lo"] * mean_enh
-    out["captured"] = captured
-    # The cloud delays light past the end of the source window, so the shared
-    # timeline shows only part of the scattered signal.  Say so on the panel:
-    # a curve carrying a fraction of its fluence must not look complete.
-    top_km = (cloud or {}).get("top_m", ALOFT_CLOUD["top_m"]) / 1e3
+    out["t_s"] = np.asarray(arrival_t)
+    effective_cloud = {**ALOFT_CLOUD, **(cloud or {})}
     out["label"] = (
-        f"{observer_alt_m/1e3:.0f} km MSL, cloudscat transport, cloud top "
-        f"{top_km:.0f} km ({n_photons:,} photons"
-        + (f"; only {captured:.0%} of the scattered fluence fits this window"
-           if captured < 0.9 else "") + ")")
+        f"CloudScat liquid-water cloud "
+        f"{effective_cloud['bottom_m']/1e3:g}-"
+        f"{effective_cloud['top_m']/1e3:g} km MSL, "
+        f"{effective_cloud['droplet_n_cm3']:g} cm^-3, "
+        f"{effective_cloud['droplet_radius_m']*1e6:g} um droplets; "
+        f"observer {observer_alt_m/1e3:g} km MSL; {n_photons:,} histories"
+    )
     if verbose:
         i = int(np.argmax(out["irr337_lo"]))
-        j = int(np.argmax(series["r337_lo"]))
-
-        def fwhm_us(y):
-            y = np.asarray(y, dtype=float)
-            idx = np.flatnonzero(y >= y.max() / 2.0)
-            return float(t[idx[-1]] - t[idx[0]]) * 1e6 if idx.size else 0.0
-
         print(f"cloud-scattered 337 nm peak: {out['irr337_lo'][i]:.3e} uW/m^2 "
-              f"at {t[i]*1e6:.1f} us source time "
-              f"(scattering delay {(t[i]-t[j])*1e6:+.1f} us, FWHM "
-              f"{fwhm_us(series['r337_lo']):.1f} -> {fwhm_us(out['irr337_lo']):.1f} us; "
-              f"light travel already removed)")
+              f"at absolute arrival time {out['t_s'][i]*1e6:.1f} us")
     return out
 
 
@@ -646,9 +467,8 @@ def observer_geometry(
     on the ground below gets theta > 90 deg (cos < 0), and the vertical field
     component is e_r cos(theta) - e_theta sin(theta) in either case.
 
-    Shared by the optical irradiance panel, the EFCM panels, and the LF/VLF
-    ground receiver of plot_rrea_radio_multiband.py so one definition of "how
-    far away is the source" serves them all.
+    Used by the optical irradiance calculation so source altitude and observer
+    range are derived in one place.
     """
     src_alt_m = emission_weighted_altitude(alt_m, weights)
     vertical_m = observer_alt_m - src_alt_m
@@ -678,9 +498,7 @@ def observer_geometry(
 
 
 def main() -> int:
-    parser = figure_argument_parser(
-        __doc__.splitlines()[0], smooth_us_default=1.0, min_frame_macros_type=float
-    )
+    parser = figure_argument_parser(__doc__.splitlines()[0], smooth_us_default=1.0)
     parser.add_argument("--title", default=None)
     parser.add_argument("--profile-csv", type=Path, default=None,
                         help="NRLMSISE profile CSV (default: repo EFIELD_profile/"
@@ -709,7 +527,6 @@ def main() -> int:
         z0_altitude_m=args.z0_altitude_m,
         e0_peak_kv_per_m=args.e0_peak_kv_per_m,
         smooth_us=args.smooth_us,
-        min_frame_macros=args.min_frame_macros,
     )
     t, dt = series["t_s"], series["dt_s"]
     pairs_rate, dep_mev_s = series["pairs_rate"], series["dep_mev_s"]
@@ -721,16 +538,26 @@ def main() -> int:
         series["r777_lo"], series["r777_mid"], series["r777_hi"])
 
     if args.distance_km is not None:
-        dist_m = args.distance_km * 1e3
+        direct_distance_m = np.full_like(t, args.distance_km * 1e3)
         dist_label = f"{args.distance_km:.0f} km"
     else:
         # ER-2 geometry: observer directly overhead at the given MSL altitude.
-        _, dist_m, _, label = observer_geometry(
+        _, _, _, label = observer_geometry(
             alt_m, r337_lo, args.observer_altitude_km_msl * 1e3
         )
+        direct_distance_m = np.abs(
+            args.observer_altitude_km_msl * 1e3 - alt_m
+        )
         dist_label = f"ER-2 {label}"
-    to_irradiance_337 = E_PHOTON_337_J / (4.0 * math.pi * dist_m**2) * 1e6  # uW/m^2
-    to_irradiance_777 = E_PHOTON_777_J / (4.0 * math.pi * dist_m**2) * 1e6
+    if np.any(direct_distance_m <= 0.0):
+        raise SystemExit("free-space observer coincides with an optical source bin")
+    to_irradiance_337 = (
+        E_PHOTON_337_J / (4.0 * math.pi * direct_distance_m**2) * 1e6
+    )
+    to_irradiance_777 = (
+        E_PHOTON_777_J / (4.0 * math.pi * direct_distance_m**2) * 1e6
+    )
+    direct_arrival_us = (t + direct_distance_m / 299792458.0) * 1e6
 
     i_peak = int(np.argmax(r337_lo))
     total_337_lo = float(np.trapezoid(r337_lo, t))
@@ -762,7 +589,7 @@ def main() -> int:
     import matplotlib.pyplot as plt
 
     t_us = t * 1e6
-    fig, axes = plt.subplots(3, 1, figsize=(11, 11), sharex=True,
+    fig, axes = plt.subplots(3, 1, figsize=(11, 11), sharex=False,
                              constrained_layout=True)
     title = args.title or f"RREA optical emissions: {args.capture_dir}"
     fig.suptitle(title, fontsize=13)
@@ -789,6 +616,7 @@ def main() -> int:
     ax.plot(t_us, r777_mid, color="tab:red", lw=1.2)
     ax.set_yscale("log")
     ax.set_ylabel("source photon rate (ph/s)")
+    ax.set_xlabel("source time (us)")
     ax.axvline(t_us[i_peak], color="0.7", ls=":", lw=1)
     ax.legend(loc="lower right", fontsize=9)
     ax.set_title(
@@ -797,44 +625,46 @@ def main() -> int:
         fontsize=10)
 
     ax = axes[2]
-    ax.fill_between(t_us, np.clip(r337_lo * to_irradiance_337, 1e-12, None),
+    ax.fill_between(direct_arrival_us,
+                    np.clip(r337_lo * to_irradiance_337, 1e-12, None),
                     np.clip(r337_hi * to_irradiance_337, 1e-12, None),
                     color="tab:blue", alpha=0.35,
                     label="337.1 nm, free space")
-    ax.fill_between(t_us, np.clip(r777_lo * to_irradiance_777, 1e-12, None),
+    ax.fill_between(direct_arrival_us,
+                    np.clip(r777_lo * to_irradiance_777, 1e-12, None),
                     np.clip(r777_hi * to_irradiance_777, 1e-12, None),
                     color="tab:red", alpha=0.30, label="777.4 nm, free space")
     if scattered is not None:
-        ax.fill_between(t_us, np.clip(scattered["irr337_lo"], 1e-12, None),
+        arrival_us = scattered["t_s"] * 1e6
+        ax.fill_between(arrival_us,
+                        np.clip(scattered["irr337_lo"], 1e-12, None),
                         np.clip(scattered["irr337_hi"], 1e-12, None),
                         color="#0d366b", alpha=0.55, label="337.1 nm, scattered")
-        ax.plot(t_us, scattered["irr337_lo"], color="#0d366b", lw=1.2)
-        ax.plot(t_us, scattered["irr777"], color="#7c1a19", lw=1.2,
+        ax.plot(arrival_us, scattered["irr337_lo"], color="#0d366b", lw=1.2)
+        ax.plot(arrival_us, scattered["irr777"], color="#7c1a19", lw=1.2,
                 label="777.4 nm, scattered")
     ax.set_ylim(bottom=0.0)
     ax.set_ylabel(f"irradiance ({dist_label}) (uW/m$^2$)")
-    ax.set_xlabel("time (us)")
+    ax.set_xlabel("absolute observer arrival time (us)")
     ax.legend(loc="lower right", fontsize=9)
     ax.set_title(
         "Isotropic-source irradiance (no atmosphere/scattering)"
         if scattered is None else
-        f"Irradiance on SOURCE time (light travel removed): free space vs "
+        f"Absolute-arrival irradiance: free space vs "
         f"cloudscat transport ({scattered['label']})",
         fontsize=10)
 
     caveat = (
-        "Degradation term anchored to measured air-fluorescence yields (AIRFLY/Nagano); "
-        "337 upper curve = degradation x Xu-2015 enhancement estimate at one mean E/N "
-        "(scenario, not a rigorous bound; f is convex, so a field mixture can exceed f(mean)); "
+        "337 baseline anchored to Rosado dry-air fluorescence yield; "
+        "Xu-2015 enhancement is a heuristic used only for E/N >= 16 Td; "
         "777.4 nm is an independent order-of-magnitude model (O2 dissociative excitation, "
         "Erdman & Zipf 1987; x/3 band nominal, O(3p3P)-proxy quenching; not Xu-validated). "
-        "Single mean emission altitude; "
+        "Native pair-source-weighted emission altitude; "
         "no hot-leader channel (real events add leader 777.4 nm). "
         + ("No radiative transfer: free-space 1/(4 pi d^2) only."
            if scattered is None else
-           "Scattered curves: cloudscat Monte Carlo (Mie + Rayleigh) through the "
-           "ALOFT cloud, 7-12 km, 100 cm^-3, 10 um water; direct term included, "
-           "so they replace rather than correct the free-space curves.")
+           f"Transported curves: {scattered['label']}; direct term included, "
+           "so they replace rather than correct the free-space reference.")
     )
     fig.text(0.02, -0.015, caveat, fontsize=7.5, style="italic", wrap=True)
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -847,19 +677,35 @@ def main() -> int:
         header = [
             "time_s", "pairs_per_s", "dep_MeV_per_s", "alt_m", "n_m3", "p_hPa",
             "fy337_ph_per_MeV", "quench777", "en_td", "f_enh_337",
-            "r337_lo_ph_s", "r337_hi_ph_s", "r777_mid_ph_s"]
-        if scattered is not None:
-            header += ["scat337_lo_uW_m2", "scat337_hi_uW_m2", "scat777_uW_m2"]
+            "r337_lo_ph_s", "r337_hi_ph_s", "r777_mid_ph_s",
+            "free_space_arrival_time_s"]
         writer.writerow(header)
         for i in range(len(t)):
             row = [t[i], pairs_rate[i], dep_mev_s[i], alt_m[i], n_m3[i],
                    p_hpa[i], fy337[i], q777[i], en_td[i], f_enh[i],
-                   r337_lo[i], r337_hi[i], r777_mid[i]]
-            if scattered is not None:
-                row += [scattered["irr337_lo"][i], scattered["irr337_hi"][i],
-                        scattered["irr777"][i]]
+                   r337_lo[i], r337_hi[i], r777_mid[i],
+                   direct_arrival_us[i] * 1e-6]
             writer.writerow([f"{v:.8e}" for v in row])
     print(f"wrote {companion}")
+    if scattered is not None:
+        arrival_companion = args.output.with_suffix(".optical_arrival.csv")
+        with arrival_companion.open("w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow([
+                "absolute_arrival_time_s",
+                "scat337_lo_uW_m2",
+                "scat337_hi_uW_m2",
+                "scat777_uW_m2",
+            ])
+            for values in zip(
+                scattered["t_s"],
+                scattered["irr337_lo"],
+                scattered["irr337_hi"],
+                scattered["irr777"],
+                strict=True,
+            ):
+                writer.writerow([f"{value:.8e}" for value in values])
+        print(f"wrote {arrival_companion}")
     return 0
 
 

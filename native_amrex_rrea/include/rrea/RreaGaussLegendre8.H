@@ -49,7 +49,7 @@ Real RreaGaussLegendre8Integrate(
     return half_span * weighted_sum;
 }
 
-// dt_fix_2026_07: N-component variant used to integrate the charged substep
+// N-component variant used to integrate the charged substep
 // field impulse (scalar work plus the vector field average) in ONE pass so
 // each Gauss-Legendre node gathers the field exactly once.  Same fixed node
 // order and accumulation order as the scalar integrator above; component 0 of

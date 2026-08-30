@@ -1,4 +1,5 @@
 #include "RreaParticleInteraction.H"
+#include "rrea/RreaLorentzPush.H"
 
 #include "RreaChargedInterleave.H"
 
@@ -374,18 +375,12 @@ amrex::Real path_parallel_field_work_ev(
     return work_eV;
 }
 
-// dt_fix_2026_07: one Gauss-Legendre pass over a FULL-path fraction sub-range
+// One Gauss-Legendre pass over a full-path fraction sub-range
 // yielding both the scalar line-integral work (the sole energy authority of a
 // substep field impulse) and the path-length-weighted average Cartesian field
 // vector (which only rotates the running proper velocity).  Each GL node
 // gathers the field exactly once for all four components.
-struct PathFieldSubRange {
-    amrex::Real work_eV = 0.0;
-    amrex::Real avg_ex_v_per_m = 0.0;
-    amrex::Real avg_ey_v_per_m = 0.0;
-    amrex::Real avg_ez_v_per_m = 0.0;
-    amrex::Real length_m = 0.0;
-};
+using PathFieldSubRange = RreaPathFieldSubRange;
 
 PathFieldSubRange path_field_work_and_average(
     RreaWarpXCoupling const& coupling,
@@ -418,7 +413,7 @@ PathFieldSubRange path_field_work_and_average(
             continue;
         }
         auto const piece_integral =
-            rrea::RreaGaussLegendre8IntegrateArray<amrex::Real, 4>(
+            rrea::RreaGaussLegendre8IntegrateArray<amrex::Real, 7>(
                 piece_begin,
                 piece_end,
                 [&](amrex::Real sample_fraction) {
@@ -447,33 +442,43 @@ PathFieldSubRange path_field_work_and_average(
                         || !std::isfinite(
                             static_cast<double>(field.er_v_per_m))
                         || !std::isfinite(
-                            static_cast<double>(field.ez_v_per_m))) {
+                            static_cast<double>(field.ez_v_per_m))
+                        || !std::isfinite(
+                            static_cast<double>(field.btheta_t))) {
                         amrex::Abort(
                             "RREA substep field-impulse gather is non-finite");
                     }
-                    return std::array<amrex::Real, 4>{
+                    return std::array<amrex::Real, 7>{
                         work_per_m,
                         field.er_v_per_m * radial_cos,
                         field.er_v_per_m * radial_sin,
-                        field.ez_v_per_m};
+                        field.ez_v_per_m,
+                        -field.btheta_t * radial_sin,
+                        field.btheta_t * radial_cos,
+                        amrex::Real(0.0)};
                 });
         result.work_eV += path.full_length_m * piece_integral[0];
         result.avg_ex_v_per_m += path.full_length_m * piece_integral[1];
         result.avg_ey_v_per_m += path.full_length_m * piece_integral[2];
         result.avg_ez_v_per_m += path.full_length_m * piece_integral[3];
+        result.avg_bx_t += path.full_length_m * piece_integral[4];
+        result.avg_by_t += path.full_length_m * piece_integral[5];
+        result.avg_bz_t += path.full_length_m * piece_integral[6];
         result.length_m += path.full_length_m * (piece_end - piece_begin);
     }
     if (result.length_m > amrex::Real(0.0)) {
         result.avg_ex_v_per_m /= result.length_m;
         result.avg_ey_v_per_m /= result.length_m;
         result.avg_ez_v_per_m /= result.length_m;
+        result.avg_bx_t /= result.length_m;
+        result.avg_by_t /= result.length_m;
+        result.avg_bz_t /= result.length_m;
     }
     return result;
 }
 
 // Substeps needed to keep `amount` at or below `per_substep` in each one, never
-// fewer than one.  Shared by the electron, positron, and newborn charged paths,
-// which each carried a byte-identical private copy.
+// fewer than one. Shared by the electron, positron, and newborn charged paths.
 std::uint64_t substep_driver_count(amrex::Real amount, amrex::Real per_substep)
 {
     return static_cast<std::uint64_t>(
@@ -591,11 +596,8 @@ amrex::Real v3_table_guard_fraction(
     amrex::Real photon_max_eV,
     amrex::Real positron_max_eV)
 {
-    // photon_transport_fix_2026_07/table_range_startup_guard: the guard ceilings
-    // are now the loaded tables' actual max energies (passed from Apply), not
-    // hard-coded constants, so a regenerated table with a different span keeps the
-    // guard band meaningful.  For the current v4/v5 set these equal the former
-    // constants (electron 1e10, photon 1e11, positron 1e10) -> bit-identical.
+    // Guard ceilings come from the loaded tables, so the band follows their
+    // actual certified energy spans.
     electron_max_eV = amrex::max(electron_max_eV, amrex::Real(1.0));
     photon_max_eV = amrex::max(photon_max_eV, amrex::Real(1.0));
     positron_max_eV = amrex::max(positron_max_eV, amrex::Real(1.0));
@@ -662,11 +664,9 @@ struct KineticPositronSpawn {
 
 using DeferredCdElectronPlaneCrossing = rrea::RreaPlaneFluxCrossing;
 
-// thread_transport_2026_07: ordered per-chunk side-effect log for the threaded
-// electron/photon loops.  With one effective transport thread, side effects are
-// applied directly to preserve the historical serial MPI reduction/deposit
-// stream; explicit multi-threaded transport records per-chunk logs and replays
-// them in chunk order.
+// Ordered per-chunk side-effect log for the threaded electron/photon loops.
+// One-thread transport applies side effects directly; multi-thread transport
+// records per-chunk logs and replays them in chunk order.
 struct TransportSideEffects {
     using OpKind = RreaLedgerOpKind;
     using Op = RreaLedgerEntry;
@@ -688,7 +688,7 @@ struct TransportSideEffects {
     // any physical commit, then installed by a no-fail swap after replay.
     std::vector<DeferredCdElectronPlaneCrossing> cd_electron_plane_crossings;
 
-    // dt_fix_2026_07: RNG lineage stamped onto every charged/photon spawn so
+    // RNG lineage is stamped onto every charged/photon spawn so
     // the newborn residual-advance pass can draw from the parent's streams.
     // parent_key doubles as the parent rng_particle_id (they are the same
     // (id,cpu)-folded value at every transport call site).  The lineage is a
@@ -1191,6 +1191,56 @@ struct TransportSideEffects {
         op.b0 = at_rest_or_below_cutoff;
         AppendOp(std::move(op));
     }
+    // One charge-conserving (r,z)
+    // segment per charged particle per step -- captured start to committed
+    // endpoint / kill point -- plus one per newborn residual leg.  Riding the
+    // ordered per-chunk log gives the deposit the SAME deterministic
+    // chunk-order merge as every other side effect.  charge_e_weight is the
+    // signed charge in elementary charges times the macro weight.
+    void AccumulateChargedSegment(
+        int lev, amrex::Real r0_m, amrex::Real z0_m,
+        amrex::Real r1_m, amrex::Real z1_m,
+        amrex::Real charge_e_weight, std::uint64_t channels)
+    {
+        Op op;
+        op.kind = OpKind::AccumulateChargedSegment;
+        op.lev = lev;
+        op.a = {r0_m, z0_m, r1_m, z1_m, charge_e_weight,
+                amrex::Real(0.0), amrex::Real(0.0)};
+        op.u0 = channels;
+        AppendOp(std::move(op));
+    }
+
+    // One atomic escape deposit: the net prefix ends at the actual final
+    // microchord's start, that microchord reaches the exact clipped face, and
+    // the boundary-cloud closure removes its remaining valid-cell CIC support.
+    void AccumulateChargedEscape(
+        int lev,
+        amrex::Real trajectory_start_r_m,
+        amrex::Real trajectory_start_z_m,
+        RreaChargedBoundaryCrossing const& crossing,
+        amrex::Real charge_e_weight,
+        std::uint64_t channels)
+    {
+        if (!crossing.valid) {
+            amrex::Abort(
+                "RREA charged escape has no certified absorbing-face crossing");
+        }
+        Op op;
+        op.kind = OpKind::AccumulateChargedEscape;
+        op.lev = lev;
+        op.a = {
+            trajectory_start_r_m,
+            trajectory_start_z_m,
+            crossing.final_microchord_start_r_m,
+            crossing.final_microchord_start_z_m,
+            crossing.crossing_r_m,
+            crossing.crossing_z_m,
+            charge_e_weight};
+        op.u0 = channels;
+        op.u1 = crossing.faces;
+        AppendOp(std::move(op));
+    }
 
     // Replays coupling mutations group-by-group, in the same deterministic
     // parent/process order in which transport assembled them.
@@ -1212,61 +1262,73 @@ struct TransportSideEffects {
                     op.lev, op.a[0], op.a[1], op.a[2], op.a[3]);
                 break;
             case OpKind::RecordTransportIonization:
-                coupling.RecordTransportIonization(op.a[0], op.a[1], op.b0, op.b1);
+                coupling.Ledger().RecordTransportIonization(op.a[0], op.a[1], op.b0, op.b1);
                 break;
             case OpKind::RecordContinuousLossPartition:
-                coupling.RecordContinuousLossPartition(
+                coupling.Ledger().RecordContinuousLossPartition(
                     op.a[0], op.a[1], op.a[2], op.a[3]);
                 break;
             case OpKind::RecordContinuousSoftBrems:
-                coupling.RecordContinuousSoftBrems(op.a[0], op.a[1]);
+                coupling.Ledger().RecordContinuousSoftBrems(op.a[0], op.a[1]);
                 break;
             case OpKind::RecordHardMollerExpectation:
-                coupling.RecordHardMollerExpectation(op.a[0]);
+                coupling.Ledger().RecordHardMollerExpectation(op.a[0]);
                 break;
             case OpKind::RecordHardMollerEvent:
-                coupling.RecordHardMollerEvent(op.a[0], op.a[1]);
+                coupling.Ledger().RecordHardMollerEvent(op.a[0], op.a[1]);
                 break;
             case OpKind::RecordBremsPhoton:
-                coupling.RecordBremsPhoton(op.a[0], op.a[1]);
+                coupling.Ledger().RecordBremsPhoton(op.a[0], op.a[1]);
                 break;
             case OpKind::RecordPhotonEscape:
-                coupling.RecordPhotonEscape(op.a[0], op.a[1]);
+                coupling.Ledger().RecordPhotonEscape(op.a[0], op.a[1]);
                 break;
             case OpKind::RecordTransportGuardMetrics:
-                coupling.RecordTransportGuardMetrics(
+                coupling.Ledger().RecordTransportGuardMetrics(
                     op.a[0], op.a[1], op.electron_total_competing_tau,
                     op.a[2], op.a[3], op.u0,
                     op.a[4], op.a[5], op.a[6], op.guard_fraction, op.b0);
                 break;
             case OpKind::RecordPhotonInteraction:
-                coupling.RecordPhotonInteraction(op.a[0], op.a[1]);
+                coupling.Ledger().RecordPhotonInteraction(op.a[0], op.a[1]);
                 break;
             case OpKind::RecordComptonInteraction:
-                coupling.RecordComptonInteraction(
+                coupling.Ledger().RecordComptonInteraction(
                     op.a[0], op.a[1], op.a[2], op.a[3], op.a[4], op.a[5]);
                 break;
             case OpKind::RecordPhotoelectricInteraction:
-                coupling.RecordPhotoelectricInteraction(
+                coupling.Ledger().RecordPhotoelectricInteraction(
                     op.a[0], op.a[1], op.a[2], op.a[3], op.a[4], op.a[5]);
                 break;
             case OpKind::RecordPairProduction:
-                coupling.RecordPairProduction(
+                coupling.Ledger().RecordPairProduction(
                     op.a[0], op.a[1], op.a[2], op.a[3], op.a[4], op.a[5],
                     op.a[6], op.b0);
                 break;
             case OpKind::RecordPositronTransport:
-                coupling.RecordPositronTransport(op.a[0], op.a[1], op.b0);
+                coupling.Ledger().RecordPositronTransport(op.a[0], op.a[1], op.b0);
                 break;
             case OpKind::RecordPositronBhabhaEvent:
-                coupling.RecordPositronBhabhaEvent(op.a[0], op.a[1], op.b0);
+                coupling.Ledger().RecordPositronBhabhaEvent(op.a[0], op.a[1], op.b0);
                 break;
             case OpKind::RecordPositronBremsPhoton:
-                coupling.RecordPositronBremsPhoton(op.a[0], op.a[1]);
+                coupling.Ledger().RecordPositronBremsPhoton(op.a[0], op.a[1]);
                 break;
             case OpKind::RecordPositronAnnihilation:
                 coupling.RecordPositronAnnihilation(
                     op.a[0], op.a[1], op.a[2], op.a[3], op.b0);
+                break;
+            case OpKind::AccumulateChargedSegment:
+                coupling.AccumulateChargedSegment(
+                    op.lev, op.a[0], op.a[1], op.a[2], op.a[3], op.a[4],
+                    op.u0);
+                break;
+            case OpKind::AccumulateChargedEscape:
+                coupling.AccumulateChargedEscape(
+                    op.lev,
+                    op.a[0], op.a[1], op.a[2], op.a[3],
+                    op.a[4], op.a[5], op.a[6],
+                    op.u0, static_cast<std::uint32_t>(op.u1));
                 break;
             }
         }
@@ -1274,7 +1336,23 @@ struct TransportSideEffects {
     }
 };
 
-amrex::Real electron_continuous_stopping_ev_per_m(
+amrex::Real electron_realized_continuous_loss_ev_per_m(
+    rrea::RreaInteractionTables const& tables,
+    amrex::Real kinetic_energy_eV,
+    amrex::Real density_ratio)
+{
+    if (!(kinetic_energy_eV > amrex::Real(0.0))
+        || !(density_ratio > amrex::Real(0.0))) {
+        return amrex::Real(0.0);
+    }
+    // Energy actually removed on an event-free path: restricted collision
+    // loss plus sub-cut radiative loss.  Expected discrete events do not
+    // remove energy unless they occur.
+    return tables.ElectronCollisionLoss(kinetic_energy_eV, density_ratio)
+        + tables.ElectronSoftRadiativeDrag(kinetic_energy_eV, density_ratio);
+}
+
+amrex::Real electron_ensemble_mean_drag_ev_per_m(
     rrea::RreaInteractionTables const& tables,
     amrex::Real kinetic_energy_eV,
     amrex::Real density_ratio,
@@ -1284,25 +1362,17 @@ amrex::Real electron_continuous_stopping_ev_per_m(
         || !(density_ratio > amrex::Real(0.0))) {
         return amrex::Real(0.0);
     }
-    // Total drag, which is what "is this electron gaining energy?" needs.
-    // schema-6 ships only the RESTRICTED eIoni column (Tcut = the manifest
-    // hard-secondary threshold), so the energy above the cut has to come back
-    // from the discrete channel's mean drag; at the 1.2 MeV minimum that is
-    // 180.5 + 18.9 = 199.4 kV/m, and omitting the second term made this
-    // criterion fire about 10 percent too easily.
-    //
-    // The term is added only when discrete Moller is actually enabled: with
-    // rrea.debug_disable_hard_moller_secondaries the parent never loses that
-    // energy at all, so restricted drag is then genuinely the whole story.
-    // (That switch remains forbidden by the C&D contract -- it amplifies the
-    // avalanche -- but the criterion is now consistent either way.)
+    // Ensemble force balance includes the mean losses of every discrete
+    // channel in addition to the event-free continuous loss.
     amrex::Real const discrete_delta_ray_drag_eV_per_m =
         hard_moller_discrete_enabled
         ? tables.ElectronHardMollerEnergyLoss(kinetic_energy_eV, density_ratio)
         : amrex::Real(0.0);
-    return tables.ElectronCollisionLoss(kinetic_energy_eV, density_ratio)
-        + tables.ElectronSoftRadiativeDrag(kinetic_energy_eV, density_ratio)
-        + discrete_delta_ray_drag_eV_per_m;
+    return electron_realized_continuous_loss_ev_per_m(
+               tables, kinetic_energy_eV, density_ratio)
+        + discrete_delta_ray_drag_eV_per_m
+        + tables.ElectronTrackedBremsEnergyLoss(
+            kinetic_energy_eV, density_ratio);
 }
 
 void defer_cd_electron_plane_crossings(
@@ -1333,11 +1403,10 @@ void defer_cd_electron_plane_crossings(
     path.PointAtFullPathFraction(end_fraction, end_x, end_y, end_z);
     amrex::ignore_unused(begin_x, begin_y, end_x, end_y);
     auto fixed_energy_stopping = [&](amrex::Real local_density_ratio) {
-        return electron_continuous_stopping_ev_per_m(
+        return electron_realized_continuous_loss_ev_per_m(
             tables,
             stopping_energy_eV,
-            local_density_ratio,
-            hard_moller_discrete_enabled);
+            local_density_ratio);
     };
 
     bool const valid = RreaForEachNonperiodicPlaneCrossing(
@@ -1373,7 +1442,7 @@ void defer_cd_electron_plane_crossings(
                 RreaFieldSample const field =
                     coupling.GatherFieldRZ(0, radial_position_m, z_m);
                 amrex::Real const continuous_drag_eV_per_m =
-                    electron_continuous_stopping_ev_per_m(
+                    electron_ensemble_mean_drag_ev_per_m(
                         tables,
                         kinetic_energy_at_crossing_eV,
                         density_ratio,
@@ -1427,47 +1496,9 @@ amrex::Real proper_velocity_from_kinetic_energy_ev(amrex::Real kinetic_energy_eV
     return rrea::RreaElectronProperVelocityFromKineticEv(kinetic_energy_eV);
 }
 
-// One half-step field impulse, shared by the electron, positron, and newborn
-// charged paths.  Energy comes strictly from the line-integral work: the vector
-// impulse only rotates the direction -- physically turning a backward-scattered
-// lepton around -- after which the magnitude is renormalized to the running
-// kinetic energy, so direction and energy can never disagree.  Returns the
-// half-step work in eV for the callers that keep a field-work ledger.
-amrex::Real apply_charged_field_half_kick(
-    PathFieldSubRange const& field_range,
-    amrex::Real half_dt_s,
-    amrex::Real charge_sign,
-    amrex::Real& kinetic_energy_eV,
-    amrex::Real& dir_x,
-    amrex::Real& dir_y,
-    amrex::Real& dir_z)
-{
-    amrex::Real const u_mag =
-        proper_velocity_from_kinetic_energy_ev(kinetic_energy_eV);
-    amrex::Real const impulse_scale =
-        charge_sign * kChargeOverMassCPerKg * half_dt_s;
-    amrex::Real const ux =
-        u_mag * dir_x + impulse_scale * field_range.avg_ex_v_per_m;
-    amrex::Real const uy =
-        u_mag * dir_y + impulse_scale * field_range.avg_ey_v_per_m;
-    amrex::Real const uz =
-        u_mag * dir_z + impulse_scale * field_range.avg_ez_v_per_m;
-    amrex::Real const norm = std::sqrt(ux * ux + uy * uy + uz * uz);
-    if (norm > amrex::Real(0.0) && std::isfinite(static_cast<double>(norm))) {
-        dir_x = ux / norm;
-        dir_y = uy / norm;
-        dir_z = uz / norm;
-    }
-    amrex::Real const half_work_eV = amrex::Real(0.5) * field_range.work_eV;
-    kinetic_energy_eV =
-        amrex::max(amrex::Real(0.0), kinetic_energy_eV + half_work_eV);
-    return half_work_eV;
-}
-
 // RNG channels for one species' Goudsmit-Saunderson elastic draws: electrons
-// use channels 89-93, positrons 94-98.  Both pack the interaction index as
-// (substep << 8 | k); for electrons substep 0 reproduces the legacy
-// end-of-step indices bit-for-bit.
+// use channels 89-93, positrons 94-98. Both pack the interaction index as
+// (substep << 8 | k).
 struct GsScatterChannels {
     RreaRngChannel few_count;
     RreaRngChannel few_scatter;
@@ -1476,11 +1507,15 @@ struct GsScatterChannels {
     RreaRngChannel azimuth;
 };
 
-// Goudsmit-Saunderson elastic scatter over one sub-interval, shared by the
-// electron and positron paths.  Below the few-collision threshold the
+// Goudsmit-Saunderson elastic scatter over one sub-interval -- the shared
+// application unit for the electron, positron and newborn paths. Below the few-collision threshold the
 // deflections are drawn one collision at a time from a Poisson count; above it
 // a single GS angle covers the whole interval.  The selection rate stays frozen
-// at the caller's energy.
+// at the caller's energy.  RNG identity is a caller policy: gs_key maps
+// (channel, inner draw index) to the key -- live loops pack
+// (substep << 8 | inner) on the particle's own stream, the newborn loop packs
+// its transient lineage on the parent stream with its Newborn* channels.
+template <typename KeyFn>
 void apply_gs_elastic_scatter(
     std::vector<MaterialPathInterval> const& material_intervals,
     RreaTransportPathSegment const& path,
@@ -1489,10 +1524,7 @@ void apply_gs_elastic_scatter(
     rrea::RreaInteractionTables const& tables,
     bool is_positron,
     GsScatterChannels const& channels,
-    std::uint64_t rng_seed,
-    std::uint64_t rng_particle_id,
-    int step,
-    std::uint64_t substep_idx,
+    KeyFn&& gs_key,
     amrex::Real kinetic_energy_eV,
     amrex::Real& dir_x,
     amrex::Real& dir_y,
@@ -1512,12 +1544,6 @@ void apply_gs_elastic_scatter(
     if (!(gs_n > amrex::Real(0.0))) {
         return;
     }
-    auto gs_key = [&](RreaRngChannel channel, std::uint64_t inner) {
-        return RreaRngKey{rng_seed, rng_particle_id,
-            static_cast<std::uint64_t>(std::max(step, 0)),
-            (substep_idx << 8) | inner,
-            static_cast<std::uint64_t>(channel)};
-    };
     auto deflect = [&](amrex::Real cos_t, amrex::Real u_phi) {
         amrex::Real nx, ny, nz;
         RreaSampleConeDirection(dir_x, dir_y, dir_z, cos_t, u_phi, nx, ny, nz);
@@ -1551,98 +1577,118 @@ void apply_gs_elastic_scatter(
     }
 }
 
-// photon_transport_fix_2026_07/cleanup: TwoGammaAnnihilationFinalState and
-// sample_two_gamma_annihilation were dead code (superseded by
-// SamplePositronAnnihilationFinalState plus the inline two-gamma fallback in the
-// positron loop) and have been removed.
+// PHASE MAP (grep the named waypoints; line numbers rot).  Each phase is a
+// TransportStep method; the per-step shared state is its members.
+//   1. ELECTRON loop      -- ApplyElectronTransport: lambdas
+//                            apply_electron_continuous_segment,
+//                            apply_electron_gs_scatter, finish_interleaved_substep;
+//                            hazards/events via RreaRunChargedEventInterleave.
+//   2. PHOTON loop        -- ApplyPhotonTransport: hazard integral,
+//                            SamplePhotonChannel, then the photoelectric /
+//                            Compton / pair booking branches.
+//   3. POSITRON loop      -- ApplyPositronTransport:
+//                            apply_positron_continuous_segment,
+//                            apply_positron_gs_scatter, Bhabha branches,
+//                            annihilation in flight (Heitler final state from
+//                            the tables) and at rest.
+//   4-6. TRANSACTION, NEWBORN loop, COMMIT tail --
+//                            DrainAndCommitSecondaries: collective validation
+//                            of every uncommitted secondary group
+//                            (charge/energy closure); residual advance of this
+//                            step's secondaries on the parent RNG stream
+//                            (apply_newborn_drag, apply_newborn_gs), failing
+//                            closed like the live loops; terminal writes back
+//                            to WarpX and the escape ledger.
+// The drag and GS physics of the electron/positron/newborn phases are the
+// SAME modules (RreaPlanContinuousDragSegment, apply_gs_elastic_scatter);
+// the loops keep only per-species policy.
 
-}  // namespace
+// One tile's charged SoA pointers, shared by the electron and positron loops
+// so the per-particle prologue/escape/writeback helpers of TransportStep see
+// exactly the view both species loops do.
+struct ChargedSoAView {
+    amrex::ParticleReal* r;
+    amrex::ParticleReal* z;
+    amrex::ParticleReal* w;
+    amrex::ParticleReal* ux;
+    amrex::ParticleReal* uy;
+    amrex::ParticleReal* uz;
+    amrex::ParticleReal* theta;
+    amrex::ParticleReal* previous_r;
+    amrex::ParticleReal* previous_z;
+    amrex::ParticleReal* previous_theta;
+    amrex::ParticleReal* previous_ux;
+    amrex::ParticleReal* previous_uy;
+    amrex::ParticleReal* previous_uz;
+};
 
-RreaParticleInteraction::RreaParticleInteraction(
-    RreaParticleInteractionConfig config)
-    : m_config(std::move(config))
-{}
+// Everything the shared charged prologue reconstructs for one particle.
+struct RunningChargedSetup {
+    // Zero-weight parent: the ledger is already booked; the caller
+    // invalidates the id and continues.
+    bool skip = false;
+    std::uint64_t transaction_parent_key = 0;
+    amrex::Real particle_weight = amrex::Real(0.0);
+    amrex::Real dir_x = amrex::Real(0.0);
+    amrex::Real dir_y = amrex::Real(0.0);
+    amrex::Real dir_z = amrex::Real(1.0);
+    amrex::Real kinetic_energy_eV = amrex::Real(0.0);
+    amrex::Real run_x = amrex::Real(0.0);
+    amrex::Real run_y = amrex::Real(0.0);
+    amrex::Real run_z = amrex::Real(0.0);
+    amrex::Real x_particle = amrex::Real(0.0);
+    amrex::Real y_particle = amrex::Real(0.0);
+    amrex::Real z_particle = amrex::Real(0.0);
+    amrex::Real r_particle = amrex::Real(0.0);
+    rrea::RreaTransportPathSegment driver_path;
+    RreaEndpointEscapePolicy charged_parent_escape;
+    amrex::Real ds_m = amrex::Real(0.0);
+    std::vector<MaterialPathInterval> driver_intervals;
+    amrex::Real driver_span = amrex::Real(0.0);
+    amrex::Real field_work_eV = amrex::Real(0.0);
+};
 
-void RreaParticleInteraction::Apply(
-    WarpX& warpx,
-    RreaWarpXCoupling& coupling,
-    rrea::RreaInteractionTables const& tables,
-    int step,
-    amrex::Real time_s,
-    amrex::Real dt_s)
-{
-    amrex::ignore_unused(time_s);
+// Per-step context shared by the transport phases.
+struct TransportStep {
+    WarpX& warpx;
+    RreaWarpXCoupling& coupling;
+    rrea::RreaInteractionTables const& tables;
+    RreaParticleInteractionConfig const& m_config;
+    int step;
+    amrex::Real time_s;
+    amrex::Real dt_s;
+    amrex::Geometry const& geom;
+    bool periodic_z;
+    amrex::Real density_ratio;
+    amrex::Real electron_guard_max_eV;
+    amrex::Real photon_guard_max_eV;
+    amrex::Real positron_guard_max_eV;
 
-    if (!tables.Loaded()) {
-        amrex::Abort("RREA Milestone C transport requires loaded interaction tables");
-    }
-
-    auto const& geom = warpx.Geom(0);
-    bool const periodic_z = geom.isPeriodic(1);
-#if (AMREX_SPACEDIM >= 2)
-    amrex::Real const reference_z =
-        amrex::Real(0.5) * (geom.ProbLo(1) + geom.ProbHi(1));
-#else
-    amrex::Real const reference_z = amrex::Real(0.0);
-#endif
-    amrex::Real const density_ratio =
-        positive_or(coupling.TransportDensityRatioAtZ(reference_z),
-            positive_or(m_config.density_ratio, amrex::Real(1.0)));
-    {
-        if (dt_s <= amrex::Real(0.0)) {
-            return;
-        }
-
-        // photon_transport_fix_2026_07/table_range_startup_guard: derive the
-        // transport energy-guard ceilings from the loaded tables' actual max
-        // energies once per Apply, instead of hard-coding 1e10/1e11/1e10.  A
-        // table set regenerated with a different span is then tracked
-        // automatically.  Fallbacks equal the former constants, and for the
-        // current v4/v5 set the queried maxes ARE those constants (electron
-        // hard-Moller MFP 1e10, photon MFP 1e11, positron brems MFP 1e10), so
-        // the guard fraction is bit-identical.
-        amrex::Real electron_guard_max_eV = amrex::Real(1.0e10);
-        amrex::Real photon_guard_max_eV = amrex::Real(1.0e11);
-        amrex::Real positron_guard_max_eV = amrex::Real(1.0e10);
-        {
-            auto const electron_range = tables.ElectronCertifiedEnergyRangeEv();
-            auto const photon_range = tables.PhotonCertifiedEnergyRangeEv();
-            auto const positron_range = tables.PositronCertifiedEnergyRangeEv();
-            if (electron_range.max_eV > amrex::Real(0.0)) {
-                electron_guard_max_eV = electron_range.max_eV;
-            }
-            if (photon_range.max_eV > amrex::Real(0.0)) {
-                photon_guard_max_eV = photon_range.max_eV;
-            }
-            if (positron_range.max_eV > amrex::Real(0.0)) {
-                positron_guard_max_eV = positron_range.max_eV;
-            }
-        }
-
-        auto& electrons =
-            warpx.GetPartContainer().GetParticleContainerFromName(coupling.ElectronSpeciesName());
-#if defined(WARPX_DIM_RZ)
-        PreviousRzComponentIndices const electron_previous =
-            require_previous_rz_components(electrons, coupling.ElectronSpeciesName());
-#endif
         // All material/fluid/ledger mutations remain logged until the global
         // projected post-removal population has passed the collective ceiling
         // preflight.  This makes the batch fail closed without committing the
         // non-particle portion of any correlated interaction group first.
         TransportSideEffects pending_side_effects;
-        trace_transport_phase(
-            "electron.begin", step, time_s, pending_side_effects.groups.size());
 
-        // thread_transport_2026_07: both helper lambdas write only through the
-        // caller-supplied side-effect log so they can run on OpenMP worker
+        bool invalidated_particles = false;
+        bool invalidated_photons = false;
+        bool repositioned_photons = false;
+        bool invalidated_positrons = false;
+        // Set once the charged loops own their trajectories and write a position
+        // back.  Until then these stay false and the post-loop branch below is a
+        // no-op for both charged species.
+        bool repositioned_electrons = false;
+        bool repositioned_positrons = false;
+
+        // Both helpers write only through the caller-supplied side-effect log
+        // so they can run on OpenMP worker
         // threads; the log is replayed in deterministic chunk order afterwards.
-        auto deposit_local_energy_as_ion_pairs = [
-            &tables](
+        void deposit_local_energy_as_ion_pairs(
                 TransportSideEffects& fx,
                 amrex::Real r_m,
                 amrex::Real z_m,
                 amrex::Real macro_weight,
-                amrex::Real local_energy_eV) {
+                amrex::Real local_energy_eV) const {
             if (macro_weight <= amrex::Real(0.0) || local_energy_eV <= amrex::Real(0.0)) {
                 return;
             }
@@ -1669,9 +1715,9 @@ void RreaParticleInteraction::Apply(
                 diagnostic_loss_eV,
                 true,
                 false);
-        };
+        }
 
-        auto spawn_positron_annihilation = [&](
+        void spawn_positron_annihilation(
             TransportSideEffects& fx,
             amrex::Real x_m,
             amrex::Real y_m,
@@ -1686,7 +1732,7 @@ void RreaParticleInteraction::Apply(
             bool at_rest_or_below_cutoff,
             std::uint64_t rng_particle_id,
             std::uint64_t interaction_index,
-            amrex::Real birth_elapsed_step_fraction = amrex::Real(1.0)) {
+            amrex::Real birth_elapsed_step_fraction = amrex::Real(1.0)) const {
             if (event_weight <= amrex::Real(0.0)) {
                 return;
             }
@@ -1837,20 +1883,229 @@ void RreaParticleInteraction::Apply(
                 photon1_energy_eV,
                 photon2_energy_eV,
                 at_rest_or_below_cutoff);
-        };
+        }
 
-        bool invalidated_particles = false;
-        bool invalidated_photons = false;
-        bool repositioned_photons = false;
-        bool invalidated_positrons = false;
-        // Set once the charged loops own their trajectories and write a position
-        // back.  Until then these stay false and the post-loop branch below is a
-        // no-op for both charged species.
-        bool repositioned_electrons = false;
-        bool repositioned_positrons = false;
 
+        // Shared electron/positron per-particle prologue of the charged
+        // loops: parent ledger/RNG context, the fail-closed zero-weight
+        // guard, reconstruction of the running state from the captured
+        // pre-push components: transport owns the
+        // complete energy/direction sequence; the WarpX kick is discarded
+        // from energetics and re-applied per substep as a Strang-split
+        // field impulse -- line-integral work as the sole energy authority,
+        // the average field vector for direction rotation -- so field work
+        // cannot be double-counted, and the driver chord
+        // (geometry too -- speed(K_pre)*dt along the
+        // particle's own momentum, never WarpX's post-kick displacement)
+        // with its clipped escape policy, material intervals and the
+        // whole-chord field-work driver estimate.  charge_sign is -1 for
+        // electrons and +1 for positrons.  A survivor stored outside the
+        // domain aborts for either species: that state is corrupt.
+        RunningChargedSetup BeginRunningChargedParticle(
+            TransportSideEffects& fx,
+            ChargedSoAView const& soa,
+            long ip,
+            amrex::Long particle_id_value,
+            int particle_cpu,
+            RreaSecondarySpecies species,
+            amrex::Real charge_sign,
+            char const* species_label) const
+        {
+            RunningChargedSetup s;
+            s.transaction_parent_key =
+                static_cast<std::uint64_t>(std::llabs(particle_id_value))
+                ^ (static_cast<std::uint64_t>(particle_cpu) << 40);
+            fx.SetParentContext(s.transaction_parent_key, species);
+            s.particle_weight = soa.w[ip];
+            if (s.particle_weight <= amrex::Real(0.0)) {
+                fx.BeginGroup(RreaSecondaryProcess::LowEnergyDemotion, true);
+                fx.SetExplicitZeroConservationClosure();
+                fx.EndGroup();
+                s.skip = true;
+                return s;
+            }
+
+            if (soa.previous_r[ip] > geom.ProbHi(0)
+                    + amrex::Real(1.0e-9) * geom.ProbHi(0)) {
+                std::ostringstream survivor;
+                survivor << std::setprecision(17)
+                    << "RREA " << species_label
+                    << " survived outside the domain: prev_r="
+                    << soa.previous_r[ip]
+                    << " prev_z=" << soa.previous_z[ip]
+                    << " r=" << soa.r[ip] << " z=" << soa.z[ip]
+                    << " w=" << soa.w[ip]
+                    << " ux=" << soa.ux[ip] << " uy=" << soa.uy[ip]
+                    << " uz=" << soa.uz[ip]
+                    << " id=" << particle_id_value
+                    << " cpu=" << particle_cpu
+                    << " step=" << step;
+                amrex::Abort(survivor.str());
+            }
+            s.dir_x = soa.previous_ux[ip];
+            s.dir_y = soa.previous_uy[ip];
+            s.dir_z = soa.previous_uz[ip];
+            s.kinetic_energy_eV = kinetic_energy_ev_from_proper_velocity(
+                s.dir_x, s.dir_y, s.dir_z);
+            RreaNormalizeDirection(s.dir_x, s.dir_y, s.dir_z);
+
+            amrex::Real const seed_r_m =
+                static_cast<amrex::Real>(soa.previous_r[ip]);
+            amrex::Real const seed_theta =
+                static_cast<amrex::Real>(soa.previous_theta[ip]);
+            s.run_x = seed_r_m * std::cos(seed_theta);
+            s.run_y = seed_r_m * std::sin(seed_theta);
+            s.run_z = static_cast<amrex::Real>(soa.previous_z[ip]);
+            // Pre-transport branches book at the pre-push point: they fire
+            // before RREA transports anything, and RREA discards WarpX's
+            // kick, so by RREA's own model the particle is still here.
+            s.x_particle = s.run_x;
+            s.y_particle = s.run_y;
+            s.z_particle = s.run_z;
+            s.r_particle = seed_r_m;
+
+            auto const driver_chord = RreaBuildRunningChargedChord(
+                RreaRunningChargedState{
+                    s.run_x, s.run_y, s.run_z, s.dir_x, s.dir_y, s.dir_z,
+                    s.kinetic_energy_eV},
+                dt_s,
+                dt_s,
+                geom.ProbLo(0),
+                geom.ProbHi(0),
+                geom.ProbLo(1),
+                geom.ProbHi(1),
+                periodic_z);
+            s.driver_path = driver_chord.path;
+            // Re-evaluated on whichever microchord actually leaves.  The
+            // clipped policy is mandatory once a clipped in-domain position
+            // is written back: WarpX's boundary pass never sees the raw
+            // overshoot, so without it an escaper stays alive as a
+            // full-energy runaway while its energy is also booked escaped.
+            s.charged_parent_escape = RreaClippedTransportEscapePolicyForPath(
+                s.driver_path,
+                std::hypot(s.driver_path.end_x_m, s.driver_path.end_y_m),
+                s.driver_path.end_z_m);
+            s.ds_m = driver_chord.valid ? s.driver_path.in_domain_length_m
+                                        : amrex::Real(0.0);
+            s.driver_intervals = build_material_path_intervals(
+                coupling,
+                s.driver_path,
+                density_ratio);
+            // Budgets are integrated over the clipped in-domain span while
+            // the loop transports the whole dt; rescale or the boundary
+            // population overshoots every cap by 1/span.
+            s.driver_span = amrex::max(
+                s.driver_path.in_domain_end_fraction, amrex::Real(1.0e-6));
+            s.field_work_eV = path_parallel_field_work_ev(
+                coupling,
+                s.driver_path,
+                charge_sign)
+                / s.driver_span;
+            return s;
+        }
+
+        // Shared electron/positron escape closure: the running (K, dir) IS
+        // the final state under the substep engine, so hand WarpX the
+        // reconstructed momentum; then one atomic deposit owns the net
+        // prefix, the actual final microchord (including a refused
+        // half-open endpoint), and the outward flux that removes the valid
+        // part of the CIC cloud through the physical boundary face.
+        // signed_mesh_weight carries the species charge sign.
+        void CommitChargedEscape(
+            TransportSideEffects& fx,
+            ChargedSoAView const& soa,
+            long ip,
+            amrex::Real particle_weight,
+            amrex::Real kinetic_energy_eV,
+            amrex::Real dir_x,
+            amrex::Real dir_y,
+            amrex::Real dir_z,
+            amrex::Real r_particle,
+            amrex::Real z_particle,
+            rrea::RreaTransportPathSegment const& transport_path,
+            RreaEndpointEscapePolicy const& charged_parent_escape,
+            amrex::Real signed_mesh_weight) const
+        {
+            amrex::Real const escape_u_mag =
+                proper_velocity_from_kinetic_energy_ev(kinetic_energy_eV);
+            soa.ux[ip] = static_cast<amrex::ParticleReal>(
+                escape_u_mag * dir_x);
+            soa.uy[ip] = static_cast<amrex::ParticleReal>(
+                escape_u_mag * dir_y);
+            soa.uz[ip] = static_cast<amrex::ParticleReal>(
+                escape_u_mag * dir_z);
+            fx.BeginGroup(
+                RreaSecondaryProcess::ParticleEscape,
+                /*remove_parent=*/true,
+                charged_parent_escape.ParentStillValidAtPreflight());
+            fx.SetChargedEscapeConservationClosure(
+                particle_weight, kinetic_energy_eV);
+            fx.AccumulateChargedEscape(
+                0, r_particle, z_particle,
+                RreaChargedBoundaryCrossingForPath(transport_path),
+                signed_mesh_weight, kRreaSegmentChannelEscaped);
+            fx.EndGroup();
+        }
+
+        // Shared survivor writeback: RREA owns the trajectory, so hand
+        // WarpX the point the particle actually reached rather than its
+        // straight push along the pre-push momentum.  z is written from
+        // run_z, which is exactly the z the plane-crossing scan ended at:
+        // the signed-flux half-open rule only composes for segments chained
+        // end to end, and step n+1 re-captures prev_z from this stored
+        // value, so any gap here double-counts every C&D plane inside it --
+        // and M is read off the cumulative net.  theta must be written with
+        // r or the Cartesian identity rotates against (dir_x, dir_y).
+        void CommitSurvivorChargedWriteback(
+            TransportSideEffects& fx,
+            ChargedSoAView const& soa,
+            long ip,
+            amrex::Real kinetic_energy_eV,
+            amrex::Real dir_x,
+            amrex::Real dir_y,
+            amrex::Real dir_z,
+            amrex::Real run_x,
+            amrex::Real run_y,
+            amrex::Real run_z,
+            amrex::Real r_particle,
+            amrex::Real z_particle,
+            amrex::Real endpoint_r_m,
+            amrex::Real signed_mesh_weight) const
+        {
+            amrex::Real const u_mag =
+                proper_velocity_from_kinetic_energy_ev(kinetic_energy_eV);
+            soa.ux[ip] = static_cast<amrex::ParticleReal>(u_mag * dir_x);
+            soa.uy[ip] = static_cast<amrex::ParticleReal>(u_mag * dir_y);
+            soa.uz[ip] = static_cast<amrex::ParticleReal>(u_mag * dir_z);
+            soa.r[ip] = static_cast<amrex::ParticleReal>(endpoint_r_m);
+            soa.theta[ip] = static_cast<amrex::ParticleReal>(
+                std::atan2(run_y, run_x));
+            soa.z[ip] = static_cast<amrex::ParticleReal>(run_z);
+            // Survivor net chord: captured start to the committed endpoint
+            // the SoA writeback above just handed WarpX.
+            fx.AccumulateChargedSegment(
+                0, r_particle, z_particle, endpoint_r_m, run_z,
+                signed_mesh_weight, 0);
+            fx.repositioned = true;
+        }
+
+    void ApplyElectronTransport();
+    void ApplyPhotonTransport();
+    void ApplyPositronTransport();
+    void DrainAndCommitSecondaries();
+};
+
+void TransportStep::ApplyElectronTransport()
+{
+        auto& electrons =
+            warpx.GetPartContainer().GetParticleContainerFromName(coupling.ElectronSpeciesName());
 #if defined(WARPX_DIM_RZ)
-        ScopedMultipleMFIters allow_nested_mesh_access;
+        PreviousRzComponentIndices const electron_previous =
+            require_previous_rz_components(electrons, coupling.ElectronSpeciesName());
+#endif
+        trace_transport_phase(
+            "electron.begin", step, time_s, pending_side_effects.groups.size());
+#if defined(WARPX_DIM_RZ)
         for (WarpXParIter pti(electrons, 0); pti.isValid(); ++pti) {
             auto& tile = pti.GetParticleTile();
             auto& attribs = pti.GetAttribs();
@@ -1867,6 +2122,11 @@ void RreaParticleInteraction::Apply(
             auto* const previous_ux_data = pti.GetAttribs(electron_previous.ux).dataPtr();
             auto* const previous_uy_data = pti.GetAttribs(electron_previous.uy).dataPtr();
             auto* const previous_uz_data = pti.GetAttribs(electron_previous.uz).dataPtr();
+            ChargedSoAView const soa{
+                r_data, z_data, w_data, ux_data, uy_data, uz_data,
+                theta_data,
+                previous_r_data, previous_z_data, previous_theta_data,
+                previous_ux_data, previous_uy_data, previous_uz_data};
             long const np = pti.numParticles();
             // Every execution mode logs per-chunk side effects.  They are
             // replayed deterministically only after the collective cap check.
@@ -1880,7 +2140,7 @@ void RreaParticleInteraction::Apply(
                 (coupling.TransportOmpThreads() > 0)
                     ? coupling.TransportOmpThreads()
                     : omp_get_max_threads();
-#pragma omp parallel for schedule(static) num_threads(transport_num_threads) if(transport_num_threads > 1)
+#pragma omp parallel for schedule(dynamic, 1) num_threads(transport_num_threads) if(transport_num_threads > 1 && n_chunks > 1)
 #endif
             for (long chunk = 0; chunk < n_chunks; ++chunk) {
             TransportSideEffects& fx = chunk_fx[static_cast<std::size_t>(chunk)];
@@ -1891,106 +2151,41 @@ void RreaParticleInteraction::Apply(
                 if (!particle_id.is_valid()) {
                     continue;
                 }
-                std::uint64_t transaction_parent_key =
-                    static_cast<std::uint64_t>(std::llabs(static_cast<amrex::Long>(particle_id)))
-                    ^ (static_cast<std::uint64_t>(tile.cpu(static_cast<int>(ip))) << 40);
-                fx.SetParentContext(
-                    transaction_parent_key, RreaSecondarySpecies::Electron);
-                amrex::Real const particle_weight = w_data[ip];
-                if (particle_weight <= amrex::Real(0.0)) {
-                    fx.BeginGroup(RreaSecondaryProcess::LowEnergyDemotion, true);
-                    fx.SetExplicitZeroConservationClosure();
-                    fx.EndGroup();
+                auto setup = BeginRunningChargedParticle(
+                    fx, soa, ip,
+                    static_cast<amrex::Long>(particle_id),
+                    tile.cpu(static_cast<int>(ip)),
+                    RreaSecondarySpecies::Electron,
+                    /*charge_sign=*/amrex::Real(-1.0),
+                    "electron");
+                if (setup.skip) {
                     particle_id.make_invalid();
                     fx.invalidated = true;
                     continue;
                 }
-
-                if (previous_r_data[ip] > geom.ProbHi(0)
-                        + amrex::Real(1.0e-9) * geom.ProbHi(0)) {
-                    std::ostringstream survivor;
-                    survivor << std::setprecision(17)
-                        << "RREA electron survived outside the domain: prev_r="
-                        << previous_r_data[ip]
-                        << " prev_z=" << previous_z_data[ip]
-                        << " r=" << r_data[ip] << " z=" << z_data[ip]
-                        << " w=" << w_data[ip]
-                        << " ux=" << ux_data[ip] << " uy=" << uy_data[ip]
-                        << " uz=" << uz_data[ip]
-                        << " id=" << static_cast<amrex::Long>(particle_id)
-                        << " cpu=" << tile.cpu(static_cast<int>(ip))
-                        << " step=" << step;
-                    amrex::Abort(survivor.str());
-                }
-                // dt_fix_2026_07 (P1a/P1b): transport owns the complete
-                // energy/direction sequence from the captured PRE-push state.
-                // The WarpX kick is discarded from energetics and re-applied
-                // per substep as a Strang-split field impulse (line-integral
-                // work as the sole energy authority, the average field vector
-                // for direction rotation), so field work cannot be
-                // double-counted; the retired step_split_v2 escape
-                // reconstruction is subsumed for every chord.
-                //
-                // running_chord_2026_07: it owns the GEOMETRY too.  Direction and
-                // energy are reconstructed first because the driver chord must be
-                // the one the electron would actually fly -- speed(K_pre)*dt along
-                // its own momentum -- not WarpX's post-kick displacement.
-                amrex::Real dir_x = previous_ux_data[ip];
-                amrex::Real dir_y = previous_uy_data[ip];
-                amrex::Real dir_z = previous_uz_data[ip];
-                amrex::Real kinetic_energy_eV =
-                    kinetic_energy_ev_from_proper_velocity(dir_x, dir_y, dir_z);
-                RreaNormalizeDirection(dir_x, dir_y, dir_z);
-
-                amrex::Real const seed_r_m =
-                    static_cast<amrex::Real>(previous_r_data[ip]);
-                amrex::Real const seed_theta =
-                    static_cast<amrex::Real>(previous_theta_data[ip]);
-                amrex::Real run_x = seed_r_m * std::cos(seed_theta);
-                amrex::Real run_y = seed_r_m * std::sin(seed_theta);
-                amrex::Real run_z =
-                    static_cast<amrex::Real>(previous_z_data[ip]);
-                // Pre-transport branches book at the pre-push point: they fire
-                // before RREA transports anything, and RREA discards WarpX's kick.
-                amrex::Real const z_particle = run_z;
-                amrex::Real const r_particle = seed_r_m;
-
-                auto const driver_chord = RreaBuildRunningChargedChord(
-                    RreaRunningChargedState{
-                        run_x, run_y, run_z, dir_x, dir_y, dir_z,
-                        kinetic_energy_eV},
-                    dt_s,
-                    dt_s,
-                    geom.ProbLo(0),
-                    geom.ProbHi(0),
-                    geom.ProbLo(1),
-                    geom.ProbHi(1),
-                    periodic_z);
-                RreaTransportPathSegment const driver_path = driver_chord.path;
-                // Re-evaluated on whichever microchord actually leaves.  The
-                // clipped policy is mandatory once a clipped in-domain position is
-                // written back: WarpX's boundary pass never sees the raw overshoot,
-                // so without it an escaper stays alive as a full-energy runaway
-                // while its energy is also booked escaped.
+                std::uint64_t const transaction_parent_key =
+                    setup.transaction_parent_key;
+                amrex::Real const particle_weight = setup.particle_weight;
+                amrex::Real dir_x = setup.dir_x;
+                amrex::Real dir_y = setup.dir_y;
+                amrex::Real dir_z = setup.dir_z;
+                amrex::Real kinetic_energy_eV = setup.kinetic_energy_eV;
+                amrex::Real run_x = setup.run_x;
+                amrex::Real run_y = setup.run_y;
+                amrex::Real run_z = setup.run_z;
+                amrex::Real const z_particle = setup.z_particle;
+                amrex::Real const r_particle = setup.r_particle;
+                RreaTransportPathSegment const driver_path = setup.driver_path;
                 RreaEndpointEscapePolicy charged_parent_escape =
-                    RreaClippedTransportEscapePolicyForPath(
-                        driver_path,
-                        std::hypot(driver_path.end_x_m, driver_path.end_y_m),
-                        driver_path.end_z_m);
-                amrex::Real const ds_m =
-                    driver_chord.valid ? driver_path.in_domain_length_m
-                                       : amrex::Real(0.0);
-                auto const driver_intervals = build_material_path_intervals(
-                    coupling,
-                    driver_path,
-                    density_ratio);
+                    setup.charged_parent_escape;
+                amrex::Real const ds_m = setup.ds_m;
+                auto const& driver_intervals = setup.driver_intervals;
                 amrex::Real density_path_m = amrex::Real(0.0);
                 for (auto const& interval : driver_intervals) {
                     density_path_m += interval.length_m * interval.density_ratio;
                 }
-                // Replaced after the loop by the density actually traversed, so
-                // the demotion gate is not decided on air the electron never flew
-                // through.  Every demoted electron's thermalized energy and ion
+                // Updated after the loop from the density actually traversed.
+                // Every demoted electron's thermalized energy and ion
                 // pairs are the avalanche's dominant sink; misplacing them
                 // coherently displaces the conductivity field.
                 amrex::Real particle_density_ratio =
@@ -1999,43 +2194,21 @@ void RreaParticleInteraction::Apply(
                     : positive_or(coupling.TransportDensityRatioAtZ(z_particle), density_ratio);
                 amrex::Real transported_density_path_m = amrex::Real(0.0);
                 amrex::Real transported_length_m = amrex::Real(0.0);
-                // Budgets are integrated over the clipped in-domain span while the
-                // loop transports the whole dt; rescale or the boundary population
-                // overshoots every cap by 1/span.
-                amrex::Real const driver_span = amrex::max(
-                    driver_path.in_domain_end_fraction, amrex::Real(1.0e-6));
-                amrex::Real const field_work_eV = path_parallel_field_work_ev(
-                    coupling,
-                    driver_path,
-                    amrex::Real(-1.0))
-                    / driver_span;
-                // Rebuilt at the top of every subcycle from the running state.
-                // material_intervals MUST be rebuilt with the chord: it is one
-                // interval per non-periodic chord, and a stale pairing empties
-                // integrate_material_rate's intersection silently.
+                amrex::Real const driver_span = setup.driver_span;
+                amrex::Real const field_work_eV = setup.field_work_eV;
+                // Rebuilt with each running-state chord; intervals from another
+                // chord have an empty material-rate intersection.
                 RreaTransportPathSegment transport_path = driver_path;
                 std::vector<MaterialPathInterval> material_intervals =
                     driver_intervals;
                 auto commit_charged_escape = [&]() {
-                    // The running (K, dir) IS the final state under the
-                    // substep engine; write it back so every escape path
-                    // hands WarpX the reconstructed momentum.
-                    amrex::Real const escape_u_mag =
-                        proper_velocity_from_kinetic_energy_ev(
-                            kinetic_energy_eV);
-                    ux_data[ip] = static_cast<amrex::ParticleReal>(
-                        escape_u_mag * dir_x);
-                    uy_data[ip] = static_cast<amrex::ParticleReal>(
-                        escape_u_mag * dir_y);
-                    uz_data[ip] = static_cast<amrex::ParticleReal>(
-                        escape_u_mag * dir_z);
-                    fx.BeginGroup(
-                        RreaSecondaryProcess::ParticleEscape,
-                        /*remove_parent=*/true,
-                        charged_parent_escape.ParentStillValidAtPreflight());
-                    fx.SetChargedEscapeConservationClosure(
-                        particle_weight, kinetic_energy_eV);
-                    fx.EndGroup();
+                    CommitChargedEscape(
+                        fx, soa, ip,
+                        particle_weight, kinetic_energy_eV,
+                        dir_x, dir_y, dir_z,
+                        r_particle, z_particle,
+                        transport_path, charged_parent_escape,
+                        /*signed_mesh_weight=*/-particle_weight);
                     if (charged_parent_escape.invalidate_parent_in_rrea) {
                         particle_id.make_invalid();
                         fx.invalidated = true;
@@ -2059,7 +2232,7 @@ void RreaParticleInteraction::Apply(
                 }
                 if (initial_terminal_disposition
                     == RreaChargedTerminalDisposition::ElectronDemotion) {
-                    // demoted_energy_deposit_fix: the demoted electron itself
+                    // The demoted electron itself
                     // joins the low-energy mesh (energy 0 here so the mesh
                     // energy diagnostic is not double-counted), and its
                     // residual kinetic energy thermalizes into W_air ion
@@ -2079,6 +2252,11 @@ void RreaParticleInteraction::Apply(
                         kinetic_energy_eV);
                     fx.SetInteractionConservationClosure(
                         particle_weight, kinetic_energy_eV, amrex::Real(0.0));
+                    // Zero-length net chord: the charge leaves the kinetic
+                    // population at the captured start point.
+                    fx.AccumulateChargedSegment(
+                        0, r_particle, z_particle, r_particle, z_particle,
+                        -particle_weight, kRreaSegmentChannelDemoted);
                     fx.EndGroup();
                     particle_id.make_invalid();
                     fx.invalidated = true;
@@ -2112,16 +2290,11 @@ void RreaParticleInteraction::Apply(
                 amrex::Real const initial_energy_eV = kinetic_energy_eV;
                 auto initial_hard_inverse_length = [&, initial_energy_eV](
                     amrex::Real local_density_ratio) {
-                    if (!initial_hard_channel_open) {
-                        return amrex::Real(0.0);
-                    }
-                    amrex::Real const mfp =
-                        tables.ElectronHardMollerMeanFreePath(
-                            initial_energy_eV,
-                            local_density_ratio);
-                    return mfp > amrex::Real(0.0)
-                        ? amrex::Real(1.0) / mfp
-                        : amrex::Real(0.0);
+                    return RreaChannelInverseLength(
+                        initial_hard_channel_open, [&] {
+                            return tables.ElectronHardMollerMeanFreePath(
+                                initial_energy_eV, local_density_ratio);
+                        });
                 };
                 // Driver estimates: integrated over the driver chord's clipped
                 // in-domain span, then divided by that span because the loop
@@ -2138,16 +2311,11 @@ void RreaParticleInteraction::Apply(
                         coupling.PhotonCutoffEv());
                 auto initial_brems_inverse_length = [&, initial_energy_eV](
                     amrex::Real local_density_ratio) {
-                    if (!initial_brems_channel_open) {
-                        return amrex::Real(0.0);
-                    }
-                    amrex::Real const mfp =
-                        tables.ElectronBremsstrahlungMeanFreePath(
-                            initial_energy_eV,
-                            local_density_ratio);
-                    return mfp > amrex::Real(0.0)
-                        ? amrex::Real(1.0) / mfp
-                        : amrex::Real(0.0);
+                    return RreaChannelInverseLength(
+                        initial_brems_channel_open, [&] {
+                            return tables.ElectronBremsstrahlungMeanFreePath(
+                                initial_energy_eV, local_density_ratio);
+                        });
                 };
                 amrex::Real const initial_brems_tau = integrate_material_rate(
                         driver_intervals,
@@ -2170,7 +2338,7 @@ void RreaParticleInteraction::Apply(
                     optical_depth_cap_violation,
                     initial_total_discrete_inverse_length);
                 {
-                    // dt_fix_2026_07: two additional deterministic whole-chord
+                    // Two additional deterministic whole-chord
                     // substep drivers beyond the hazard-tau refinement -- GS
                     // collision batching and the field-impulse/drag energy
                     // granularity.  Driver counts clamp silently at the cap:
@@ -2195,7 +2363,8 @@ void RreaParticleInteraction::Apply(
                         driver_path.in_domain_begin_fraction,
                         driver_path.in_domain_end_fraction,
                         [&](amrex::Real local_density_ratio) {
-                            return tables.ElectronEffectiveDrag(
+                            return electron_realized_continuous_loss_ev_per_m(
+                                tables,
                                 amrex::max(
                                     kinetic_energy_eV,
                                     coupling.LowEnergyCutoffEv()),
@@ -2272,114 +2441,69 @@ void RreaParticleInteraction::Apply(
                 // atomic group and sources after it use the surviving parent's
                 // post-event energy.  Below the tracked cutoff no certified table
                 // may be queried; terminal handoff owns that residual energy.
+                // One drag module for all charged loops: the plan owns the
+                // cutoff-limited integrals and the loss partition
+                // (RreaPlanContinuousDragSegment); this caller keeps only the
+                // electron POLICY -- restricted collision + soft radiative
+                // stopping, the hard-Moller mean rate feeding the demotion
+                // force balance, the ledger records, the ion-pair sink, and
+                // the C&D plane-crossing hook.
                 auto apply_electron_continuous_segment = [&] (
                     amrex::Real begin_fraction,
                     amrex::Real end_fraction,
                     amrex::Real stopping_energy_eV)
                     -> RreaContinuousSegmentLimit {
-                    if (!(end_fraction > begin_fraction)
-                        || !(kinetic_energy_eV > amrex::Real(0.0))
-                        || stopping_energy_eV < coupling.LowEnergyCutoffEv()) {
-                        return RreaContinuousSegmentLimit{
-                            begin_fraction, false, true};
-                    }
                     amrex::Real const kinetic_energy_before_segment_eV =
                         kinetic_energy_eV;
-
-                    // Restricted eIoni column (Tcut = the manifest threshold);
-                    // see electron_continuous_stopping_ev_per_m for why this is
-                    // not conditioned on hard_moller_discrete_enabled.
+                    auto integrate = [&](amrex::Real b, amrex::Real e,
+                                         auto&& rate) {
+                        return integrate_material_rate(
+                            material_intervals, transport_path, b, e,
+                            std::forward<decltype(rate)>(rate));
+                    };
                     auto restricted_collision_stopping =
-                        [&](amrex::Real local_density_ratio) {
+                        [&, stopping_energy_eV](amrex::Real chi) {
                             return tables.ElectronCollisionLoss(
-                                    stopping_energy_eV, local_density_ratio);
+                                stopping_energy_eV, chi);
                         };
                     auto soft_radiative_stopping =
-                        [&](amrex::Real local_density_ratio) {
+                        [&, stopping_energy_eV](amrex::Real chi) {
                             return tables.ElectronSoftRadiativeDrag(
-                                stopping_energy_eV, local_density_ratio);
+                                stopping_energy_eV, chi);
                         };
-                    auto total_stopping = [&](amrex::Real local_density_ratio) {
-                        return restricted_collision_stopping(local_density_ratio)
-                            + soft_radiative_stopping(local_density_ratio);
-                    };
-                    auto const segment_limit =
-                        RreaLimitContinuousSegmentAtCutoff(
-                            begin_fraction,
-                            end_fraction,
-                            kinetic_energy_eV,
-                            coupling.LowEnergyCutoffEv(),
-                            [&](amrex::Real requested_end_fraction) {
-                                return integrate_material_rate(
-                                    material_intervals,
-                                    transport_path,
-                                    begin_fraction,
-                                    requested_end_fraction,
-                                    total_stopping);
-                            });
-                    if (!segment_limit.valid) {
+                    auto hard_transfer_stopping =
+                        [&, stopping_energy_eV](amrex::Real chi) {
+                            if (!hard_moller_discrete_enabled
+                                || !RreaHardMollerChannelOpen(
+                                    stopping_energy_eV,
+                                    hard_moller_threshold_eV)) {
+                                return amrex::Real(0.0);
+                            }
+                            return tables.ElectronHardMollerEnergyLoss(
+                                stopping_energy_eV, chi);
+                        };
+                    auto const plan = RreaPlanContinuousDragSegment(
+                        begin_fraction, end_fraction, kinetic_energy_eV,
+                        stopping_energy_eV, coupling.LowEnergyCutoffEv(),
+                        integrate, restricted_collision_stopping,
+                        soft_radiative_stopping, hard_transfer_stopping);
+                    if (!plan.limit_valid) {
                         amrex::Abort(
                             "RREA electron continuous stopping could not locate "
                             "a finite monotone cutoff point");
                     }
-                    amrex::Real const effective_end_fraction =
-                        segment_limit.effective_end_fraction;
-                    bool const hard_transfer_open = RreaHardMollerChannelOpen(
-                        stopping_energy_eV, hard_moller_threshold_eV);
-                    amrex::Real const hard_transfer_integral_eV =
-                        hard_transfer_open
-                        ? integrate_material_rate(
-                            material_intervals,
-                            transport_path,
-                            begin_fraction,
-                            effective_end_fraction,
-                            [&](amrex::Real local_density_ratio) {
-                                return tables.ElectronHardMollerEnergyLoss(
-                                    stopping_energy_eV, local_density_ratio);
-                            })
-                        : amrex::Real(0.0);
-                    amrex::Real const raw_collision_loss_eV =
-                        integrate_material_rate(
-                            material_intervals,
-                            transport_path,
-                            begin_fraction,
-                            effective_end_fraction,
-                            restricted_collision_stopping);
-                    amrex::Real const raw_soft_radiative_loss_eV =
-                        integrate_material_rate(
-                            material_intervals,
-                            transport_path,
-                            begin_fraction,
-                            effective_end_fraction,
-                            soft_radiative_stopping);
-                    amrex::Real const available_loss_eV =
-                        amrex::max(
-                            amrex::Real(0.0),
-                            kinetic_energy_eV - coupling.LowEnergyCutoffEv());
-                    amrex::Real const segment_drag_loss_eV =
-                        segment_limit.reaches_cutoff
-                        ? available_loss_eV
-                        : amrex::min(
-                            raw_collision_loss_eV
-                                + raw_soft_radiative_loss_eV,
-                            available_loss_eV);
-                    amrex::Real const segment_collision_loss_eV = amrex::min(
-                        raw_collision_loss_eV, available_loss_eV);
-                    amrex::Real const segment_soft_radiative_loss_eV = amrex::max(
-                        amrex::Real(0.0),
-                        segment_drag_loss_eV - segment_collision_loss_eV);
-                    amrex::Real const segment_explicit_hard_loss_eV =
-                        hard_moller_discrete_enabled
-                        ? amrex::min(hard_transfer_integral_eV, available_loss_eV)
-                        : amrex::Real(0.0);
+                    if (!plan.applied) {
+                        return RreaContinuousSegmentLimit{
+                            begin_fraction, false, true};
+                    }
 
                     fx.RecordContinuousSoftBrems(
-                        particle_weight, segment_soft_radiative_loss_eV);
+                        particle_weight, plan.soft_radiative_loss_eV);
                     fx.RecordContinuousLossPartition(
                         particle_weight,
-                        segment_drag_loss_eV,
-                        segment_collision_loss_eV,
-                        segment_explicit_hard_loss_eV);
+                        plan.drag_loss_eV,
+                        plan.collision_loss_eV,
+                        plan.hard_transfer_loss_eV);
 
                     {
                         amrex::Real const diagnostic_loss_eV =
@@ -2388,9 +2512,9 @@ void RreaParticleInteraction::Apply(
                             material_intervals,
                             transport_path.full_length_m,
                             begin_fraction,
-                            effective_end_fraction,
-                            segment_collision_loss_eV,
-                            raw_collision_loss_eV,
+                            plan.effective_end_fraction,
+                            plan.collision_loss_eV,
+                            plan.raw_collision_loss_eV,
                             particle_weight,
                             diagnostic_loss_eV,
                             restricted_collision_stopping,
@@ -2425,39 +2549,35 @@ void RreaParticleInteraction::Apply(
                         transport_path,
                         material_intervals,
                         begin_fraction,
-                        effective_end_fraction,
+                        plan.effective_end_fraction,
                         particle_weight,
                         kinetic_energy_before_segment_eV,
                         stopping_energy_eV,
-                        segment_drag_loss_eV,
+                        plan.drag_loss_eV,
                         hard_moller_discrete_enabled);
 
                     kinetic_energy_eV = amrex::max(
                         amrex::Real(0.0),
-                        kinetic_energy_eV - segment_drag_loss_eV);
-                    if (segment_limit.reaches_cutoff) {
+                        kinetic_energy_eV - plan.drag_loss_eV);
+                    if (plan.reaches_cutoff) {
                         kinetic_energy_eV = coupling.LowEnergyCutoffEv();
                     }
-                    return segment_limit;
+                    return RreaContinuousSegmentLimit{
+                        plan.effective_end_fraction, plan.reaches_cutoff, true};
                 };
 
-                // photon_transport_fix_2026_07/rng_rank_disambiguation:
                 // AMReX particle ids are unique only per rank ((id, cpu) is the
                 // unique pair); fold the particle's birth rank cpu() into the upper
                 // bits so distinct particles on different ranks never share an RNG
-                // stream.  cpu()==0 leaves the key numerically unchanged, so
-                // single-rank runs are bit-identical with pre-fix results.  Use the
-                // particle's own stored cpu() (stable under redistribution), NOT
+                // stream. Use the particle's own stored cpu() (stable under
+                // redistribution), NOT
                 // ParallelDescriptor::MyProc().
                 std::uint64_t const rng_particle_id = transaction_parent_key;
-                // subcycle_fraction_bounds is deliberately gone: it sliced ONE
-                // frozen chord into N windows.  Each rebuilt microchord now IS one
-                // subcycle.  Keeping the lambda would still compile and would
-                // silently transport only the s/N..(s+1)/N sliver of every fresh
-                // chord.
+                // Each rebuilt microchord is one complete subcycle; its local
+                // fractions must not be sliced a second time.
                 bool exited_domain = false;
                 std::uint64_t completed_substeps = 0;
-                // Fractions are now LOCAL to one microchord.  Every quantity that
+                // Fractions are local to one microchord. Every quantity that
                 // is really an elapsed-time fraction of the OUTER step -- above all
                 // a secondary's birth fraction -- must come through here, or a
                 // secondary born late in the step is stamped early and
@@ -2482,7 +2602,7 @@ void RreaParticleInteraction::Apply(
                         transport_path, path_fraction,
                         event_x, event_y, event_z, event_r);
                 };
-                // dt_fix_2026_07: substep-engine state and helpers.  Under
+                // Substep-engine state and helpers. Under
                 // substep_interleaved_v3 each uniform sub-interval advances
                 // half field impulse -> drag/discrete hazards (existing
                 // machinery, unchanged) -> GS elastic -> half field impulse,
@@ -2523,7 +2643,7 @@ void RreaParticleInteraction::Apply(
                 auto apply_field_half_kick = [&](
                     PathFieldSubRange const& field_range,
                     amrex::Real half_dt_s) {
-                    static_cast<void>(apply_charged_field_half_kick(
+                    static_cast<void>(RreaApplyChargedFieldHalfKick(
                         field_range, half_dt_s, amrex::Real(-1.0),
                         kinetic_energy_eV, dir_x, dir_y, dir_z));
                 };
@@ -2537,12 +2657,18 @@ void RreaParticleInteraction::Apply(
                         RreaRngChannel::ElectronGsFewAzimuth,
                         RreaRngChannel::ElectronGsAngle,
                         RreaRngChannel::ElectronGsAzimuth};
+                    auto gs_key = [&](RreaRngChannel channel,
+                                      std::uint64_t inner) {
+                        return RreaRngKey{coupling.RngSeed(), rng_particle_id,
+                            static_cast<std::uint64_t>(std::max(step, 0)),
+                            (substep_idx << 8) | inner,
+                            static_cast<std::uint64_t>(channel)};
+                    };
                     apply_gs_elastic_scatter(
                         material_intervals, transport_path,
                         begin_fraction, end_fraction, tables,
                         /*is_positron=*/false, kElectronGsChannels,
-                        coupling.RngSeed(), rng_particle_id, step, substep_idx,
-                        kinetic_energy_eV, dir_x, dir_y, dir_z);
+                        gs_key, kinetic_energy_eV, dir_x, dir_y, dir_z);
                 };
                 auto finish_interleaved_substep = [&](
                     std::uint64_t substep_idx,
@@ -2557,13 +2683,9 @@ void RreaParticleInteraction::Apply(
                     apply_field_half_kick(
                         substep_field, amrex::Real(0.5) * substep_dt_s);
                     if (kinetic_energy_eV < coupling.LowEnergyCutoffEv()) {
-                        // Stopped on this microchord: demote AT the recorded
-                        // position.  The old `substep_idx + 1 < subcycles`
-                        // exclusion was a frozen-chord artefact -- every rebuilt
-                        // microchord ends where the electron actually is, so
-                        // there is no far endpoint to idle towards, and the
-                        // exclusion only routed the final substep's stop to the
-                        // wrong position.  mark_electron_stopped_at itself turns
+                        // Stopped on this microchord: demote at its recorded
+                        // endpoint, which is the electron's actual position.
+                        // mark_electron_stopped_at itself turns
                         // a stop at the clip root of an exiting chord into an
                         // escape.
                         mark_electron_stopped_at(end_fraction);
@@ -2584,12 +2706,8 @@ void RreaParticleInteraction::Apply(
                     [&](std::uint64_t,
                         amrex::Real& subcycle_begin,
                         amrex::Real& subcycle_end) {
-                        // Rebuild the chord the electron will actually fly over this
-                        // subcycle, from the state it is actually in.  This is the
-                        // whole point: on a frozen chord an electron back-scattered
-                        // through 180 degrees kept being credited forward field work
-                        // for the rest of the step, and no number of substeps could
-                        // reduce that because every slice reused the stale direction.
+                        // Rebuild from the current state so field work follows any
+                        // within-step backscattering.
                         auto const chord = RreaBuildRunningChargedChord(
                             RreaRunningChargedState{
                                 run_x, run_y, run_z, dir_x, dir_y, dir_z,
@@ -2611,10 +2729,7 @@ void RreaParticleInteraction::Apply(
                             exited_domain = transport_path.exits_domain;
                             return false;
                         }
-                        // Rebuilt WITH the chord: one interval per non-periodic chord,
-                        // and a stale pairing empties integrate_material_rate's
-                        // intersection, which silently yields zero drag, zero optical
-                        // depth and zero deposit over most of the microchord.
+                        // Material intervals must match this microchord.
                         material_intervals = build_material_path_intervals(
                             coupling, transport_path, density_ratio);
                         if (material_intervals.empty()) {
@@ -2666,27 +2781,19 @@ void RreaParticleInteraction::Apply(
                     amrex::Real rate_frozen_eV = amrex::Real(0.0);
                     bool rate_hard_open = false;
                     bool rate_brems_open = false;
+                    // [&] on purpose: rate_hard_open, rate_brems_open and
+                    // rate_frozen_eV are refreshed every substep below.
                     auto hard_inverse_length = [&](amrex::Real local_density_ratio) {
-                        if (!rate_hard_open) {
-                            return amrex::Real(0.0);
-                        }
-                        amrex::Real const mfp =
-                            tables.ElectronHardMollerMeanFreePath(
+                        return RreaChannelInverseLength(rate_hard_open, [&] {
+                            return tables.ElectronHardMollerMeanFreePath(
                                 rate_frozen_eV, local_density_ratio);
-                        return mfp > amrex::Real(0.0)
-                            ? amrex::Real(1.0) / mfp
-                            : amrex::Real(0.0);
+                        });
                     };
                     auto brems_inverse_length = [&](amrex::Real local_density_ratio) {
-                        if (!rate_brems_open) {
-                            return amrex::Real(0.0);
-                        }
-                        amrex::Real const mfp =
-                            tables.ElectronBremsstrahlungMeanFreePath(
+                        return RreaChannelInverseLength(rate_brems_open, [&] {
+                            return tables.ElectronBremsstrahlungMeanFreePath(
                                 rate_frozen_eV, local_density_ratio);
-                        return mfp > amrex::Real(0.0)
-                            ? amrex::Real(1.0) / mfp
-                            : amrex::Real(0.0);
+                        });
                     };
                     auto total_inverse_length = [&](amrex::Real local_density_ratio) {
                         return hard_inverse_length(local_density_ratio)
@@ -2866,10 +2973,8 @@ void RreaParticleInteraction::Apply(
                         dir_z = parent_dir_after_z;
                         fx.BeginGroup(RreaSecondaryProcess::HardMoller);
                         fx.RecordHardMollerEvent(particle_weight, secondary_energy_eV);
-                        // Sampled secondaries are >= the hard-secondary threshold,
-                        // which ReadParameters now aborts unless it exceeds
-                        // low_energy_cutoff_eV, so a sub-cutoff secondary cannot
-                        // occur and needs no branch.
+                        // ReadParameters requires the hard-secondary threshold to
+                        // exceed the low-energy cutoff, so this spawn is kinetic.
                         fx.AddElectron(KineticElectronSpawn{
                             event_x,
                             event_y,
@@ -2908,20 +3013,17 @@ void RreaParticleInteraction::Apply(
                                     static_cast<std::uint64_t>(std::max(step, 0)),
                                     interaction_rng_index,
                                     static_cast<std::uint64_t>(RreaRngChannel::BremsPhotonEnergy)}));
-                        // photon_transport_fix_2026_07/brems_residual_clamp_only:
-                        // clamp the sampled brems photon energy to the electron's
-                        // kinetic energy WITHOUT depositing the clamped-off excess.
-                        // The old branch deposited that residual locally while the
-                        // electron only lost the clamped amount -> net energy from
-                        // nothing.  Clamp-without-deposit is the conserving choice.
+                        // Clamp the sampled brems photon energy to the electron's
+                        // kinetic energy without depositing the clamped-off excess;
+                        // doing both would double-book energy.
                         // The CDF interpolates group tips exactly to the primary
                         // energy, so the residual is normally 0/roundoff; a residual
                         // above 1e-6 relative signals a broken table -- warn once so
                         // it is visible instead of silently absorbed.
                         if (photon_energy_eV
                             > electron_energy_before_brems_eV * (amrex::Real(1.0) + amrex::Real(1.0e-6))) {
-                            // thread_transport_2026_07: atomic once-flag; this
-                            // warning can now fire from an OMP worker thread.
+                            // Atomic once-flag because this warning can fire from an
+                            // OpenMP worker thread.
                             static std::atomic<bool> warned_brems_overshoot{false};
                             if (!warned_brems_overshoot.exchange(true)) {
                                 amrex::Warning(
@@ -3041,11 +3143,9 @@ void RreaParticleInteraction::Apply(
                                 transport_path.end_y_m),
                             transport_path.end_z_m);
                 }
-                // T4.8: the demotion gate gets ONE evaluation, after the loop, on
-                // the density actually traversed and (below) the field at the point
-                // the electron actually reached.  It is deliberately NOT hoisted
-                // into the substep loop: a per-substep gate would be dt-dependent,
-                // which is the defect the dt fix closed.
+                // Evaluate demotion once after transport, using traversed density
+                // and the field at the reached endpoint. A per-substep gate would
+                // make the disposition timestep-dependent.
                 if (transported_length_m > amrex::Real(0.0)) {
                     particle_density_ratio =
                         transported_density_path_m / transported_length_m;
@@ -3056,42 +3156,35 @@ void RreaParticleInteraction::Apply(
                 amrex::Real const endpoint_r_m = std::hypot(run_x, run_y);
                 RreaFieldSample const endpoint_field =
                     coupling.GatherFieldRZ(0, endpoint_r_m, run_z);
-                // The gate only sees K <= the manifest hard-Moller threshold
+                // The gate only sees K <= the transport configuration hard-Moller threshold
                 // (50 keV) and drag stays above 284 kV/m until 205 keV, so a
                 // 284 kV/m floor was unreachable dead code -- and anchored to
                 // the wrong reference density besides (284 is quoted at
                 // 1.293 kg/m^3, this ratio at 1.20479).
                 amrex::Real const threshold_v_per_m =
-                    tables.ElectronEffectiveDrag(
+                    electron_ensemble_mean_drag_ev_per_m(
+                        tables,
                         amrex::max(kinetic_energy_eV, coupling.LowEnergyCutoffEv()),
-                        particle_density_ratio);
-                bool const below_transport_cutoff =
-                    kinetic_energy_eV < coupling.LowEnergyCutoffEv();
-                // dt_fix_2026_07 (P0): the gate is direction-free and
-                // idempotent -- a property of (K, position) only -- so a fine
-                // dt evaluates it more often WITHOUT changing per-generation
-                // survival.  The test is intentionally independent of the
-                // stochastic post-scattering direction.
-                bool const low_energy_nonrunaway =
-                    RreaLowEnergyNonrunawayFieldMagnitudeGate(
+                        particle_density_ratio,
+                        hard_moller_discrete_enabled);
+                auto const state_policy = RreaEvaluateElectronStatePolicy(
                         kinetic_energy_eV,
+                        coupling.LowEnergyCutoffEv(),
                         hard_moller_threshold_eV,
                         std::hypot(
                             endpoint_field.er_v_per_m,
                             endpoint_field.ez_v_per_m),
                         threshold_v_per_m);
-                // Escape wins.  A mid-chord termination only overrides the
-                // resolver when the electron never actually left: escape is now a
-                // FACT (a microchord left the domain) rather than the driver
-                // chord's prediction, so the two can be ordered honestly.
+                // A microchord leaving the domain takes precedence over an
+                // in-domain terminal disposition.
                 auto const terminal_disposition =
                     RreaResolveChargedTransportTerminal(
                         exited_domain,
                         terminated_mid_chord,
                         RreaChargedTerminalDisposition::ElectronDemotion,
                         /*positron=*/false,
-                        below_transport_cutoff,
-                        low_energy_nonrunaway);
+                        state_policy.below_transport_cutoff,
+                        state_policy.low_energy_nonrunaway);
                 if (terminal_disposition
                     == RreaChargedTerminalDisposition::Escape) {
                     // All in-domain stopping and sampled discrete events have
@@ -3112,13 +3205,13 @@ void RreaParticleInteraction::Apply(
                 // remain in kinetic transport.
                 if (terminal_disposition
                     == RreaChargedTerminalDisposition::ElectronDemotion) {
-                    // demoted_energy_deposit_fix: a demoted electron can carry
+                    // A demoted electron can carry
                     // up to the hard-Moller threshold of kinetic energy;
                     // physically it ionizes ~K/W_air pairs within a sub-metre
                     // range before thermalizing.  Deposit that energy locally
                     // instead of dropping it;
                     // energy 0 in the mesh diagnostic avoids double counting.
-                    // dt_fix_2026_07: a mid-chord termination deposits at the
+                    // A mid-chord termination deposits at the
                     // true in-domain stopping position, not the far endpoint.
                     // Not the pre-push point and not WarpX's straight-line
                     // endpoint: where the electron actually ended up.
@@ -3141,6 +3234,11 @@ void RreaParticleInteraction::Apply(
                         kinetic_energy_eV);
                     fx.SetInteractionConservationClosure(
                         particle_weight, kinetic_energy_eV, amrex::Real(0.0));
+                    // Net chord: captured start to the mid-chord kill point
+                    // (or the committed endpoint when the gate fired there).
+                    fx.AccumulateChargedSegment(
+                        0, r_particle, z_particle, demotion_r_m, demotion_z_m,
+                        -particle_weight, kRreaSegmentChannelDemoted);
                     fx.EndGroup();
                     amrex::Real const u_mag =
                         proper_velocity_from_kinetic_energy_ev(kinetic_energy_eV);
@@ -3152,28 +3250,17 @@ void RreaParticleInteraction::Apply(
                     continue;
                 }
 
-                amrex::Real const u_mag =
-                    proper_velocity_from_kinetic_energy_ev(kinetic_energy_eV);
-                ux_data[ip] = static_cast<amrex::ParticleReal>(u_mag * dir_x);
-                uy_data[ip] = static_cast<amrex::ParticleReal>(u_mag * dir_y);
-                uz_data[ip] = static_cast<amrex::ParticleReal>(u_mag * dir_z);
-                // RREA owns the trajectory, so hand WarpX the point the electron
-                // actually reached.  z is written from run_z, which is exactly the
-                // z the plane-crossing scan ended at: the signed-flux half-open
-                // rule only composes for segments chained end to end, and step
-                // n+1 re-captures prev_z from this stored value, so any gap here
-                // double-counts every C&D plane inside it -- and M is read off the
-                // cumulative net.  theta must be written with r or the Cartesian
-                // identity rotates against (dir_x, dir_y).
-                r_data[ip] = static_cast<amrex::ParticleReal>(endpoint_r_m);
-                theta_data[ip] = static_cast<amrex::ParticleReal>(
-                    std::atan2(run_y, run_x));
-                z_data[ip] = static_cast<amrex::ParticleReal>(run_z);
-                fx.repositioned = true;
+                CommitSurvivorChargedWriteback(
+                    fx, soa, ip,
+                    kinetic_energy_eV, dir_x, dir_y, dir_z,
+                    run_x, run_y, run_z,
+                    r_particle, z_particle,
+                    endpoint_r_m,
+                    /*signed_mesh_weight=*/-particle_weight);
             }
             }  // omp parallel chunk loop
 
-            // thread_transport_2026_07: deterministic merge in chunk order.
+            // Deterministic merge in chunk order.
             for (auto& fx : chunk_fx) {
                 pending_side_effects.AppendGroupsFrom(fx);
                 invalidated_particles = invalidated_particles || fx.invalidated;
@@ -3185,13 +3272,16 @@ void RreaParticleInteraction::Apply(
 #endif
         trace_transport_phase(
             "electron.done", step, time_s, pending_side_effects.groups.size());
+}
+
+void TransportStep::ApplyPhotonTransport()
+{
 #if defined(WARPX_DIM_RZ)
             auto& photons =
                 warpx.GetPartContainer().GetParticleContainerFromName(coupling.PhotonSpeciesName());
             PreviousRzComponentIndices const photon_previous =
                 require_previous_rz_components(photons, coupling.PhotonSpeciesName());
-            // photon_transport_fix_2026_07/photon_interaction_point (FIX-4A): set when
-            // a surviving Compton photon is repositioned to its (mid-flight)
+            // Set when a surviving Compton photon is repositioned to its mid-flight
             // interaction point + remaining path; drives a collective Redistribute
             // after the loop since the move can cross a tile/box boundary.
             for (WarpXParIter pti(photons, 0); pti.isValid(); ++pti) {
@@ -3219,7 +3309,7 @@ void RreaParticleInteraction::Apply(
                 (coupling.TransportOmpThreads() > 0)
                     ? coupling.TransportOmpThreads()
                     : omp_get_max_threads();
-#pragma omp parallel for schedule(static) num_threads(transport_num_threads) if(transport_num_threads > 1)
+#pragma omp parallel for schedule(dynamic, 1) num_threads(transport_num_threads) if(transport_num_threads > 1 && n_chunks > 1)
 #endif
                 for (long chunk = 0; chunk < n_chunks; ++chunk) {
                 TransportSideEffects& fx = chunk_fx[static_cast<std::size_t>(chunk)];
@@ -3245,11 +3335,9 @@ void RreaParticleInteraction::Apply(
                     amrex::Real dir_y = uy_data[ip];
                     amrex::Real dir_z = uz_data[ip];
                     RreaNormalizeDirection(dir_x, dir_y, dir_z);
-                    // Transport is called before WarpX deletes particles at an
-                    // absorbing boundary.  Clip the captured pre-push/post-push
-                    // chord and use only its in-domain part for optical depth and
-                    // deposits.  This replaces the former c*dt backtracking, which
-                    // silently skipped the final segment of escaping photons.
+                    // Transport precedes WarpX absorbing-boundary deletion. Use
+                    // only the captured chord's in-domain part for optical depth
+                    // and deposits.
                     if (previous_r_data[ip] > geom.ProbHi(0)
                             + amrex::Real(1.0e-9) * geom.ProbHi(0)
                         || previous_z_data[ip] < geom.ProbLo(1)
@@ -3339,13 +3427,10 @@ void RreaParticleInteraction::Apply(
                         break;
                     }
 
-                    // photon_transport_fix_2026_07/rng_rank_disambiguation:
                     // AMReX particle ids are unique only per rank ((id, cpu) is the
                     // unique pair); fold the particle's birth rank cpu() into the
                     // upper bits so distinct particles on different ranks never share
-                    // an RNG stream.  cpu()==0 leaves the key numerically unchanged,
-                    // so single-rank runs are bit-identical with pre-fix results.
-                    // Use the particle's own stored cpu() (stable under
+                    // an RNG stream. Use the particle's own stored cpu() (stable under
                     // redistribution), NOT ParallelDescriptor::MyProc().
                     std::uint64_t const rng_particle_id = transaction_parent_key;
                     auto commit_no_event_photon_escape = [&]() {
@@ -3377,8 +3462,7 @@ void RreaParticleInteraction::Apply(
                             amrex::Real(0.0));
                         fx.EndGroup();
                         if (endpoint_escape.invalidate_parent_in_rrea) {
-                            // The raw endpoint was replaced by the clipped
-                            // endpoint above, so make every recorded escape
+                            // Make the clipped recorded escape
                             // atomic with parent removal before the alive-energy
                             // diagnostic and collective cap preflight.
                             particle_id.make_invalid();
@@ -3409,8 +3493,7 @@ void RreaParticleInteraction::Apply(
                         amrex::Real(0.0),
                         photon_tau,
                         amrex::Real(0.0),
-                        // Photon subcycling is retired: one exact exponential
-                        // optical depth is sampled per pass.
+                        // One exact exponential optical depth is sampled per pass.
                         1U,
                         amrex::Real(0.0),
                         photon_energy_eV,
@@ -3479,10 +3562,10 @@ void RreaParticleInteraction::Apply(
                     transport_path.PointAtFullPathFraction(
                         full_path_fraction, x_particle, y_particle, z_particle);
                     // A scatter changes whether the photon would have reached
-                    // the old absorbing-boundary intersection.  Preserve the
+                    // its pre-scatter absorbing-boundary intersection. Preserve the
                     // unused geometric distance from the complete WarpX push,
                     // then clip the new chord independently below.  Using the
-                    // old in-domain remainder would shorten inward-scattered
+                    // pre-scatter in-domain remainder would shorten inward-scattered
                     // photons merely because their unscattered trajectory
                     // would have escaped.
                     amrex::Real const remaining_m = amrex::max(
@@ -3578,14 +3661,13 @@ void RreaParticleInteraction::Apply(
                                 state.recoil_electron_energy_eV,
                                 state.recoil_electron_energy_eV);
                         } else {
-                            // photon_transport_fix_2026_07/subcutoff_secondary_yield:
-                            // the primary ionization that freed this sub-cutoff recoil
+                            // The primary ionization that freed this sub-cutoff recoil
                             // is one pair (diagnostic energy 0 to avoid double-counting);
                             // its kinetic energy then thermalizes into E/W_air cascade
                             // pairs.  The low-energy fluid consumes mesh carriers at
                             // face value (no E/W_air multiplication), so without the
                             // cascade deposit the yield was undercounted by up to
-                            // ~E_cutoff/W_air (~29x).
+                            // approximately E_cutoff/W_air.
                             fx.AccumulateIonizationEvent(
                                 0,
                                 r_particle,
@@ -3624,8 +3706,7 @@ void RreaParticleInteraction::Apply(
                             ux_data[ip] = static_cast<amrex::ParticleReal>(photon_energy_eV * new_dir_x);
                             uy_data[ip] = static_cast<amrex::ParticleReal>(photon_energy_eV * new_dir_y);
                             uz_data[ip] = static_cast<amrex::ParticleReal>(photon_energy_eV * new_dir_z);
-                            // photon_transport_fix_2026_07/photon_interaction_point
-                            // (FIX-4A): the scattered photon interacted mid-flight, so
+                            // The scattered photon interacted mid-flight, so
                             // it continues from the interaction point along the new
                             // direction for the remaining path.  Write back the RZ
                             // (r, theta, z) position; the move can cross a tile/box
@@ -3721,10 +3802,8 @@ void RreaParticleInteraction::Apply(
                             amrex::Real electron_dir_x = dir_x;
                             amrex::Real electron_dir_y = dir_y;
                             amrex::Real electron_dir_z = dir_z;
-                            // sauter_gavrila_photoelectron_angle_2026_07:
-                            // forward-boosted Sauter-Gavrila polar angle about
-                            // the incident photon direction, replacing the old
-                            // isotropic cos = 2u-1.  The analytic inverse CDF
+                            // Forward-boosted Sauter-Gavrila polar angle about
+                            // the incident photon direction. The analytic inverse CDF
                             // consumes only the polar draw; the independent
                             // azimuth draw sets the cone azimuth.
                             amrex::Real const pe_polar_draw = RreaRng::Uniform01(RreaRngKey{
@@ -3767,8 +3846,7 @@ void RreaParticleInteraction::Apply(
                                 electron_energy_eV,
                                 electron_energy_eV);
                         } else {
-                            // photon_transport_fix_2026_07/subcutoff_secondary_yield:
-                            // primary pair (diagnostic energy 0) + E/W_air cascade for the
+                            // Primary pair (diagnostic energy 0) + E/W_air cascade for the
                             // sub-cutoff photoelectron's kinetic energy.
                             fx.AccumulateIonizationEvent(
                                 0,
@@ -3788,17 +3866,13 @@ void RreaParticleInteraction::Apply(
                             amrex::Real(0.0),
                             !photoelectron_kinetic,
                             photoelectron_kinetic);
-                        // photon_transport_fix_2026_07/photoelectric_binding_closure:
-                        // deposit the FULL binding energy locally, not just the
-                        // tabulated relaxation energy.  If a subshell row had
-                        // relaxation < binding the difference would silently vanish
+                        // Deposit the full binding energy locally. If a subshell row had
+                        // relaxation < binding, the difference would vanish
                         // from the ledger; depositing binding closes it.  Relaxation
                         // is kept as a diagnostic on the final state.  Fluorescence
                         // transport is intentionally not modeled (air K-shell edges
                         // are < 1 keV, below the default photon cutoff), so treating
                         // all binding energy as local thermalization is exact here.
-                        // For the current v4/v5 table relaxation == binding, so this
-                        // is bit-identical -- the change is a robustness fix.
                         if (photo_state.binding_energy_eV > amrex::Real(0.0)) {
                             deposit_local_energy_as_ion_pairs(fx,
                                 r_particle,
@@ -3927,11 +4001,9 @@ void RreaParticleInteraction::Apply(
                             // the low-energy electron mesh even at exactly zero kinetic
                             // energy.  Dropping the zero-energy endpoint broke samplewise
                             // charge closure near threshold.
-                            // subcutoff_secondary_yield convention (e-/e+ transport
-                            // review 2026-07, B2): mesh diagnostic energy 0 (like the
-                            // demote path) and the kinetic energy thermalizes into
-                            // E/W_air cascade pairs -- previously it was recorded as a
-                            // diagnostic only and produced no cascade carriers.
+                            // Match the demotion convention: mesh diagnostic energy is
+                            // zero and kinetic energy thermalizes into E/W_air cascade
+                            // pairs.
                             fx.AccumulateLowEnergyElectron(
                                 0,
                                 r_particle,
@@ -4015,8 +4087,7 @@ void RreaParticleInteraction::Apply(
                             // This creates one local positive ion.  If the target recoil is
                             // below cutoff, AccumulateIonizationEvent also adds the recoil
                             // electron to the low-energy mesh; otherwise it stays kinetic.
-                            // photon_transport_fix_2026_07/subcutoff_secondary_yield:
-                            // diagnostic energy 0; a sub-cutoff recoil (no kinetic
+                            // Diagnostic energy is zero; a sub-cutoff recoil (no kinetic
                             // macroparticle) also thermalizes into E/W_air cascade pairs.
                             fx.AccumulateIonizationEvent(
                                 0,
@@ -4079,7 +4150,7 @@ void RreaParticleInteraction::Apply(
                 }
                 }  // omp parallel chunk loop
 
-                // thread_transport_2026_07: deterministic merge in chunk order.
+                // Deterministic merge in chunk order.
                 for (auto& fx : chunk_fx) {
                     pending_side_effects.AppendGroupsFrom(fx);
                     invalidated_photons = invalidated_photons || fx.invalidated;
@@ -4092,16 +4163,17 @@ void RreaParticleInteraction::Apply(
 #endif
         trace_transport_phase(
             "photon.done", step, time_s, pending_side_effects.groups.size());
+}
 
+void TransportStep::ApplyPositronTransport()
+{
 #if defined(WARPX_DIM_RZ)
             auto& positrons =
                 warpx.GetPartContainer().GetParticleContainerFromName(coupling.PositronSpeciesName());
             PreviousRzComponentIndices const positron_previous =
                 require_previous_rz_components(positrons, coupling.PositronSpeciesName());
-            // new_baseline_positron_threads_2026_07: use the same deterministic
-            // per-chunk replay as the electron/photon paths when scoped
-            // transport threading is enabled.  One-thread runs keep direct
-            // side effects and the historical operation order.
+            // Use the same deterministic per-chunk replay as the electron and
+            // photon paths when scoped transport threading is enabled.
             for (WarpXParIter pti(positrons, 0); pti.isValid(); ++pti) {
                 auto& tile = pti.GetParticleTile();
                 auto& attribs = pti.GetAttribs();
@@ -4118,6 +4190,11 @@ void RreaParticleInteraction::Apply(
                 auto* const previous_ux_data = pti.GetAttribs(positron_previous.ux).dataPtr();
                 auto* const previous_uy_data = pti.GetAttribs(positron_previous.uy).dataPtr();
                 auto* const previous_uz_data = pti.GetAttribs(positron_previous.uz).dataPtr();
+            ChargedSoAView const soa{
+                r_data, z_data, w_data, ux_data, uy_data, uz_data,
+                theta_data,
+                previous_r_data, previous_z_data, previous_theta_data,
+                previous_ux_data, previous_uy_data, previous_uz_data};
                 long const np = pti.numParticles();
                 constexpr long transport_chunk_size = 64;
                 long const n_chunks =
@@ -4129,7 +4206,7 @@ void RreaParticleInteraction::Apply(
                     (coupling.TransportOmpThreads() > 0)
                         ? coupling.TransportOmpThreads()
                         : omp_get_max_threads();
-#pragma omp parallel for schedule(static) num_threads(transport_num_threads) if(transport_num_threads > 1)
+#pragma omp parallel for schedule(dynamic, 1) num_threads(transport_num_threads) if(transport_num_threads > 1 && n_chunks > 1)
 #endif
                 for (long chunk = 0; chunk < n_chunks; ++chunk) {
                 TransportSideEffects& fx = chunk_fx[static_cast<std::size_t>(chunk)];
@@ -4140,144 +4217,62 @@ void RreaParticleInteraction::Apply(
                 if (!particle_id.is_valid()) {
                     continue;
                 }
-                    std::uint64_t const transaction_parent_key =
-                        static_cast<std::uint64_t>(std::llabs(static_cast<amrex::Long>(particle_id)))
-                        ^ (static_cast<std::uint64_t>(tile.cpu(static_cast<int>(ip))) << 40);
-                    fx.SetParentContext(
-                        transaction_parent_key, RreaSecondarySpecies::Positron);
-                    amrex::Real const particle_weight = w_data[ip];
-                    // running_chord_2026_07: RREA owns the trajectory.  Direction
-                    // and energy are reconstructed from the captured PRE-push
-                    // state FIRST, because the driver chord has to be the one the
-                    // positron would actually fly -- speed(K_pre)*dt along its own
-                    // momentum -- not WarpX's post-kick displacement.  Sizing the
-                    // loop from the latter lets a low-energy positron whose kick
-                    // nulled its momentum take a single substep for a full-length
-                    // flight.
-                    amrex::Real dir_x = previous_ux_data[ip];
-                    amrex::Real dir_y = previous_uy_data[ip];
-                    amrex::Real dir_z = previous_uz_data[ip];
-                    amrex::Real kinetic_energy_eV =
-                        kinetic_energy_ev_from_proper_velocity(dir_x, dir_y, dir_z);
-                    RreaNormalizeDirection(dir_x, dir_y, dir_z);
-
-                    amrex::Real const seed_r_m =
-                        static_cast<amrex::Real>(previous_r_data[ip]);
-                    amrex::Real const seed_theta =
-                        static_cast<amrex::Real>(previous_theta_data[ip]);
-                    amrex::Real run_x = seed_r_m * std::cos(seed_theta);
-                    amrex::Real run_y = seed_r_m * std::sin(seed_theta);
-                    amrex::Real run_z =
-                        static_cast<amrex::Real>(previous_z_data[ip]);
-                    // Every pre-transport branch below books at the pre-push point:
-                    // they fire before RREA transports anything, and RREA discards
-                    // WarpX's kick, so by RREA's own model the positron is still here.
-                    amrex::Real const x_particle = run_x;
-                    amrex::Real const y_particle = run_y;
-                    amrex::Real const z_particle = run_z;
-                    amrex::Real const r_particle = seed_r_m;
-
-                    auto const driver_chord = RreaBuildRunningChargedChord(
-                        RreaRunningChargedState{
-                            run_x, run_y, run_z, dir_x, dir_y, dir_z,
-                            kinetic_energy_eV},
-                        dt_s,
-                        dt_s,
-                        geom.ProbLo(0),
-                        geom.ProbHi(0),
-                        geom.ProbLo(1),
-                        geom.ProbHi(1),
-                        periodic_z);
-                    RreaTransportPathSegment const driver_path = driver_chord.path;
-                    // The escape decision now belongs to RREA's own chord, and is
-                    // re-evaluated on whichever microchord actually leaves.  The
-                    // clipped policy is mandatory once a clipped in-domain position
-                    // is written back: WarpX's boundary pass never sees the raw
-                    // overshoot, so without it an escaper stays alive as a
-                    // full-energy runaway while its energy is also booked escaped.
+                    auto setup = BeginRunningChargedParticle(
+                        fx, soa, ip,
+                        static_cast<amrex::Long>(particle_id),
+                        tile.cpu(static_cast<int>(ip)),
+                        RreaSecondarySpecies::Positron,
+                        /*charge_sign=*/amrex::Real(1.0),
+                        "positron");
+                    if (setup.skip) {
+                        particle_id.make_invalid();
+                        fx.invalidated = true;
+                        continue;
+                    }
+                    amrex::Real const particle_weight = setup.particle_weight;
+                    amrex::Real dir_x = setup.dir_x;
+                    amrex::Real dir_y = setup.dir_y;
+                    amrex::Real dir_z = setup.dir_z;
+                    amrex::Real kinetic_energy_eV = setup.kinetic_energy_eV;
+                    amrex::Real run_x = setup.run_x;
+                    amrex::Real run_y = setup.run_y;
+                    amrex::Real run_z = setup.run_z;
+                    amrex::Real const x_particle = setup.x_particle;
+                    amrex::Real const y_particle = setup.y_particle;
+                    amrex::Real const z_particle = setup.z_particle;
+                    amrex::Real const r_particle = setup.r_particle;
+                    RreaTransportPathSegment const driver_path =
+                        setup.driver_path;
                     RreaEndpointEscapePolicy charged_parent_escape =
-                        RreaClippedTransportEscapePolicyForPath(
-                            driver_path,
-                            std::hypot(driver_path.end_x_m, driver_path.end_y_m),
-                            driver_path.end_z_m);
-                    amrex::Real const ds_m =
-                        driver_chord.valid ? driver_path.in_domain_length_m
-                                           : amrex::Real(0.0);
-                    auto const driver_intervals = build_material_path_intervals(
-                        coupling,
-                        driver_path,
-                        density_ratio);
-                    // Budgets below are integrated over the clipped in-domain span
-                    // only, while the loop transports the whole dt.  Rescale by the
-                    // span or a boundary positron -- exactly the escape-dominating
-                    // population -- overshoots every cap by 1/span.
-                    amrex::Real const driver_span = amrex::max(
-                        driver_path.in_domain_end_fraction, amrex::Real(1.0e-6));
-                    // dt_fix_2026_07: mirror of the electron substep engine
-                    // (positrons have no directional demotion gate).
-                    // Transport owns the complete energy/direction sequence
-                    // from the captured PRE-push state; the whole-chord work
-                    // integral only sizes the field-impulse substep driver.
+                        setup.charged_parent_escape;
+                    amrex::Real const ds_m = setup.ds_m;
+                    auto const& driver_intervals = setup.driver_intervals;
+                    amrex::Real const driver_span = setup.driver_span;
+                    // Positrons have no directional demotion
+                    // gate; the whole-chord work integral only sizes the
+                    // field-impulse substep driver.
                     amrex::Real const clipped_field_work_eV =
-                        path_parallel_field_work_ev(
-                            coupling,
-                            driver_path,
-                            amrex::Real(1.0))
-                        / driver_span;
-                    // Rebuilt at the top of every subcycle from the running state.
-                    // material_intervals MUST be rebuilt with the chord: it is one
-                    // interval per non-periodic chord, and a stale pairing makes
-                    // integrate_material_rate's intersection empty, which silently
-                    // yields zero drag, zero optical depth and zero deposit.
+                        setup.field_work_eV;
+                    // Rebuilt with each running-state chord; intervals from another
+                    // chord have an empty material-rate intersection.
                     RreaTransportPathSegment transport_path = driver_path;
                     std::vector<MaterialPathInterval> material_intervals =
                         driver_intervals;
                     auto commit_charged_escape = [&]() {
-                        // The running (K, dir) IS the final state under the
-                        // substep engine; hand WarpX the reconstructed
-                        // momentum on every escape path.
-                        amrex::Real const escape_u_mag =
-                            proper_velocity_from_kinetic_energy_ev(
-                                kinetic_energy_eV);
-                        ux_data[ip] = static_cast<amrex::ParticleReal>(
-                            escape_u_mag * dir_x);
-                        uy_data[ip] = static_cast<amrex::ParticleReal>(
-                            escape_u_mag * dir_y);
-                        uz_data[ip] = static_cast<amrex::ParticleReal>(
-                            escape_u_mag * dir_z);
-                        fx.BeginGroup(
-                            RreaSecondaryProcess::ParticleEscape,
-                            /*remove_parent=*/true,
-                            charged_parent_escape.ParentStillValidAtPreflight());
-                        fx.SetChargedEscapeConservationClosure(
-                            particle_weight, kinetic_energy_eV);
-                        fx.EndGroup();
+                        CommitChargedEscape(
+                            fx, soa, ip,
+                            particle_weight, kinetic_energy_eV,
+                            dir_x, dir_y, dir_z,
+                            r_particle, z_particle,
+                            transport_path, charged_parent_escape,
+                            /*signed_mesh_weight=*/particle_weight);
                         if (charged_parent_escape.invalidate_parent_in_rrea) {
                             particle_id.make_invalid();
                             fx.invalidated = true;
                         }
                     };
-                    // For an interior step the WarpX pusher remains the sole field
-                    // owner.  For an absorbing exit, the reconstruction above
-                    // replaces its full-step energy with pre-push energy plus only
-                    // the clipped in-domain work; material losses remain below.
-                    // photon_transport_fix_2026_07/rng_rank_disambiguation:
-                    // AMReX particle ids are unique only per rank ((id, cpu) is the
-                    // unique pair); fold the particle's birth rank cpu() into the
-                    // upper bits so distinct particles on different ranks never share
-                    // an RNG stream.  cpu()==0 leaves the key numerically unchanged,
-                    // so single-rank runs are bit-identical with pre-fix results.
-                    // Use the particle's own stored cpu() (stable under
-                    // redistribution), NOT ParallelDescriptor::MyProc().
-                    std::uint64_t const rng_particle_id = transaction_parent_key;
-                    if (particle_weight <= amrex::Real(0.0)) {
-                        fx.BeginGroup(RreaSecondaryProcess::LowEnergyDemotion, true);
-                        fx.SetExplicitZeroConservationClosure();
-                        fx.EndGroup();
-                        particle_id.make_invalid();
-                        fx.invalidated = true;
-                        continue;
-                    }
+                    std::uint64_t const rng_particle_id =
+                        setup.transaction_parent_key;
                     auto const initial_terminal_disposition =
                         RreaResolveChargedTerminalDisposition(
                             /*positron=*/true,
@@ -4317,6 +4312,11 @@ void RreaParticleInteraction::Apply(
                             particle_weight,
                             kinetic_energy_eV,
                             amrex::Real(0.0));
+                        // Zero-length net chord: annihilated at the captured
+                        // start before any transport.
+                        fx.AccumulateChargedSegment(
+                            0, r_particle, z_particle, r_particle, z_particle,
+                            particle_weight, kRreaSegmentChannelAnnihilated);
                         fx.EndGroup();
                         particle_id.make_invalid();
                         fx.invalidated = true;
@@ -4333,37 +4333,31 @@ void RreaParticleInteraction::Apply(
                             "RREA positron path has positive length but no material segments");
                     }
                     amrex::Real const initial_positron_energy_eV = kinetic_energy_eV;
+                    // All three positron channels are open at any energy --
+                    // the per-species difference from the electron loop, where
+                    // hard Moller and brems both gate on a threshold.
                     auto initial_bhabha_inverse_length = [&, initial_positron_energy_eV](
                         amrex::Real local_density_ratio) {
-                        amrex::Real const mfp =
-                            tables.PositronHardBhabhaMeanFreePath(
-                                initial_positron_energy_eV,
-                                local_density_ratio);
-                        return mfp > amrex::Real(0.0)
-                            ? amrex::Real(1.0) / mfp
-                            : amrex::Real(0.0);
+                        return RreaChannelInverseLength(true, [&] {
+                            return tables.PositronHardBhabhaMeanFreePath(
+                                initial_positron_energy_eV, local_density_ratio);
+                        });
                     };
                     auto initial_positron_brems_inverse_length =
                         [&, initial_positron_energy_eV](
                             amrex::Real local_density_ratio) {
-                            amrex::Real const mfp =
-                                tables.PositronBremsstrahlungMeanFreePath(
-                                    initial_positron_energy_eV,
-                                    local_density_ratio);
-                            return mfp > amrex::Real(0.0)
-                                ? amrex::Real(1.0) / mfp
-                                : amrex::Real(0.0);
+                            return RreaChannelInverseLength(true, [&] {
+                                return tables.PositronBremsstrahlungMeanFreePath(
+                                    initial_positron_energy_eV, local_density_ratio);
+                            });
                         };
                     auto initial_annihilation_inverse_length =
                         [&, initial_positron_energy_eV](
                             amrex::Real local_density_ratio) {
-                            amrex::Real const mfp =
-                                tables.PositronAnnihilationMeanFreePath(
-                                    initial_positron_energy_eV,
-                                    local_density_ratio);
-                            return mfp > amrex::Real(0.0)
-                                ? amrex::Real(1.0) / mfp
-                                : amrex::Real(0.0);
+                            return RreaChannelInverseLength(true, [&] {
+                                return tables.PositronAnnihilationMeanFreePath(
+                                    initial_positron_energy_eV, local_density_ratio);
+                            });
                         };
                     // Every budget below is a DRIVER estimate: integrated over the
                     // driver chord's clipped in-domain span, then divided by that
@@ -4411,7 +4405,7 @@ void RreaParticleInteraction::Apply(
                         optical_depth_cap_violation,
                         initial_total_positron_inverse_length);
                     {
-                        // dt_fix_2026_07: GS-batching and field-impulse/drag
+                        // GS batching and field-impulse/drag
                         // substep drivers (mirror of the electron loop; benign
                         // silent clamp at the cap).
                         amrex::Real const initial_gs_n_total =
@@ -4437,7 +4431,7 @@ void RreaParticleInteraction::Apply(
                                 driver_path.in_domain_begin_fraction,
                                 driver_path.in_domain_end_fraction,
                                 [&](amrex::Real local_density_ratio) {
-                                    return tables.PositronEffectiveDrag(
+                                    return tables.PositronCollisionLoss(
                                         amrex::max(
                                             kinetic_energy_eV,
                                             coupling.LowEnergyCutoffEv()),
@@ -4495,12 +4489,8 @@ void RreaParticleInteraction::Apply(
                         table_guard_fraction);
                     amrex::Real total_loss_eV = amrex::Real(0.0);
                     bool annihilated = false;
-                    // subcycle_fraction_bounds is deliberately gone: it sliced ONE
-                    // frozen chord into N fraction windows.  Each rebuilt microchord
-                    // now IS one subcycle, so the transported window is the whole
-                    // in-domain span of the current chord.  Keeping the old lambda
-                    // would still compile and would silently transport only the
-                    // s/N..(s+1)/N sliver of every fresh chord.
+                    // Each rebuilt microchord is one complete subcycle, so the
+                    // transport window is its whole in-domain span.
                     auto position_at_fraction = [&transport_path](
                             amrex::Real path_fraction,
                             amrex::Real& event_x,
@@ -4517,87 +4507,57 @@ void RreaParticleInteraction::Apply(
                     // remain frozen at the enclosing subcycle's start energy;
                     // after a surviving event this helper is called again with
                     // the post-event energy for the unused interval.
+                    // Same drag module as the electron loop
+                    // (RreaPlanContinuousDragSegment); the positron POLICY:
+                    // collision + soft radiative stopping, hard transfers
+                    // stay per-event (Bhabha) so the mean-rate partition is
+                    // zero, and the running total feeds the
+                    // annihilation-at-rest budget.
                     auto apply_positron_continuous_segment = [&] (
                         amrex::Real begin_fraction,
                         amrex::Real end_fraction,
                         amrex::Real stopping_energy_eV)
                         -> RreaContinuousSegmentLimit {
-                        if (!(end_fraction > begin_fraction)
-                            || !(kinetic_energy_eV > amrex::Real(0.0))
-                            || stopping_energy_eV < coupling.LowEnergyCutoffEv()) {
+                        auto integrate = [&](amrex::Real b, amrex::Real e,
+                                             auto&& rate) {
+                            return integrate_material_rate(
+                                material_intervals, transport_path, b, e,
+                                std::forward<decltype(rate)>(rate));
+                        };
+                        auto collision_stopping = [&, stopping_energy_eV](
+                            amrex::Real chi) {
+                            return tables.PositronCollisionLoss(
+                                stopping_energy_eV, chi);
+                        };
+                        auto soft_radiative_stopping = [&, stopping_energy_eV](
+                            amrex::Real chi) {
+                            return tables.PositronSoftRadiativeDrag(
+                                stopping_energy_eV, chi);
+                        };
+                        auto no_hard = [](amrex::Real) {
+                            return amrex::Real(0.0);
+                        };
+                        auto const plan = RreaPlanContinuousDragSegment(
+                            begin_fraction, end_fraction, kinetic_energy_eV,
+                            stopping_energy_eV, coupling.LowEnergyCutoffEv(),
+                            integrate, collision_stopping,
+                            soft_radiative_stopping, no_hard);
+                        if (!plan.limit_valid) {
+                            amrex::Abort(
+                                "RREA positron continuous stopping could not "
+                                "locate a finite monotone cutoff point");
+                        }
+                        if (!plan.applied) {
                             return RreaContinuousSegmentLimit{
                                 begin_fraction, false, true};
                         }
-                        auto collision_stopping = [&, stopping_energy_eV](
-                            amrex::Real local_density_ratio) {
-                            return tables.PositronEffectiveDrag(
-                                stopping_energy_eV, local_density_ratio);
-                        };
-                        auto soft_radiative_stopping = [&, stopping_energy_eV](
-                            amrex::Real local_density_ratio) {
-                            return tables.PositronSoftRadiativeDrag(
-                                stopping_energy_eV, local_density_ratio);
-                        };
-                        auto total_stopping = [&](amrex::Real local_density_ratio) {
-                            return collision_stopping(local_density_ratio)
-                                + soft_radiative_stopping(local_density_ratio);
-                        };
-                        auto const segment_limit =
-                            RreaLimitContinuousSegmentAtCutoff(
-                                begin_fraction,
-                                end_fraction,
-                                kinetic_energy_eV,
-                                coupling.LowEnergyCutoffEv(),
-                                [&](amrex::Real requested_end_fraction) {
-                                    return integrate_material_rate(
-                                        material_intervals,
-                                        transport_path,
-                                        begin_fraction,
-                                        requested_end_fraction,
-                                        total_stopping);
-                                });
-                        if (!segment_limit.valid) {
-                            amrex::Abort(
-                                "RREA positron continuous stopping could not locate "
-                                "a finite monotone cutoff point");
-                        }
-                        amrex::Real const effective_end_fraction =
-                            segment_limit.effective_end_fraction;
-                        amrex::Real const raw_collision_loss_eV =
-                            integrate_material_rate(
-                                material_intervals,
-                                transport_path,
-                                begin_fraction,
-                                effective_end_fraction,
-                                collision_stopping);
-                        amrex::Real const raw_soft_loss_eV =
-                            integrate_material_rate(
-                                material_intervals,
-                                transport_path,
-                                begin_fraction,
-                                effective_end_fraction,
-                                soft_radiative_stopping);
-                        amrex::Real const available_loss_eV = amrex::max(
-                            amrex::Real(0.0),
-                            kinetic_energy_eV - coupling.LowEnergyCutoffEv());
-                        amrex::Real const segment_drag_loss_eV =
-                            segment_limit.reaches_cutoff
-                            ? available_loss_eV
-                            : amrex::min(
-                                raw_collision_loss_eV + raw_soft_loss_eV,
-                                available_loss_eV);
-                        amrex::Real const collision_segment_loss_eV = amrex::min(
-                            raw_collision_loss_eV, segment_drag_loss_eV);
-                        amrex::Real const soft_segment_loss_eV = amrex::max(
-                            amrex::Real(0.0),
-                            segment_drag_loss_eV - collision_segment_loss_eV);
                         fx.RecordContinuousSoftBrems(
-                            particle_weight, soft_segment_loss_eV);
-                        total_loss_eV += segment_drag_loss_eV;
+                            particle_weight, plan.soft_radiative_loss_eV);
+                        total_loss_eV += plan.drag_loss_eV;
                         kinetic_energy_eV = amrex::max(
                             amrex::Real(0.0),
-                            kinetic_energy_eV - segment_drag_loss_eV);
-                        if (segment_limit.reaches_cutoff) {
+                            kinetic_energy_eV - plan.drag_loss_eV);
+                        if (plan.reaches_cutoff) {
                             kinetic_energy_eV = coupling.LowEnergyCutoffEv();
                         }
 
@@ -4608,9 +4568,9 @@ void RreaParticleInteraction::Apply(
                                 material_intervals,
                                 transport_path.full_length_m,
                                 begin_fraction,
-                                effective_end_fraction,
-                                collision_segment_loss_eV,
-                                raw_collision_loss_eV,
+                                plan.effective_end_fraction,
+                                plan.collision_loss_eV,
+                                plan.raw_collision_loss_eV,
                                 particle_weight,
                                 diagnostic_loss_eV,
                                 collision_stopping,
@@ -4637,22 +4597,17 @@ void RreaParticleInteraction::Apply(
                                         false);
                                 });
                         }
-                        return segment_limit;
+                        return RreaContinuousSegmentLimit{
+                            plan.effective_end_fraction, plan.reaches_cutoff,
+                            true};
                     };
-                    // dt_fix_2026_07: positron substep-engine helpers (mirror
-                    // of the electron loop; a positron that stops strictly
-                    // inside the chord annihilates AT REST at the substep
-                    // position through the existing certified branch).
+                    // The positron substep engine mirrors the electron loop; a
+                    // positron stopping inside the chord annihilates at rest at
+                    // the substep position.
                     bool exited_domain = false;
                     std::uint64_t completed_substeps = 0;
-                    // Fractions are now LOCAL to one microchord.  Anything that is
-                    // really an elapsed-time fraction of the OUTER step -- every
-                    // secondary's birth fraction above all -- must come through
-                    // here.  A secondary born at local 0.5 of subcycle 7 of 8 is
-                    // otherwise stamped birth=0.5 instead of 0.94, and
-                    // advance_charged_newborn then flies it (1-birth)*dt: about
-                    // eight times the residual it is owed.  The validator only
-                    // range-checks [0,1], so nothing would catch it.
+                    // Convert microchord-local positions to outer-step elapsed
+                    // fractions before recording secondary birth times.
                     auto elapsed_fraction_at = [&](amrex::Real path_fraction) {
                         amrex::Real const within = amrex::min(
                             amrex::Real(1.0),
@@ -4710,7 +4665,7 @@ void RreaParticleInteraction::Apply(
                     auto apply_field_half_kick = [&](
                         PathFieldSubRange const& field_range,
                         amrex::Real half_dt_s) {
-                        static_cast<void>(apply_charged_field_half_kick(
+                        static_cast<void>(RreaApplyChargedFieldHalfKick(
                             field_range, half_dt_s, amrex::Real(1.0),
                             kinetic_energy_eV, dir_x, dir_y, dir_z));
                     };
@@ -4724,13 +4679,19 @@ void RreaParticleInteraction::Apply(
                             RreaRngChannel::PositronGsFewAzimuth,
                             RreaRngChannel::PositronGsAngle,
                             RreaRngChannel::PositronGsAzimuth};
+                        auto gs_key = [&](RreaRngChannel channel,
+                                          std::uint64_t inner) {
+                            return RreaRngKey{
+                                coupling.RngSeed(), rng_particle_id,
+                                static_cast<std::uint64_t>(std::max(step, 0)),
+                                (substep_idx << 8) | inner,
+                                static_cast<std::uint64_t>(channel)};
+                        };
                         apply_gs_elastic_scatter(
                             material_intervals, transport_path,
                             begin_fraction, end_fraction, tables,
                             /*is_positron=*/true, kPositronGsChannels,
-                            coupling.RngSeed(), rng_particle_id, step,
-                            substep_idx,
-                            kinetic_energy_eV, dir_x, dir_y, dir_z);
+                            gs_key, kinetic_energy_eV, dir_x, dir_y, dir_z);
                     };
                     auto finish_interleaved_substep = [&](
                         std::uint64_t substep_idx,
@@ -4751,12 +4712,6 @@ void RreaParticleInteraction::Apply(
                             // second remove_parent group for the same parent (a
                             // collective abort once every rank has finished
                             // transport) and would let a stop override an escape.
-                            //
-                            // The old `substep_idx + 1 < subcycles` guard is gone
-                            // with the frozen chord it belonged to: every rebuilt
-                            // microchord ends where the positron actually is, so
-                            // there is no far endpoint to idle towards and the
-                            // exclusion only mis-routed the final substep.
                             mark_positron_stopped_at(end_fraction);
                             return true;
                         }
@@ -4801,9 +4756,7 @@ void RreaParticleInteraction::Apply(
                                 exited_domain = transport_path.exits_domain;
                                 return false;
                             }
-                            // Must be rebuilt WITH the chord: one interval per
-                            // non-periodic chord, and a stale pairing silently empties
-                            // integrate_material_rate's intersection.
+                            // Material intervals must match this microchord.
                             material_intervals = build_material_path_intervals(
                                 coupling, transport_path, density_ratio);
                             if (material_intervals.empty()) {
@@ -4856,32 +4809,25 @@ void RreaParticleInteraction::Apply(
                         // physical branch.  The Bhabha phase-space gate scopes only that
                         // component of the summed hazard; brems and annihilation remain live
                         // in the low band.
+                        // [&] on purpose: rate_bhabha_open and rate_frozen_eV
+                        // are refreshed every substep below.
                         auto bhabha_inverse_length = [&](amrex::Real local_density_ratio) {
-                            if (!rate_bhabha_open) {
-                                return amrex::Real(0.0);
-                            }
-                            amrex::Real const mfp =
-                                tables.PositronHardBhabhaMeanFreePath(
+                            return RreaChannelInverseLength(rate_bhabha_open, [&] {
+                                return tables.PositronHardBhabhaMeanFreePath(
                                     rate_frozen_eV, local_density_ratio);
-                            return mfp > amrex::Real(0.0)
-                                ? amrex::Real(1.0) / mfp
-                                : amrex::Real(0.0);
+                            });
                         };
                         auto brems_inverse_length = [&](amrex::Real local_density_ratio) {
-                            amrex::Real const mfp =
-                                tables.PositronBremsstrahlungMeanFreePath(
+                            return RreaChannelInverseLength(true, [&] {
+                                return tables.PositronBremsstrahlungMeanFreePath(
                                     rate_frozen_eV, local_density_ratio);
-                            return mfp > amrex::Real(0.0)
-                                ? amrex::Real(1.0) / mfp
-                                : amrex::Real(0.0);
+                            });
                         };
                         auto annihilation_inverse_length = [&](amrex::Real local_density_ratio) {
-                            amrex::Real const mfp =
-                                tables.PositronAnnihilationMeanFreePath(
+                            return RreaChannelInverseLength(true, [&] {
+                                return tables.PositronAnnihilationMeanFreePath(
                                     rate_frozen_eV, local_density_ratio);
-                            return mfp > amrex::Real(0.0)
-                                ? amrex::Real(1.0) / mfp
-                                : amrex::Real(0.0);
+                            });
                         };
                         auto total_inverse_length = [&](amrex::Real local_density_ratio) {
                             return bhabha_inverse_length(local_density_ratio)
@@ -5012,10 +4958,9 @@ void RreaParticleInteraction::Apply(
                             secondary_energy_eV = amrex::min(
                                 secondary_energy_eV,
                                 amrex::max(amrex::Real(0.0), positron_before_bhabha_eV));
-                            // positron_subcycle_guard_fix (B1): a sampled secondary
-                            // below the production threshold discards only this
-                            // Bhabha event (the former `continue` also skipped the
-                            // brems/annihilation blocks).  The schema-6 CDF samples
+                            // A sampled secondary below the production threshold
+                            // discards only this Bhabha event; other channels remain
+                            // eligible. The schema-6 CDF samples
                             // above threshold whenever its authoritative rate is
                             // nonzero; the physical upper clamp is the full parent
                             // kinetic energy, so a sub-cutoff outgoing positron is
@@ -5056,10 +5001,8 @@ void RreaParticleInteraction::Apply(
                                 dir_x = positron_dir_after_x;
                                 dir_y = positron_dir_after_y;
                                 dir_z = positron_dir_after_z;
-                                // Sampled Bhabha secondaries are >= the hard-
-                                // secondary threshold, which ReadParameters now
-                                // aborts unless it exceeds low_energy_cutoff_eV,
-                                // so the secondary is always kinetic.
+                                // ReadParameters requires the hard-secondary
+                                // threshold above the low-energy cutoff.
                                 fx.AddElectron(KineticElectronSpawn{
                                     event_x,
                                     event_y,
@@ -5207,6 +5150,13 @@ void RreaParticleInteraction::Apply(
                                     particle_weight,
                                     kinetic_energy_eV,
                                     amrex::Real(0.0));
+                                // Net chord: captured start to the sampled
+                                // in-flight annihilation point.
+                                fx.AccumulateChargedSegment(
+                                    0, r_particle, z_particle,
+                                    event_r, event_z,
+                                    particle_weight,
+                                    kRreaSegmentChannelAnnihilated);
                                 fx.EndGroup();
                                 annihilated = true;
                                 return false;
@@ -5254,11 +5204,8 @@ void RreaParticleInteraction::Apply(
                         fx.invalidated = true;
                         continue;
                     }
-                    // Escape wins.  Letting a stop override it emits two 511 keV
-                    // photons plus ion pairs IN-DOMAIN while the escape closure
-                    // never runs -- energy created out of a particle that left,
-                    // compounding through the avalanche.  Escape is now a FACT
-                    // (a microchord actually left), not the driver's prediction.
+                    // A microchord leaving the domain takes precedence over an
+                    // in-domain stop and annihilation.
                     auto const terminal_disposition =
                         RreaResolveChargedTransportTerminal(
                             exited_domain,
@@ -5324,28 +5271,24 @@ void RreaParticleInteraction::Apply(
                             particle_weight,
                             kinetic_energy_eV,
                             amrex::Real(0.0));
+                        // Net chord: captured start to the annihilation point
+                        // (mid-chord stop point or the running endpoint).
+                        fx.AccumulateChargedSegment(
+                            0, r_particle, z_particle,
+                            annihilation_r_m, annihilation_z_m,
+                            particle_weight, kRreaSegmentChannelAnnihilated);
                         fx.EndGroup();
                         particle_id.make_invalid();
                         fx.invalidated = true;
                         continue;
                     }
-                    amrex::Real const u_mag =
-                        proper_velocity_from_kinetic_energy_ev(kinetic_energy_eV);
-                    ux_data[ip] = static_cast<amrex::ParticleReal>(u_mag * dir_x);
-                    uy_data[ip] = static_cast<amrex::ParticleReal>(u_mag * dir_y);
-                    uz_data[ip] = static_cast<amrex::ParticleReal>(u_mag * dir_z);
-                    // RREA owns the trajectory, so hand WarpX the point the
-                    // positron actually reached rather than its straight push
-                    // along the pre-push momentum.  theta must be written with r:
-                    // writing r and z alone rotates the Cartesian identity against
-                    // (dir_x, dir_y), and the next step's chord then starts with
-                    // the wrong radial component.
-                    r_data[ip] = static_cast<amrex::ParticleReal>(
-                        std::hypot(run_x, run_y));
-                    theta_data[ip] = static_cast<amrex::ParticleReal>(
-                        std::atan2(run_y, run_x));
-                    z_data[ip] = static_cast<amrex::ParticleReal>(run_z);
-                    fx.repositioned = true;
+                    CommitSurvivorChargedWriteback(
+                        fx, soa, ip,
+                        kinetic_energy_eV, dir_x, dir_y, dir_z,
+                        run_x, run_y, run_z,
+                        r_particle, z_particle,
+                        std::hypot(run_x, run_y),
+                        /*signed_mesh_weight=*/particle_weight);
                 }
                 }  // chunk loop
 
@@ -5362,7 +5305,10 @@ void RreaParticleInteraction::Apply(
 #endif
         trace_transport_phase(
             "positron.done", step, time_s, pending_side_effects.groups.size());
+}
 
+void TransportStep::DrainAndCommitSecondaries()
+{
         auto const electron_secondary_range =
             tables.ElectronCertifiedEnergyRangeEv();
         auto const positron_secondary_range =
@@ -5655,17 +5601,13 @@ void RreaParticleInteraction::Apply(
             amrex::Abort("RREA secondary transaction contains an unknown species");
             return 0;
         };
-        // dt_fix_2026_07: newborn residual advance.  A secondary created at
-        // parent-chord fraction f historically idled for the remaining
-        // (1-f)*dt of its birth step and received a full WarpX kick before its
-        // first drag/scatter evaluation -- a per-generation survival bias.
-        // Under substep_interleaved_v3 every f < 1 newborn is advanced here
+        // Newborn residual advance. Every secondary created at parent-chord
+        // fraction f < 1 is advanced here
         // through its residual time on a straight mini-chord with the same
         // field/drag/GS ordering and repeated discrete hazards as a tracked
         // parent.  A deterministic FIFO transports descendants recursively;
         // immutable groups retain birth values for conservation, while only
         // final survivors become insertion payloads.
-        TransportSideEffects newborn_fx;
         auto newborn_final_point = [&](
             RreaTransportPathSegment const& path,
             amrex::Real fraction,
@@ -5699,7 +5641,9 @@ void RreaParticleInteraction::Apply(
             }
             return false;
         };
-        auto advance_charged_newborn = [&](RreaSecondaryParticle& p) -> bool {
+        auto advance_charged_newborn = [&](
+            RreaSecondaryParticle& p,
+            TransportSideEffects& newborn_fx) -> bool {
             bool const is_positron =
                 p.species == RreaSecondarySpecies::Positron;
             newborn_fx.SetParentContext(
@@ -5707,6 +5651,10 @@ void RreaParticleInteraction::Apply(
                 /*transient=*/true);
             amrex::Real const charge_sign =
                 is_positron ? amrex::Real(1.0) : amrex::Real(-1.0);
+            // Net-chord start for every residual leg below: the birth point,
+            // captured before the survivor path overwrites the payload.
+            amrex::Real const birth_r_m = std::hypot(p.x_m, p.y_m);
+            amrex::Real const birth_z_m = p.z_m;
             amrex::Real const residual_fraction =
                 RreaNewbornResidualFraction(p.birth_elapsed_step_fraction);
             amrex::Real kinetic_energy_eV = p.kinetic_or_photon_energy_eV;
@@ -5722,7 +5670,35 @@ void RreaParticleInteraction::Apply(
             amrex::Real dir_y = p.dir_y;
             amrex::Real dir_z = p.dir_z;
             RreaNormalizeDirection(dir_x, dir_y, dir_z);
-            if (kinetic_energy_eV < coupling.LowEnergyCutoffEv()) {
+            bool const hard_moller_discrete_enabled =
+                !m_config.debug_disable_hard_moller_secondaries;
+            amrex::Real const hard_moller_threshold_eV =
+                coupling.HardMollerSecondaryThresholdEv();
+            auto electron_state_policy_at = [&](amrex::Real x_m,
+                                                amrex::Real y_m,
+                                                amrex::Real z_m,
+                                                amrex::Real energy_eV) {
+                amrex::Real const r_m = std::hypot(x_m, y_m);
+                RreaFieldSample const field = coupling.GatherFieldRZ(0, r_m, z_m);
+                amrex::Real const local_density_ratio = positive_or(
+                    coupling.TransportDensityRatioAtZ(z_m), amrex::Real(1.0));
+                amrex::Real const mean_drag = electron_ensemble_mean_drag_ev_per_m(
+                    tables,
+                    amrex::max(energy_eV, coupling.LowEnergyCutoffEv()),
+                    local_density_ratio,
+                    hard_moller_discrete_enabled);
+                return RreaEvaluateElectronStatePolicy(
+                    energy_eV,
+                    coupling.LowEnergyCutoffEv(),
+                    hard_moller_threshold_eV,
+                    std::hypot(field.er_v_per_m, field.ez_v_per_m),
+                    mean_drag);
+            };
+            auto const birth_state_policy = is_positron
+                ? RreaElectronStatePolicyDecision{
+                    kinetic_energy_eV < coupling.LowEnergyCutoffEv(), false}
+                : electron_state_policy_at(p.x_m, p.y_m, p.z_m, kinetic_energy_eV);
+            if (birth_state_policy.Demote()) {
                 amrex::Real const r_birth = std::hypot(p.x_m, p.y_m);
                 if (is_positron) {
                     auto const packed = RreaTryPackTransientRngIndex(
@@ -5800,6 +5776,12 @@ void RreaParticleInteraction::Apply(
                         RreaSecondaryProcess::ParticleEscape, true);
                     newborn_fx.SetChargedEscapeConservationClosure(
                         p.weight, kinetic_energy_eV);
+                    newborn_fx.AccumulateChargedEscape(
+                        0, birth_r_m, birth_z_m,
+                        RreaChargedBoundaryCrossingForPath(driver_path),
+                        charge_sign * p.weight,
+                        kRreaSegmentChannelCreated
+                            | kRreaSegmentChannelEscaped);
                     newborn_fx.EndGroup();
                     return false;
                 }
@@ -5821,8 +5803,6 @@ void RreaParticleInteraction::Apply(
             RreaTransportPathSegment path = driver_path;
             std::vector<MaterialPathInterval> material_intervals =
                 driver_intervals;
-            bool const hard_moller_discrete_enabled =
-                !m_config.debug_disable_hard_moller_secondaries;
             auto const& newborn_charged_certified_range = is_positron
                 ? positron_secondary_range
                 : electron_secondary_range;
@@ -5853,10 +5833,10 @@ void RreaParticleInteraction::Apply(
                 driver_path.in_domain_end_fraction,
                 [&](amrex::Real local_density_ratio) {
                     return is_positron
-                        ? tables.PositronEffectiveDrag(
+                        ? tables.PositronCollisionLoss(
                             kinetic_energy_eV, local_density_ratio)
-                        : tables.ElectronEffectiveDrag(
-                            kinetic_energy_eV, local_density_ratio);
+                        : electron_realized_continuous_loss_ev_per_m(
+                            tables, kinetic_energy_eV, local_density_ratio);
                 });
             amrex::Real const whole_work_eV = path_parallel_field_work_ev(
                 coupling, driver_path, charge_sign);
@@ -5898,44 +5878,44 @@ void RreaParticleInteraction::Apply(
             auto apply_field_half_kick = [&](
                 PathFieldSubRange const& field_range,
                 amrex::Real half_dt_s) {
-                static_cast<void>(apply_charged_field_half_kick(
+                static_cast<void>(RreaApplyChargedFieldHalfKick(
                     field_range, half_dt_s, charge_sign,
                     kinetic_energy_eV, dir_x, dir_y, dir_z));
             };
+            // Same drag module as the live loops
+            // (RreaPlanContinuousDragSegment); the newborn POLICY serves both
+            // species behind is_positron -- electron: partition record with
+            // the hard-Moller mean rate; positron: soft record plus the
+            // at-rest budget accumulator -- and the ion-pair sink clamps to
+            // the half-open domain (a newborn chord may graze a face).
             auto apply_newborn_drag = [&](
                 amrex::Real begin_fraction,
                 amrex::Real end_fraction,
                 amrex::Real stopping_energy_eV) -> amrex::Real {
-                if (!(end_fraction > begin_fraction)
-                    || !(kinetic_energy_eV > amrex::Real(0.0))
-                    || stopping_energy_eV < coupling.LowEnergyCutoffEv()) {
-                    return begin_fraction;
-                }
                 amrex::Real const kinetic_energy_before_segment_eV =
                     kinetic_energy_eV;
-                auto collision_stopping = [&](amrex::Real local_density_ratio) {
-                    if (is_positron) {
-                        return tables.PositronEffectiveDrag(
-                            stopping_energy_eV, local_density_ratio);
-                    }
-                    // Restricted eIoni column; see
-                    // electron_continuous_stopping_ev_per_m for why this is not
-                    // conditioned on hard_moller_discrete_enabled.
-                    return tables.ElectronCollisionLoss(
-                        stopping_energy_eV, local_density_ratio);
+                auto integrate = [&](amrex::Real b, amrex::Real e,
+                                     auto&& rate) {
+                    return integrate_material_rate(
+                        material_intervals, path, b, e,
+                        std::forward<decltype(rate)>(rate));
                 };
-                auto soft_stopping = [&](amrex::Real local_density_ratio) {
+                auto collision_stopping = [&](amrex::Real chi) {
+                    if (is_positron) {
+                        return tables.PositronCollisionLoss(
+                            stopping_energy_eV, chi);
+                    }
+                    return tables.ElectronCollisionLoss(
+                        stopping_energy_eV, chi);
+                };
+                auto soft_stopping = [&](amrex::Real chi) {
                     return is_positron
                         ? tables.PositronSoftRadiativeDrag(
-                            stopping_energy_eV, local_density_ratio)
+                            stopping_energy_eV, chi)
                         : tables.ElectronSoftRadiativeDrag(
-                            stopping_energy_eV, local_density_ratio);
+                            stopping_energy_eV, chi);
                 };
-                auto total_stopping = [&](amrex::Real local_density_ratio) {
-                    return collision_stopping(local_density_ratio)
-                        + soft_stopping(local_density_ratio);
-                };
-                auto hard_transfer_stopping = [&](amrex::Real local_density_ratio) {
+                auto hard_transfer_stopping = [&](amrex::Real chi) {
                     if (is_positron || !hard_moller_discrete_enabled
                         || !RreaHardMollerChannelOpen(
                             stopping_energy_eV,
@@ -5943,68 +5923,34 @@ void RreaParticleInteraction::Apply(
                         return amrex::Real(0.0);
                     }
                     return tables.ElectronHardMollerEnergyLoss(
-                        stopping_energy_eV, local_density_ratio);
+                        stopping_energy_eV, chi);
                 };
-                amrex::Real const loss_to_cutoff_eV = amrex::max(
-                    amrex::Real(0.0),
-                    kinetic_energy_eV - coupling.LowEnergyCutoffEv());
-                auto const segment_limit = RreaLimitContinuousSegmentAtCutoff(
-                    begin_fraction,
-                    end_fraction,
-                    kinetic_energy_eV,
-                    coupling.LowEnergyCutoffEv(),
-                    [&](amrex::Real requested_end_fraction) {
-                        return integrate_material_rate(
-                            material_intervals,
-                            path,
-                            begin_fraction,
-                            requested_end_fraction,
-                            total_stopping);
-                    });
-                if (!segment_limit.valid) {
+                auto const plan = RreaPlanContinuousDragSegment(
+                    begin_fraction, end_fraction, kinetic_energy_eV,
+                    stopping_energy_eV, coupling.LowEnergyCutoffEv(),
+                    integrate, collision_stopping, soft_stopping,
+                    hard_transfer_stopping);
+                if (!plan.limit_valid) {
                     amrex::Abort(
                         "RREA newborn continuous stopping could not locate a "
                         "finite monotone cutoff point");
                 }
+                if (!plan.applied) {
+                    return begin_fraction;
+                }
                 amrex::Real const effective_end_fraction =
-                    segment_limit.effective_end_fraction;
-                bool const reaches_cutoff = segment_limit.reaches_cutoff;
-                amrex::Real const raw_collision_loss_eV =
-                    integrate_material_rate(
-                        material_intervals, path,
-                        begin_fraction, effective_end_fraction,
-                        collision_stopping);
-                amrex::Real const raw_soft_loss_eV =
-                    integrate_material_rate(
-                        material_intervals, path,
-                        begin_fraction, effective_end_fraction,
-                        soft_stopping);
-                amrex::Real const raw_hard_transfer_loss_eV =
-                    integrate_material_rate(
-                        material_intervals, path,
-                        begin_fraction, effective_end_fraction,
-                        hard_transfer_stopping);
-                amrex::Real const available_loss_eV = loss_to_cutoff_eV;
-                amrex::Real const segment_drag_loss_eV = amrex::min(
-                    raw_collision_loss_eV + raw_soft_loss_eV,
-                    available_loss_eV);
-                amrex::Real const segment_collision_loss_eV = amrex::min(
-                    raw_collision_loss_eV, available_loss_eV);
-                amrex::Real const segment_soft_loss_eV = amrex::max(
-                    amrex::Real(0.0),
-                    segment_drag_loss_eV - segment_collision_loss_eV);
+                    plan.effective_end_fraction;
+                amrex::Real const segment_drag_loss_eV = plan.drag_loss_eV;
                 newborn_fx.RecordContinuousSoftBrems(
-                    p.weight, segment_soft_loss_eV);
+                    p.weight, plan.soft_radiative_loss_eV);
                 if (is_positron) {
-                    positron_total_loss_eV += segment_drag_loss_eV;
+                    positron_total_loss_eV += plan.drag_loss_eV;
                 } else {
                     newborn_fx.RecordContinuousLossPartition(
                         p.weight,
-                        segment_drag_loss_eV,
-                        segment_collision_loss_eV,
-                        amrex::min(
-                            raw_hard_transfer_loss_eV,
-                            available_loss_eV));
+                        plan.drag_loss_eV,
+                        plan.collision_loss_eV,
+                        plan.hard_transfer_loss_eV);
                 }
                 {
                     amrex::Real const diagnostic_loss_eV =
@@ -6014,8 +5960,8 @@ void RreaParticleInteraction::Apply(
                         path.full_length_m,
                         begin_fraction,
                         effective_end_fraction,
-                        segment_collision_loss_eV,
-                        raw_collision_loss_eV,
+                        plan.collision_loss_eV,
+                        plan.raw_collision_loss_eV,
                         p.weight,
                         diagnostic_loss_eV,
                         collision_stopping,
@@ -6077,7 +6023,7 @@ void RreaParticleInteraction::Apply(
                 kinetic_energy_eV = amrex::max(
                     amrex::Real(0.0),
                     kinetic_energy_eV - segment_drag_loss_eV);
-                if (reaches_cutoff) {
+                if (plan.reaches_cutoff) {
                     kinetic_energy_eV = coupling.LowEnergyCutoffEv();
                 }
                 return effective_end_fraction;
@@ -6086,23 +6032,20 @@ void RreaParticleInteraction::Apply(
                 amrex::Real begin_fraction,
                 amrex::Real end_fraction,
                 std::uint64_t substep_idx) {
-                amrex::Real const gs_n = integrate_material_rate(
-                    material_intervals,
-                    path,
-                    begin_fraction,
-                    end_fraction,
-                    [&](amrex::Real local_density_ratio) {
-                        amrex::Real const mfp = tables.ElasticMeanFreePath(
-                            is_positron,
-                            kinetic_energy_eV,
-                            local_density_ratio);
-                        return mfp > amrex::Real(0.0)
-                            ? amrex::Real(1.0) / mfp
-                            : amrex::Real(0.0);
-                    });
-                if (!(gs_n > amrex::Real(0.0))) {
-                    return;
-                }
+                // Same GS application unit as the live loops; only the RNG
+                // identity differs (Newborn* channels on the PARENT stream,
+                // packed transient lineage instead of substep<<8).
+                GsScatterChannels const channels{
+                    is_positron ? RreaRngChannel::NewbornPositronGsFewCount
+                                : RreaRngChannel::NewbornElectronGsFewCount,
+                    is_positron ? RreaRngChannel::NewbornPositronGsFewScatter
+                                : RreaRngChannel::NewbornElectronGsFewScatter,
+                    is_positron ? RreaRngChannel::NewbornPositronGsFewAzimuth
+                                : RreaRngChannel::NewbornElectronGsFewAzimuth,
+                    is_positron ? RreaRngChannel::NewbornPositronGsAngle
+                                : RreaRngChannel::NewbornElectronGsAngle,
+                    is_positron ? RreaRngChannel::NewbornPositronGsAzimuth
+                                : RreaRngChannel::NewbornElectronGsAzimuth};
                 auto gs_key = [&](RreaRngChannel ch, std::uint64_t inner) {
                     auto const packed = RreaTryPackTransientRngIndex(
                         true, p.root_species, p.transient_lineage,
@@ -6119,65 +6062,14 @@ void RreaParticleInteraction::Apply(
                         packed.value,
                         static_cast<std::uint64_t>(ch)};
                 };
-                auto deflect = [&](amrex::Real cos_t, amrex::Real u_phi) {
-                    amrex::Real nx, ny, nz;
-                    RreaSampleConeDirection(
-                        dir_x, dir_y, dir_z, cos_t, u_phi, nx, ny, nz);
-                    dir_x = nx; dir_y = ny; dir_z = nz;
-                };
-                RreaRngChannel const angle_ch = is_positron
-                    ? RreaRngChannel::NewbornPositronGsAngle
-                    : RreaRngChannel::NewbornElectronGsAngle;
-                RreaRngChannel const azimuth_ch = is_positron
-                    ? RreaRngChannel::NewbornPositronGsAzimuth
-                    : RreaRngChannel::NewbornElectronGsAzimuth;
-                RreaRngChannel const few_count_ch = is_positron
-                    ? RreaRngChannel::NewbornPositronGsFewCount
-                    : RreaRngChannel::NewbornElectronGsFewCount;
-                RreaRngChannel const few_scatter_ch = is_positron
-                    ? RreaRngChannel::NewbornPositronGsFewScatter
-                    : RreaRngChannel::NewbornElectronGsFewScatter;
-                RreaRngChannel const few_azimuth_ch = is_positron
-                    ? RreaRngChannel::NewbornPositronGsFewAzimuth
-                    : RreaRngChannel::NewbornElectronGsFewAzimuth;
-                if (gs_n < tables.GsFewCollisionThreshold()) {
-                    int const poisson_cap = static_cast<int>(std::ceil(
-                        amrex::Real(3.0) * tables.GsFewCollisionThreshold()));
-                    if (poisson_cap >= 255) {
-                        amrex::Abort(
-                            "RREA GS few-collision cap cannot pack into the "
-                            "8-bit interaction-index field");
-                    }
-                    int const few_count = RreaPoissonSampleCapped(gs_n,
-                        RreaRng::Uniform01(gs_key(few_count_ch, 0)),
-                        poisson_cap);
-                    for (int k = 0; k < few_count; ++k) {
-                        amrex::Real const cos_t =
-                            tables.SampleSingleElasticCosTheta(
-                                is_positron, kinetic_energy_eV,
-                                RreaRng::Uniform01(gs_key(
-                                    few_scatter_ch,
-                                    static_cast<std::uint64_t>(k + 1))));
-                        deflect(cos_t, RreaRng::Uniform01(gs_key(
-                            few_azimuth_ch,
-                            static_cast<std::uint64_t>(k + 1))));
-                    }
-                } else {
-                    amrex::Real const cos_t = tables.SampleGsCosTheta(
-                        is_positron, kinetic_energy_eV, gs_n,
-                        RreaRng::Uniform01(gs_key(angle_ch, 0)));
-                    deflect(cos_t, RreaRng::Uniform01(gs_key(azimuth_ch, 0)));
-                }
+                apply_gs_elastic_scatter(
+                    material_intervals, path,
+                    begin_fraction, end_fraction, tables,
+                    is_positron, channels,
+                    gs_key, kinetic_energy_eV, dir_x, dir_y, dir_z);
             };
-            // dt_running_chord_2026_07_25: the substep loop no longer slices one
-            // frozen chord.  Each substep builds its own chord from the CURRENT
-            // direction, so elastic deflection and discrete recoil actually bend
-            // the path the particle then follows, and the field work -- whose
-            // projection direction is the chord's own endpoints-difference --
-            // follows the direction the particle is really travelling.  Slicing
-            // a frozen chord kept crediting forward work to a back-scattered
-            // lepton for the rest of the step; substepping could not reduce that
-            // because every slice reused the same stale direction.
+            // Each substep rebuilds its chord from the current direction so
+            // elastic deflection, recoil and field work follow the same path.
             amrex::Real run_x = p.x_m;
             amrex::Real run_y = p.y_m;
             amrex::Real run_z = p.z_m;
@@ -6228,9 +6120,7 @@ void RreaParticleInteraction::Apply(
                 if (!(path.full_length_m > amrex::Real(0.0))
                     || !(path.in_domain_length_m > amrex::Real(0.0))) {
                     exited_domain = path.exits_domain;
-                    // The degenerate chord is now in `path`, so the post-loop
-                    // final point must resolve against its ORIGIN, not against
-                    // a fraction inherited from the previous chord.
+                    // Resolve a degenerate chord at its origin.
                     final_fraction = amrex::Real(0.0);
                     break;
                 }
@@ -6251,8 +6141,6 @@ void RreaParticleInteraction::Apply(
                 // scales with dt, so handing it the whole substep would
                 // over-rotate a clipped microchord by 1/(f1-f0) -- energy right,
                 // direction wrong, which no conservation ledger would catch.
-                // The pre-migration code got this for free because its sub_dt_s
-                // was defined as residual_dt_s * (f1 - f0).
                 amrex::Real const traversed_dt_s = sub_dt_s * (f1 - f0);
                 apply_field_half_kick(
                     field, amrex::Real(0.5) * traversed_dt_s);
@@ -6282,58 +6170,50 @@ void RreaParticleInteraction::Apply(
                     amrex::Real const frozen_energy_eV = kinetic_energy_eV;
                     std::array<amrex::Real, 3> tau{
                         amrex::Real(0.0), amrex::Real(0.0), amrex::Real(0.0)};
+                    // The newborn residual pass runs the SAME three channels
+                    // on the same primitive as the live loops; the species
+                    // selector folds into each gate, so a newborn cannot
+                    // acquire physics its parent did not have.
                     auto electron_hard_rate = [&](amrex::Real n) {
-                        if (is_positron || !hard_moller_discrete_enabled
-                            || !RreaHardMollerChannelOpen(
-                                frozen_energy_eV,
-                                coupling.HardMollerSecondaryThresholdEv())) {
-                            return amrex::Real(0.0);
-                        }
-                        amrex::Real const mfp =
-                            tables.ElectronHardMollerMeanFreePath(
-                                frozen_energy_eV, n);
-                        return mfp > amrex::Real(0.0)
-                            ? amrex::Real(1.0) / mfp : amrex::Real(0.0);
+                        return RreaChannelInverseLength(
+                            !is_positron && hard_moller_discrete_enabled
+                                && RreaHardMollerChannelOpen(
+                                    frozen_energy_eV,
+                                    coupling.HardMollerSecondaryThresholdEv()),
+                            [&] {
+                                return tables.ElectronHardMollerMeanFreePath(
+                                    frozen_energy_eV, n);
+                            });
                     };
                     auto positron_hard_rate = [&](amrex::Real n) {
-                        if (!is_positron || !RreaHardBhabhaChannelOpen(
+                        return RreaChannelInverseLength(
+                            is_positron && RreaHardBhabhaChannelOpen(
                                 frozen_energy_eV,
-                                coupling.HardMollerSecondaryThresholdEv())) {
-                            return amrex::Real(0.0);
-                        }
-                        amrex::Real const mfp =
-                            tables.PositronHardBhabhaMeanFreePath(
-                                frozen_energy_eV, n);
-                        return mfp > amrex::Real(0.0)
-                            ? amrex::Real(1.0) / mfp : amrex::Real(0.0);
+                                coupling.HardMollerSecondaryThresholdEv()),
+                            [&] {
+                                return tables.PositronHardBhabhaMeanFreePath(
+                                    frozen_energy_eV, n);
+                            });
                     };
                     auto brems_rate = [&](amrex::Real n) {
-                        bool const channel_open = is_positron
-                            ? frozen_energy_eV > coupling.PhotonCutoffEv()
-                            : RreaElectronHardBremsChannelOpen(
-                                frozen_energy_eV,
-                                coupling.PhotonCutoffEv());
-                        if (!channel_open) {
-                            return amrex::Real(0.0);
-                        }
-                        amrex::Real const mfp = is_positron
-                            ? tables.PositronBremsstrahlungMeanFreePath(
-                                frozen_energy_eV, n)
-                            : tables.ElectronBremsstrahlungMeanFreePath(
-                                frozen_energy_eV, n);
-                        return mfp > amrex::Real(0.0)
-                            ? amrex::Real(1.0) / mfp : amrex::Real(0.0);
+                        return RreaChannelInverseLength(
+                            is_positron
+                                ? frozen_energy_eV > coupling.PhotonCutoffEv()
+                                : RreaElectronHardBremsChannelOpen(
+                                    frozen_energy_eV, coupling.PhotonCutoffEv()),
+                            [&] {
+                                return is_positron
+                                    ? tables.PositronBremsstrahlungMeanFreePath(
+                                        frozen_energy_eV, n)
+                                    : tables.ElectronBremsstrahlungMeanFreePath(
+                                        frozen_energy_eV, n);
+                            });
                     };
                     auto annihilation_rate = [&](amrex::Real n) {
-                        if (!is_positron) {
-                            return amrex::Real(0.0);
-                        }
-                        amrex::Real const mfp =
-                            tables.PositronAnnihilationMeanFreePath(
+                        return RreaChannelInverseLength(is_positron, [&] {
+                            return tables.PositronAnnihilationMeanFreePath(
                                 frozen_energy_eV, n);
-                        return mfp > amrex::Real(0.0)
-                            ? amrex::Real(1.0) / mfp
-                            : amrex::Real(0.0);
+                        });
                     };
                     auto hard_rate = [&](amrex::Real n) {
                         return is_positron
@@ -6422,13 +6302,12 @@ void RreaParticleInteraction::Apply(
                     amrex::Real const event_r = std::hypot(event_x, event_y);
                     amrex::Real const event_elapsed =
                         elapsed_fraction_at(event_fraction);
-                    // Same revalidation contract as the live loops
-                    // (threshold_null_event_2026_07): rates and the sampled
+                    // Same revalidation rule as the live loops: rates and the sampled
                     // depth are frozen at the iteration energy, and drag to
                     // the event can close the channel -- an EXPLICIT unbiased
                     // null event.  A channel closed at the frozen energy too
                     // means the selection itself was invalid; fail closed
-                    // like the live loops instead of the former silent skip.
+                    // like the live loops.
                     auto const newborn_channel_open_at =
                         [&](int channel, amrex::Real energy_eV) {
                             if (is_positron) {
@@ -6739,6 +6618,13 @@ void RreaParticleInteraction::Apply(
                             event_elapsed);
                         newborn_fx.SetInteractionConservationClosure(
                             p.weight, kinetic_energy_eV, amrex::Real(0.0));
+                        // Newborn residual leg: birth to the sampled
+                        // in-flight annihilation point.
+                        newborn_fx.AccumulateChargedSegment(
+                            0, birth_r_m, birth_z_m, event_r, event_z,
+                            charge_sign * p.weight,
+                            kRreaSegmentChannelCreated
+                                | kRreaSegmentChannelAnnihilated);
                         newborn_fx.EndGroup();
                         terminal_interaction = true;
                         final_fraction = event_fraction;
@@ -6823,8 +6709,13 @@ void RreaParticleInteraction::Apply(
             amrex::Real const final_r = std::hypot(final_x, final_y);
             amrex::Real const final_elapsed =
                 elapsed_fraction_at(final_fraction);
+            auto const final_state_policy = is_positron
+                ? RreaElectronStatePolicyDecision{
+                    kinetic_energy_eV < coupling.LowEnergyCutoffEv(), false}
+                : electron_state_policy_at(
+                    final_x, final_y, final_z, kinetic_energy_eV);
             if (terminal_at_path_point
-                || kinetic_energy_eV < coupling.LowEnergyCutoffEv()) {
+                || final_state_policy.Demote()) {
                 if (is_positron) {
                     auto const packed = RreaTryPackTransientRngIndex(
                         true, p.root_species, p.transient_lineage,
@@ -6848,6 +6739,11 @@ void RreaParticleInteraction::Apply(
                         p.weight, kinetic_energy_eV, true);
                     newborn_fx.SetInteractionConservationClosure(
                         p.weight, kinetic_energy_eV, amrex::Real(0.0));
+                    newborn_fx.AccumulateChargedSegment(
+                        0, birth_r_m, birth_z_m, final_r, final_z,
+                        charge_sign * p.weight,
+                        kRreaSegmentChannelCreated
+                            | kRreaSegmentChannelAnnihilated);
                     newborn_fx.EndGroup();
                 } else {
                     newborn_fx.BeginGroup(
@@ -6859,6 +6755,11 @@ void RreaParticleInteraction::Apply(
                         p.weight, kinetic_energy_eV);
                     newborn_fx.SetInteractionConservationClosure(
                         p.weight, kinetic_energy_eV, amrex::Real(0.0));
+                    newborn_fx.AccumulateChargedSegment(
+                        0, birth_r_m, birth_z_m, final_r, final_z,
+                        charge_sign * p.weight,
+                        kRreaSegmentChannelCreated
+                            | kRreaSegmentChannelDemoted);
                     newborn_fx.EndGroup();
                 }
                 return false;
@@ -6870,6 +6771,11 @@ void RreaParticleInteraction::Apply(
                     RreaSecondaryProcess::ParticleEscape, true);
                 newborn_fx.SetChargedEscapeConservationClosure(
                     p.weight, kinetic_energy_eV);
+                newborn_fx.AccumulateChargedEscape(
+                    0, birth_r_m, birth_z_m,
+                    RreaChargedBoundaryCrossingForPath(path),
+                    charge_sign * p.weight,
+                    kRreaSegmentChannelCreated | kRreaSegmentChannelEscaped);
                 newborn_fx.EndGroup();
                 return false;
             }
@@ -6881,9 +6787,16 @@ void RreaParticleInteraction::Apply(
             p.dir_z = dir_z;
             p.kinetic_or_photon_energy_eV = kinetic_energy_eV;
             p.birth_elapsed_step_fraction = amrex::Real(1.0);
+            // Surviving newborn: birth to the committed final point of its
+            // residual leg (charge entered the kinetic population mid-step).
+            newborn_fx.AccumulateChargedSegment(
+                0, birth_r_m, birth_z_m, final_r, final_z,
+                charge_sign * p.weight, kRreaSegmentChannelCreated);
             return true;
         };
-        auto advance_photon_newborn = [&](RreaSecondaryParticle& p) -> bool {
+        auto advance_photon_newborn = [&](
+            RreaSecondaryParticle& p,
+            TransportSideEffects& newborn_fx) -> bool {
             newborn_fx.SetParentContext(
                 p.root_rng_particle_id, RreaSecondarySpecies::Photon,
                 /*transient=*/true);
@@ -7394,9 +7307,10 @@ void RreaParticleInteraction::Apply(
                 break;
             }
         };
-        // Build and exhaust a deterministic per-root FIFO before population
-        // preflight.  Interaction groups retain immutable birth products for
-        // conservation; only final surviving payloads reach AddNParticles.
+        // Build and exhaust the deterministic FIFO before population preflight.
+        // Bounded snapshots transport in parallel, then merge in cursor order so
+        // group replay, descendant order, and RNG lineage remain unchanged.
+        // Only final surviving payloads reach AddNParticles.
         trace_transport_phase(
             "fifo.begin", step, time_s, pending_side_effects.groups.size());
         std::vector<RreaSecondaryParticle> transient_work;
@@ -7472,45 +7386,73 @@ void RreaParticleInteraction::Apply(
         };
         std::vector<RreaSecondaryParticle> final_survivors;
         final_survivors.reserve(initial_transient_count);
-        std::size_t scanned_newborn_group_count = 0;
-        for (std::size_t cursor = 0; cursor < transient_work.size(); ++cursor) {
-            RreaSecondaryParticle particle = transient_work[cursor];
-            if (!transient_energy_is_certified(particle)) {
-                amrex::Abort(
-                    "RREA transient FIFO particle is outside its certified "
-                    "transport-energy range; the uncommitted transaction is "
-                    "rejected before any table query");
-            }
+        struct NewbornResult {
+            TransportSideEffects effects;
             bool survives = true;
-            if (particle.birth_elapsed_step_fraction < amrex::Real(1.0)) {
-                survives = particle.species == RreaSecondarySpecies::Photon
-                    ? advance_photon_newborn(particle)
-                    : advance_charged_newborn(particle);
-            }
-            while (scanned_newborn_group_count < newborn_fx.groups.size()) {
-                auto& created_group =
-                    newborn_fx.groups[scanned_newborn_group_count++];
-                for (auto& child : created_group.particles) {
-                    child.root_rng_particle_id = particle.root_rng_particle_id;
-                    child.root_species = particle.root_species;
-                    child.transient_lineage = allocate_lineage(
-                        child.root_rng_particle_id, child.root_species);
-                    if (transient_work.size()
-                        >= static_cast<std::size_t>(
-                            std::numeric_limits<amrex::Long>::max())) {
-                        amrex::Abort(
-                            "RREA transient FIFO size overflow; the "
-                            "uncommitted transaction is rejected");
-                    }
-                    transient_work.push_back(child);
+        };
+        constexpr std::size_t newborn_batch_size = 1024;
+        std::vector<NewbornResult> results;
+#ifdef AMREX_USE_OMP
+        int const transport_num_threads =
+            (coupling.TransportOmpThreads() > 0)
+                ? coupling.TransportOmpThreads()
+                : omp_get_max_threads();
+#endif
+        for (std::size_t cursor = 0; cursor < transient_work.size();) {
+            std::size_t const count = std::min(
+                newborn_batch_size, transient_work.size() - cursor);
+            results.clear();
+            results.resize(count);
+#ifdef AMREX_USE_OMP
+            int const batch_num_threads =
+                std::min(transport_num_threads, static_cast<int>(count));
+#pragma omp parallel for schedule(dynamic, 1) num_threads(batch_num_threads) if(batch_num_threads > 1)
+#endif
+            for (long offset = 0; offset < static_cast<long>(count); ++offset) {
+                auto const i = static_cast<std::size_t>(offset);
+                auto& particle = transient_work[cursor + i];
+                auto& result = results[i];
+                if (!transient_energy_is_certified(particle)) {
+                    amrex::Abort(
+                        "RREA transient FIFO particle is outside its certified "
+                        "transport-energy range; the uncommitted transaction is "
+                        "rejected before any table query");
+                }
+                if (particle.birth_elapsed_step_fraction < amrex::Real(1.0)) {
+                    result.survives =
+                        particle.species == RreaSecondarySpecies::Photon
+                            ? advance_photon_newborn(particle, result.effects)
+                            : advance_charged_newborn(particle, result.effects);
                 }
             }
-            if (survives) {
-                particle.birth_elapsed_step_fraction = amrex::Real(1.0);
-                final_survivors.push_back(std::move(particle));
+            for (std::size_t i = 0; i < count; ++i) {
+                RreaSecondaryParticle particle =
+                    std::move(transient_work[cursor + i]);
+                auto& result = results[i];
+                for (auto& created_group : result.effects.groups) {
+                    for (auto& child : created_group.particles) {
+                        child.root_rng_particle_id = particle.root_rng_particle_id;
+                        child.root_species = particle.root_species;
+                        child.transient_lineage = allocate_lineage(
+                            child.root_rng_particle_id, child.root_species);
+                        if (transient_work.size()
+                            >= static_cast<std::size_t>(
+                                std::numeric_limits<amrex::Long>::max())) {
+                            amrex::Abort(
+                                "RREA transient FIFO size overflow; the "
+                                "uncommitted transaction is rejected");
+                        }
+                        transient_work.push_back(child);
+                    }
+                }
+                pending_side_effects.AppendGroupsFrom(result.effects);
+                if (result.survives) {
+                    particle.birth_elapsed_step_fraction = amrex::Real(1.0);
+                    final_survivors.push_back(std::move(particle));
+                }
             }
+            cursor += count;
         }
-        pending_side_effects.AppendGroupsFrom(newborn_fx);
         trace_transport_phase(
             "fifo.done", step, time_s, pending_side_effects.groups.size());
         validate_complete_transaction();
@@ -7573,9 +7515,6 @@ void RreaParticleInteraction::Apply(
                 }
             }
         }
-        for (auto const& survivor : final_survivors) {
-            append_surviving_particle(survivor);
-        }
         RreaPlaneFluxAccumulator::PreparedUpdate prepared_plane_crossings;
         bool const has_plane_crossings =
             !pending_side_effects.cd_electron_plane_crossings.empty();
@@ -7592,16 +7531,13 @@ void RreaParticleInteraction::Apply(
                 "RREA C&D plane crossing batch is invalid or would overflow; "
                 "the complete interaction transaction is rejected before commit");
         }
-        coupling.PreflightSecondaryBatch(
-            warpx,
-            static_cast<amrex::Long>(spawn_x.size()),
-            static_cast<amrex::Long>(photon_x.size()),
-            static_cast<amrex::Long>(positron_x.size()),
-            local_removals[0],
-            local_removals[1],
-            local_removals[2],
+        coupling.PreflightAndApplySecondaryPopulationControl(
+            warpx, final_survivors, removed_parent_keys, local_removals,
             "RreaParticleInteraction::Apply",
             step);
+        for (auto const& survivor : final_survivors) {
+            append_surviving_particle(survivor);
+        }
         trace_transport_phase(
             "preflight.done", step, time_s, pending_side_effects.groups.size());
         // Parent IDs were only marked invalid while the transaction was being
@@ -7682,13 +7618,88 @@ void RreaParticleInteraction::Apply(
             coupling.CommitPreparedCdElectronPlaneCrossings(
                 std::move(prepared_plane_crossings));
         }
-        // collective_batching_2026_07: RefreshNativeParticleCounts was called
-        // here every step; the native seed count is diagnostic-only and the
-        // coupling now refreshes it on diag/checkpoint writes instead
-        // (TotalNumberOfParticles is a collective + full tile traversal).
         return;
+}
+
+}  // namespace
+
+RreaParticleInteraction::RreaParticleInteraction(
+    RreaParticleInteractionConfig config)
+    : m_config(std::move(config))
+{}
+
+void RreaParticleInteraction::Apply(
+    WarpX& warpx,
+    RreaWarpXCoupling& coupling,
+    rrea::RreaInteractionTables const& tables,
+    int step,
+    amrex::Real time_s,
+    amrex::Real dt_s)
+{
+    amrex::ignore_unused(time_s);
+
+    if (!tables.Loaded()) {
+        amrex::Abort("RREA Milestone C transport requires loaded interaction tables");
     }
 
+    auto const& geom = warpx.Geom(0);
+    bool const periodic_z = geom.isPeriodic(1);
+#if (AMREX_SPACEDIM >= 2)
+    amrex::Real const reference_z =
+        amrex::Real(0.5) * (geom.ProbLo(1) + geom.ProbHi(1));
+#else
+    amrex::Real const reference_z = amrex::Real(0.0);
+#endif
+    amrex::Real const density_ratio =
+        positive_or(coupling.TransportDensityRatioAtZ(reference_z),
+            positive_or(m_config.density_ratio, amrex::Real(1.0)));
+    {
+        if (dt_s <= amrex::Real(0.0)) {
+            return;
+        }
+
+        // Derive transport guard ceilings from the loaded certified ranges;
+        // the initial values are fail-safe fallbacks for an invalid range.
+        amrex::Real electron_guard_max_eV = amrex::Real(1.0e10);
+        amrex::Real photon_guard_max_eV = amrex::Real(1.0e11);
+        amrex::Real positron_guard_max_eV = amrex::Real(1.0e10);
+        {
+            auto const electron_range = tables.ElectronCertifiedEnergyRangeEv();
+            auto const photon_range = tables.PhotonCertifiedEnergyRangeEv();
+            auto const positron_range = tables.PositronCertifiedEnergyRangeEv();
+            if (electron_range.max_eV > amrex::Real(0.0)) {
+                electron_guard_max_eV = electron_range.max_eV;
+            }
+            if (photon_range.max_eV > amrex::Real(0.0)) {
+                photon_guard_max_eV = photon_range.max_eV;
+            }
+            if (positron_range.max_eV > amrex::Real(0.0)) {
+                positron_guard_max_eV = positron_range.max_eV;
+            }
+        }
+        TransportStep ctx{
+            warpx,
+            coupling,
+            tables,
+            m_config,
+            step,
+            time_s,
+            dt_s,
+            geom,
+            periodic_z,
+            density_ratio,
+            electron_guard_max_eV,
+            photon_guard_max_eV,
+            positron_guard_max_eV};
+#if defined(WARPX_DIM_RZ)
+        // Keep nested MFIter permission active across every transport phase.
+        ScopedMultipleMFIters allow_nested_mesh_access;
+#endif
+        ctx.ApplyElectronTransport();
+        ctx.ApplyPhotonTransport();
+        ctx.ApplyPositronTransport();
+        ctx.DrainAndCommitSecondaries();
+    }
 }
 
 }  // namespace rrea::warpx

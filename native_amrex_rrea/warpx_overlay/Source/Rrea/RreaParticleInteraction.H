@@ -4,6 +4,7 @@
 #include <AMReX_REAL.H>
 
 #include "rrea/RreaConstants.H"
+#include "rrea/RreaSegmentDepositionRZ.H"
 #include "rrea/RreaTransportPath.H"
 
 #include <algorithm>
@@ -442,13 +443,100 @@ RreaClippedTransportEscapePolicyForPath(
 {
     auto policy = RreaEndpointEscapePolicyForPath(
         path, endpoint_r_m, endpoint_z_m);
-    // Native photon and running charged transport write the clipped endpoint
-    // back before WarpX's absorbing-boundary pass.  WarpX therefore no longer
-    // sees the abandoned raw overshoot; RREA owns every recorded escape.
+    // Native transport writes the clipped endpoint before WarpX's absorbing
+    // boundary pass; RREA owns every recorded escape.
     if (policy.escapes) {
         policy.invalidate_parent_in_rrea = true;
     }
     return policy;
+}
+
+struct RreaChargedBoundaryCrossing {
+    bool valid = false;
+    amrex::Real final_microchord_start_r_m = 0.0;
+    amrex::Real final_microchord_start_z_m = 0.0;
+    amrex::Real crossing_r_m = 0.0;
+    amrex::Real crossing_z_m = 0.0;
+    std::uint32_t faces = 0U;
+};
+
+// Recover the exact absorbing-face point from the final transport microchord.
+// The running position can remain at the preceding interior point when the
+// half-open upper face refuses a commit, so it is not an escape endpoint.
+// Face classification uses the chord's outward direction; this distinguishes
+// a radial exit grazing along z_lo from a true two-face corner crossing.
+[[nodiscard]] inline RreaChargedBoundaryCrossing
+RreaChargedBoundaryCrossingForPath(
+    rrea::RreaTransportPathSegment const& path) noexcept
+{
+    RreaChargedBoundaryCrossing result;
+    amrex::Real crossing_x = amrex::Real(0.0);
+    amrex::Real crossing_y = amrex::Real(0.0);
+    path.PointAtFullPathFraction(
+        path.in_domain_end_fraction,
+        crossing_x,
+        crossing_y,
+        result.crossing_z_m);
+    result.crossing_z_m = path.WrapZ(result.crossing_z_m);
+    result.crossing_r_m = std::hypot(crossing_x, crossing_y);
+    result.final_microchord_start_r_m = std::hypot(
+        path.start_x_m, path.start_y_m);
+    result.final_microchord_start_z_m = path.WrapZ(path.start_z_m);
+
+    amrex::Real const scale = std::max(
+        amrex::Real(1.0),
+        std::max(
+            path.domain_r_hi_m,
+            std::max(
+                std::abs(path.domain_z_lo_m),
+                std::abs(path.domain_z_hi_m))));
+    amrex::Real const tol = amrex::Real(512.0)
+        * std::numeric_limits<amrex::Real>::epsilon() * scale;
+    bool const on_r_hi = std::abs(
+        result.crossing_r_m - path.domain_r_hi_m) <= tol;
+    bool const on_z_lo = !path.periodic_z && std::abs(
+        result.crossing_z_m - path.domain_z_lo_m) <= tol;
+    bool const on_z_hi = !path.periodic_z && std::abs(
+        result.crossing_z_m - path.domain_z_hi_m) <= tol;
+    amrex::Real const dx = path.end_x_m - path.start_x_m;
+    amrex::Real const dy = path.end_y_m - path.start_y_m;
+    amrex::Real const dz = path.end_z_m - path.start_z_m;
+    amrex::Real const outward_r_numerator = crossing_x * dx + crossing_y * dy;
+
+    if (on_r_hi && outward_r_numerator > -tol * scale) {
+        result.faces |= rrea::kEscapeFaceRHi;
+        result.crossing_r_m = path.domain_r_hi_m;
+    }
+    if (on_z_lo && dz < amrex::Real(0.0)) {
+        result.faces |= rrea::kEscapeFaceZLo;
+        result.crossing_z_m = path.domain_z_lo_m;
+    }
+    if (on_z_hi && dz > amrex::Real(0.0)) {
+        result.faces |= rrea::kEscapeFaceZHi;
+        result.crossing_z_m = path.domain_z_hi_m;
+    }
+
+    // A zero-length/exact-face invalidation has no directional derivative.
+    // Only excluded upper faces qualify for that fallback; z_lo is owned by
+    // the half-open domain and therefore requires an actual outward chord.
+    if (result.faces == 0U) {
+        if (on_r_hi) {
+            result.faces |= rrea::kEscapeFaceRHi;
+            result.crossing_r_m = path.domain_r_hi_m;
+        }
+        if (on_z_hi) {
+            result.faces |= rrea::kEscapeFaceZHi;
+            result.crossing_z_m = path.domain_z_hi_m;
+        }
+    }
+    result.valid = result.faces != 0U
+        && std::isfinite(static_cast<double>(
+            result.final_microchord_start_r_m))
+        && std::isfinite(static_cast<double>(
+            result.final_microchord_start_z_m))
+        && std::isfinite(static_cast<double>(result.crossing_r_m))
+        && std::isfinite(static_cast<double>(result.crossing_z_m));
+    return result;
 }
 
 enum class RreaMaterialSourceKind : int {
@@ -481,7 +569,17 @@ enum class RreaLedgerOpKind : int {
     RecordPositronBhabhaEvent,
     RecordPositronBremsPhoton,
     RecordPositronAnnihilation,
+    AccumulateChargedSegment,
+    AccumulateChargedEscape,
 };
+
+// AccumulateChargedSegment channel bits (op.u0): the terminal disposition of
+// the net chord, so the per-step charge balance can name where PIC charge
+// left or entered the kinetic population.  Survivors carry no bit.
+inline constexpr std::uint64_t kRreaSegmentChannelEscaped = 1;
+inline constexpr std::uint64_t kRreaSegmentChannelDemoted = 2;
+inline constexpr std::uint64_t kRreaSegmentChannelAnnihilated = 4;
+inline constexpr std::uint64_t kRreaSegmentChannelCreated = 8;
 
 struct RreaLedgerEntry {
     RreaLedgerOpKind kind = RreaLedgerOpKind::RecordTransportGuardMetrics;
@@ -490,6 +588,7 @@ struct RreaLedgerEntry {
     amrex::Real guard_fraction = 0.0;
     amrex::Real electron_total_competing_tau = 0.0;
     std::uint64_t u0 = 0;
+    std::uint64_t u1 = 0;
     bool b0 = false;
     bool b1 = false;
 };
@@ -543,8 +642,8 @@ inline constexpr std::uint64_t kRreaLiveContinuationLineage = 1U;
 //   bits  8..20  13-bit event ordinal
 //   bits  0.. 7  8-bit inner draw
 // Live-parent continuations reserve lineage 1 (lineage 0 is not used there),
-// so an electron continuation can never alias a historical small subcycle
-// index on the unchanged final-state channels.  The newborn marker already
+// so an electron continuation cannot alias another packed subcycle index on
+// the final-state channels. The newborn marker already
 // separates transient lineages from every live-parent index.
 [[nodiscard]] inline RreaTransientRngIndex RreaTryPackTransientRngIndex(
     bool newborn,
@@ -571,8 +670,8 @@ inline constexpr std::uint64_t kRreaLiveContinuationLineage = 1U;
         | inner_draw};
 }
 
-// Preserve the historical first-event interaction index exactly.  Only a
-// second-or-later live-parent hazard enters the disjoint packed namespace.
+// The first event uses the segment index; later live-parent hazards use the
+// disjoint packed namespace.
 [[nodiscard]] inline RreaTransientRngIndex RreaTryLiveHazardRngIndex(
     RreaSecondarySpecies root_species,
     std::uint64_t segment,
@@ -821,7 +920,7 @@ struct RreaInteractionConservationResult {
         : electron_rest_energy_eV;
 }
 
-// Schema-2 photon bookkeeping is a flow ledger, not an interaction-energy
+// Photon-energy bookkeeping is a flow ledger, not an interaction-energy
 // proxy.  Energy that remains in an explicitly transported charged particle
 // (including newly-created pair rest mass) belongs to the charged-transfer
 // flow; recoil, binding, and kinetic energy handed to the low-energy material
@@ -1158,6 +1257,35 @@ RreaValidateSecondaryGroupConservation(
     return hard_moller_threshold_eV > amrex::Real(0.0)
         && kinetic_energy_eV <= hard_moller_threshold_eV
         && field_magnitude_v_per_m <= runaway_or_drag_threshold_v_per_m;
+}
+
+struct RreaElectronStatePolicyDecision {
+    bool below_transport_cutoff = false;
+    bool low_energy_nonrunaway = false;
+
+    [[nodiscard]] bool Demote() const noexcept
+    {
+        return below_transport_cutoff || low_energy_nonrunaway;
+    }
+};
+
+// One state-policy kernel for live and newborn electrons.  Identical local
+// state must produce the same kinetic/fluid disposition regardless of origin.
+[[nodiscard]] inline RreaElectronStatePolicyDecision
+RreaEvaluateElectronStatePolicy(
+    amrex::Real kinetic_energy_eV,
+    amrex::Real transport_cutoff_eV,
+    amrex::Real hard_moller_threshold_eV,
+    amrex::Real field_magnitude_v_per_m,
+    amrex::Real ensemble_mean_drag_v_per_m) noexcept
+{
+    return RreaElectronStatePolicyDecision{
+        kinetic_energy_eV < transport_cutoff_eV,
+        RreaLowEnergyNonrunawayFieldMagnitudeGate(
+            kinetic_energy_eV,
+            hard_moller_threshold_eV,
+            field_magnitude_v_per_m,
+            ensemble_mean_drag_v_per_m)};
 }
 
 // A signed plane flux can cancel recrossings only when its particle selection

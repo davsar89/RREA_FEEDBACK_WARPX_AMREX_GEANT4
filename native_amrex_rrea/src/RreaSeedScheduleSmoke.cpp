@@ -1,4 +1,5 @@
 #include "rrea/RreaSeedSchedule.H"
+#include "rrea/RreaSmokeRequire.H"
 
 #include <cmath>
 #include <filesystem>
@@ -73,12 +74,7 @@ std::string number(double value)
     return output.str();
 }
 
-void require(bool condition, std::string const& message)
-{
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
+using rrea::smoke::require;
 
 // Proper-velocity conversion.  Independent references:
 //  (1) EXACT hand-derivable pin: E = rest/4 gives gamma = 1.25 exactly
@@ -197,7 +193,12 @@ int main()
             row(0, "0", "1", "0", "0", "1", "1000", "0", "0", "1", "1")
             + row(1, "1", "2", "0", "1", "2", "10000000000", "0", "0", "1", "2")
             + row(2, "2", "3", "0", "2", "3", "1000000", "0", "0",
-                  number(proper_1MeV), "3"));
+                  number(proper_1MeV), "3")
+            // Off-axis position (y != 0, r = hypot nontrivial) with a full
+            // 3-D downward direction hint -- the general continuous-source
+            // row shape (PARMA cosmic seeds).
+            + row(3, "3", "3", "4", "1", "5", "2500000",
+                  "0.3", "-0.4", "-0.866", "4"));
         validate(path);
 
         auto const base = row(
@@ -246,6 +247,34 @@ int main()
             row(0, "0", "1", "0", "0", "1", "1000", "0", "0",
                 number(c), "1"),
             "proper velocity energy mismatch");
+
+        // species_id column: absent (all fixtures above) pins the electron
+        // default; present it must be 1 or 2 -- a positron row (PARMA
+        // cosmic seeds) loads and validates through the same primitives.
+        auto const write_species_file = [&](std::string const& body) {
+            std::ofstream output(path, std::ios::binary | std::ios::trunc);
+            output << "case_id,macro_index,time_s,x_m,y_m,z_m,r_m,"
+                      "kinetic_energy_eV,ux,uy,uz,weight_real_electrons,"
+                      "species_id\n"
+                   << body;
+            if (!output) {
+                throw std::runtime_error(
+                    "could not write seed-schedule species fixture");
+            }
+        };
+        write_species_file(
+            "case,0,0,1,0,0,1,1000,0,0,1,1,1\n"
+            "case,1,1,3,4,1,5,2500000,0.3,-0.4,-0.866,4,2\n");
+        validate(path);
+        write_species_file("case,0,0,1,0,0,1,1000,0,0,1,1,3\n");
+        bool species_rejected = false;
+        try {
+            validate(path);
+        } catch (std::exception const&) {
+            species_rejected = true;
+        }
+        require(species_rejected, "species_id=3 must be rejected");
+
         std::filesystem::remove(path);
         std::cout << "PASS: schema-6 retained seed schedule validation\n";
         return 0;

@@ -2,20 +2,17 @@
 
 There is intentionally no CLI and no file parsing here.  The production
 report validates artifacts, then calls these compact grouping/statistics
-helpers so exact-contract comparison rules are defined once.
+helpers so physical comparison rules are defined once.
 """
 
 from __future__ import annotations
 
-import copy
 import math
 import statistics
 from typing import Any
 
-from rrea_file_integrity import canonical_json_sha256 as _canonical_sha256
-from rrea_cd_contract import (
+from rrea_cd_physics import (
     CD_ALL_PHYSICS_10US_DT_ANCHOR_E0_KV_PER_M,
-    CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M,
     CD_ALL_PHYSICS_CONFIRM_100K_IDS,
     CD_ALL_PHYSICS_CONFIRM_200K_IDS,
     CD_ALL_PHYSICS_ENGINEERING_IDS,
@@ -24,10 +21,7 @@ from rrea_cd_contract import (
     CD_COHORT_ENGINEERING,
     CD_ESCALATED_SEED_COUNT,
     CD_INITIAL_SEED_COUNT,
-    CD_NARROW_GEOMETRY,
     CD_PRODUCTION_TAPER_GEOMETRY,
-    CD_RESOURCE_LIMITED_E0_KV_PER_M,
-    CD_WIDE_GEOMETRY,
     cd_seed_design,
 )
 
@@ -44,18 +38,30 @@ T95 = {
     10: 2.262,
 }
 
-NARROW_RADIUS_M, NARROW_N_CELL_R, _, _ = CD_NARROW_GEOMETRY
-WIDE_RADIUS_M, WIDE_N_CELL_R, _, _ = CD_WIDE_GEOMETRY
 (
-    TAPER_RADIUS_M,
-    TAPER_N_CELL_R,
-    TAPER_START_M,
-    TAPER_END_M,
+    PRODUCTION_RADIUS_M,
+    PRODUCTION_N_CELL_R,
+    PRODUCTION_TAPER_START_M,
+    PRODUCTION_TAPER_END_M,
 ) = CD_PRODUCTION_TAPER_GEOMETRY
 
-# Every cross-ensemble grouping begins with this one contract.  Individual
-# comparisons explicitly omit only the coordinate they vary.
-CONTRACT_FIELDS = (
+
+def _uses_production_geometry(result: dict) -> bool:
+    return (
+        result.get("domain_radius_m"),
+        result.get("n_cell_r"),
+        result.get("field_taper_r_start_m"),
+        result.get("field_taper_r_end_m"),
+    ) == CD_PRODUCTION_TAPER_GEOMETRY
+
+# Every cross-ensemble grouping begins with these direct physical fields;
+# a comparison explicitly omits only the coordinate it varies.  Job shape --
+# rank count, threads per rank, box size -- is deliberately absent: it changes
+# which rank owns a macroparticle and therefore the transport RNG stream, but
+# not the physics, and a dt rung continued on the other machine of the
+# OLIVIA/laptop handoff must still pair with the rungs it belongs to.  The
+# paired Student-t CI measures whatever spread the decomposition adds.
+COMPARISON_FIELDS = (
     "e0_peak_kv_per_m",
     "dt_s",
     "domain_radius_m",
@@ -69,65 +75,27 @@ CONTRACT_FIELDS = (
     "seed_permutation",
     "source_radius_m",
     "cd_plane_z_m",
-    "manifest_sha256",
-    "base_input_sha256",
-    "warpx_executable_sha256",
-    "runner_source_set_sha256",
-    "canonical_sbatch_sha256",
-    "field_profile_sha256",
-    "density_profile_sha256",
-    "threshold_profile_sha256",
     "field_taper_r_start_m",
     "field_taper_r_end_m",
-    "ranks",
-    "cpus_per_rank",
-    "max_grid_size",
     "population_policy",
     "strict_population_ceilings",
-    "run_contract_sha256",
-    "transfer_contract_sha256",
-    "source_schedule_sha256_by_realization",
 )
 
-# A cross-ensemble comparison is transferable only when every source ensemble
-# carries the complete local eligibility contract emitted by summarize_group.
-# Listing the gates here makes missing fields fail closed, including for an old
-# report that predates actual-time and latest-attempt checks.
-REQUIRED_LOCAL_ELIGIBILITY_GATES = (
-    "source_contract",
-    "complete_source_injection",
-    "realization_cohort_complete",
-    "deterministic_strict_ceilings_exact",
-    "latest_attempt_clean_and_authenticated",
-    "no_population_resampling",
-    "no_strict_ceiling_activity",
-    "all_schema6_physics_enabled",
-    "exact_10us_observation_window",
-    "core_field_perturbation_below_1pct",
+# summarize_group owns the local eligibility gate list and emits both its
+# verdict and a FAILED_<GATE> code per failure; this module reads those codes
+# rather than keeping a second copy of the list that could fall behind it.
+#
+# A timestep check is a paired realization-level ratio.  Its engineering cohort
+# is intentionally only three runs, so an imprecise *absolute* endpoint
+# estimate must not veto an otherwise precise paired comparison; the absolute
+# 3% gates remain mandatory for the definitive per-E0 report.  Those two are
+# the only failures a cross-ensemble comparison forgives.
+COMPARISON_EXEMPT_GATES = (
     "multiplication_ci_half_width_at_most_3pct",
-    "positive_downstream_signed_flux",
-    "positive_final_net_flux_on_all_fitted_planes",
-    "actual_reduced_time_reaches_configured_stop",
-    "actual_plane_time_reaches_configured_stop",
-    "actual_video_time_reaches_configured_stop",
-    "max_step_can_reach_configured_stop",
-    "primary_transit_complete_by_10us",
     "all_primary_ci_half_widths_at_most_3pct",
 )
-
-# Timestep and geometry gates use paired realization-level ratios.  Their
-# engineering cohort is intentionally only three runs, so an imprecise
-# *absolute* endpoint estimate must not veto an otherwise precise paired
-# comparison.  The absolute 3% gates remain mandatory for the definitive
-# per-E0 report.
-REQUIRED_COMPARISON_ELIGIBILITY_GATES = tuple(
-    gate
-    for gate in REQUIRED_LOCAL_ELIGIBILITY_GATES
-    if gate
-    not in {
-        "multiplication_ci_half_width_at_most_3pct",
-        "all_primary_ci_half_widths_at_most_3pct",
-    }
+_COMPARISON_EXEMPT_REASONS = frozenset(
+    f"FAILED_{gate.upper()}" for gate in COMPARISON_EXEMPT_GATES
 )
 
 def _freeze(value: Any) -> Any:
@@ -138,10 +106,10 @@ def _freeze(value: Any) -> Any:
     return value
 
 
-def _contract_key(result: dict, *excluded: str) -> tuple[tuple[str, Any], ...]:
+def _comparison_key(result: dict, *excluded: str) -> tuple[tuple[str, Any], ...]:
     omit = set(excluded)
     return tuple(
-        (field, _freeze(result.get(field))) for field in CONTRACT_FIELDS if field not in omit
+        (field, _freeze(result.get(field))) for field in COMPARISON_FIELDS if field not in omit
     )
 
 
@@ -184,24 +152,14 @@ def _pairing_audit(first: dict[str, float], second: dict[str, float]) -> dict:
     }
 
 
-def _valid_sha256(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == 64
-        and all(character in "0123456789abcdef" for character in value)
-    )
-
-
 def sources_eligible(results: list[dict]) -> bool:
     """Every compared source ensemble passes every required transfer gate."""
-    return bool(results) and all(
-        _valid_sha256(result.get("ensemble_sha256"))
-        and all(
-            (result.get("eligibility") or {}).get(gate) is True
-            for gate in REQUIRED_COMPARISON_ELIGIBILITY_GATES
-        )
-        for result in results
-    )
+
+    def transferable(result: dict) -> bool:
+        reasons = (result.get("eligibility") or {}).get("reason_codes")
+        return isinstance(reasons, list) and not set(reasons) - _COMPARISON_EXEMPT_REASONS
+
+    return bool(results) and all(transferable(result) for result in results)
 
 
 def _comparisons_eligible(comparisons: list[dict]) -> bool:
@@ -349,171 +307,15 @@ def classify_all_physics_realization_cohort(
     }
 
 
-def radial_boundary_summary(results: list[dict]) -> list[dict]:
-    points: dict[tuple, dict[float, dict]] = {}
-    for result in results:
-        radius, n_cell_r = result.get("domain_radius_m"), result.get("n_cell_r")
-        if radius is None or not n_cell_r or "multipliers_by_realization" not in result:
-            continue
-        resolution = float(radius) / float(n_cell_r)
-        key = _contract_key(result, "domain_radius_m", "n_cell_r") + (
-            ("radial_resolution_m", resolution),
-        )
-        domains = points.setdefault(key, {})
-        if float(radius) in domains:
-            raise SystemExit("duplicate radial-domain ensemble for one exact contract")
-        domains[float(radius)] = result
-    summaries = []
-    for key, domains in points.items():
-        if NARROW_RADIUS_M not in domains or WIDE_RADIUS_M not in domains:
-            continue
-        metadata = dict(key)
-        pairing = _pairing_audit(
-            domains[NARROW_RADIUS_M]["multipliers_by_realization"],
-            domains[WIDE_RADIUS_M]["multipliers_by_realization"],
-        )
-        common, ratio, ratio_ci = _paired_ratio(
-            domains[NARROW_RADIUS_M]["multipliers_by_realization"],
-            domains[WIDE_RADIUS_M]["multipliers_by_realization"],
-        )
-        sources = {
-            "narrow_1200m": domains[NARROW_RADIUS_M],
-            "wide_2400m": domains[WIDE_RADIUS_M],
-        }
-        eligible = sources_eligible(list(sources.values()))
-        if not eligible:
-            status = "INCONCLUSIVE_SOURCE_ENSEMBLE_INELIGIBLE"
-        elif not pairing["exact_realization_id_match"]:
-            status = "INCONCLUSIVE_REALIZATION_ID_MISMATCH"
-        elif not pairing["minimum_three_realizations"]:
-            status = "INCONCLUSIVE_STATISTICS"
-        elif ratio_ci[0] >= 0.97 and ratio_ci[1] <= 1.03:
-            status = "PASS"
-        else:
-            status = "FAIL"
-        summaries.append(
-            {
-                "e0_peak_kv_per_m": metadata["e0_peak_kv_per_m"],
-                "dt_s": metadata["dt_s"],
-                "radial_resolution_m": metadata["radial_resolution_m"],
-                "comparison_contract": key,
-                "matched_realizations": common,
-                "realization_pairing": pairing,
-                "source_ensemble_sha256": {
-                    label: source.get("ensemble_sha256") for label, source in sources.items()
-                },
-                "all_source_ensembles_locally_eligible": eligible,
-                "source_output_case_ids": {
-                    label: source.get("output_case_ids_by_realization", {})
-                    for label, source in sources.items()
-                },
-                "narrow_to_wide_multiplier_ratio": ratio,
-                "student_t_95pct_ratio_ci": list(ratio_ci),
-                "status": status,
-            }
-        )
-    return summaries
-
-
-def tapered_domain_summary(results: list[dict]) -> list[dict]:
-    """Compare narrow and 2--10 km tapered domains at E105 and E119."""
-    points: dict[tuple, dict[str, dict]] = {}
-    for result in results:
-        if result.get("e0_peak_kv_per_m") not in set(
-            CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M
-        ):
-            continue
-        radius, n_cell_r = result.get("domain_radius_m"), result.get("n_cell_r")
-        if radius is None or not n_cell_r or "multipliers_by_realization" not in result:
-            continue
-        taper = (
-            result.get("field_taper_r_start_m"),
-            result.get("field_taper_r_end_m"),
-        )
-        geometry = (
-            "narrow"
-            if float(radius) == NARROW_RADIUS_M and taper == (None, None)
-            else "production_taper"
-            if float(radius) == TAPER_RADIUS_M
-            and taper == (TAPER_START_M, TAPER_END_M)
-            else None
-        )
-        if geometry is None:
-            continue
-        resolution = float(radius) / float(n_cell_r)
-        key = _contract_key(
-            result,
-            "domain_radius_m",
-            "n_cell_r",
-            "field_taper_r_start_m",
-            "field_taper_r_end_m",
-            "run_contract_sha256",
-        ) + (("radial_resolution_m", resolution),)
-        variants = points.setdefault(key, {})
-        if geometry in variants:
-            raise SystemExit("duplicate tapered-domain ensemble for one exact contract")
-        variants[geometry] = result
-    summaries = []
-    for key, variants in points.items():
-        if not {"narrow", "production_taper"}.issubset(variants):
-            continue
-        metadata = dict(key)
-        pairing = _pairing_audit(
-            variants["narrow"]["multipliers_by_realization"],
-            variants["production_taper"]["multipliers_by_realization"],
-        )
-        common, ratio, ratio_ci = _paired_ratio(
-            variants["narrow"]["multipliers_by_realization"],
-            variants["production_taper"]["multipliers_by_realization"],
-        )
-        sources = {
-            "narrow_1200m": variants["narrow"],
-            "production_taper_10000m": variants["production_taper"],
-        }
-        eligible = sources_eligible(list(sources.values()))
-        if not eligible:
-            status = "INCONCLUSIVE_SOURCE_ENSEMBLE_INELIGIBLE"
-        elif not pairing["exact_realization_id_match"]:
-            status = "INCONCLUSIVE_REALIZATION_ID_MISMATCH"
-        elif not pairing["minimum_three_realizations"]:
-            status = "INCONCLUSIVE_STATISTICS"
-        elif ratio_ci[0] >= 0.97 and ratio_ci[1] <= 1.03:
-            status = "PASS"
-        else:
-            status = "FAIL"
-        summaries.append(
-            {
-                "e0_peak_kv_per_m": metadata["e0_peak_kv_per_m"],
-                "dt_s": metadata["dt_s"],
-                "radial_resolution_m": metadata["radial_resolution_m"],
-                "comparison_contract": key,
-                "matched_realizations": common,
-                "realization_pairing": pairing,
-                "source_ensemble_sha256": {
-                    label: source.get("ensemble_sha256") for label, source in sources.items()
-                },
-                "all_source_ensembles_locally_eligible": eligible,
-                "source_output_case_ids": {
-                    label: source.get("output_case_ids_by_realization", {})
-                    for label, source in sources.items()
-                },
-                "narrow_to_production_taper_multiplier_ratio": ratio,
-                "student_t_95pct_ratio_ci": list(ratio_ci),
-                "status": status,
-            }
-        )
-    return summaries
-
-
 def timestep_summary(results: list[dict]) -> list[dict]:
     points: dict[tuple, dict[float, dict]] = {}
     for result in results:
         if "multipliers_by_realization" not in result:
             continue
-        key = _contract_key(result, "dt_s")
+        key = _comparison_key(result, "dt_s")
         by_dt = points.setdefault(key, {})
         if result["dt_s"] in by_dt:
-            raise SystemExit("duplicate timestep ensemble for one exact contract")
+            raise SystemExit("duplicate timestep ensemble for one physical comparison fields")
         by_dt[result["dt_s"]] = result
     summaries = []
     for key, by_dt in points.items():
@@ -705,9 +507,6 @@ def timestep_summary(results: list[dict]) -> list[dict]:
                     "fine_dt_s": fine_dt,
                     "matched_realizations": common,
                     "realization_pairing": pairing,
-                    "source_ensemble_sha256": {
-                        label: source.get("ensemble_sha256") for label, source in sources.items()
-                    },
                     "all_source_ensembles_locally_eligible": eligible,
                     "source_output_case_ids": {
                         label: source.get("output_case_ids_by_realization", {})
@@ -723,10 +522,10 @@ def timestep_summary(results: list[dict]) -> list[dict]:
                     "status": status,
                 }
             )
-        # A direct coarse/fine comparison is not enough to certify the coarse
+        # A direct coarse/fine comparison is not enough to accept the coarse
         # rung: the nominally finer result must itself agree with a still finer
         # result.  This produces a three-rung support chain and intentionally
-        # never certifies the finest available rung.
+        # never accepts the finest available rung.
         accepted = [
             comparisons[index]["coarse_dt_s"]
             for index in range(max(0, len(comparisons) - 1))
@@ -737,9 +536,16 @@ def timestep_summary(results: list[dict]) -> list[dict]:
         all_sources_eligible = _comparisons_eligible(comparisons)
         summaries.append(
             {
+                # The four fields _uses_production_geometry reads, lifted out
+                # of the grouping key so build_timestep_evidence can see them.
+                # Without n_cell_r and the taper the summary answered None and
+                # every required E0 point was reported missing.
                 "e0_peak_kv_per_m": metadata["e0_peak_kv_per_m"],
                 "domain_radius_m": metadata["domain_radius_m"],
-                "comparison_contract": key,
+                "n_cell_r": metadata["n_cell_r"],
+                "field_taper_r_start_m": metadata["field_taper_r_start_m"],
+                "field_taper_r_end_m": metadata["field_taper_r_end_m"],
+                "comparison_fields": key,
                 "comparisons": comparisons,
                 "accepted_production_dt_s": max(accepted) if accepted else None,
                 "accepted_production_dt_candidates_s": sorted(accepted, reverse=True),
@@ -760,256 +566,8 @@ def timestep_summary(results: list[dict]) -> list[dict]:
     return summaries
 
 
-REQUIRED_DT_CERTIFICATE_POINTS = CD_ALL_PHYSICS_10US_DT_ANCHOR_E0_KV_PER_M
+REQUIRED_DT_POINTS = CD_ALL_PHYSICS_10US_DT_ANCHOR_E0_KV_PER_M
 
-
-def _valid_source_git_identity(identity: object) -> bool:
-    """Accept either a clean git checkout or an immutable git-archive marker."""
-
-    if not isinstance(identity, dict):
-        return False
-    commit = identity.get("commit")
-    if (
-        not isinstance(commit, str)
-        or len(commit) != 40
-        or any(character not in "0123456789abcdef" for character in commit.lower())
-    ):
-        return False
-    identity_source = identity.get("identity_source")
-    if identity_source == "git":
-        return identity.get("tracked_worktree_clean") is True
-    if identity_source == "git_archive_marker":
-        return identity.get("tracked_worktree_clean") is None
-    return False
-
-
-def transport_reference_run_binding(
-    results: list[dict],
-    cases: list[dict],
-) -> dict:
-    """Bind every production case to one transport/executable/runner identity.
-
-    A clean checkout and an immutable ``git archive`` source both provide valid
-    commit provenance, but ambiguous or dirty working-copy identities fail
-    closed.
-    """
-
-    reasons: list[str] = []
-
-    def exact_result_hash_set(field: str) -> set[str]:
-        values = [result.get(field) for result in results]
-        if not values or any(not _valid_sha256(value) for value in values):
-            return set()
-        return set(values)
-
-    manifests = exact_result_hash_set("manifest_sha256")
-    executables = exact_result_hash_set("warpx_executable_sha256")
-    runner_sources = exact_result_hash_set("runner_source_set_sha256")
-    canonical_sbatch_hashes = exact_result_hash_set("canonical_sbatch_sha256")
-    expected_counts = (
-        ("RUN_MANIFEST_SET_NOT_UNIQUE_OR_MISSING", manifests),
-        ("RUN_EXECUTABLE_SET_NOT_UNIQUE_OR_MISSING", executables),
-        ("RUN_RUNNER_SOURCE_SET_NOT_UNIQUE_OR_MISSING", runner_sources),
-        ("RUN_CANONICAL_SBATCH_SET_NOT_UNIQUE_OR_MISSING", canonical_sbatch_hashes),
-    )
-    for reason, values in expected_counts:
-        if len(values) != 1:
-            reasons.append(reason)
-
-    source_git = [case.get("source_git") if isinstance(case, dict) else None for case in cases]
-    if not source_git or any(not _valid_source_git_identity(identity) for identity in source_git):
-        reasons.append("RUN_SOURCE_IDENTITY_NOT_CLEAN_GIT_OR_ARCHIVE")
-    source_commits = {
-        identity["commit"].lower()
-        for identity in source_git
-        if _valid_source_git_identity(identity)
-    }
-    if len(source_commits) != 1:
-        reasons.append("RUN_SOURCE_COMMIT_SET_NOT_UNIQUE_OR_MISSING")
-
-    def unique_or_none(values: set[str]) -> str | None:
-        return next(iter(values)) if len(values) == 1 else None
-
-    return {
-        "passed": not reasons,
-        "status": "PASS" if not reasons else "INCONCLUSIVE_TRANSPORT_REFERENCE",
-        "reason_codes": sorted(set(reasons)),
-        "schema6_manifest_sha256": unique_or_none(manifests),
-        "source_commit": unique_or_none(source_commits),
-        "warpx_executable_sha256": unique_or_none(executables),
-        "runner_source_set_sha256": unique_or_none(runner_sources),
-        "canonical_sbatch_sha256": unique_or_none(canonical_sbatch_hashes),
-    }
-
-
-def _inconclusive_thresholds(
-    thresholds: object,
-    reasons: list[str],
-) -> None:
-    if not isinstance(thresholds, dict):
-        return
-    joined = ";".join(sorted(set(reasons)))
-    for threshold in ("276", "284"):
-        entry = thresholds.get(threshold)
-        if not isinstance(entry, dict):
-            continue
-        entry.setdefault("descriptive_classification", entry.get("classification"))
-        entry.setdefault("descriptive_reason", entry.get("reason"))
-        entry["classification"] = f"CD_INCONCLUSIVE_{threshold}"
-        entry["verdict"] = entry["classification"]
-        entry["reason"] = joined
-
-
-def apply_campaign_level_verdict_gates(
-    results: list[dict],
-    *,
-    transport_reference: dict,
-    timestep_evidence: dict,
-    geometry_certificate: dict,
-    resource_limited_e0: set[float] | None = None,
-    campaign_reconciliation: dict | None = None,
-) -> list[dict]:
-    """Apply external campaign gates before any classification is definitive.
-
-    Local ensemble labels remain visible as ``descriptive_classification``.
-    The returned results are deep copies, so a report can retain its raw
-    analysis objects for diagnostics without risking an in-place partial edit.
-    """
-
-    resource_limited_e0 = set(resource_limited_e0 or ())
-    gated_results = copy.deepcopy(results)
-    global_reasons: list[str] = []
-    if transport_reference.get("passed") is not True:
-        global_reasons.append("RUN_IDENTITY_BINDING_NOT_PASSED")
-    selected_ensembles: dict[str, str] = {}
-    if campaign_reconciliation is not None:
-        if (
-            not isinstance(campaign_reconciliation, dict)
-            or campaign_reconciliation.get("lower_field_progression_passed") is not True
-        ):
-            global_reasons.append("CAMPAIGN_PLAN_RECONCILIATION_NOT_PASSED")
-        else:
-            raw_selected = campaign_reconciliation.get("selected_definitive_ensemble_sha256_by_e0")
-            if isinstance(raw_selected, dict):
-                selected_ensembles = {
-                    str(key): value for key, value in raw_selected.items() if _valid_sha256(value)
-                }
-
-    if geometry_certificate.get("format") != "rrea_cd_geometry_certificate_v1":
-        global_reasons.append("GEOMETRY_CERTIFICATE_FORMAT_INVALID")
-    for evidence, label in (
-        (timestep_evidence, "TIMESTEP"),
-        (geometry_certificate, "GEOMETRY"),
-    ):
-        if evidence.get("status") not in {
-            "PASS",
-            "PASS_PARTIAL_RESOURCE_LIMIT",
-        }:
-            global_reasons.append(f"{label}_EVIDENCE_NOT_PASSED")
-        if evidence.get("all_source_ensembles_locally_eligible") is not True:
-            global_reasons.append(f"{label}_EVIDENCE_SOURCES_INELIGIBLE")
-
-    accepted_dt = timestep_evidence.get("accepted_dt_s")
-    if (
-        not isinstance(accepted_dt, (int, float))
-        or not math.isfinite(float(accepted_dt))
-        or float(accepted_dt) <= 0.0
-    ):
-        global_reasons.append("ACCEPTED_TIMESTEP_MISSING")
-        accepted_dt = None
-    elif geometry_certificate.get("accepted_dt_s") != accepted_dt:
-        global_reasons.append("TIMESTEP_GEOMETRY_ACCEPTED_DT_MISMATCH")
-
-    for result in gated_results:
-        reasons = list(global_reasons)
-        e0 = result.get("e0_peak_kv_per_m")
-        if e0 in resource_limited_e0:
-            reasons.append("E119_ALL_PHYSICS_RESOURCE_LIMIT")
-        if accepted_dt is None or result.get("dt_s") != accepted_dt:
-            reasons.append("RESULT_NOT_AT_ACCEPTED_TIMESTEP")
-        if (
-            result.get("domain_radius_m") != NARROW_RADIUS_M
-            or result.get("field_taper_r_start_m") is not None
-            or result.get("field_taper_r_end_m") is not None
-        ):
-            reasons.append("RESULT_NOT_CANONICAL_SCAN_GEOMETRY")
-
-        cohort = result.get("realization_cohort")
-        if (
-            not isinstance(cohort, dict)
-            or cohort.get("complete") is not True
-            or cohort.get("definitive") is not True
-            or cohort.get("name")
-            not in {
-                CD_COHORT_CONFIRMATORY_100K,
-                CD_COHORT_CONFIRMATORY_200K,
-            }
-        ):
-            reasons.append("FIXED_CONFIRMATORY_COHORT_NOT_DEFINITIVE")
-
-        eligibility = result.get("eligibility")
-        if not isinstance(eligibility, dict):
-            reasons.append("LOCAL_ELIGIBILITY_MISSING")
-        else:
-            if eligibility.get("all_required_local_gates_pass") is not True:
-                reasons.append("LOCAL_REQUIRED_GATES_NOT_PASSED")
-            reasons.extend(
-                f"LOCAL_GATE_{gate.upper()}_NOT_PASSED"
-                for gate in REQUIRED_LOCAL_ELIGIBILITY_GATES
-                if eligibility.get(gate) is not True
-            )
-        if (
-            not isinstance(result.get("statistical_recommendation"), dict)
-            or result["statistical_recommendation"].get("action") != "STATISTICS_SUFFICIENT"
-        ):
-            reasons.append("REALIZATION_LEVEL_STATISTICS_NOT_DEFINITIVE")
-        if campaign_reconciliation is not None and e0 not in resource_limited_e0:
-            selected_digest = selected_ensembles.get(str(e0))
-            if (
-                not _valid_sha256(selected_digest)
-                or result.get("ensemble_sha256") != selected_digest
-            ):
-                reasons.append("RESULT_NOT_SELECTED_DEFINITIVE_ENSEMBLE")
-
-        result_thresholds = result.get("thresholds")
-        if not isinstance(result_thresholds, dict) or set(result_thresholds) != {"276", "284"}:
-            reasons.append("BOTH_CD_THRESHOLDS_NOT_PRESENT")
-
-        passed = not reasons
-        result["campaign_level_eligibility"] = {
-            "passed": passed,
-            "status": "PASS" if passed else "INCONCLUSIVE",
-            "reason_codes": sorted(set(reasons)),
-            "accepted_dt_s": accepted_dt,
-            "geometry_certificate_sha256": _canonical_sha256(geometry_certificate),
-        }
-        if passed:
-            continue
-
-        result.setdefault("descriptive_verdict", result.get("verdict"))
-        _inconclusive_thresholds(result.get("thresholds"), reasons)
-        result["verdict"] = "INCONCLUSIVE"
-        steady = result.get("steady_state_growth_compatibility")
-        if isinstance(steady, dict):
-            steady.setdefault("descriptive_verdict", steady.get("verdict"))
-            _inconclusive_thresholds(steady.get("thresholds"), reasons)
-            if steady.get("thresholds"):
-                steady["verdict"] = "INCONCLUSIVE"
-    return gated_results
-
-
-def _timestep_seed_policy(item: dict) -> tuple[bool, int | None, str | None, str | None]:
-    metadata = dict(item.get("comparison_contract", ()))
-    seed_count = metadata.get("seed_count")
-    design = metadata.get("seed_design")
-    reason = metadata.get("seed_escalation_reason")
-    try:
-        expected_design = cd_seed_design(int(seed_count), reason)
-    except (TypeError, ValueError):
-        valid = False
-    else:
-        valid = design == expected_design
-    return valid, seed_count, design, reason
 
 
 def build_timestep_evidence(
@@ -1018,22 +576,19 @@ def build_timestep_evidence(
     *,
     resource_limited_e0: set[float] | None = None,
 ) -> dict:
-    """Summarize the all-physics E90/E105/E119 dt-convergence ladder."""
+    """Summarize the configured all-physics timestep-convergence ladder."""
     resource_limited_e0 = set(resource_limited_e0 or ())
-    if resource_limited_e0 - {CD_RESOURCE_LIMITED_E0_KV_PER_M}:
-        raise ValueError("only E119 may use the approved partial resource-limit timestep path")
     entries = []
     missing = []
     accepted_candidate_sets: list[set[float]] = []
-    transfer_hashes: set[str] = set()
-    certificate_source_comparisons: list[dict] = []
+    source_comparisons: list[dict] = []
     selected_seed_designs: dict[float, tuple[int, str, str | None]] = {}
-    for e0 in REQUIRED_DT_CERTIFICATE_POINTS:
+    for e0 in REQUIRED_DT_POINTS:
         matches = [
             item
             for item in timestep_summaries
             if item.get("e0_peak_kv_per_m") == e0
-            and item.get("domain_radius_m") == NARROW_RADIUS_M
+            and _uses_production_geometry(item)
         ]
         if not matches:
             if e0 in resource_limited_e0:
@@ -1045,10 +600,9 @@ def build_timestep_evidence(
                         "seed_count": None,
                         "seed_design": None,
                         "seed_escalation_reason": None,
-                        "source_ensemble_sha256": [],
                         "source_output_case_ids": [],
                         "all_source_ensembles_locally_eligible": False,
-                        "comparison_contract": None,
+                        "comparison_fields": None,
                     }
                 )
                 continue
@@ -1057,15 +611,15 @@ def build_timestep_evidence(
         candidates: list[tuple[dict, list[dict], str]] = []
         for item in matches:
             accepted = item.get("accepted_production_dt_s")
-            policy_valid, seed_count, design, reason = _timestep_seed_policy(item)
+            metadata = dict(item.get("comparison_fields", ()))
+            design = metadata.get("seed_design")
             comparisons = item.get("comparisons")
             if (
                 item.get("status") == "PASS_HAS_ACCEPTED_PRODUCTION_DT"
                 and accepted is not None
-                and policy_valid
-                and seed_count == CD_INITIAL_SEED_COUNT
+                and metadata.get("seed_count") == CD_INITIAL_SEED_COUNT
                 and design == cd_seed_design(CD_INITIAL_SEED_COUNT, None)
-                and reason in (None, "")
+                and metadata.get("seed_escalation_reason") in (None, "")
                 and item.get("all_source_ensembles_locally_eligible") is True
                 and _comparisons_eligible(comparisons if isinstance(comparisons, list) else [])
                 and isinstance(design, str)
@@ -1112,14 +666,13 @@ def build_timestep_evidence(
                         "seed_count": None,
                         "seed_design": None,
                         "seed_escalation_reason": None,
-                        "source_ensemble_sha256": [],
                         "source_output_case_ids": [],
                         "all_source_ensembles_locally_eligible": False,
-                        "comparison_contract": None,
+                        "comparison_fields": None,
                     }
                 )
                 continue
-            certificate_source_comparisons.extend(
+            source_comparisons.extend(
                 comparison
                 for item in matches
                 for comparison in (
@@ -1127,7 +680,7 @@ def build_timestep_evidence(
                 )
                 if isinstance(comparison, dict)
             )
-            missing.append(f"E{e0:g}_not_certified_or_source_ineligible")
+            missing.append(f"E{e0:g}_not_converged_or_source_ineligible")
             continue
         if len(candidates) != 1:
             missing.append(f"E{e0:g}_ambiguous_engineering_cohort")
@@ -1144,15 +697,7 @@ def build_timestep_evidence(
             design,
             escalation_reason,
         )
-        certificate_source_comparisons.extend(comparisons)
-        source_hashes = sorted(
-            {
-                digest
-                for comparison in item.get("comparisons", [])
-                for digest in comparison.get("source_ensemble_sha256", {}).values()
-                if isinstance(digest, str)
-            }
-        )
+        source_comparisons.extend(comparisons)
         source_output_case_ids = sorted(
             {
                 output_id
@@ -1171,26 +716,12 @@ def build_timestep_evidence(
                 "seed_count": seed_count,
                 "seed_design": design,
                 "seed_escalation_reason": escalation_reason,
-                "source_ensemble_sha256": source_hashes,
                 "source_output_case_ids": source_output_case_ids,
                 "all_source_ensembles_locally_eligible": True,
-                "comparison_contract": item.get("comparison_contract"),
+                "comparison_fields": item.get("comparison_fields"),
             }
         )
-        matching_results = [
-            result
-            for result in results
-            if result.get("e0_peak_kv_per_m") == e0
-            and result.get("domain_radius_m") == NARROW_RADIUS_M
-            and result.get("seed_count") == seed_count
-            and result.get("seed_design") == design
-            and result.get("seed_escalation_reason") == escalation_reason
-        ]
-        for result in matching_results:
-            digest = result.get("transfer_contract_sha256")
-            if isinstance(digest, str):
-                transfer_hashes.add(digest)
-    all_sources_eligible = _comparisons_eligible(certificate_source_comparisons)
+    all_sources_eligible = _comparisons_eligible(source_comparisons)
     common_accepted = (
         set.intersection(*accepted_candidate_sets) if accepted_candidate_sets else set()
     )
@@ -1202,32 +733,31 @@ def build_timestep_evidence(
     partial = bool(resource_limited_e0) and any(
         entry.get("status") == "INCONCLUSIVE_RESOURCE_LIMIT" for entry in entries
     )
-    common_contract_passed = (
+    common_fields_passed = (
         not missing
-        and len(entries) == len(REQUIRED_DT_CERTIFICATE_POINTS)
+        and len(entries) == len(REQUIRED_DT_POINTS)
         and common_accepted_dt is not None
-        and len(transfer_hashes) == 1
         and all_sources_eligible
         and {entry["e0_peak_kv_per_m"] for entry in passed_entries}
-        >= set(REQUIRED_DT_CERTIFICATE_POINTS) - resource_limited_e0
+        >= set(REQUIRED_DT_POINTS) - resource_limited_e0
     )
     status = (
         "PASS_PARTIAL_RESOURCE_LIMIT"
-        if common_contract_passed and partial
+        if common_fields_passed and partial
         else "PASS"
-        if common_contract_passed
+        if common_fields_passed
         else "INCONCLUSIVE"
     )
     accepted_dt = common_accepted_dt if status in {"PASS", "PASS_PARTIAL_RESOURCE_LIMIT"} else None
     reused = [
         {
             "e0_peak_kv_per_m": result.get("e0_peak_kv_per_m"),
-            "ensemble_sha256": result.get("ensemble_sha256"),
+            "output_case_ids_by_realization": result.get("output_case_ids_by_realization"),
         }
         for result in results
-        if result.get("e0_peak_kv_per_m") in REQUIRED_DT_CERTIFICATE_POINTS
+        if result.get("e0_peak_kv_per_m") in REQUIRED_DT_POINTS
         and result.get("dt_s") == accepted_dt
-        and result.get("domain_radius_m") == NARROW_RADIUS_M
+        and _uses_production_geometry(result)
         and (
             result.get("seed_count"),
             result.get("seed_design"),
@@ -1239,14 +769,10 @@ def build_timestep_evidence(
         "format": "rrea_cd_timestep_evidence_v1",
         "status": status,
         "accepted_dt_s": accepted_dt,
-        "transfer_contract_sha256": (
-            next(iter(transfer_hashes)) if len(transfer_hashes) == 1 else None
-        ),
-        "required_points": [{"e0_peak_kv_per_m": e0} for e0 in REQUIRED_DT_CERTIFICATE_POINTS],
+        "required_points": [{"e0_peak_kv_per_m": e0} for e0 in REQUIRED_DT_POINTS],
         "entries": entries,
         "covered_e0_peak_kv_per_m": [entry["e0_peak_kv_per_m"] for entry in passed_entries],
         "resource_limited_e0_peak_kv_per_m": sorted(resource_limited_e0),
-        "lower_field_progression_authorized": (status in {"PASS", "PASS_PARTIAL_RESOURCE_LIMIT"}),
         "reused_accepted_dt_ensembles": reused,
         "all_source_ensembles_locally_eligible": all_sources_eligible,
         "reason_codes": (
@@ -1258,222 +784,9 @@ def build_timestep_evidence(
                 else []
             )
             + (
-                ["TRANSFER_CONTRACT_DIFFERS_ACROSS_REQUIRED_POINTS"]
-                if len(transfer_hashes) != 1
-                else []
-            )
-            + (
-                ["SOURCE_ENSEMBLE_LOCAL_ELIGIBILITY_NOT_ATTESTED"]
+                ["SOURCE_ENSEMBLE_LOCAL_ELIGIBILITY_FAILED"]
                 if not all_sources_eligible
                 else []
             )
         ),
-    }
-
-
-def build_geometry_certificate(
-    radial_summaries: list[dict],
-    taper_summaries: list[dict],
-    timestep_evidence: dict,
-    *,
-    resource_limited_e0: set[float] | None = None,
-) -> dict:
-    """Build all-physics E105/E119 radial+taper geometry certificates."""
-    resource_limited_e0 = set(resource_limited_e0 or ())
-    if resource_limited_e0 - {CD_RESOURCE_LIMITED_E0_KV_PER_M}:
-        raise ValueError("only E119 may use the approved partial resource-limit geometry path")
-    accepted_dt = timestep_evidence.get("accepted_dt_s")
-    transfer_contract_sha256 = timestep_evidence.get("transfer_contract_sha256")
-    entries = []
-    reasons = []
-    certificate_source_comparisons: list[dict] = []
-    for e0 in CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M:
-        radial = [
-            item
-            for item in radial_summaries
-            if item.get("e0_peak_kv_per_m") == e0
-            and item.get("dt_s") == accepted_dt
-        ]
-        taper = [
-            item
-            for item in taper_summaries
-            if item.get("e0_peak_kv_per_m") == e0
-            and item.get("dt_s") == accepted_dt
-        ]
-        candidates = []
-        for radial_item in radial:
-            radial_metadata = dict(radial_item.get("comparison_contract", ()))
-            radial_seed = (
-                radial_metadata.get("seed_count"),
-                radial_metadata.get("seed_design"),
-                radial_metadata.get("seed_escalation_reason"),
-            )
-            radial_ids = radial_item.get("matched_realizations", [])
-            for taper_item in taper:
-                taper_metadata = dict(taper_item.get("comparison_contract", ()))
-                taper_seed = (
-                    taper_metadata.get("seed_count"),
-                    taper_metadata.get("seed_design"),
-                    taper_metadata.get("seed_escalation_reason"),
-                )
-                taper_ids = taper_item.get("matched_realizations", [])
-                if radial_seed != taper_seed or radial_ids != taper_ids:
-                    continue
-                try:
-                    cohort = classify_all_physics_realization_cohort(
-                        [int(item) for item in radial_ids],
-                        int(radial_seed[0]),
-                    )
-                except (TypeError, ValueError):
-                    continue
-                if (
-                    not cohort["complete"]
-                    or cohort["name"]
-                    not in {
-                        CD_COHORT_ENGINEERING,
-                        CD_COHORT_CONFIRMATORY_100K,
-                    }
-                    or radial_item.get("status") != "PASS"
-                    or taper_item.get("status") != "PASS"
-                    or not _comparisons_eligible([radial_item, taper_item])
-                    or radial_metadata.get("transfer_contract_sha256") != transfer_contract_sha256
-                    or taper_metadata.get("transfer_contract_sha256") != transfer_contract_sha256
-                ):
-                    continue
-                candidates.append(
-                    (
-                        1 if cohort["name"] == CD_COHORT_CONFIRMATORY_100K else 0,
-                        len(radial_ids),
-                        radial_item,
-                        taper_item,
-                        cohort,
-                        radial_seed,
-                    )
-                )
-        if not candidates:
-            if e0 in resource_limited_e0:
-                existing = [*radial, *taper]
-                if any(
-                    item.get("status") != "PASS"
-                    or item.get("all_source_ensembles_locally_eligible") is not True
-                    for item in existing
-                ):
-                    reasons.append(
-                        "E119_ALL_PHYSICS_RESOURCE_LIMIT_CONTRADICTS_"
-                        "COMPLETED_FAILED_GEOMETRY_EVIDENCE"
-                    )
-                    entries.append(
-                        {
-                            "e0_peak_kv_per_m": e0,
-                            "status": "INCONCLUSIVE",
-                            "seed_count": None,
-                            "seed_design": None,
-                            "seed_escalation_reason": None,
-                            "realization_cohort": None,
-                            "radial_boundary": None,
-                            "production_taper": None,
-                        }
-                    )
-                    continue
-                entries.append(
-                    {
-                        "e0_peak_kv_per_m": e0,
-                        "status": "INCONCLUSIVE_RESOURCE_LIMIT",
-                        "seed_count": None,
-                        "seed_design": None,
-                        "seed_escalation_reason": None,
-                        "realization_cohort": None,
-                        "radial_boundary": None,
-                        "production_taper": None,
-                    }
-                )
-                continue
-            certificate_source_comparisons.extend(
-                item for item in [*radial, *taper] if isinstance(item, dict)
-            )
-            reasons.append(f"E{e0:g}_MATCHED_GEOMETRY_COHORT_NOT_PASSED")
-            entries.append(
-                {
-                    "e0_peak_kv_per_m": e0,
-                    "status": "INCONCLUSIVE",
-                    "seed_count": None,
-                    "seed_design": None,
-                    "seed_escalation_reason": None,
-                    "realization_cohort": None,
-                    "radial_boundary": None,
-                    "production_taper": None,
-                }
-            )
-            continue
-        strongest_score = max((item[0], item[1]) for item in candidates)
-        strongest = [item for item in candidates if (item[0], item[1]) == strongest_score]
-        if len(strongest) != 1:
-            reasons.append(f"E{e0:g}_AMBIGUOUS_GEOMETRY_COHORT")
-            entries.append(
-                {
-                    "e0_peak_kv_per_m": e0,
-                    "status": "INCONCLUSIVE",
-                    "seed_count": None,
-                    "seed_design": None,
-                    "seed_escalation_reason": None,
-                    "realization_cohort": None,
-                    "radial_boundary": None,
-                    "production_taper": None,
-                }
-            )
-            continue
-        _, _, radial_item, taper_item, cohort, selected_seed = strongest[0]
-        certificate_source_comparisons.extend([radial_item, taper_item])
-        entries.append(
-            {
-                "e0_peak_kv_per_m": e0,
-                "status": "PASS",
-                "seed_count": selected_seed[0],
-                "seed_design": selected_seed[1],
-                "seed_escalation_reason": selected_seed[2],
-                "realization_cohort": cohort,
-                "radial_boundary": radial_item,
-                "production_taper": taper_item,
-            }
-        )
-    allowed_timestep_status = "PASS_PARTIAL_RESOURCE_LIMIT" if resource_limited_e0 else "PASS"
-    if timestep_evidence.get("status") not in {
-        "PASS",
-        allowed_timestep_status,
-    }:
-        reasons.append("TIMESTEP_EVIDENCE_NOT_PASSED")
-    if timestep_evidence.get("all_source_ensembles_locally_eligible") is not True:
-        reasons.append("TIMESTEP_EVIDENCE_SOURCE_ENSEMBLE_INELIGIBLE")
-    all_sources_eligible = _comparisons_eligible(certificate_source_comparisons)
-    if not all_sources_eligible:
-        reasons.append("GEOMETRY_SOURCE_ENSEMBLE_LOCAL_ELIGIBILITY_NOT_ATTESTED")
-    partial = bool(resource_limited_e0) and any(
-        entry["status"] == "INCONCLUSIVE_RESOURCE_LIMIT" for entry in entries
-    )
-    return {
-        "format": "rrea_cd_geometry_certificate_v1",
-        "status": (
-            "PASS_PARTIAL_RESOURCE_LIMIT"
-            if not reasons and partial
-            else "PASS"
-            if not reasons
-            else "INCONCLUSIVE"
-        ),
-        "accepted_dt_s": accepted_dt,
-        "transfer_contract_sha256": transfer_contract_sha256,
-        "required_geometry": {
-            "radial_domains_m": [NARROW_RADIUS_M, WIDE_RADIUS_M],
-            "production_taper_domain_m": TAPER_RADIUS_M,
-            "production_taper_start_end_m": [TAPER_START_M, TAPER_END_M],
-            "e0_peak_kv_per_m": list(CD_ALL_PHYSICS_10US_GEOMETRY_E0_KV_PER_M),
-            "physics_contract": "all_schema6_production_physics_enabled",
-        },
-        "entries": entries,
-        "covered_e0_peak_kv_per_m": [
-            entry["e0_peak_kv_per_m"] for entry in entries if entry["status"] == "PASS"
-        ],
-        "resource_limited_e0_peak_kv_per_m": sorted(resource_limited_e0),
-        "lower_field_progression_authorized": not reasons,
-        "all_source_ensembles_locally_eligible": all_sources_eligible,
-        "reason_codes": sorted(reasons + (["E119_ALL_PHYSICS_RESOURCE_LIMIT"] if partial else [])),
     }

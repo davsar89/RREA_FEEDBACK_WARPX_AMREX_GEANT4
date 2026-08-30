@@ -1,4 +1,5 @@
 #include "RreaCheckpointRankState.H"
+#include "rrea/RreaSmokeRequire.H"
 #include "RreaParticleInteraction.H"
 #include "RreaRng.H"
 #include "RreaWarpXCoupling.H"
@@ -11,24 +12,7 @@
 
 namespace {
 
-void require(bool condition, char const* message)
-{
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
-
-void require_close(
-    amrex::Real actual,
-    amrex::Real expected,
-    amrex::Real relative_tolerance,
-    char const* message)
-{
-    amrex::Real const scale = std::max(std::abs(expected), amrex::Real(1.0));
-    if (std::abs(actual - expected) > relative_tolerance * scale) {
-        throw std::runtime_error(message);
-    }
-}
+using rrea::smoke::require;
 
 using rrea::warpx::RreaSecondaryGroup;
 using rrea::warpx::RreaSecondarySpecies;
@@ -155,17 +139,17 @@ int main(int argc, char** argv)
             low_cut_eV);
         require(compton_endpoint_flow.Valid(),
             "1 keV Compton endpoint flow is invalid");
-        require_close(
+        rrea::smoke::require_close_rel(
             compton_endpoint_flow.charged_kinetic_rest_mass_eV,
             amrex::Real(0.0),
             amrex::Real(0.0),
             "sub-cutoff Compton recoil was reported as charged transfer");
-        require_close(
+        rrea::smoke::require_close_rel(
             compton_endpoint_flow.local_recoil_binding_subcutoff_eV,
             amrex::Real(1000.0),
             amrex::Real(0.0),
             "sub-cutoff Compton scattered photon was omitted from local flow");
-        require_close(
+        rrea::smoke::require_close_rel(
             compton_endpoint_flow.TotalEv(),
             amrex::Real(1000.0),
             amrex::Real(0.0),
@@ -176,12 +160,12 @@ int main(int argc, char** argv)
             low_cut_eV,
             low_cut_eV,
             low_cut_eV);
-        require_close(
+        rrea::smoke::require_close_rel(
             compton_exact_cut_flow.charged_kinetic_rest_mass_eV,
             low_cut_eV,
             amrex::Real(0.0),
             "exact-cutoff Compton recoil was demoted");
-        require_close(
+        rrea::smoke::require_close_rel(
             compton_exact_cut_flow.local_recoil_binding_subcutoff_eV,
             amrex::Real(0.0),
             amrex::Real(0.0),
@@ -191,12 +175,12 @@ int main(int argc, char** argv)
             amrex::Real(999.0),
             amrex::Real(1.0),
             low_cut_eV);
-        require_close(
+        rrea::smoke::require_close_rel(
             photo_subcut_flow.charged_kinetic_rest_mass_eV,
             amrex::Real(0.0),
             amrex::Real(0.0),
             "sub-cutoff photoelectron was reported as charged transfer");
-        require_close(
+        rrea::smoke::require_close_rel(
             photo_subcut_flow.local_recoil_binding_subcutoff_eV,
             amrex::Real(1000.0),
             amrex::Real(0.0),
@@ -209,17 +193,17 @@ int main(int argc, char** argv)
             amrex::Real(50.0),
             low_cut_eV,
             false);
-        require_close(
+        rrea::smoke::require_close_rel(
             nuclear_pair_subcut_flow.charged_kinetic_rest_mass_eV,
             amrex::Real(2.0) * me_eV + low_cut_eV,
             amrex::Real(0.0),
             "nuclear-pair charged flow lost rest mass or exact-cutoff kinetic energy");
-        require_close(
+        rrea::smoke::require_close_rel(
             nuclear_pair_subcut_flow.local_recoil_binding_subcutoff_eV,
             amrex::Real(1049.0),
             amrex::Real(0.0),
             "nuclear-pair sub-cutoff kinetic energy was not local");
-        require_close(
+        rrea::smoke::require_close_rel(
             nuclear_pair_subcut_flow.TotalEv(),
             amrex::Real(2.0) * me_eV + amrex::Real(2049.0),
             amrex::Real(0.0),
@@ -232,17 +216,17 @@ int main(int argc, char** argv)
             amrex::Real(50.0),
             low_cut_eV,
             true);
-        require_close(
+        rrea::smoke::require_close_rel(
             triplet_subcut_flow.charged_kinetic_rest_mass_eV,
             amrex::Real(2.0) * me_eV + low_cut_eV,
             amrex::Real(0.0),
             "triplet charged flow lost created rest mass or kinetic energy");
-        require_close(
+        rrea::smoke::require_close_rel(
             triplet_subcut_flow.local_recoil_binding_subcutoff_eV,
             amrex::Real(1549.0),
             amrex::Real(0.0),
             "triplet recoil/positron sub-cutoff flow is incomplete");
-        require_close(
+        rrea::smoke::require_close_rel(
             triplet_subcut_flow.TotalEv(),
             amrex::Real(2.0) * me_eV + amrex::Real(2549.0),
             amrex::Real(0.0),
@@ -252,7 +236,7 @@ int main(int argc, char** argv)
         compton_local_ledger.external_injected_eV = amrex::Real(1000.0);
         compton_local_ledger.local_deposit_eV =
             compton_endpoint_flow.local_recoil_binding_subcutoff_eV;
-        require_close(
+        rrea::smoke::require_close_rel(
             compton_local_ledger.ResidualEv(),
             amrex::Real(0.0),
             amrex::Real(0.0),
@@ -262,7 +246,7 @@ int main(int argc, char** argv)
         compton_survivor_ledger.external_injected_eV = amrex::Real(1000.0);
         compton_survivor_ledger.alive_eV = amrex::Real(997.0);
         compton_survivor_ledger.charged_transfer_eV = amrex::Real(3.0);
-        require_close(
+        rrea::smoke::require_close_rel(
             compton_survivor_ledger.RelativeResidual(),
             amrex::Real(0.0),
             amrex::Real(0.0),
@@ -749,8 +733,8 @@ int main(int argc, char** argv)
                 && static_cast<std::uint64_t>(RreaRngChannel::ElectronCompetingOpticalDepth) == 107U
                 && static_cast<std::uint64_t>(RreaRngChannel::PositronCompetingChannel) == 110U,
             "append-only competing-hazard RNG ids changed a reserved stream");
-        // dt_fix_2026_07: newborn residual-advance streams are append-only
-        // additions; pinning them keeps every earlier id frozen forever.
+        // Newborn residual-advance streams are append-only
+        // additions; pinning them keeps every earlier id stable.
         require(static_cast<std::uint64_t>(RreaRngChannel::AdaptiveResampleRoulette) == 111U
                 && static_cast<std::uint64_t>(RreaRngChannel::NewbornElectronGsAngle) == 112U
                 && static_cast<std::uint64_t>(RreaRngChannel::NewbornElectronGsFewAzimuth) == 116U
@@ -764,7 +748,9 @@ int main(int argc, char** argv)
                 && static_cast<std::uint64_t>(RreaRngChannel::PositronContinuationChannel) == 127U
                 && static_cast<std::uint64_t>(RreaRngChannel::PhotonContinuationOpticalDepth) == 128U
                 && static_cast<std::uint64_t>(RreaRngChannel::PhotonContinuationChannel) == 129U
-                && static_cast<std::uint64_t>(RreaRngChannel::PositronBhabhaAzimuth) == 130U,
+                && static_cast<std::uint64_t>(RreaRngChannel::PositronBhabhaAzimuth) == 130U
+                && static_cast<std::uint64_t>(RreaRngChannel::AdaptiveResampleCicElectron) == 131U
+                && static_cast<std::uint64_t>(RreaRngChannel::AdaptiveResampleCicPositron) == 132U,
             "append-only newborn residual-advance RNG ids changed a reserved stream");
         // Repeated hazards and the transient FIFO share one checked 52-bit
         // layout.  Pin the exact all-maximum value, field separation, root
@@ -779,7 +765,7 @@ int main(int argc, char** argv)
             auto const live_root = RreaTryPackTransientRngIndex(
                 false, RreaSecondarySpecies::Electron,
                 kRreaLiveContinuationLineage, 3U, 4U, 5U);
-            auto const historical_first = RreaTryLiveHazardRngIndex(
+            auto const first_live_hazard = RreaTryLiveHazardRngIndex(
                 RreaSecondarySpecies::Electron, 8191U, 0U);
             auto const packed_second = RreaTryLiveHazardRngIndex(
                 RreaSecondarySpecies::Electron, 0U, 1U);
@@ -795,8 +781,8 @@ int main(int argc, char** argv)
                 true, RreaSecondarySpecies::Electron, 2U, 3U, 5U, 5U);
             auto const other_inner = RreaTryPackTransientRngIndex(
                 true, RreaSecondarySpecies::Electron, 2U, 3U, 4U, 6U);
-            require(live_root.valid && historical_first.valid
-                    && historical_first.value == 8191U
+            require(live_root.valid && first_live_hazard.valid
+                    && first_live_hazard.value == 8191U
                     && packed_second.valid
                     && packed_second.value >= kRreaTransientSegmentCapacity
                     && newborn.valid && other_species.valid
@@ -810,7 +796,7 @@ int main(int argc, char** argv)
                     && newborn.value != other_inner.value,
                 "transient RNG index fields are not collision-free");
             require(live_root.value >= kRreaTransientSegmentCapacity,
-                "live electron continuation can alias a historical subcycle index");
+                "live electron continuation can alias another packed subcycle index");
             require(!RreaTryPackTransientRngIndex(
                         true, RreaSecondarySpecies::Electron,
                         16384U, 0U, 0U, 0U).valid
@@ -865,6 +851,26 @@ int main(int argc, char** argv)
                         amrex::Real(5.0e4), amrex::Real(0.0),
                         amrex::Real(6.0e4), amrex::Real(7.0e4)),
                 "field-magnitude demotion gate misclassified a state");
+            struct PolicyCase {
+                amrex::Real energy;
+                amrex::Real field;
+                bool demote;
+            };
+            for (PolicyCase const c : {
+                     PolicyCase{amrex::Real(9.0e2), amrex::Real(1.0e6), true},
+                     PolicyCase{amrex::Real(5.0e4), amrex::Real(6.0e4), true},
+                     PolicyCase{amrex::Real(5.0e4), amrex::Real(8.0e4), false},
+                     PolicyCase{amrex::Real(2.0e5), amrex::Real(6.0e4), false}}) {
+                auto const live = RreaEvaluateElectronStatePolicy(
+                    c.energy, amrex::Real(1.0e3), amrex::Real(1.0e5),
+                    c.field, amrex::Real(7.0e4));
+                auto const newborn = RreaEvaluateElectronStatePolicy(
+                    c.energy, amrex::Real(1.0e3), amrex::Real(1.0e5),
+                    c.field, amrex::Real(7.0e4));
+                require(live.Demote() == c.demote
+                        && newborn.Demote() == live.Demote(),
+                    "identical live/newborn electron states diverged");
+            }
             require(RreaLocalRunawayFieldMagnitudeGate(
                         amrex::Real(3.0), amrex::Real(4.0), amrex::Real(4.9))
                     && RreaLocalRunawayFieldMagnitudeGate(
@@ -977,7 +983,7 @@ int main(int argc, char** argv)
             amrex::Real(0.0), amrex::Real(1.0),
             amrex::Real(0.0), amrex::Real(1.0));
         require(clipped_path.exits_domain, "field-work smoke chord did not exit");
-        require_close(
+        rrea::smoke::require_close_rel(
             clipped_path.in_domain_length_m,
             amrex::Real(0.5),
             amrex::Real(1.0e-14),
@@ -988,7 +994,7 @@ int main(int argc, char** argv)
             r_lo, r_hi, amrex::Real(-1.0), amrex::Real(1.0));
         require(radial_clipped_path.exits_domain,
             "radial absorbing-boundary smoke chord did not exit");
-        require_close(
+        rrea::smoke::require_close_rel(
             radial_clipped_path.in_domain_length_m,
             amrex::Real(0.75),
             amrex::Real(1.0e-14),
@@ -1081,22 +1087,22 @@ int main(int argc, char** argv)
             amrex::Real(0.0),
             amrex::Real(1.0),
             clipped_path.in_domain_length_m);
-        require_close(electron_work_eV, amrex::Real(-500.0), 0.0,
+        rrea::smoke::require_close_rel(electron_work_eV, amrex::Real(-500.0), 0.0,
             "electron clipped field-work sign/magnitude is wrong");
-        require_close(positron_work_eV, amrex::Real(500.0), 0.0,
+        rrea::smoke::require_close_rel(positron_work_eV, amrex::Real(500.0), 0.0,
             "positron clipped field-work sign/magnitude is wrong");
         // A positron hard-tip brems draw must not reserve the transport cutoff
         // in the photon clamp.  The 300 eV survivor is consumed by the normal
         // at-rest branch; the sampled 10.2 keV photon remains unchanged.
         amrex::Real const hard_tip_parent_eV = amrex::Real(10500.0);
         amrex::Real const hard_tip_photon_eV = amrex::Real(10200.0);
-        require_close(
+        rrea::smoke::require_close_rel(
             RreaClampTrackedBremsPhotonEnergy(
                 hard_tip_photon_eV, hard_tip_parent_eV),
             hard_tip_photon_eV,
             amrex::Real(0.0),
             "positron brems hard tip was distorted by a cutoff reservation");
-        require_close(
+        rrea::smoke::require_close_rel(
             RreaClampTrackedBremsPhotonEnergy(
                 amrex::Real(10600.0), hard_tip_parent_eV),
             hard_tip_parent_eV,

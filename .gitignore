@@ -53,23 +53,31 @@ id_ed25519*
 *.png
 EFIELD_profile/*.png
 
-# Literature lives in one place and IS tracked (private GitLab remote, user
-# 2026-08-14).  Everything else matching *.pdf stays ignored -- in particular
-# the compiled architecture guide and explainer, which are LaTeX build
-# products of tracked .tex sources and are not source.
+# Literature lives in one tracked directory. Everything else matching *.pdf
+# stays ignored, including PDFs compiled from tracked LaTeX sources.
 !docs/papers/
 !docs/papers/*.pdf
 
-# Frozen external inputs and local review helpers. These are provisioned
-# separately and must not enter a source archive.
-/rrea_transport_tables/schema6/production/
+# Local review helpers are not source. The schema-6 RREATBL bundle is tracked.
 /scripts/build_code_bundle.py
-/CODE_BUNDLE.md
+# Generated code bundles are local review artifacts, never repository source.
+**/*[Cc][Oo][Dd][Ee]_[Bb][Uu][Nn][Dd][Ll][Ee]*.[Mm][Dd]
+**/*[Cc][Oo][Dd][Ee]-[Bb][Uu][Nn][Dd][Ll][Ee]*.[Mm][Dd]
+# MAKE_ARCHIVE.py output (and any hand-made zips beside it).
+/rrea_warpx_amrex_*.zip
+/rrea_warpx_amrex_*.tar.gz
+/patch_candidate/
+/UPDATE_CANDIDATE/
+/docs/papers.zip
 
 # WarpX/openPMD/generated simulation outputs
 runs*/
 results/
 validation/
+# ...except the tracked table bundle's holdout evidence, which shares
+# the name.  Negating the directory, not the files: git cannot
+# re-include a path whose parent directory is excluded.
+!/rrea_transport_tables/schema6/production/validation/
 tmp/
 warpx_used_inputs*
 diags/
@@ -102,6 +110,14 @@ Backtrace.*
 *.tmp
 *.bak
 
+# Vendored PARMA model code + data (rrea_parma_source.py): its *.out tables
+# must survive the global *.out ignore above (last match wins); only the
+# locally built evaluator binary and Fortran module files stay untracked.
+!/rrea_parma_upstream/**
+/rrea_parma_upstream/parma_electron_query
+/rrea_parma_upstream/*.mod
+/rrea_parma_upstream/*.o
+
 # OS/editor
 .DS_Store
 Thumbs.db
@@ -109,11 +125,13 @@ Thumbs.db
 .idea/
 
 # LaTeX build artifacts
+/output/
 docs/*.aux
 docs/*.toc
 docs/*.synctex.gz
 
 # Deliverable products (see docs/README.md). GB-scale MP4s and rendered
 # figures -- build products of a capture, never sources.
+# Retired generated products remain ignored until their deliberate cleanup.
 /e125_radio/
 /e125_videos/

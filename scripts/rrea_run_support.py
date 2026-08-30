@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Small, shared run-contract helpers for the profiled RREA drivers.
+"""Small shared helpers for the one profiled RREA production driver.
 
 This module contains no source scheduling or capture policy.  It centralizes
 the pieces which must be identical for every profiled production-path
-launcher: frozen defaults, schema-6 bundle verification, the neutral
+launcher: defaults, schema-6 semantic validation, the neutral
 profile/population override builder, protected user overrides, safe
 fresh-output handling, and pre-launch provenance.
 """
@@ -22,7 +22,6 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
-from rrea_file_integrity import sha256_file
 from rrea_profiled_atmosphere import (
     ALTITUDE_AT_Z0_M,
     DOMAIN_HEIGHT_M,
@@ -35,57 +34,19 @@ DEFAULTS_PATH = ROOT / "config/rrea_defaults.json"
 DEFAULT_BASE_INPUT = ROOT / "cases/rrea/production/inputs"
 SCHEMA6_TRANSPORT_MODEL = "rrea_mc_pic_v6_geant4_10_7_4p04"
 
-# The digest of the bundle THIS commit expects.  The bundle itself is
-# untracked and moves to the cluster separately, so this tracked constant is
-# the only statement of bundle identity that travels with the code -- and it
-# lives here, not in the validator, because every run path can reach it from
-# here.  Until 2026-07-30 nothing read it: the operator hand-supplied a digest
-# and every check compared the bundle against itself, which is what let OLIVIA
-# run a stale bundle undetected.  Update it in the same commit that installs a
-# bundle.
-DEFAULT_MANIFEST_SHA256 = (
-    "c3296cf0cc9d01eaefbd1fe73e4591dbac8ab079c0d10c27cb7b5c2247ebef35"
-)
 RUN_DIRECTORY_MARKER = ".rrea_run_directory.json"
 
-# The engine refuses a rouletted-species ceiling below 2x its resample target
-# at startup; only electrons are rouletted, so photon/positron ceilings are
-# strict never-trip backstops.  Those populations pass several times the
-# electron target before their escape/annihilation steady state (photon factor
-# 2.0 aborted the 2026-07-26 E125 1 ms production leg at t=9.5 us).
+# The engine requires an electron ceiling at least 2x above its resample
+# target. Photon/positron ceilings are unrouletted, never-trip backstops.
 MIN_ELECTRON_CEILING_FACTOR = 2.0
 MIN_UNROULETTED_CEILING_FACTOR = 16.0
-# FULL-INFO MANDATE (user 2026-07-27): the video capture grid ALWAYS spans
-# the full domain radius -- cropping happens at render time only, where it
-# is reversible.  A 600 m capture grid shipped by accident twice (the user
-# had widened it long before; the 2026-07-26 defaults centralization
-# silently regressed it by preferring the sbatch fallback), cropping the
-# whole v7 leg-1 frame stream at 600 m forever and forcing a from-zero
-# rerun.  The driver derives the video pixel counts from the simulation
+# The video capture grid always spans the full domain radius. The driver
+# derives the video pixel counts from the simulation
 # grid (native resolution) and aborts on any capture radius other than the
 # domain radius.  The fraction below is the RENDER-TIME default display
 # crop for spatial visualizations (0.4 x domain covers the strong-field
 # region inside the taper).
 VIDEO_DISPLAY_DOMAIN_FRACTION = 0.4
-# More one-sane-value knobs removed by the same 2026-07-27 audit: the
-# driver derives these; the flags remain for deliberate one-off studies.
-CELL_SIZE_M = 5.0            # native radial cell; every geometry obeys it
-# Dense-frame window, ABSOLUTE.  It must span the multiplication peak, which
-# is a physical timescale (~10 us at E125) and has nothing to do with how long
-# the run was chosen to last.  This was briefly stop_time_s/100, which happened
-# to give the right 10 us on the then-current 1 ms profile and then silently
-# shrank to 2 us when the profile moved to a 200 us stop -- the v13 capture is
-# scheduled with that 2 us window.  Never re-couple this to stop_time_s.
-EARLY_DENSE_WINDOW_S = 1.0e-5
-# The ambient-field radial taper is ALWAYS on (user 2026-07-27): full
-# strength inside the start fraction, fading to zero at the domain edge.
-# v6-v8 silently ran laterally uniform because the taper was an optional
-# submission env; the driver now derives it (production 10 km config:
-# 2000 -> 10000 m).  Explicit flags exist ONLY for the contract-pinned
-# C&D campaign path.
-TAPER_START_DOMAIN_FRACTION = 0.2
-
-
 def required_time_steps(stop_time_s: float, dt_s: float) -> int:
     """Ceiling division without adding a step for a roundoff-level integer."""
     if (
@@ -102,88 +63,15 @@ def required_time_steps(stop_time_s: float, dt_s: float) -> int:
     return int(math.ceil(ratio))
 
 
-# The full key sets of the single-source defaults file.  Unknown keys are a
-# load-time error everywhere in the file: a typo'd key must fail LOUD, never
-# be silently ignored with the real default silently applied.
-_TOP_LEVEL_KEYS = frozenset((
-    "_comment",
-    "population_target_electron_macros",
-    "population_control_interval",
-    "population_ceiling_factors",
-    "seed_macro_count",
-    "capture_defaults",
-    "run_profiles",
-))
-_CAPTURE_NUMERIC_KEYS = frozenset((
-    "dt_s", "stop_time_s",
-    "domain_radius_m", "domain_height_m",
-    "n_cell_z",
-    "channel_radius_m", "channel_length_m",
-    "seed_energy_eV", "seed_time_window_s",
-    "diag_interval", "injected_real_electrons",
-    "early_frames", "late_frames", "warp_capture_fps",
-    "positive_ion_reduced_mobility_stp_m2_per_vs",
-    "negative_ion_reduced_mobility_stp_m2_per_vs",
-    "ion_mobility_density_ratio_floor", "ion_drift_cfl",
-    "electron_reduced_mobility_stp_m2_per_vs",
-    "attachment_nu2_stp_s", "attachment_nu3_stp_s",
-    "max_grid_size", "max_grid_size_at_64_ranks",
-    "poisson_max_bottom_iterations", "checkpoint_keep",
-))
-# Numeric capture keys allowed to be exactly zero.
-_CAPTURE_ZERO_OK_KEYS = frozenset((
-    "attachment_nu2_stp_s",
-    "seed_time_window_s",
-))
-_CAPTURE_STRING_KEYS = frozenset((
-    "field_model",
-    "ion_mobility_model", "electron_mobility_model",
-    "fluid_attachment_model",
-))
-# Field-model identity (QE model-scope containment 2026-08).  The model name
-# is canonical physics identity in the engine (physics_config v2), while any
-# run-derived QE-ordering status is analysis provenance and never enters a
-# config.  Only the conductivity-Poisson model exists; the Maxwell RZ-Yee
-# name is reserved for the unimplemented finite-speed branch and is rejected
-# everywhere until that branch lands and passes its promotion gates.
-FIELD_MODEL_QE = "quasi_electrostatic_conductivity_poisson"
-FIELD_MODEL_MAXWELL_RESERVED = "maxwell_rz_yee_material_coupled"
-SUPPORTED_FIELD_MODELS = frozenset((FIELD_MODEL_QE,))
-_CAPTURE_KEYS = _CAPTURE_NUMERIC_KEYS | _CAPTURE_STRING_KEYS
-# early_stop_s is deliberately NOT here.  A profile that pins it is how the
-# dense window drifted once already, so the loader now rejects the key and
-# EARLY_DENSE_WINDOW_S is the only thing that sets it for production.  The
-# --early-stop-s flag survives for deliberate one-off studies and for the
-# C&D campaign, which pins 1 us through its own plan rather than a profile.
-_PROFILE_KEYS = frozenset((
-    "_purpose",
-    "e0_kv_per_m", "stop_time_s", "dt_s",
-    "domain_radius_m", "n_cell_r", "n_cell_z",
-    "injected_real_electrons", "checkpoint_interval",
-    "legs", "leg_walltime", "leg_ntasks", "leg_qos",
-))
-
-
-def _reject_unknown_keys(
-    path: Path, section: str, present: Any, allowed: frozenset[str]
-) -> None:
-    unknown = sorted(set(present) - allowed)
-    if unknown:
-        raise SystemExit(
-            f"{path}: unknown key(s) in {section}: {', '.join(unknown)} -- "
-            f"this file is the single source and rejects typos loudly"
-        )
-
-
 def load_rrea_defaults(path: Path = DEFAULTS_PATH) -> dict[str, Any]:
     try:
         defaults = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SystemExit(f"cannot read single-source RREA defaults {path}: {exc}") from exc
-    _reject_unknown_keys(path, "the top level", defaults, _TOP_LEVEL_KEYS)
     for key in (
         "population_target_electron_macros",
         "population_control_interval",
+        "population_controller_rng_salt",
         "seed_macro_count",
     ):
         value = defaults.get(key)
@@ -217,9 +105,97 @@ def load_rrea_defaults(path: Path = DEFAULTS_PATH) -> dict[str, Any]:
                 f"pass several times the electron target, and an undersized "
                 f"strict backstop hard-aborts mid-run"
             )
+    seed_source_model = defaults.get("seed_source_model")
+    if seed_source_model not in ("production_mono_1mev", "parma_continuous_column"):
+        raise SystemExit(
+            f"{path}: seed_source_model must be 'production_mono_1mev' or "
+            "'parma_continuous_column' (the Coleman-Dwyer campaign model is "
+            "selected explicitly per run, never as a standing default)"
+        )
+    parma = defaults.get("parma_continuous_source")
+    if not isinstance(parma, dict):
+        raise SystemExit(f"{path}: parma_continuous_source must be an object")
+    for key, low, high in (
+        ("latitude_deg", -90.0, 90.0),
+        ("longitude_deg", -180.0, 180.0),
+    ):
+        value = parma.get(key)
+        if not isinstance(value, (int, float)) or not low <= float(value) <= high:
+            raise SystemExit(
+                f"{path}: parma_continuous_source.{key} must lie in "
+                f"[{low:g}, {high:g}] (got {value!r})"
+            )
+    minimum_energy = parma.get("minimum_energy_eV")
+    if (
+        not isinstance(minimum_energy, (int, float))
+        or not 1.0e5 <= float(minimum_energy) < 1.0e10
+    ):
+        raise SystemExit(
+            f"{path}: parma_continuous_source.minimum_energy_eV must lie in "
+            "[1e5, 1e10) eV; PARMA's electron/positron angular law is only "
+            f"parametrized down to 100 keV (got {minimum_energy!r})"
+        )
+    source_radius = parma.get("source_radius_m")
+    if (
+        not isinstance(source_radius, (int, float))
+        or not math.isfinite(float(source_radius))
+        or float(source_radius) <= 0.0
+    ):
+        raise SystemExit(
+            f"{path}: parma_continuous_source.source_radius_m must be finite "
+            f"and positive (got {source_radius!r})"
+        )
+    parma_macro_count = parma.get("macro_count")
+    if not isinstance(parma_macro_count, int) or parma_macro_count <= 0:
+        raise SystemExit(
+            f"{path}: parma_continuous_source.macro_count must be a positive "
+            f"integer (got {parma_macro_count!r})"
+        )
+    layout = defaults.get("olivia_layout")
+    if not isinstance(layout, dict):
+        raise SystemExit(f"{path}: olivia_layout must be an object")
+    for key in ("mpi_ranks", "cpus_per_rank", "transport_omp_threads"):
+        value = layout.get(key)
+        if not isinstance(value, int) or value <= 0:
+            raise SystemExit(f"{path}: olivia_layout.{key} must be a positive integer")
+    if layout["transport_omp_threads"] > layout["cpus_per_rank"]:
+        raise SystemExit(
+            f"{path}: olivia_layout.transport_omp_threads cannot exceed cpus_per_rank")
     capture = defaults.get("capture_defaults")
     if not isinstance(capture, dict):
         raise SystemExit(f"{path}: capture_defaults must be an object")
+    for key in ("altitude_at_z0_m", "cell_size_m", "early_dense_window_s"):
+        value = capture.get(key)
+        if not isinstance(value, (int, float)) or not math.isfinite(float(value)) or value <= 0:
+            raise SystemExit(f"{path}: capture_defaults.{key} must be finite and positive")
+    taper_fraction = capture.get("field_taper_start_fraction")
+    if (not isinstance(taper_fraction, (int, float))
+            or not math.isfinite(float(taper_fraction))
+            or not 0.0 < float(taper_fraction) < 1.0):
+        raise SystemExit(
+            f"{path}: capture_defaults.field_taper_start_fraction must lie in (0,1)")
+    for target, guard in (
+        ("material_conduction_target", "material_conduction_guard"),
+        ("material_diffusion_target", "material_diffusion_guard"),
+        ("material_reaction_target", "material_reaction_guard"),
+    ):
+        target_value, guard_value = capture.get(target), capture.get(guard)
+        if not all(
+            isinstance(value, (int, float)) and math.isfinite(float(value))
+            for value in (target_value, guard_value)
+        ) or not 0.0 < float(target_value) <= float(guard_value) <= 1.0:
+            raise SystemExit(
+                f"{path}: capture_defaults controls must satisfy "
+                f"0 < {target} <= {guard} <= 1")
+    material_min = capture.get("material_min_substeps")
+    material_max = capture.get("material_max_substeps")
+    if (
+        not isinstance(material_min, int)
+        or not isinstance(material_max, int)
+        or not 1 <= material_min <= material_max
+    ):
+        raise SystemExit(
+            f"{path}: material substeps must satisfy 1 <= minimum <= maximum")
     banned_video_keys = sorted(
         {
             "video_r_max_m", "video_nr", "video_nz",
@@ -229,44 +205,9 @@ def load_rrea_defaults(path: Path = DEFAULTS_PATH) -> dict[str, Any]:
     if banned_video_keys:
         raise SystemExit(
             f"{path}: capture_defaults must NOT set "
-            f"{', '.join(banned_video_keys)} -- FULL-INFO MANDATE: the video "
-            f"capture grid always spans the full domain at native resolution "
+            f"{', '.join(banned_video_keys)}; the video capture grid spans "
+            f"the full domain at native resolution "
             f"(derived in the driver); crop at render time only"
-        )
-    _reject_unknown_keys(path, "capture_defaults", capture, _CAPTURE_KEYS)
-    missing = sorted(_CAPTURE_KEYS - set(capture))
-    if missing:
-        raise SystemExit(
-            f"{path}: capture_defaults is missing: {', '.join(missing)}"
-        )
-    for key in sorted(_CAPTURE_NUMERIC_KEYS):
-        value = capture[key]
-        floor_ok = (
-            value >= 0 if key in _CAPTURE_ZERO_OK_KEYS else value > 0
-        ) if isinstance(value, (int, float)) else False
-        if (
-            not isinstance(value, (int, float))
-            or isinstance(value, bool)
-            or not math.isfinite(float(value))
-            or not floor_ok
-        ):
-            raise SystemExit(
-                f"{path}: capture_defaults.{key} must be a finite "
-                f"{'non-negative' if key in _CAPTURE_ZERO_OK_KEYS else 'positive'}"
-                f" number (got {value!r})"
-            )
-    for key in sorted(_CAPTURE_STRING_KEYS):
-        if not isinstance(capture[key], str) or not capture[key]:
-            raise SystemExit(
-                f"{path}: capture_defaults.{key} must be a non-empty string"
-            )
-    if capture["field_model"] not in SUPPORTED_FIELD_MODELS:
-        raise SystemExit(
-            f"{path}: capture_defaults.field_model "
-            f"{capture['field_model']!r} is not implemented; supported: "
-            f"{', '.join(sorted(SUPPORTED_FIELD_MODELS))} "
-            f"({FIELD_MODEL_MAXWELL_RESERVED!r} is reserved for the "
-            f"unimplemented finite-speed field branch)"
         )
     profiles = defaults.get("run_profiles")
     if not isinstance(profiles, dict):
@@ -274,9 +215,6 @@ def load_rrea_defaults(path: Path = DEFAULTS_PATH) -> dict[str, Any]:
     for name, profile in profiles.items():
         if not isinstance(profile, dict):
             raise SystemExit(f"{path}: run_profiles.{name} must be an object")
-        _reject_unknown_keys(
-            path, f"run_profiles.{name}", profile, _PROFILE_KEYS
-        )
     return defaults
 
 
@@ -285,13 +223,21 @@ DEFAULT_POPULATION_TARGET_ELECTRON_MACROS = int(
     RREA_DEFAULTS["population_target_electron_macros"]
 )
 DEFAULT_POPULATION_CONTROL_INTERVAL = int(RREA_DEFAULTS["population_control_interval"])
+DEFAULT_POPULATION_CONTROLLER_RNG_SALT = int(
+    RREA_DEFAULTS["population_controller_rng_salt"]
+)
 DEFAULT_SEED_MACRO_COUNT = int(RREA_DEFAULTS["seed_macro_count"])
+DEFAULT_SEED_SOURCE_MODEL = str(RREA_DEFAULTS["seed_source_model"])
+PARMA_CONTINUOUS_SOURCE_DEFAULTS = RREA_DEFAULTS["parma_continuous_source"]
 POPULATION_CEILING_FACTORS = {
     species: float(RREA_DEFAULTS["population_ceiling_factors"][species])
     for species in ("electron", "photon", "positron")
 }
 CAPTURE_DEFAULTS = RREA_DEFAULTS["capture_defaults"]
-RUN_PROFILES = RREA_DEFAULTS["run_profiles"]
+CELL_SIZE_M = float(CAPTURE_DEFAULTS["cell_size_m"])
+EARLY_DENSE_WINDOW_S = float(CAPTURE_DEFAULTS["early_dense_window_s"])
+TAPER_START_DOMAIN_FRACTION = float(
+    CAPTURE_DEFAULTS["field_taper_start_fraction"])
 
 _SENSITIVE_ARGUMENT_FRAGMENTS = (
     "password",
@@ -357,138 +303,15 @@ def resolved_driver_arguments(args: Any) -> dict[str, Any]:
     }
 
 
-def _parse_checksum_inventory(path: Path) -> list[tuple[str, Path]]:
-    records: list[tuple[str, Path]] = []
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError) as exc:
-        raise SystemExit(f"cannot read schema-6 checksum inventory {path}: {exc}") from exc
-    for line_number, raw in enumerate(lines, start=1):
-        line = raw.strip()
-        if not line:
-            continue
-        parts = line.split(maxsplit=1)
-        if len(parts) != 2:
-            raise SystemExit(f"{path}:{line_number}: malformed checksum record")
-        digest, relative_text = parts
-        relative_text = relative_text.lstrip("*")
-        if len(digest) != 64 or any(c not in "0123456789abcdefABCDEF" for c in digest):
-            raise SystemExit(f"{path}:{line_number}: invalid SHA-256")
-        relative = Path(relative_text)
-        if relative.is_absolute() or ".." in relative.parts:
-            raise SystemExit(f"{path}:{line_number}: unsafe artifact path {relative_text!r}")
-        records.append((digest.lower(), relative))
-    if not records:
-        raise SystemExit(f"{path}: empty schema-6 checksum inventory")
-    if len({relative.as_posix() for _, relative in records}) != len(records):
-        raise SystemExit(f"{path}: duplicate artifact path in checksum inventory")
-    return records
-
-
-def _manifest_artifact_hashes(payload: object) -> dict[str, str]:
-    """Collect the authenticated path/SHA objects embedded in the manifest."""
-    artifacts: dict[str, str] = {}
-
-    def visit(value: object, location: str) -> None:
-        if isinstance(value, dict):
-            if "path" in value and "sha256" in value:
-                relative_text = value["path"]
-                digest = value["sha256"]
-                if not isinstance(relative_text, str) or not isinstance(digest, str):
-                    raise SystemExit(
-                        f"manifest {location}: path and sha256 must both be strings"
-                    )
-                relative = Path(relative_text)
-                if (
-                    relative.is_absolute()
-                    or relative.drive
-                    or ".." in relative.parts
-                    or "\\" in relative_text
-                ):
-                    raise SystemExit(
-                        f"manifest {location}: unsafe artifact path {relative_text!r}"
-                    )
-                normalized = relative.as_posix()
-                digest = digest.lower()
-                if len(digest) != 64 or any(
-                    char not in "0123456789abcdef" for char in digest
-                ):
-                    raise SystemExit(
-                        f"manifest {location}: invalid SHA-256 for {relative_text!r}"
-                    )
-                previous = artifacts.get(normalized)
-                if previous is not None and previous != digest:
-                    raise SystemExit(
-                        f"manifest gives conflicting hashes for {normalized!r}"
-                    )
-                artifacts[normalized] = digest
-            for key, item in value.items():
-                visit(item, f"{location}.{key}")
-        elif isinstance(value, list):
-            for index, item in enumerate(value):
-                visit(item, f"{location}[{index}]")
-
-    visit(payload, "$")
-    return artifacts
-
-
-def _validate_inventory_contract(
-    manifest_artifacts: dict[str, str],
-    inventory_records: list[tuple[str, Path]],
-    manifest_sha256: str,
-) -> dict[str, str]:
-    inventory_hashes = {
-        relative.as_posix(): digest for digest, relative in inventory_records
-    }
-    expected_hashes = {**manifest_artifacts, "manifest.json": manifest_sha256}
-    missing = sorted(set(expected_hashes) - set(inventory_hashes))
-    extra = sorted(set(inventory_hashes) - set(expected_hashes))
-    if missing or extra:
-        raise SystemExit(
-            "schema-6 checksum inventory does not exactly match the authenticated "
-            f"manifest artifact set: missing={missing}, extra={extra}"
-        )
-    mismatches = sorted(
-        relative
-        for relative, digest in expected_hashes.items()
-        if inventory_hashes[relative] != digest
-    )
-    if mismatches:
-        raise SystemExit(
-            "schema-6 checksum inventory disagrees with authenticated manifest "
-            f"hashes for {mismatches}"
-        )
-    return expected_hashes
-
-
-def require_schema6_manifest(
-    path: Path,
-    expected_sha256: str | None,
-    *,
-    allow_foreign_bundle: bool = False,
-) -> str:
-    """Fail closed on manifest identity, physical scales, and frozen artifacts.
-
-    The inventory is authoritative for files owned by the frozen bundle.
-    Unrelated extra files are intentionally ignored.
-
-    `allow_foreign_bundle` drops only the DEFAULT_MANIFEST_SHA256 cross-check,
-    for callers deliberately validating a bundle that is not the installed
-    one.  No production run path passes it.
-    """
+def require_schema6_config(path: Path) -> Path:
+    """Validate schema-6 physical metadata without approving file bytes."""
     path = path.expanduser().resolve()
-    expected = (expected_sha256 or "").strip().lower()
-    if len(expected) != 64 or any(char not in "0123456789abcdef" for char in expected):
-        raise SystemExit(
-            "--manifest-sha256 must be the independently approved 64-hex SHA-256 "
-            "of the promoted schema-6 manifest; it is never inferred or defaulted"
-        )
     if not path.is_file():
-        raise SystemExit(f"schema-6 production manifest is not available: {path}")
+        raise SystemExit(f"schema-6 transport configuration is not available: {path}")
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"cannot read schema-6 manifest {path}: {exc}") from exc
+        raise SystemExit(f"cannot read schema-6 transport configuration {path}: {exc}") from exc
     if payload.get("schema_version") != 6:
         raise SystemExit(f"{path} has schema_version={payload.get('schema_version')!r}; expected 6")
     if payload.get("transport_model") != SCHEMA6_TRANSPORT_MODEL:
@@ -503,51 +326,7 @@ def require_schema6_manifest(
     ):
         if payload.get(key) != 1.0:
             raise SystemExit(f"{path}: {key} must be the physical value 1.0")
-    actual = sha256_file(path)
-    if actual != expected:
-        raise SystemExit(f"schema-6 manifest SHA mismatch for {path}: expected {expected}, got {actual}")
-    # The operator-supplied digest alone is self-referential: one copied off
-    # the cluster proves only that the cluster agrees with itself, which is
-    # exactly how a stale bundle survives.  Cross-check against the tracked
-    # constant, which `git archive` carries and the bundle transfer does not,
-    # so a bundle older than this commit cannot run on any path.  Default-on:
-    # scoping it to a path equal to ROOT/... would silently no-op whenever the
-    # repo root and the manifest come from different trees, which the capture
-    # sbatch (REPO_ROOT) and the campaign (--repo-root vs --manifest) can each
-    # do on their own.  A caller wanting a bundle other than the installed one
-    # has to say so out loud.
-    if not allow_foreign_bundle and actual != DEFAULT_MANIFEST_SHA256:
-        raise SystemExit(
-            f"schema-6 bundle at {path} is not the one this commit expects: "
-            f"tracked {DEFAULT_MANIFEST_SHA256}, loaded {actual}. "
-            "The bundle is untracked and moves separately -- refresh it "
-            "(scripts/olivia.py push-tables) or install the matching bundle."
-        )
-
-    # The manifest is the sole inventory.  SHA256SUMS.txt restated every digest
-    # the manifest already carries; a bundle no longer ships one.  The artifact
-    # count is not pinned either -- it is a property of the bundle, and the
-    # digest loop below is what actually protects the run.
-    manifest_artifacts = _manifest_artifact_hashes(payload)
-    if not manifest_artifacts:
-        raise SystemExit(f"{path}: schema-6 manifest declares no artifacts")
-    for relative_text, wanted in manifest_artifacts.items():
-        if relative_text == "manifest.json":
-            continue
-        relative = Path(relative_text)
-        artifact = (path.parent / relative).resolve()
-        try:
-            artifact.relative_to(path.parent.resolve())
-        except ValueError as exc:
-            raise SystemExit(f"{path}: artifact escapes bundle: {relative}") from exc
-        if not artifact.is_file():
-            raise SystemExit(f"schema-6 artifact declared by {path} is missing: {relative}")
-        got = sha256_file(artifact)
-        if got != wanted:
-            raise SystemExit(
-                f"schema-6 artifact SHA mismatch for {relative}: expected {wanted}, got {got}"
-            )
-    return actual
+    return path
 
 
 def population_overrides(
@@ -594,10 +373,11 @@ def profiled_overrides(
     region: Any,
     stop_time_s: float,
     max_step: int,
-    verified_manifest_sha256: str,
+    transport_config: Path,
     rng_seed: int | None = None,
     population_target: float = DEFAULT_POPULATION_TARGET_ELECTRON_MACROS,
     population_control_interval: int | None = DEFAULT_POPULATION_CONTROL_INTERVAL,
+    population_controller_rng_salt: int = DEFAULT_POPULATION_CONTROLLER_RNG_SALT,
     population_split_min_weight: float | None = None,
     population_ceilings: dict[str, int] | None = None,
     extra: list[str] | tuple[str, ...] = (),
@@ -610,14 +390,6 @@ def profiled_overrides(
     across the production capture and retained non-C&D studies.
     """
 
-    manifest_sha256 = verified_manifest_sha256.lower()
-    if (
-        len(manifest_sha256) != 64
-        or any(character not in "0123456789abcdef" for character in manifest_sha256)
-    ):
-        raise SystemExit(
-            "profiled_overrides requires the caller's verified manifest SHA-256"
-        )
     domain_radius_m = float(getattr(args, "domain_radius_m", DOMAIN_RADIUS_M))
     profile_active_z_min_m = max(
         0.0, region.bottom_altitude_m - ALTITUDE_AT_Z0_M
@@ -642,14 +414,14 @@ def profiled_overrides(
         "rrea.initial_field_mode=altitude_profile",
         f"rrea.field_profile_path={args.field_profile}",
         f"rrea.profile_altitude_msl_at_z0_m={ALTITUDE_AT_Z0_M:.17g}",
+        f"rrea.profile_phi_integration_step_m={CELL_SIZE_M:.17g}",
         f"rrea.profile_e0_peak_v_per_m={e0_v_per_m:.17g}",
         f"rrea.acceleration_field_v_per_m={-abs(e0_v_per_m):.17g}",
         f"rrea.acceleration_z_max_m={DOMAIN_HEIGHT_M:.17g}",
         "rrea.air_density_model=altitude_profile",
         f"rrea.density_profile_path={args.density_profile}",
         f"rrea.transport_density_profile_path={args.density_profile}",
-        f"rrea.interaction_table_manifest={args.manifest}",
-        f"rrea.interaction_table_manifest_sha256={manifest_sha256}",
+        f"rrea.interaction_table_config={transport_config}",
         f"rrea.transport_model={SCHEMA6_TRANSPORT_MODEL}",
         *population_overrides(
             population_target=population_target,
@@ -657,6 +429,7 @@ def profiled_overrides(
             split_min_weight=split_min_weight,
             strict_ceilings=population_ceilings,
         ),
+        f"rrea.population_controller_rng_salt={population_controller_rng_salt}",
         *([f"rrea.rng_seed={rng_seed}"] if rng_seed is not None else []),
         f"rrea.profile_active_z_min_m={profile_active_z_min_m:.17g}",
         f"rrea.profile_active_z_max_m={profile_active_z_max_m:.17g}",
@@ -1015,30 +788,17 @@ def write_prelaunch_provenance(
 
 CHECKPOINT_ROTATE_POLL_S = 60.0
 # A checkpoint must be untouched this long before it may be deleted, so that
-# rotation can never race the writer. Size it against the WRITE cost (~2 s
-# measured), not against the interval: it protects everything younger, so a
-# grace far above the write cadence silently raises the retained count. At a
-# 20 s cadence, 300 s held ~17 checkpoints instead of `keep`; 60 s is still a
-# 30x margin over the write and settles at a handful.
+# rotation cannot race the writer without retaining a whole cadence history.
 CHECKPOINT_ROTATE_MIN_AGE_S = 60.0
 
 
 def rotate_checkpoints(
     prefix: Path, keep: int, min_age_s: float = CHECKPOINT_ROTATE_MIN_AGE_S
 ) -> int:
-    """Keep the newest `keep` settled checkpoints under `prefix`; sweep the rest.
+    """Keep the newest `keep` COMPLETE, quiet checkpoints; return removals.
 
-    Unrotated, a bare-driver capture grew checkpoints at ~110 GB/h (measured
-    2026-08-14).  The OLIVIA sbatch rotates its own in bash, but that file is
-    frozen by the restart hash, so this is the driver-side owner of the rule.
-
-    SETTLED, not merely "has a header".  `WarpXHeader` appears BEFORE the
-    rrea_checkpoint/ subtree is written, so header-presence alone marked a
-    live checkpoint deletable and killed a run on 2026-08-15:
-    `Could not open file: chk000080/rrea_checkpoint/Level_0/ne_low_D_00002`.
-    A directory is settled only when nothing inside it has been touched for
-    `min_age_s`, so anything the engine is still writing is out of reach.
-    Returns the count removed.
+    The OLIVIA sbatch rotates separately. `min_age_s` keeps an active writer
+    out of reach even after the RREA completion marker appears.
     """
     if keep < 1:
         raise ValueError("keep must be >= 1: refusing to delete every checkpoint")
@@ -1055,14 +815,7 @@ def rotate_checkpoints(
             return False  # vanished or churning: leave it alone
 
     def settled(path: Path) -> bool:
-        """Authoritative marker AND quiet on disk.
-
-        `rrea_checkpoint/COMPLETE` is what --restart-checkpoint itself demands,
-        so it is the engine's own statement that a checkpoint is usable --
-        unlike `WarpXHeader`, which lands before the rrea subtree is written
-        and cost a run on 2026-08-15. The quiet check stays as well: the marker
-        says the RREA part finished, not that every WarpX file is closed.
-        """
+        """The engine's COMPLETE marker plus no recent writes."""
         return (path / "rrea_checkpoint" / "COMPLETE").is_file() and quiet(path)
 
     removed = 0
@@ -1107,7 +860,7 @@ def run_command(
     )
     # A killed continuation must never inherit a previous successful exit or
     # finalization marker.  Invalidate completion state only after the new
-    # immutable attempt record exists, and identify the active attempt before
+    # attempt record exists, and identify the active attempt before
     # launching the external process.
     for relative_name in ("command_exit.json", *completion_artifacts_to_invalidate):
         artifact = run_dir / relative_name
@@ -1122,7 +875,6 @@ def run_command(
             {
                 "format": "rrea_command_in_progress_v1",
                 "attempt_record": attempt_reference,
-                "attempt_record_sha256": sha256_file(attempt_path),
             },
             indent=2,
             sort_keys=True,
@@ -1170,7 +922,6 @@ def run_command(
     exit_payload = {
         "format": "rrea_command_exit_v1",
         "attempt_record": attempt_reference,
-        "attempt_record_sha256": sha256_file(attempt_path),
         "returncode": result.returncode,
     }
     encoded_exit = json.dumps(exit_payload, indent=2, sort_keys=True) + "\n"

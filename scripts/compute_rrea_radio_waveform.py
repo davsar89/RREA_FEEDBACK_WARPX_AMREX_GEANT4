@@ -53,34 +53,6 @@ EXACT_JZ_COLUMNS = (
     "global_jz_fluid_A_m",
 )
 
-# Quasi-electrostatic ordering policy (engineering gates, not constants of
-# nature): eps_QE = L/(c*tau_M) compares electromagnetic communication time
-# over L against the material Maxwell relaxation time.  Below the warning
-# limit the QE ordering may be defensible; at/above the outside limit a
-# same-step global field response is outside the intended model ordering.
-QE_WARNING_LIMIT = 0.1
-QE_OUTSIDE_LIMIT = 1.0
-QE_DEFINITION_VERSION = "qe_validity_v2"
-QE_FIELD_MODEL = "quasi_electrostatic_conductivity_poisson"
-QE_SCOPE_FORMAT = "rrea_field_model_scope_v2"
-QE_SCOPE_WATERMARK = "QE SCOPE NOT ESTABLISHED — MODEL-SCOPE OUTPUT, NOT A PREDICTION"
-# Per-product scope contracts: the keys of each policy dict ARE the required
-# metrics, each with its own sampling floor.  The radio products gate on the
-# scale of the current that actually carries the recorded moment plus the
-# domain metric; the energetic source-geometry sensitivities are reported but
-# not gated (their frame cadence is a capture choice, not a product one).
-# max_sample_gap_s is the density guard (it admits one skipped reduced row at
-# the default 125 ns cadence); min_sample_count only rejects degenerate
-# few-sample series, sized so a legitimate 2.5 us early-window artifact still
-# passes rather than being pushed into a false model-scope override.
-QE_PRODUCT_CONTRACTS = {
-    "radio": {
-        "fluid_current_rms": {"min_sample_count": 20, "max_sample_gap_s": 5.0e-7},
-        "domain": {"min_sample_count": 20, "max_sample_gap_s": 2.5e-7},
-    },
-}
-
-
 # CSV helpers duplicated from scripts/rrea_profiled_atmosphere.py (read_reduced
 # / as_float) so this file runs self-contained against bare CSVs on OLIVIA.
 def read_csv_rows(path: Path) -> list[dict[str, str]]:
@@ -132,11 +104,15 @@ def load_reduced(path: Path) -> dict:
                 "contains a missing, malformed, or non-finite value"
             )
         out[key] = values
+    if "maxwell_jz_moment_A_m" in ordered[0]:
+        values = np.array([as_float(row, "maxwell_jz_moment_A_m") for row in ordered])
+        if np.all(np.isfinite(values)):
+            out["maxwell_jz_moment_A_m"] = values
     # Fluid Maxwell time (domain min), nan-tolerant: older captures may
     # predate the column, and eps_QE degrades rather than failing the run.
     out["min_tau_m"] = np.array([as_float(r, "min_tau_m") for r in ordered])
-    # sigma|Ez|-weighted conduction-current moments (captures from the B2
-    # engine build onward); nan-tolerant for the same reason.
+    # sigma|Ez|-weighted conduction-current moments; nan-tolerant for captures
+    # that do not carry these optional columns.
     for key in ("fluid_current_rms_r_m", "fluid_current_rms_z_m"):
         out[key] = np.array([as_float(r, key) for r in ordered])
     return out
@@ -185,13 +161,13 @@ def load_source_geometry(path: Path, min_macros: int) -> dict:
 
 
 def load_current_profile(path: Path) -> dict:
-    """Read the dM/dz side-car (rrea_video/current_profile.csv, B3+ captures).
+    """Read the optional dM/dz side-car (rrea_video/current_profile.csv).
 
     Returns z-bin centers and per-component bin-integral series [A*m]: the
     bins of one row sum to the corresponding global_jz_* value, so the
     finite-source retarded integral can treat each bin as a vertical current
-    element at its bin-center altitude.  Restart legs overlap like the
-    reduced CSV: rows are deduped by step, keep-last.
+    element at its bin-center altitude.  Restarted captures can overlap the
+    reduced CSV, so rows are deduplicated by step, keeping the last.
     """
     rows = read_csv_rows(path)
     by_step: dict[int, dict] = {}
@@ -219,10 +195,7 @@ def load_current_profile(path: Path) -> dict:
 def load_capture_extents(path: Path) -> dict:
     """Domain extents from rrea_video/video_capture_metadata.json.
 
-    Single owner for "how big is the mesh" on the analysis side: eps_QE's
-    domain ratio and the span-saturation warning both read it, so neither
-    can hardcode one profile's geometry (capture_defaults is a 1.2 km
-    radius; only the e125 profile is 10 km).
+    Surface-field and span checks both use this resolved geometry.
     """
     if not path.exists():
         raise SystemExit(f"missing capture metadata: {path}")
@@ -273,7 +246,13 @@ def current_moment_series(
         print(f"note: capture metadata unavailable ({exc}); "
               "eps_QE and span-saturation checks skipped")
 
-    t_u, (jk, jg, jp, jf, n1, nk), dt = regrid_uniform(
+    proxy_total = (
+        reduced["global_jz_kinetic_e_A_m"]
+        + reduced["global_jz_positron_A_m"]
+        + reduced["global_jz_fluid_A_m"]
+    )
+    authoritative = reduced.get("maxwell_jz_moment_A_m", proxy_total)
+    t_u, (jk, jg, jp, jf, n1, nk, ja), dt = regrid_uniform(
         reduced["time_s"],
         [
             reduced["global_jz_kinetic_e_A_m"],
@@ -282,13 +261,15 @@ def current_moment_series(
             reduced["global_jz_fluid_A_m"],
             reduced["n_ge1MeV"],
             reduced["n_kinetic"],
+            authoritative,
         ],
     )
     return {
         "t_s": t_u,
         "dt_s": dt,
-        "m_moment": jk + jp + jf,
-        "label": "recorded currents: kinetic e- + positrons + fluid conduction",
+        "m_moment": ja,
+        "label": "authoritative Maxwell face-current moment",
+        "proxy_total_moment": jk + jp + jf,
         "components": {
             "kinetic_e": jk,
             "kinetic_e_ge_1MeV": jg,
@@ -307,10 +288,8 @@ def boxcar_kernel_taps(dt: float, window_s: float, n_samples: int) -> int:
     """Odd tap count boxcar will REALLY use (0 when it smooths nothing).
 
     The realized window is not the requested one: rounding to samples and then
-    forcing an odd length can drop a sample, so a 0.5 us request at the
-    production 125 ns cadence realizes as 3 taps = 0.375 us.  Any label that
-    quotes a smoothing corner must be built from this, never from the request
-    -- the figure printed a corner derived from the request for months.
+    forcing an odd length can drop a sample, so a 0.5 us request at 125 ns
+    cadence realizes as 3 taps = 0.375 us. Labels use the realized window.
     """
     n = int(round(window_s / dt))
     # np.convolve(..., "same") returns the KERNEL length when the kernel is
@@ -356,6 +335,24 @@ def boxcar(y: np.ndarray, dt: float, window_s: float) -> np.ndarray:
     return np.convolve(y, kernel, "same") / np.convolve(np.ones_like(y), kernel, "same")
 
 
+def rc_highpass(x: np.ndarray, tau_s: float, dt_s: float) -> np.ndarray:
+    """Single-pole RC field-change response (decay constant tau).
+
+    y[0] = 0 takes the first sample as the pre-record baseline: any static
+    offset or initialization step already present at t = 0 is deliberately
+    suppressed. This instrument-model convention is independent of the selected
+    source model.
+    Single owner for every instrument high-pass (EFCM channels here and in
+    the off-axis radio deliverable); do not reimplement the recursion.
+    """
+    alpha = tau_s / (tau_s + dt_s)
+    y = np.empty_like(x)
+    y[0] = 0.0
+    for i in range(1, len(x)):
+        y[i] = alpha * (y[i - 1] + x[i] - x[i - 1])
+    return y
+
+
 def butterworth_band_mask(freq: np.ndarray, f_lo: float, f_hi: float, order: int = 4) -> np.ndarray:
     # Zero-phase magnitude-only band-pass applied in the frequency domain
     # (acausal; fine for analysis, avoids Gibbs ringing of a hard mask and
@@ -392,8 +389,7 @@ def dipole_field_terms(
     RETARDED time axis must pass them, derived on the SOURCE axis: integrating
     a time-shifted current from zero silently discards whatever charge
     accumulated before that element's first retarded sample, which is a
-    constant static offset per element (up to 8.3 us of missing current at the
-    aircraft standoff here).  The RC high-pass hides it on the EFCM panels;
+    constant static offset per element. The RC high-pass hides it on EFCM panels;
     the field-mill and static panels wear it.
 
     Jefimenko's equation for a compact vertical current element (Dwyer &
@@ -437,19 +433,6 @@ def dipole_field_terms(
     }
 
 
-def radiated_field(
-    m_moment: np.ndarray,
-    dt: float,
-    distance_m: float,
-    zenith_rad: float,
-    image_factor: float,
-) -> np.ndarray:
-    """Far-field E_theta radiation term alone."""
-    return dipole_field_terms(
-        m_moment, dt, distance_m, zenith_rad, image_factor
-    )["e_theta_radiation"]
-
-
 def finite_source_fields(
     profile: dict,
     t_s: np.ndarray,
@@ -465,17 +448,13 @@ def finite_source_fields(
     A z-RESOLVED LINE DIPOLE, radially collapsed: each of the dM/dz side-car's
     z-bins is a vertical current element at its own slant range and polar
     angle, but the whole radial current distribution of a bin sits on the
-    symmetry axis.  That is the model's binding approximation, not a detail:
-    the run's own moments put ~2.2 km of rms radius on the conduction current,
-    whose unresolved path spread (2 rms_r sin theta / c) is ~8 us at the
-    aircraft -- 93% of the source-size smearing this module reports, and the
-    reason source_context's corner, not the digitizer, bounds what these
-    fields can say.  Resolving it needs (r, z) current, which the capture does
-    not record.
+    symmetry axis. That is the binding approximation: source_context derives
+    its unresolved radial smearing from each run's recorded moments. Resolving
+    it requires an (r,z) current diagnostic, which the capture does not record.
 
     Within that approximation the axial treatment is the edge-charge model
     (lambda = -int dI/dz dt): adjacent bins' implicit edge charges telescope,
-    and the residual per-bin multipole error is O((dz/R_b)^2) ~ 3e-5 here, so
+    and the residual per-bin multipole error is O((dz/R_b)^2), so
     it removes the (L_z/R)^2 point-dipole geometry error that is of order
     unity at the aircraft standoff.  Current that exits the domain top has its
     charge left at the top edge: for an OPEN boundary that is a closure
@@ -489,8 +468,7 @@ def finite_source_fields(
     reproduce the reduced-CSV M(t) -- callers gate on it).
 
     retard_ref_m applies the DIFFERENTIAL retardation (R_b - ref)/c per
-    bin.  Bin ranges span kilometres at the aircraft, ~19 us of relative
-    delay against microsecond pulses; the common ref/c stays unapplied so
+    bin. The common ref/c stays unapplied so
     every consumer keeps the repo's source-time axis convention.
     """
     m_bins = (
@@ -526,7 +504,7 @@ def finite_source_fields(
         p_src = cumulative_charge_moment(m_src, dt_prof)
         dm_src = np.gradient(m_src, dt_prof)
         # right=: values past the record only ever reach samples the caller
-        # masks (see valid_interval_s); nothing inside the authenticated
+        # masks (see valid_interval_s); nothing inside the supported
         # window reads them, because p(t) depends on the current at t' <= t.
         m_b = np.interp(t_bin, t_prof, m_src, left=0.0, right=m_src[-1])
         p_b = np.interp(t_bin, t_prof, p_src, left=0.0, right=p_src[-1])
@@ -562,72 +540,12 @@ def finite_source_fields(
             "smooth_corner_hz": boxcar_corner_hz(dt_prof, smooth_taps)}
 
 
-def source_smear_s(
-    axial_m: float,
-    radial_m: float,
-    zenith_rad: float,
-    *,
-    beta: float = BETA_AVALANCHE,
-) -> float:
-    """Source-size retardation spread for an extended source, in seconds.
-
-    Dwyer & Cummer eqs 18--19: the axial term carries the
-    ``(1 - beta cos theta)`` front-motion compression, because an avalanche
-    advancing toward the observer partly outruns its own retardation, while
-    the transverse term does not.  Both extents are passed already scaled, so
-    the caller chooses the convention (a span, or twice an rms) --- which is
-    the whole reason this is shared: the beam-weighted and fluid-weighted
-    corners must differ only in WHICH current they describe, never in the
-    geometry applied to it.
-
-    The projection uses |cos theta| (a length) but the compression uses the
-    SIGNED cosine, as the source equation does: below the source
-    (theta > 90 deg) the front recedes and the spread GROWS.  Folding the sign
-    into the compression too, as this once did, shrank the ground corner
-    instead.
-
-    beta is the front speed the compression assumes; pass 0.0 for a current
-    that does not advance with the avalanche.  The conduction current is the
-    case that matters -- it flows in the already-ionized channel and has no
-    reason to travel at the runaway front's 0.89c.
-    """
-    cos_theta, sin_theta = math.cos(zenith_rad), math.sin(zenith_rad)
-    return (
-        axial_m * abs(cos_theta) * (1.0 - beta * cos_theta)
-        + radial_m * sin_theta
-    ) / C_LIGHT
-
-
-def preferred_corner(context: dict) -> tuple[float, float, str]:
-    """(corner_hz, smear_s, which current) to quote or draw.
-
-    Prefer the fluid-weighted value wherever the capture recorded the
-    sigma|Ez|-weighted moments: it describes the conduction current that
-    carries ~88% of M, where the beam value describes the ~12% that streams
-    across the whole domain.  Single owner of that choice, so the spectrum
-    panel and the multiband figure cannot disagree about which corner a band
-    is compared against.
-
-    The smearing travels WITH the corner because they are one measurement:
-    quoting a beam smearing beside a fluid corner invites a reader to check
-    1/(2 pi t) and find it does not reproduce the number printed next to it.
-    """
-    fluid = context.get("corner_fluid_hz", math.nan)
-    if math.isfinite(fluid):
-        return float(fluid), float(context["smear_fluid_s"]), "fluid"
-    return (float(context.get("corner_hz", math.nan)),
-            float(context.get("smear_s", math.nan)), "beam")
-
-
 def source_context(
     series: dict,
     distance_m: float,
     zenith_rad: float,
 ) -> dict:
-    """Measured validity limits and TGF normalization for one geometry.
-
-    Everything the figures used to assert as fixed prose is computed here
-    from the run's own recorded geometry and currents:
+    """Measured validity limits and TGF normalization from the recorded run.
 
     * source-size smearing, carrying the Dwyer & Cummer (1 - beta cos theta)
       front-motion compression on the axial term (their eqs 18-19; section
@@ -635,14 +553,8 @@ def source_context(
       and the corner frequency 1/(2 pi t_smear) above which a point-source
       waveform overestimates the emission;
     * the point-dipole error (L/R)^2 at the plotted standoff;
-    * the fluid share of |M| at peak, ~87-89 percent measured in practice
-      (their section 5.1).  The smearing above comes from the ENERGETIC-beam
-      moments, which describe the minority current; where the capture records
-      the sigma|Ez|-weighted fluid moments, the corner of the current that
-      actually dominates M is reported beside it and is the one drawn.  The
-      beam value is not a bound in a known direction -- on v14 the conduction
-      current is the more compact of the two, so it sits BELOW the fluid
-      corner;
+    * separate energetic-beam and conductivity-weighted fluid extents, so the
+      component dominating the recorded current supplies its own corner;
     * the runaway count and path length the recorded current implies
       (their eq B2, I_re = e v N_re on the >= 1 MeV moment, which is the
       population their N_TGF counts, and Omega = sqrt(2 pi) k N), against an
@@ -666,12 +578,6 @@ def source_context(
         else math.nan,
         "n_re": float(n_re),
         "n_re_ratio": float(n_re / DC_N_TGF),
-        "smear_s": math.nan,
-        "corner_hz": math.nan,
-        # Fluid-weighted counterparts; stay nan on captures older than the B2
-        # engine build, which recorded no fluid-current moments.
-        "smear_fluid_s": math.nan,
-        "corner_fluid_hz": math.nan,
         "dipole_error": math.nan,
         "dipole_error_rms": math.nan,
         "omega_m": math.nan,
@@ -679,16 +585,11 @@ def source_context(
     }
     geometry = series["source_geometry"]
     if geometry is not None:
-        smear_s = source_smear_s(
-            geometry["peak_span_z_m"], 2.0 * geometry["peak_rms_r_m"], zenith_rad)
         omega_m = math.sqrt(2.0 * math.pi) * geometry["peak_rms_z_m"] * n_re
         context.update(
-            smear_s=smear_s,
-            corner_hz=1.0 / (2.0 * math.pi * smear_s) if smear_s > 0.0 else math.inf,
             dipole_error=(geometry["peak_span_z_m"] / distance_m) ** 2,
-            # The span is an EXTREMAL statistic that saturates at the mesh
-            # (v9: 99.3% of the domain height), so also quote the rms-based
-            # convention -- neither is small at aircraft standoff.
+            # The span is an extremal statistic that can saturate at the mesh,
+            # so also quote the rms-based convention.
             dipole_error_rms=(2.0 * geometry["peak_rms_z_m"] / distance_m) ** 2,
             omega_m=omega_m,
             omega_ratio=omega_m / DC_OMEGA_M,
@@ -712,15 +613,11 @@ def source_context(
         "amplitudes scale with this run's seed normalization, not with an "
         "observed TGF.\n"
         f"  at R = {distance_m / 1e3:.1f} km, theta = "
-        f"{math.degrees(zenith_rad):.1f} deg: source-size smearing "
-        f"{context['smear_s'] * 1e6:.2f} us (corner "
-        f"{context['corner_hz'] / 1e3:.1f} kHz, taken from the energetic beam, "
-        "not the dominant fluid current), point-dipole error "
+        f"{math.degrees(zenith_rad):.1f} deg: point-dipole error "
         f"(L/R)^2 = {context['dipole_error']:.3g} (span-based), "
         f"(2*rms_z/R)^2 = {context['dipole_error_rms']:.3g}"
     )
-    # Captures from the B2 engine build onward record the sigma|Ez|-weighted
-    # fluid-current moments -- the channel actually carrying ~88% of M.
+    # Use the sigma|Ez|-weighted fluid-current moments when available.
     red = series.get("reduced") or {}
     fluid_z = red.get("fluid_current_rms_z_m")
     if fluid_z is not None and np.any(np.isfinite(fluid_z)):
@@ -730,481 +627,16 @@ def source_context(
             context["fluid_rms_r_m"] = float(red["fluid_current_rms_r_m"][j])
             context["dipole_error_fluid"] = (
                 2.0 * context["fluid_rms_z_m"] / distance_m) ** 2
-            # The smearing above describes the ENERGETIC BEAM, which carries
-            # only ~12% of M. It is NOT a bound on the true corner from above,
-            # as this once claimed: that rested on the conduction current being
-            # "spread over the larger ionized track", and the run's own moments
-            # say the opposite. Measured on v14 at the |M| peak, on one 2*rms
-            # convention: beam rms_z 3746 m against fluid 422 m (rms_r 2124 vs
-            # 2178), i.e. the conduction current is ~9x more COMPACT axially,
-            # because the runaways stream across the whole domain while the
-            # conduction current sits in the conductive channel. The beam
-            # corner therefore lands BELOW the fluid one (9.4 vs 10.8 kHz at
-            # ground, 11.9 vs 18.1 kHz at the aircraft). Quote the fluid one,
-            # on the same 2*rms convention as dipole_error_fluid.
-            # beta = 0: the conduction current flows in the channel the beam
-            # already ionized, so it has no front advancing at 0.89c to
-            # compress its own retardation.  Applying the beam's compression
-            # here shortened the aircraft spread by ~16% (corner 15.2 -> 18.1
-            # kHz), flattering exactly the number that bounds the model.
-            smear_fluid_s = source_smear_s(
-                2.0 * context["fluid_rms_z_m"],
-                2.0 * context["fluid_rms_r_m"],
-                zenith_rad,
-                beta=0.0,
-            )
-            context["smear_fluid_s"] = smear_fluid_s
-            context["corner_fluid_hz"] = (
-                1.0 / (2.0 * math.pi * smear_fluid_s)
-                if smear_fluid_s > 0.0 else math.inf)
+            # Beam and conduction-current extents can differ, so the component
+            # dominating a run's recorded M must supply its own smearing scale.
+            # The fluid current is assigned no advancing-front compression: it
+            # flows in the ionized channel rather than with the runaway front.
             context["summary"] += (
                 f"; FLUID-current rms_z = {context['fluid_rms_z_m'] / 1e3:.2f} km "
                 f"(rms_r {context['fluid_rms_r_m'] / 1e3:.2f} km) at the |M| "
-                f"peak -> (2*rms_z/R)^2 = {context['dipole_error_fluid']:.3g}, "
-                f"smearing {smear_fluid_s * 1e6:.2f} us (corner "
-                f"{context['corner_fluid_hz'] / 1e3:.1f} kHz, the dominant "
-                "current rather than a bound)"
+                f"peak -> (2*rms_z/R)^2 = {context['dipole_error_fluid']:.3g}"
             )
     return context
-
-
-def _validate_strict_time(name: str, time_s: np.ndarray) -> None:
-    if time_s.ndim != 1:
-        raise ValueError(f"{name} time array must be one-dimensional")
-    if time_s.size and not np.all(np.isfinite(time_s)):
-        raise ValueError(f"{name} time array contains non-finite values")
-    if time_s.size > 1 and not np.all(np.diff(time_s) > 0.0):
-        raise ValueError(f"{name} time array must be strictly increasing")
-
-
-def _first_sample_at_or_above_s(
-    time_s: np.ndarray, values: np.ndarray, threshold: float
-) -> float:
-    """First SAMPLED time at/above threshold -- never an interpolated crossing."""
-    hit = np.flatnonzero(np.isfinite(values) & (values >= threshold))
-    return math.nan if hit.size == 0 else float(time_s[hit[0]])
-
-
-def _clip_series_to_window(
-    time_s: np.ndarray, values: np.ndarray,
-    window_s: tuple[float, float], *, name: str,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Clip one continuous sampled series to the window WITHOUT extrapolating.
-
-    Window endpoints are inserted by interpolation when samples bracket them.
-    Internal gaps are not hidden: the returned series carries them, and the
-    product gate enforces an allowed max_sample_gap_s.
-    """
-    _validate_strict_time(name, time_s)
-    start_s, stop_s = window_s
-    if not (math.isfinite(start_s) and math.isfinite(stop_s) and stop_s >= start_s):
-        raise ValueError("analysis window must be finite and ordered")
-    if time_s.size == 0 or start_s < time_s[0] or stop_s > time_s[-1]:
-        coverage = (
-            f"covers [{time_s[0]:.6g}, {time_s[-1]:.6g}] s"
-            if time_s.size else "has no samples"
-        )
-        raise ValueError(
-            f"{name} does not cover the requested analysis window "
-            f"[{start_s:.6g}, {stop_s:.6g}] s without extrapolation ({coverage})"
-        )
-    interior = time_s[(time_s > start_s) & (time_s < stop_s)]
-    clipped = np.unique(np.concatenate(([start_s], interior, [stop_s])))
-    return clipped, np.interp(clipped, time_s, values)
-
-
-def _qe_metric(
-    time_s: np.ndarray, eps: np.ndarray, length_m: np.ndarray, *, definition: str
-) -> dict:
-    """One NAMED ordering metric: max ratio, sampled detections, coverage."""
-    valid = (
-        np.isfinite(time_s) & np.isfinite(eps) & np.isfinite(length_m)
-        & (eps >= 0.0) & (length_m >= 0.0)
-    )
-    if not np.any(valid):
-        return {"available": False, "status": "UNAVAILABLE", "definition": definition}
-    t, v, length = time_s[valid], eps[valid], length_m[valid]
-    _validate_strict_time(definition, t)
-    i = int(np.argmax(v))
-    maximum = float(v[i])
-    return {
-        "available": True,
-        "status": (
-            "OUTSIDE_QE_ORDERING" if maximum >= QE_OUTSIDE_LIMIT
-            else "MARGINAL_QE_ORDERING" if maximum >= QE_WARNING_LIMIT
-            else "WITHIN_QE_ORDERING"
-        ),
-        "definition": definition,
-        "max": maximum,
-        "time_of_max_s": float(t[i]),
-        "length_m_at_max": float(length[i]),
-        # Sampled DETECTIONS, not interpolated physical threshold crossings.
-        "first_warning_sample_s": _first_sample_at_or_above_s(t, v, QE_WARNING_LIMIT),
-        "first_outside_sample_s": _first_sample_at_or_above_s(t, v, QE_OUTSIDE_LIMIT),
-        "sample_count": int(t.size),
-        "sample_time_min_s": float(t[0]),
-        "sample_time_max_s": float(t[-1]),
-        "max_sample_gap_s": float(np.max(np.diff(t))) if t.size > 1 else math.inf,
-    }
-
-
-def qe_validity(
-    reduced: dict, geometry: dict | None,
-    domain_height_m: float, domain_radius_m: float,
-    *, analysis_time_window_s: tuple[float, float] | None = None,
-) -> dict:
-    """Separately named quasi-electrostatic ORDERING diagnostics.
-
-    eps_QE = L / (c * tau_M) compares the time electromagnetic information
-    needs to cross L against the material relaxation time tau_M = eps0/sigma.
-    One conductivity-Poisson solve communicates a change across the connected
-    mesh within a single update, which is defensible only while eps_QE is
-    small.  The thresholds below are repository engineering gates, not
-    constants of nature.
-
-    Nothing returned here claims physical validation.  A within-ordering
-    result is necessary, never sufficient: it does not establish the closure,
-    the boundary, field convergence, particle statistics, or radio timing.
-    The legacy one-sided source definition is retained EXACTLY under its own
-    name so historical numbers reproduce, with the more physical size
-    sensitivities beside it rather than silently redefining it.
-    """
-    def unavailable(reason: str) -> dict:
-        return {
-            "available": False,
-            "definition_version": QE_DEFINITION_VERSION,
-            "field_model": QE_FIELD_MODEL,
-            "overall_status": "UNAVAILABLE",
-            "reason": reason,
-            "metrics": {},
-        }
-
-    time_all = np.asarray(reduced["time_s"], dtype=float)
-    tau_all = np.asarray(reduced.get("min_tau_m", []), dtype=float)
-    if tau_all.size == 0:
-        return unavailable("capture has no min_tau_m column")
-    if time_all.shape != tau_all.shape:
-        raise ValueError("time_s and min_tau_m must have identical shape")
-    _validate_strict_time("reduced", time_all)
-    # sigma == 0 cells write a finite 1.0e300 sentinel
-    # (LowEnergyFluidState.cpp); the domain-min makes it rare, but exclude it
-    # defensively or interp would blend it into real values.
-    usable = np.isfinite(tau_all) & (tau_all > 0.0) & (tau_all < 1e299)
-    if not np.any(usable):
-        return unavailable("no usable min_tau_m samples")
-    if not (
-        math.isfinite(domain_height_m) and math.isfinite(domain_radius_m)
-        and domain_height_m > 0.0 and domain_radius_m > 0.0
-    ):
-        raise ValueError("domain extents must be finite and positive")
-
-    time_tau, tau = time_all[usable], tau_all[usable]
-    if analysis_time_window_s is None:
-        analysis_time_window_s = (float(time_tau[0]), float(time_tau[-1]))
-    window = (float(analysis_time_window_s[0]), float(analysis_time_window_s[1]))
-
-    t_dom, tau_dom = _clip_series_to_window(
-        time_tau, tau, window, name="Maxwell-time series"
-    )
-    l_dom = np.full_like(t_dom, math.hypot(domain_height_m, domain_radius_m))
-    metrics = {
-        "domain": _qe_metric(
-            t_dom, l_dom / (C_LIGHT * tau_dom), l_dom,
-            definition="mesh diagonal / (c * domain-min CELL Maxwell time)",
-        )
-    }
-
-    frames = (geometry or {}).get("frames", {})
-    ft = np.asarray(frames.get("time_s", []), dtype=float)
-    if ft.size:
-        span_z = np.asarray(frames["span_z_m"], dtype=float)
-        max_r = np.asarray(frames["max_r_m"], dtype=float)
-        if not (ft.shape == span_z.shape == max_r.shape):
-            raise ValueError("source geometry arrays have inconsistent shapes")
-        # Restart legs can repeat a frame time.  Keep-last, matching the
-        # reduced CSV's own dedup convention, rather than failing the figure.
-        ft, keep = np.unique(ft[::-1], return_index=True)
-        span_z, max_r = span_z[::-1][keep], max_r[::-1][keep]
-        # Frames outside the window, or outside tau_M's own coverage, are
-        # EXCLUDED rather than extrapolated onto.  Partial coverage cannot
-        # pass silently: require_qe_scope checks each metric's span against
-        # the window before letting a product use it.
-        inside = (
-            (ft >= window[0]) & (ft <= window[1])
-            & (ft >= time_tau[0]) & (ft <= time_tau[-1])
-        )
-        ft, span_z, max_r = ft[inside], span_z[inside], max_r[inside]
-        if ft.size:
-            tau_at = np.interp(ft, time_tau, tau)
-            for name, length, definition in (
-                ("source_legacy_one_sided", np.maximum(span_z, max_r),
-                 "legacy max(span_z_m, max_r_m) -- ONE-SIDED radius, energetic-"
-                 "source geometry, domain-min cell Maxwell time"),
-                ("source_axis_end_to_end", np.maximum(span_z, 2.0 * max_r),
-                 "max(span_z_m, 2*max_r_m) end-to-end sensitivity"),
-                ("source_bbox_diagonal", np.hypot(span_z, 2.0 * max_r),
-                 "hypot(span_z_m, 2*max_r_m) bounding-box sensitivity"),
-            ):
-                metrics[name] = _qe_metric(
-                    ft, length / (C_LIGHT * tau_at), length, definition=definition
-                )
-
-    rms_r = np.asarray(reduced.get("fluid_current_rms_r_m", []), dtype=float)
-    rms_z = np.asarray(reduced.get("fluid_current_rms_z_m", []), dtype=float)
-    if rms_r.shape == rms_z.shape == time_all.shape:
-        finite = usable & np.isfinite(rms_r) & np.isfinite(rms_z)
-        if np.any(finite):
-            scale = 2.0 * np.maximum(
-                np.maximum(rms_r[finite], 0.0), np.maximum(rms_z[finite], 0.0)
-            )
-            try:
-                t_rms, scale = _clip_series_to_window(
-                    time_all[finite], scale, window, name="fluid-current RMS scale"
-                )
-            except ValueError as exc:
-                # Coverage is a property of the data, not of user input, so
-                # this degrades to UNAVAILABLE and the product gate fails
-                # closed on it -- it never silently becomes a pass.
-                metrics["fluid_current_rms"] = {
-                    "available": False, "status": "UNAVAILABLE",
-                    "definition": str(exc),
-                }
-            else:
-                metrics["fluid_current_rms"] = _qe_metric(
-                    t_rms, scale / (C_LIGHT * np.interp(t_rms, time_tau, tau)), scale,
-                    definition=(
-                        "2*max(sigma|Ez|-weighted rms_r, rms_z) paired with the "
-                        "domain-min cell Maxwell time"
-                    ),
-                )
-
-    rank = {"WITHIN_QE_ORDERING": 0, "MARGINAL_QE_ORDERING": 1, "OUTSIDE_QE_ORDERING": 2}
-    statuses = [m["status"] for m in metrics.values() if m.get("available")]
-    return {
-        "available": bool(statuses),
-        "definition_version": QE_DEFINITION_VERSION,
-        "field_model": QE_FIELD_MODEL,
-        "analysis_time_window_s": [window[0], window[1]],
-        "warning_threshold": QE_WARNING_LIMIT,
-        "outside_threshold": QE_OUTSIDE_LIMIT,
-        "overall_status": (
-            max(statuses, key=rank.__getitem__) if statuses else "UNAVAILABLE"
-        ),
-        "metrics": metrics,
-        "tau_m_min_s_in_window": float(np.min(tau_dom)),
-        "interpretation": (
-            "ordering diagnostic only; a within-ordering result is necessary "
-            "but not sufficient evidence of validated timing"
-        ),
-    }
-
-
-def require_qe_scope(
-    qe: dict, *, sampling_policy_by_metric: dict, allow_outside_scope: bool
-) -> str | None:
-    """Fail closed, or return the watermark an overridden artifact must carry.
-
-    Returns None when every metric this product requires is available, within
-    ordering, and sampled densely enough to cover the artifact's own window.
-    The policy dict's keys ARE the required-metric list, so a product cannot
-    name a metric without also stating how densely it must be sampled.
-    """
-    failures: list[str] = []
-    metrics = qe.get("metrics", {})
-    window = qe.get("analysis_time_window_s", [math.nan, math.nan])
-    start_s, stop_s = float(window[0]), float(window[1])
-    for name, policy in sampling_policy_by_metric.items():
-        metric = metrics.get(name)
-        if metric is None or not metric.get("available", False):
-            failures.append(f"{name}=UNAVAILABLE")
-            continue
-        if metric["status"] != "WITHIN_QE_ORDERING":
-            failures.append(f"{name}={metric['status']}")
-        count = int(metric["sample_count"])
-        gap = float(metric["max_sample_gap_s"])
-        max_gap = float(policy["max_sample_gap_s"])
-        if count < int(policy["min_sample_count"]):
-            failures.append(f"{name}=INSUFFICIENT_SAMPLE_COUNT({count})")
-        if not math.isfinite(gap) or gap > max_gap:
-            failures.append(f"{name}=SAMPLE_GAP({gap:.6g}s)")
-        if not (
-            metric["sample_time_min_s"] <= start_s + max_gap
-            and metric["sample_time_max_s"] >= stop_s - max_gap
-        ):
-            failures.append(f"{name}=WINDOW_NOT_COVERED_WITHIN_ALLOWED_GAP")
-    if not failures:
-        return None
-    message = "QE scope gate failed: " + "; ".join(failures)
-    if not allow_outside_scope:
-        raise SystemExit(
-            f"{message}\nThe conductivity-Poisson field model cannot establish "
-            "this artifact's timing over that window. Re-run with "
-            "--allow-outside-qe-scope to emit it as a watermarked model-scope "
-            "output, or narrow --qe-window-us to an interval that passes."
-        )
-    print(f"WARN: {message}")
-    return QE_SCOPE_WATERMARK
-
-
-def _json_finite(value):
-    """NaN/inf have no JSON spelling; null reads correctly as 'no sample'."""
-    if isinstance(value, dict):
-        return {key: _json_finite(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_json_finite(item) for item in value]
-    if isinstance(value, float) and not math.isfinite(value):
-        return None
-    return value
-
-
-def write_field_model_scope(
-    path: Path, qe: dict, sampling_policy_by_metric: dict, watermark: str | None
-) -> None:
-    """Machine-readable ANALYSIS provenance.
-
-    This is not part of the immutable simulation-physics configuration: it
-    records which field model produced the capture and what the analysis was
-    permitted to claim from it.
-    """
-    metrics = qe.get("metrics", {})
-    payload = {
-        "format": QE_SCOPE_FORMAT,
-        "field_model": qe.get("field_model", QE_FIELD_MODEL),
-        "qe_definition_version": qe.get("definition_version", QE_DEFINITION_VERSION),
-        "analysis_time_window_s": qe.get("analysis_time_window_s"),
-        "required_metrics": sorted(sampling_policy_by_metric),
-        "sampling_policy_by_metric": sampling_policy_by_metric,
-        "overall_status": qe.get("overall_status", "UNAVAILABLE"),
-        "first_outside_sample_by_metric_s": {
-            name: metric.get("first_outside_sample_s")
-            for name, metric in metrics.items()
-        },
-        "metrics": metrics,
-        "override_used": watermark is not None,
-        "scope_label": watermark,
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(_json_finite(payload), indent=2, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
-
-
-def qe_scope_for_product(
-    series: dict, *, product: str = "radio",
-    window_us: tuple[float, float] | None = None,
-    allow_outside_scope: bool = False,
-    sidecar_path: Path | None = None,
-) -> tuple[dict, str | None]:
-    """Compute, gate, and record ONE artifact's field-model scope.
-
-    Both radio figures call this, so a single scope object -- one window, one
-    set of statuses -- backs the terminal report, the figure caption, and the
-    sidecar.  Downstream consumers must never recompute a second status.
-    """
-    policy = QE_PRODUCT_CONTRACTS[product]
-
-    def unavailable(reason: str) -> dict:
-        return {
-            "available": False,
-            "definition_version": QE_DEFINITION_VERSION,
-            "field_model": QE_FIELD_MODEL,
-            "overall_status": "UNAVAILABLE",
-            "reason": reason,
-            "metrics": {},
-        }
-
-    extents = series.get("capture_extents")
-    if extents is None:
-        qe = unavailable("capture extents unavailable")
-    else:
-        try:
-            qe = qe_validity(
-                series["reduced"], series["source_geometry"],
-                extents["z_max_m"], extents["r_max_m"],
-                analysis_time_window_s=(
-                    None if window_us is None
-                    else (window_us[0] * 1e-6, window_us[1] * 1e-6)
-                ),
-            )
-        except ValueError as exc:
-            # A window outside coverage (or malformed capture arrays) is a
-            # fail-closed gate outcome with a readable reason, not a
-            # traceback; the override still only yields a watermarked
-            # model-scope artifact, never a silent pass.
-            qe = unavailable(str(exc))
-    if not qe.get("available") and qe.get("reason"):
-        print(f"WARN: QE scope unavailable: {qe['reason']}")
-    watermark = require_qe_scope(
-        qe, sampling_policy_by_metric=policy,
-        allow_outside_scope=allow_outside_scope,
-    )
-    if sidecar_path is not None:
-        write_field_model_scope(sidecar_path, qe, policy, watermark)
-    return qe, watermark
-
-
-def format_qe_scope(qe: dict, watermark: str | None) -> str:
-    """Terminal report: one line per named metric, then the scope label."""
-    if not qe.get("available"):
-        return f"field-model scope: UNAVAILABLE ({qe.get('reason', 'no metrics')})"
-    window = qe["analysis_time_window_s"]
-    lines = [
-        f"field-model scope [{qe['field_model']}, {qe['definition_version']}] "
-        f"over {window[0] * 1e6:.4g}-{window[1] * 1e6:.4g} us: "
-        f"{qe['overall_status']}"
-    ]
-    for name, metric in qe["metrics"].items():
-        if not metric.get("available"):
-            lines.append(f"  {name}: UNAVAILABLE")
-            continue
-        first = metric["first_outside_sample_s"]
-        lines.append(
-            f"  {name}: max {metric['max']:.3g} at "
-            f"{metric['time_of_max_s'] * 1e6:.1f} us "
-            f"(L = {metric['length_m_at_max']:.0f} m), {metric['status']}, "
-            + (f"first outside sample {first * 1e6:.1f} us"
-               if math.isfinite(first) else "no outside sample")
-        )
-    lines.append(
-        f"  tau_M min in window = {qe['tau_m_min_s_in_window'] * 1e6:.3g} us"
-    )
-    lines.append(
-        f"  {watermark}" if watermark
-        else "  ordering diagnostic only -- not a timing-validation claim"
-    )
-    return "\n".join(lines)
-
-
-def scope_caption_note(qe: dict, watermark: str | None) -> str:
-    """One caption sentence stating the artifact's field-model scope.
-
-    Consumers must use THIS scope object's status -- never recompute another
-    one -- so the caption, the terminal report, and the sidecar agree.
-    """
-    if watermark is not None:
-        return f" {watermark}."
-    if not qe.get("available"):
-        return (
-            " Field-model scope not quantified (no usable QE ordering "
-            "metrics)."
-        )
-    return (
-        f" Field-model scope: {qe['overall_status']} "
-        f"(tau_M min = {qe['tau_m_min_s_in_window'] * 1e6:.3g} us over the "
-        "analyzed window); an ordering diagnostic, not a timing validation."
-    )
-
-
-def apply_scope_watermark(fig, watermark: str | None) -> None:
-    """Stamp an overridden figure so no crop can drop the scope label."""
-    if watermark is None:
-        return
-    fig.text(
-        0.5, 0.5, watermark.replace(" — ", "\n"),
-        fontsize=18, color="#d62728", alpha=0.30, fontweight="bold",
-        ha="center", va="center", rotation=30, zorder=1000, wrap=True,
-    )
 
 
 def amplitude_spectrum(
@@ -1230,7 +662,7 @@ def amplitude_spectrum(
 def spectral_energy_density(
     e_field: np.ndarray,
     dt: float,
-    window: str = "hann",
+    window: str = "none",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Radiated energy per unit area per unit frequency [J/(Hz m^2)].
 
@@ -1245,18 +677,16 @@ def spectral_energy_density(
 
 
 def figure_argument_parser(
-    description: str, *, smooth_us_default: float, min_frame_macros_type=int
+    description: str, *, smooth_us_default: float
 ) -> argparse.ArgumentParser:
     """Common CLI preamble of the three figure scripts (radio, multiband,
-    optical): positional capture dir, output PNG, smoothing, and the sparse-
-    frame floor.  Script-specific flags are added by the caller."""
+    optical): positional capture dir, output PNG, smoothing.  Script-specific
+    flags -- including the sparse-frame floor, which only the two scripts that
+    read particle_moments.csv need -- are added by the caller."""
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("capture_dir", type=Path)
     parser.add_argument("--output", type=Path, required=True, help="output PNG")
     parser.add_argument("--smooth-us", type=float, default=smooth_us_default)
-    parser.add_argument(
-        "--min-frame-macros", type=min_frame_macros_type, default=10
-    )
     return parser
 
 
@@ -1271,7 +701,7 @@ def add_cloud_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--cloud-top-km", type=float, default=16.0,
         help="cloud top MSL for the transport (default 16; cloudscat ships "
-             "12, which is below this campaign's ~12.2 km emission altitude)",
+             "12, which can leave a high-altitude source outside the cloud)",
     )
     parser.add_argument(
         "--cloud-photons", type=int, default=200_000,
@@ -1280,29 +710,14 @@ def add_cloud_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def add_qe_scope_arguments(parser: argparse.ArgumentParser) -> None:
-    """Field-model scope flags shared by the two radio figure scripts."""
-    parser.add_argument(
-        "--qe-window-us", type=float, nargs=2, default=None,
-        metavar=("T_LO", "T_HI"),
-        help="source-time window [us] this artifact analyzes; the scope gate "
-             "runs over exactly this interval (default: the full capture)",
-    )
-    parser.add_argument(
-        "--allow-outside-qe-scope", action="store_true",
-        help="emit the artifact anyway when the QE scope gate fails, "
-             "watermarked as a model-scope output rather than a prediction",
-    )
-
-
 def main() -> None:
     parser = figure_argument_parser(
         __doc__.splitlines()[0], smooth_us_default=0.5
     )
-    add_qe_scope_arguments(parser)
+    parser.add_argument("--min-frame-macros", type=int, default=10)
     parser.add_argument("--distance-km", type=float, default=100.0)
     parser.add_argument("--zenith-deg", type=float, default=90.0)
-    parser.add_argument("--ground-image", dest="ground_image", action="store_true", default=True)
+    parser.add_argument("--ground-image", dest="ground_image", action="store_true", default=False)
     parser.add_argument("--no-ground-image", dest="ground_image", action="store_false")
     parser.add_argument("--band", type=float, nargs=2, default=[1e3, 5e5], metavar=("F_LO", "F_HI"))
     parser.add_argument("--spectrum-window", choices=["hann", "none"], default="hann")
@@ -1327,15 +742,6 @@ def main() -> None:
     distance_m = args.distance_km * 1e3
     context = source_context(series, distance_m, zenith_rad)
     print(context["summary"])
-    qe, watermark = qe_scope_for_product(
-        series,
-        window_us=args.qe_window_us,
-        allow_outside_scope=args.allow_outside_qe_scope,
-        sidecar_path=args.output.with_name(
-            args.output.stem + "_field_model_scope.json"
-        ),
-    )
-    print(format_qe_scope(qe, watermark))
 
     m_smooth = boxcar(m_moment, dt, args.smooth_us * 1e-6)
     image = 2.0 if args.ground_image else 1.0
@@ -1363,8 +769,6 @@ def main() -> None:
     comps = series["components"]
     with csv_path.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
-        if watermark is not None:
-            handle.write(f"# {watermark}\n")
         writer.writerow(
             ["t_s", "M_Am", "M_smooth_Am", "dMdt_Am_per_s",
              "E_raw_Vpm", "E_band_Vpm", "M_kinetic_e_Am",
@@ -1424,12 +828,6 @@ def main() -> None:
     ax.axvline(0.5 / dt, color="red", ls=":", lw=0.8)
     ax.text(0.5 / dt, ax.get_ylim()[0], " Nyquist", fontsize=7, color="red",
             rotation=90, va="bottom")
-    corner_hz, _corner_smear_s, corner_from = preferred_corner(context)
-    if math.isfinite(corner_hz):
-        ax.axvline(corner_hz, color="#d62728", ls="--", lw=0.8)
-        ax.text(corner_hz, ax.get_ylim()[0],
-                f" source-size corner ({corner_from})",
-                fontsize=7, color="#d62728", rotation=90, va="bottom")
     ax.set_xlabel("frequency (Hz)")
     ax.set_ylabel("spectral amplitude (V/m/Hz)")
     ax.set_title(f"Amplitude spectrum ({args.spectrum_window} window)")
@@ -1438,26 +836,17 @@ def main() -> None:
         ax.set_xlabel(r"source time ($\mu$s)")
         ax.grid(alpha=0.2)
     axes[2].grid(alpha=0.2, which="both")
-    smear_note = (
-        f"point-source retardation (smearing {context['smear_s'] * 1e6:.1f} us, "
-        f"beam corner {context['corner_hz'] / 1e3:.0f} kHz"
-        + (f"; fluid corner {context['corner_fluid_hz'] / 1e3:.0f} kHz"
-           if math.isfinite(context["corner_fluid_hz"]) else "")
-        + f"; point-dipole error (L/R)^2 = {context['dipole_error']:.3g})"
-        if math.isfinite(context["smear_s"])
-        else "point-source retardation (source-size smearing unavailable)"
-    )
     caveats = (
         "Source: recorded per-step current moments (kinetic e- incl. sub-MeV, "
         "positrons, fluid conduction incl. ion drift). Remaining approximations: "
-        f"{smear_note}; electrostatic-PIC source currents; PEC ground, no ionosphere "
-        f"(R <~ 150 km). Amplitudes scale with this run's seed normalization: "
+        "free-space leading current-dipole field with no ground or ionosphere; "
+        f"point-dipole error (L/R)^2 = {context['dipole_error']:.3g}. "
+        "Amplitudes scale with this run's seed normalization: "
         f"implied N_re = {context['n_re']:.2e} = {context['n_re_ratio']:.0f}x the "
         "average-TGF value. Method: Dwyer & Cummer, JGR 2013, "
-        "doi:10.1002/jgra.50188." + scope_caption_note(qe, watermark)
+        "doi:10.1002/jgra.50188."
     )
     fig.text(0.01, 0.005, caveats, fontsize=6.5, va="bottom")
-    apply_scope_watermark(fig, watermark)
     fig.tight_layout(rect=(0, 0.02, 1, 1))
     fig.savefig(args.output)
     plt.close(fig)

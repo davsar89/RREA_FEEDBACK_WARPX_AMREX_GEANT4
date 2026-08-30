@@ -8,18 +8,15 @@ Coleman-Dwyer seeding model, so a production profiled capture has none.  This
 reduces one thin slab of the mesh to a single number per frame, per species,
 and writes small CSVs next to the other analysis products.
 
-It exists because the frame stream never leaves the cluster (137 GB for a full
-capture).  Run it ON the capture host; each CSV is a few tens of kB, and
-``olivia.py pull-capture`` fetches them afterwards as optional side-cars (they
-are not in the required set, so a capture that has not been reduced still
-pulls cleanly).
+The normal figure workflow reduces the frame stream on the capture
+host. ``olivia.py pull-capture`` fetches the small CSVs as optional sidecars;
+an unreduced capture still pulls cleanly.
 
     python scripts/extract_rrea_band_series.py <capture_dir>
 
-writes both species at their default altitudes in one pass.  For the slab
-reductions cost is set by the slabs, not by the stream: each frame contributes
-one contiguous slab of ``2 * half_width / dz`` mesh rows per species, well
-under a thousandth of the bytes a render reads.  The channel-field and gain
+writes both species at their default altitudes in one pass. For the slab
+reductions each frame contributes one contiguous slab of
+``2 * half_width / dz`` mesh rows per species. The channel-field and gain
 reductions (``--channel-field``, ``--gain-integral``, ``--gain-profile``,
 ``--gain-weighted``) read whole frames instead, and ``--gain-weighted`` reads
 them twice to build its time averages, so they cost what a render costs.
@@ -32,21 +29,15 @@ import csv
 import math
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
 from render_rrea_profiled_video import frame_array_indices, load_frames
 
-# One slab definition per species, echoed into every row so a figure labels
-# itself from the data rather than from a second copy of these numbers.
-# BOTH species sit at 13 km MSL (user 2026-08-12; the photon slab was 15 km,
-# and 16 km before that).  13 km is inside the emission region, so both
-# populations are well sampled from early on rather than living in the
-# distribution's tail, and one shared altitude is what makes the photon and
-# electron curves readable against each other.  A series taken at another
-# altitude is NOT interchangeable with these -- the volume, the boundary
-# losses, and the arrival time all change -- so do not overlay them.
+# One slab definition per species, echoed into every row. Both use 13 km MSL,
+# inside the emission region, so their populations share a sampled altitude.
+# Another altitude changes volume, boundary losses and arrival time.
 # Both grids are the >= 1 MeV populations, the same cut the renderer's density
 # panels draw.
 # Keyed by the frame_array_indices key, which IS the species name, so there is
@@ -56,13 +47,11 @@ BAND_SPECIES = {
     "electron": (13_000.0, "electron_band_series.csv"),
 }
 DEFAULT_BAND_HALF_WIDTH_M = 50.0
-# Radial cap on the slab (user 2026-08-12; the slab used to span the whole
-# 10 km domain radius).  1 km keeps the reduction on the avalanche channel and
-# its immediate surroundings instead of averaging in a domain that is ~99%
-# empty by volume, the same dilution that blurs the reduced CSV's
-# field_fraction_mean_accel_region.  The cost is occupancy: the sampled
-# volume falls 100x, so a macroparticle floor that used to be invisible can
-# now show as a leading zero run -- that is a SAMPLING floor, not an empty
+# A 1-km radial cap keeps the reduction on the avalanche channel and
+# its immediate surroundings instead of averaging over a mostly empty domain,
+# the same dilution that blurs the reduced CSV's
+# field_fraction_mean_accel_region. The smaller volume can show a leading zero
+# run -- a sampling floor, not an empty
 # slab, and the figure says so.
 DEFAULT_BAND_R_MAX_M = 1000.0
 
@@ -75,6 +64,50 @@ BAND_HEADER = (
     "band_cell_count",
     "n_ge1MeV_real",
 )
+
+
+class CylinderCells(NamedTuple):
+    rows: slice
+    cols: slice
+    # Centres are COORDINATES (weighted mean radius/altitude), never selection.
+    r_centres_m: np.ndarray
+    z_centres_m_msl: np.ndarray
+    dz_m: float
+    r_achieved_m: float
+
+
+def cylinder_cells(
+    capture_meta: dict[str, Any], *, r_max_m: float,
+    z_lo_m_msl: float, z_hi_m_msl: float, what: str,
+) -> CylinderCells:
+    """Mesh cells of one upright cylinder, EDGE-aligned in r.
+
+    One owner for the selection the channel mean and both gain reductions
+    share, through band_column_slice, so the integrated volume is exactly
+    pi r^2 dz -- the convention ring_volumes_m3 weights by.  Selecting on
+    cell CENTRES instead admits the column straddling r_max and weights it
+    with its whole ring, integrating to r_max + dr/2 under an r_max label.
+    r_achieved_m is the outer edge actually integrated; callers report it
+    rather than the request, as band_series already does.
+    """
+    if not (r_max_m > 0.0 and z_hi_m_msl > z_lo_m_msl):
+        raise SystemExit(f"{what} needs r_max_m > 0 and z_hi > z_lo")
+    cols, r_achieved_m = band_column_slice(capture_meta, r_max_m=r_max_m)
+    nr, r_min = int(capture_meta["nr"]), float(capture_meta["r_min_m"])
+    r_centres = (r_min + (float(capture_meta["r_max_m"]) - r_min) / nr
+                 * (np.arange(nr) + 0.5))
+    nz, z_min = int(capture_meta["nz"]), float(capture_meta["z_min_m"])
+    dz = (float(capture_meta["z_max_m"]) - z_min) / nz
+    z_centres = (float(capture_meta["altitude_msl_at_z0_m"]) + z_min
+                 + (np.arange(nz) + 0.5) * dz)
+    rows = np.flatnonzero((z_centres >= z_lo_m_msl) & (z_centres <= z_hi_m_msl))
+    if rows.size == 0:
+        raise SystemExit(
+            f"{what} selects no mesh row: {z_lo_m_msl:g}-{z_hi_m_msl:g} m MSL "
+            f"against a mesh spanning "
+            f"{z_centres[0]:.0f}-{z_centres[-1]:.0f} m MSL")
+    return CylinderCells(slice(int(rows[0]), int(rows[-1]) + 1), cols,
+                         r_centres, z_centres, dz, r_achieved_m)
 
 
 def ring_volumes_m3(capture_meta: dict[str, Any]) -> np.ndarray:
@@ -175,7 +208,7 @@ def band_series(
     """
     if altitude_m_msl is None:
         altitude_m_msl = BAND_SPECIES[species][0]
-    # frame_array_indices enforces the exact five-array v3 order, so both
+    # frame_array_indices enforces the exact five-array order, so both
     # grids are always present by the time we get here.
     grid_index = frame_array_indices(capture_meta, frames)[species]
     rows = band_row_slice(
@@ -241,29 +274,10 @@ def channel_field_series(
     ne_low-weighted column, whose weighting moves with the plasma and so
     cannot separate "the field changed" from "the plasma moved".
     """
-    if not (r_max_m > 0.0 and z_hi_m_msl > z_lo_m_msl):
-        raise SystemExit("channel needs r_max_m > 0 and z_hi > z_lo")
     grid_index = frame_array_indices(capture_meta, frames)["field"]
-    nr = int(capture_meta["nr"])
-    nz = int(capture_meta["nz"])
-    r_min = float(capture_meta["r_min_m"])
-    r_max_mesh = float(capture_meta["r_max_m"])
-    z_min = float(capture_meta["z_min_m"])
-    z_max = float(capture_meta["z_max_m"])
-    altitude0 = float(capture_meta["altitude_msl_at_z0_m"])
-    dz = (z_max - z_min) / nz
-    r_centres = r_min + (r_max_mesh - r_min) / nr * (np.arange(nr) + 0.5)
-    z_centres = altitude0 + z_min + (np.arange(nz) + 0.5) * dz
-    cols = np.flatnonzero(r_centres <= r_max_m)
-    rows = np.flatnonzero((z_centres >= z_lo_m_msl) & (z_centres <= z_hi_m_msl))
-    if cols.size == 0 or rows.size == 0:
-        raise SystemExit(
-            f"channel selects no cells: r<={r_max_m:g} m and "
-            f"{z_lo_m_msl:g}-{z_hi_m_msl:g} m MSL against a mesh spanning "
-            f"r<={r_max_mesh:g} m, {z_centres[0]:.0f}-{z_centres[-1]:.0f} m MSL"
-        )
-    row_slice = slice(int(rows[0]), int(rows[-1]) + 1)
-    col_slice = slice(int(cols[0]), int(cols[-1]) + 1)
+    cyl = cylinder_cells(capture_meta, r_max_m=r_max_m, z_lo_m_msl=z_lo_m_msl,
+                         z_hi_m_msl=z_hi_m_msl, what="channel")
+    row_slice, col_slice = cyl.rows, cyl.cols
     weights = ring_volumes_m3(capture_meta)[col_slice]
     total_volume = float(weights.sum()) * (row_slice.stop - row_slice.start)
     means = np.array(
@@ -283,24 +297,23 @@ def channel_field_series(
         "time_s": np.array([float(row["time_s"]) for row in frame_meta]),
         "step": [int(float(row["step"])) for row in frame_meta],
         "mean_abs_e_kvpm": means,
-        "r_max_m": float(r_max_m),
+        "r_max_m": cyl.r_achieved_m,
         "z_lo_m_msl": float(z_lo_m_msl),
         "z_hi_m_msl": float(z_hi_m_msl),
-        "cell_count": int((row_slice.stop - row_slice.start) * cols.size),
+        "cell_count": int((row_slice.stop - row_slice.start)
+                          * (col_slice.stop - col_slice.start)),
         "volume_m3": total_volume,
     }
 
 
-# The super-threshold gain integral.  The channel |E| mean above answers "does
-# the field amplitude oscillate" and the answer is no, by 40-65x.  It CANNOT
-# answer "does the RREA gain oscillate", because gain is a RECTIFIED functional
+# The super-threshold gain integral. The channel |E| mean cannot answer whether
+# the RREA gain oscillates, because gain is a rectified functional
 #     S = integral max(E(z) - E_th(z), 0) dz / 7300      [e-folds]
 # and a mean-preserving redistribution in z modulates S while leaving the band
 # mean flat.  This is the one field-route hypothesis the mean cannot kill.
 # S is also weighting-free: every ne_low- or runaway-weighted field mean
-# confounds "the field changed" with "the plasma moved" (the v14 ne_low columns
-# swing 200-380x their own volume mean, which would need sub-mesh-cell
-# structure to be real), and no single weighted scalar can separate the two.
+# confounds "the field changed" with "the plasma moved", and no single weighted
+# scalar can separate the two.
 GAIN_INTEGRAL_CSV = "gain_integral_series.csv"
 GAIN_INTEGRAL_HEADER = (
     "time_s",
@@ -338,24 +351,10 @@ def gain_integral_series(
         RREA_AVALANCHE_NUMERATOR_KV, load_threshold_profile)
 
     grid_index = frame_array_indices(capture_meta, frames)["field"]
-    nr = int(capture_meta["nr"])
-    nz = int(capture_meta["nz"])
-    r_min = float(capture_meta["r_min_m"])
-    r_max_mesh = float(capture_meta["r_max_m"])
-    z_min = float(capture_meta["z_min_m"])
-    z_max = float(capture_meta["z_max_m"])
-    altitude0 = float(capture_meta["altitude_msl_at_z0_m"])
-    dz = (z_max - z_min) / nz
-    r_centres = r_min + (r_max_mesh - r_min) / nr * (np.arange(nr) + 0.5)
-    z_centres = altitude0 + z_min + (np.arange(nz) + 0.5) * dz
-    cols = np.flatnonzero(r_centres <= r_max_m)
-    rows = np.flatnonzero((z_centres >= z_lo_m_msl) & (z_centres <= z_hi_m_msl))
-    if cols.size == 0 or rows.size == 0:
-        raise SystemExit(
-            f"gain integral selects no cells: r<={r_max_m:g} m and "
-            f"{z_lo_m_msl:g}-{z_hi_m_msl:g} m MSL")
-    row_slice = slice(int(rows[0]), int(rows[-1]) + 1)
-    col_slice = slice(int(cols[0]), int(cols[-1]) + 1)
+    cyl = cylinder_cells(capture_meta, r_max_m=r_max_m, z_lo_m_msl=z_lo_m_msl,
+                         z_hi_m_msl=z_hi_m_msl, what="gain integral")
+    row_slice, col_slice = cyl.rows, cyl.cols
+    z_centres, dz = cyl.z_centres_m_msl, cyl.dz_m
     # Same ring weights as channel_field_series: the mesh is edge-aligned, so
     # r*dr*2pi would misweight the axis column by 2x.
     weights = ring_volumes_m3(capture_meta)[col_slice]
@@ -386,7 +385,7 @@ def gain_integral_series(
         "dz_m": dz,
         "time_s": np.array([float(row["time_s"]) for row in frame_meta]),
         "step": [int(float(row["step"])) for row in frame_meta],
-        "r_max_m": float(r_max_m),
+        "r_max_m": cyl.r_achieved_m,
         "threshold_stp_kv_per_m": float(threshold_stp_kv_per_m),
         "s_efolds": np.array(s_efolds),
         "l_super_m": np.array(l_super),
@@ -395,25 +394,12 @@ def gain_integral_series(
     }
 
 
-# The density-weighted margin, and the decomposition that makes it interpretable.
-#
-# Every gain measurement before this one was taken on axis (r <= 50-150 m),
-# chosen from a back-solved "channel" estimate.  The >=1 MeV population actually
-# sits at mean_r ~ 2.15 km: the on-axis cylinder holds under 1% of the weight,
-# and its margin at the population's own altitude is NEGATIVE, which would give
-# a sub-microsecond decay for a population that persists for 130 us.  So the
-# whole "gain is 5x too small" result was measured where the electrons are not.
-#
-# What the avalanche responds to is the margin WHERE THE ELECTRONS ARE, i.e.
-# weighted by n_e.  A weighted mean alone is not enough, though: it confounds
-# "the field changed" with "the plasma moved" -- the failure that made the
-# ne_low columns useless.  So emit all three, from the same pass:
+# Weight the avalanche margin by n_e, then separate field evolution from
+# population motion:
 #   m_weighted      full signal      n_e(t) . margin(t)
 #   m_frozen_field  packet moves     n_e(t) . <margin>_t     <- kinematic term
 #   m_frozen_packet field moves      <n_e>_t . margin(t)     <- field term
-# Their split is the cause-vs-effect question stated as arithmetic.  Needs two
-# passes over the frame stream (one to build the time averages), which is why
-# it is a separate flag from the cheap single-pass reductions.
+# This needs two frame-stream passes to build the time averages.
 GAIN_WEIGHTED_CSV = "gain_weighted_series.csv"
 GAIN_WEIGHTED_HEADER = (
     "time_s",
@@ -444,22 +430,10 @@ def gain_weighted_series(
 
     idx = frame_array_indices(capture_meta, frames)
     field_i, elec_i = idx["field"], idx["electron"]
-    nr = int(capture_meta["nr"])
-    nz = int(capture_meta["nz"])
-    r_min = float(capture_meta["r_min_m"])
-    r_max_mesh = float(capture_meta["r_max_m"])
-    z_min = float(capture_meta["z_min_m"])
-    z_max = float(capture_meta["z_max_m"])
-    altitude0 = float(capture_meta["altitude_msl_at_z0_m"])
-    dz = (z_max - z_min) / nz
-    r_centres = r_min + (r_max_mesh - r_min) / nr * (np.arange(nr) + 0.5)
-    z_centres = altitude0 + z_min + (np.arange(nz) + 0.5) * dz
-    cols = np.flatnonzero(r_centres <= r_max_m)
-    rows = np.flatnonzero((z_centres >= z_lo_m_msl) & (z_centres <= z_hi_m_msl))
-    if cols.size == 0 or rows.size == 0:
-        raise SystemExit("weighted gain selects no cells")
-    rs = slice(int(rows[0]), int(rows[-1]) + 1)
-    cs = slice(int(cols[0]), int(cols[-1]) + 1)
+    cyl = cylinder_cells(capture_meta, r_max_m=r_max_m, z_lo_m_msl=z_lo_m_msl,
+                         z_hi_m_msl=z_hi_m_msl, what="weighted gain")
+    rs, cs = cyl.rows, cyl.cols
+    r_centres, z_centres = cyl.r_centres_m, cyl.z_centres_m_msl
     vol = ring_volumes_m3(capture_meta)[cs]              # (r,)
     profile = load_threshold_profile(
         threshold_stp_kv_per_m=threshold_stp_kv_per_m)
@@ -502,7 +476,7 @@ def gain_weighted_series(
     return {
         "time_s": np.array([float(r["time_s"]) for r in frame_meta]),
         "step": [int(float(r["step"])) for r in frame_meta],
-        "r_max_m": float(r_max_m),
+        "r_max_m": cyl.r_achieved_m,
         "threshold_stp_kv_per_m": float(threshold_stp_kv_per_m),
         **{k: np.array(v) for k, v in out.items()},
     }
@@ -540,8 +514,7 @@ def write_gain_profile(series: dict[str, Any], path: Path) -> None:
     discriminator: a disturbance that propagates through the column with a
     phase tilt in z is transport, while one that switches on across the whole
     column at once is local -- or numerical.  A scalar cannot tell those
-    apart, so this keeps the altitude axis.  npz, not csv: it is a 2-D array
-    (~1.5 MB float32) and a csv of it would be 20x larger and unreadable.
+    apart, so this keeps the altitude axis in a compact NPZ rather than CSV.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
@@ -790,7 +763,7 @@ def main() -> None:
         write_gain_integral_series(all_series, path)
         if args.gain_profile:
             # One cube only: the z-structure question does not need a radius or
-            # threshold sweep, and each cube is ~1.5 MB.
+            # threshold sweep.
             profile_path = args.capture_dir / "rrea_video" / GAIN_PROFILE_NPZ
             write_gain_profile(all_series[0], profile_path)
             cube = all_series[0]["margin_kvpm"]

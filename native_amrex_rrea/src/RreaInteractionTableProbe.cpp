@@ -27,11 +27,11 @@ void usage()
 {
     std::cerr
         << "usage: rrea_interaction_table_probe "
-           "<manifest.json> table <name> <energy_eV>\n"
+           "<transport_physics.json> table <name> <energy_eV>\n"
         << "   or: rrea_interaction_table_probe "
-           "<manifest.json> photon|electron|positron <energy_eV> <density_ratio>\n"
-        << "   or: rrea_interaction_table_probe <manifest.json> sampler <name> <energy_eV>\n"
-        << "   or: rrea_interaction_table_probe <manifest.json> final-state <name> <energy_eV>\n";
+           "<transport_physics.json> photon|electron|positron <energy_eV> <density_ratio>\n"
+        << "   or: rrea_interaction_table_probe <transport_physics.json> sampler <name> <energy_eV>\n"
+        << "   or: rrea_interaction_table_probe <transport_physics.json> final-state <name> <energy_eV>\n";
 }
 
 void probe_sampler(
@@ -127,10 +127,10 @@ int main(int argc, char** argv)
             usage();
             return EXIT_FAILURE;
         }
-        std::string const manifest = argv[arg++];
+        std::string const transport_config = argv[arg++];
         std::string const mode = argv[arg++];
         rrea::RreaInteractionTables tables;
-        tables.Load(manifest);
+        tables.Load(transport_config);
 
         std::cout << std::setprecision(17);
         if (mode == "table") {

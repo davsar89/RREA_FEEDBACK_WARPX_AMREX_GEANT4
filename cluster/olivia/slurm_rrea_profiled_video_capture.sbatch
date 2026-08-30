@@ -1,17 +1,15 @@
 #!/usr/bin/env bash
-#SBATCH --job-name=g_prof_vid_v3
+#SBATCH --job-name=g_prof_vid
 #SBATCH --account=nn9526k
 #SBATCH --nodes=1
-#SBATCH --ntasks=32
-#SBATCH --cpus-per-task=1
 #SBATCH --mem=96G
 #SBATCH --time=48:00:00
-#SBATCH --output=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/rrea_prof_vid_v3_%j.out
-#SBATCH --error=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/rrea_prof_vid_v3_%j.err
+#SBATCH --output=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/rrea_prof_vid_%j.out
+#SBATCH --error=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/rrea_prof_vid_%j.err
 
-# Canonical OLIVIA schema-6 production capture. The executable, promoted
-# manifest, manifest SHA, and E0 are explicit required inputs. Rendering is
-# local by default; raw video-v3 data and compact diagnostics are preserved.
+# Canonical OLIVIA schema-6 production capture. The executable, semantic
+# transport configuration, and E0 are explicit required inputs. Rendering is
+# local by default; raw frame data and compact diagnostics are preserved.
 # Use one node only.
 
 set -euo pipefail
@@ -39,15 +37,11 @@ esac
 REMOTE_ROOT="${REMOTE_ROOT:-/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke}"
 REPO_ROOT="${REPO_ROOT:-${REMOTE_ROOT}/repo_amrex_latest}"
 if [[ -z "${RREA_WARPX_EXE:-}" ]]; then
-    echo "RREA_WARPX_EXE must name the approved schema-6 build." >&2
+    echo "RREA_WARPX_EXE must name the production schema-6 build." >&2
     exit 2
 fi
-if [[ -z "${PROFILED_INTERACTION_MANIFEST_SHA256:-}" ]]; then
-    echo "PROFILED_INTERACTION_MANIFEST_SHA256 must pin the approved schema-6 manifest." >&2
-    exit 2
-fi
-if [[ -z "${PROFILED_INTERACTION_MANIFEST:-}" ]]; then
-    echo "PROFILED_INTERACTION_MANIFEST is required; production manifest paths have no implicit default." >&2
+if [[ -z "${PROFILED_TRANSPORT_CONFIG:-}" ]]; then
+    echo "PROFILED_TRANSPORT_CONFIG is required." >&2
     exit 2
 fi
 if [[ -z "${PROFILED_VIDEO_E0_KV_PER_M:-}" ]]; then
@@ -55,23 +49,6 @@ if [[ -z "${PROFILED_VIDEO_E0_KV_PER_M:-}" ]]; then
     exit 2
 fi
 WARPX_EXE="${RREA_WARPX_EXE}"
-ACTUAL_SBATCH_SHA256=$(sha256sum "$(readlink -f "${BASH_SOURCE[0]}")" | cut -d' ' -f1)
-export RREA_CD_CANONICAL_SBATCH_SHA256="${ACTUAL_SBATCH_SHA256}"
-if [[ -n "${RREA_CD_EXPECTED_SBATCH_SHA256:-}" ]]; then
-    if [[ -z "${RREA_WARPX_EXE_SHA256:-}" ]]; then
-        echo "RREA_WARPX_EXE_SHA256 is required by an authenticated C&D campaign." >&2
-        exit 2
-    fi
-    if [[ "${ACTUAL_SBATCH_SHA256}" != "${RREA_CD_EXPECTED_SBATCH_SHA256}" ]]; then
-        echo "canonical sbatch SHA-256 differs from the authenticated campaign plan." >&2
-        exit 2
-    fi
-    ACTUAL_WARPX_EXE_SHA256=$(sha256sum "${WARPX_EXE}" | cut -d' ' -f1)
-    if [[ "${ACTUAL_WARPX_EXE_SHA256}" != "${RREA_WARPX_EXE_SHA256}" ]]; then
-        echo "WarpX executable SHA-256 differs from the authenticated campaign plan." >&2
-        exit 2
-    fi
-fi
 PYTHON_BIN="${PYTHON_BIN:-/cluster/projects/nn9526k/dsarria/miniconda3/bin/python}"
 if [[ ! -x "${PYTHON_BIN}" ]]; then
     PYTHON_BIN="$(command -v python3)"
@@ -83,47 +60,22 @@ OUT="${PROFILED_VIDEO_SCRATCH_OUT:-${SCRATCH_BASE}/profiled_video_schema6_${SLUR
 CAPTURE_OUT="${OUT}/capture"
 mkdir -p "${CAPTURE_OUT}" "${PERMANENT_OUT}" "${REMOTE_ROOT}/logs"
 cd "${REPO_ROOT}"
-if [[ -n "${RREA_CD_EXPECTED_SBATCH_SHA256:-}" ]]; then
-    if [[ -z "${RREA_CD_EXPECTED_RUNTIME_SOURCE_SET_SHA256:-}" ]]; then
-        echo "authenticated C&D campaign lacks the expected runtime source-set SHA-256." >&2
-        exit 2
-    fi
-    ACTUAL_RUNTIME_SOURCE_SET_SHA256=$(
-        "${PYTHON_BIN}" - "${REPO_ROOT}" <<'PY'
-from pathlib import Path
-import sys
 
-root = Path(sys.argv[1]).resolve()
-sys.path.insert(0, str(root / "scripts"))
-from rrea_cd_contract import cd_campaign_runtime_source_set
-
-print(cd_campaign_runtime_source_set(root)["source_set_sha256"])
-PY
-    )
-    if [[ "${ACTUAL_RUNTIME_SOURCE_SET_SHA256}" != "${RREA_CD_EXPECTED_RUNTIME_SOURCE_SET_SHA256}" ]]; then
-        echo "campaign runtime source set differs from the authenticated certificate/plan." >&2
-        exit 2
-    fi
-    export RREA_CD_RUNTIME_SOURCE_SET_SHA256="${ACTUAL_RUNTIME_SOURCE_SET_SHA256}"
-fi
-
-# Single-source values the sbatch logic itself needs (drain-leg guard,
+# Single-source values the sbatch logic itself needs (completion guard,
 # macro count).  Same validated loader as the driver -- a malformed or
-# typo'd config/rrea_defaults.json aborts the leg here, loudly.
+# typo'd config/rrea_defaults.json aborts the job here, loudly.
 eval "$("${PYTHON_BIN}" - <<'PY'
 import sys
 sys.path.insert(0, "scripts")
-from rrea_run_support import CAPTURE_DEFAULTS, DEFAULT_SEED_MACRO_COUNT
+from rrea_run_support import CAPTURE_DEFAULTS
 print(f"JSON_STOP_TIME_S={CAPTURE_DEFAULTS['stop_time_s']}")
 print(f"JSON_DT_S={CAPTURE_DEFAULTS['dt_s']}")
-print(f"JSON_SEED_MACRO_COUNT={DEFAULT_SEED_MACRO_COUNT}")
 PY
 )"
 
-# Stop the background checkpoint rotator and BLOCK until it has actually
-# exited (review fix 2026-07-21): a bare kill returns immediately, so a
-# rotation `rm -rf` in flight could otherwise race the final prune/staging
-# that runs right after. `wait` is the barrier.
+# Stop the background checkpoint rotator and block until it exits. A bare kill
+# returns immediately, so `wait` is the barrier preventing a rotation from
+# racing the final prune/staging step.
 stop_rotator() {
     if [[ -n "${ROTATE_PID:-}" ]]; then
         kill "${ROTATE_PID}" 2>/dev/null || true
@@ -132,49 +84,24 @@ stop_rotator() {
     fi
 }
 
-# Verify a run_finalized.json marker actually points at a present archive
-# before treating a leg as a completed no-op (review fix 2026-07-21): the
-# marker existing is not proof the archive it names still exists. Existence +
-# non-empty is always checked; a full SHA re-hash of the (tens-of-GB) archive
-# is opt-in via PROFILED_VIDEO_VERIFY_ARCHIVE_HASH=1 to avoid re-hashing on
-# every queued drain leg. Returns 0 (ok) / non-zero (missing/mismatch/bad JSON).
+# A completed run needs a readable marker and nonempty archive.
 verify_finalized_archive() {
-    "${PYTHON_BIN}" - "$1" "${PROFILED_VIDEO_VERIFY_ARCHIVE_HASH:-0}" <<'PY'
-import glob, hashlib, json, os, sys
+    "${PYTHON_BIN}" - "$1" <<'PY'
+import json, os, sys
 try:
     d = json.load(open(sys.argv[1]))
-    arch, want = d["archive"], d["archive_sha256"]
+    arch = d["archive"]
 except Exception:
     sys.exit(1)
-attempts = sorted(
-    glob.glob(os.path.join(os.path.dirname(sys.argv[1]), "command_attempts", "attempt_*.json")),
-    key=lambda path: int(os.path.splitext(os.path.basename(path))[0].split("_")[-1]),
-)
-if not attempts or d.get("format") != "rrea_run_finalized_v2":
-    sys.exit(1)
-latest = attempts[-1]
-with open(latest, "rb") as f:
-    latest_sha = hashlib.sha256(f.read()).hexdigest()
-if os.path.basename(latest) != d.get("attempt_record") or latest_sha != d.get("attempt_record_sha256"):
-    sys.exit(1)
-if not (isinstance(arch, str) and os.path.isfile(arch) and os.path.getsize(arch) > 0):
-    sys.exit(1)
-if sys.argv[2] == "1":
-    h = hashlib.sha256()
-    with open(arch, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    sys.exit(0 if h.hexdigest() == want else 1)
-sys.exit(0)
+sys.exit(0 if isinstance(arch, str) and os.path.isfile(arch)
+         and os.path.getsize(arch) > 0 else 1)
 PY
 }
 
 stage_outputs() {
     local status=$?
-    # Best-effort staging: this EXIT trap must NEVER die early (review fix
-    # 2026-07-18: under errexit+pipefail an empty checkpoint search aborted
-    # the trap before the status files were written), so drop errexit for
-    # the whole handler.  The job still exits with the original status.
+    # Best-effort staging: the EXIT trap must not die early, so disable errexit
+    # for the handler and preserve the original job status explicitly.
     set +e
     stop_rotator
     mkdir -p "${PERMANENT_OUT}"
@@ -196,8 +123,8 @@ stage_outputs() {
         # ALWAYS preserve the final COMPLETE checkpoint (highest step whose
         # rrea_checkpoint/COMPLETE marker exists) so the run can be extended
         # past stop_time via amr.restart without redoing from step 0.  A
-        # wall-time kill can leave the very newest chk dir mid-write, so the
-        # marker filter is required (review fix 2026-07-18).  Post-run
+        # wall-time kill can leave the newest chk dir mid-write, so the
+        # completion-marker filter is required. Post-run
         # cleanup may delete intermediate chk* dirs but NEVER this one.
         local last_chk=""
         last_chk=$(find "${OUT}" -maxdepth 1 -type d -name 'chk*' 2>/dev/null \
@@ -233,35 +160,33 @@ echo "SOURCE_COMMIT=$(cat CODEX_SOURCE_COMMIT 2>/dev/null || echo unknown)"
 echo "ranks=${SLURM_NTASKS:-?} cpus_per_rank=${SLURM_CPUS_PER_TASK:-?}"
 echo "Reminder: run OLIVIA cost and dusage before submitting this job."
 echo "restart_from=${PROFILED_VIDEO_RESTART_FROM:-<fresh run>}"
-echo "=== dusage (space + files) at leg start ==="
+echo "=== dusage (space + files) at job start ==="
 env -u PYTHONPATH -u PYTHONHOME dusage 2>/dev/null | grep nn9526k || true
 
-# Restart legs (PROFILED_VIDEO_RESTART_FROM = 'auto' or a chkNNNNNN path)
+# A restart (PROFILED_VIDEO_RESTART_FROM = 'auto' or a chkNNNNNN path)
 # resume the SAME scratch run dir; the driver trims the capture to the
-# checkpoint step and the engine appends. Physics flags must be identical to
-# the original leg (checkpoint-v2 strict match); the executable and the MPI
-# rank count are also strict-matched UNLESS the leg carries the explicit
-# restart-epoch escalation below (restart_epoch_2026_08).
+# checkpoint step and the engine appends. Physics, executable and MPI layout
+# are strict-matched unless an intentional change carries the explicit
+# restart-epoch escalation below.
 if [[ -n "${PROFILED_VIDEO_RESTART_FROM:-}" ]]; then
     if [[ -z "${PROFILED_VIDEO_SCRATCH_OUT:-}" ]]; then
         echo "PROFILED_VIDEO_RESTART_FROM requires PROFILED_VIDEO_SCRATCH_OUT (the existing run dir)" >&2
         exit 2
     fi
-    # Chained-leg no-op guard: if the run already reached stop_time, exit 0
-    # so queued dependency legs drain harmlessly after completion.
+    # If the run already reached stop_time and finalized, exit successfully.
     RESTART_STOP_S="${PROFILED_VIDEO_STOP_TIME_S:-${JSON_STOP_TIME_S}}"
     RESTART_DT_S="${PROFILED_VIDEO_DT_S:-${JSON_DT_S}}"
     if [[ -s "${CAPTURE_OUT}/rrea_reduced.csv" ]]; then
         LAST_T=$(tail -1 "${CAPTURE_OUT}/rrea_reduced.csv" | cut -d, -f2)
         if awk -v t="${LAST_T}" -v s="${RESTART_STOP_S}" -v d="${RESTART_DT_S}" \
             'BEGIN{exit !(t+0 >= s-d)}'; then
-            # A dirty final row is NOT completion (round-3/4 review fixes
-            # 2026-07-19): the driver summary proves only a clean ENGINE
+            # A final diagnostic row is not completion: the driver summary
+            # proves only a clean engine
             # exit, and run_finalized.json is written at the very end of
             # the sbatch after the stream checks + archive + checksum all
             # succeeded. Require BOTH before declaring no-op; otherwise
             # fall through and restart from the last COMPLETE checkpoint
-            # -- a near-complete leg re-runs ~0 steps and re-executes the
+            # -- a near-complete restart re-runs approximately zero steps and re-executes the
             # whole finalization tail.
             _finalized_ok=0
             if [[ -s "${CAPTURE_OUT}/run_finalized.json" ]] \
@@ -270,28 +195,26 @@ if [[ -n "${PROFILED_VIDEO_RESTART_FROM:-}" ]]; then
             fi
             if [[ -s "${CAPTURE_OUT}/profiled_video_capture_summary.json" \
                   && "${_finalized_ok}" == "1" ]]; then
-                echo "run already complete (t=${LAST_T} s >= stop_time ${RESTART_STOP_S} s, summary + verified finalization archive present); this leg is a no-op"
+                echo "run already complete (t=${LAST_T} s >= stop_time ${RESTART_STOP_S} s, summary + verified finalization archive present); this job is a no-op"
                 exit 0
             fi
             if [[ ! -s "${CAPTURE_OUT}/profiled_video_capture_summary.json" ]]; then
-                echo "final diagnostic row present (t=${LAST_T} s) but the capture summary is missing -- previous leg died during finalization; restarting"
+                echo "final diagnostic row present (t=${LAST_T} s) but the capture summary is missing -- previous job died during finalization; restarting"
             elif [[ ! -s "${CAPTURE_OUT}/run_finalized.json" ]]; then
-                echo "run reached stop_time (t=${LAST_T} s) but run_finalized.json is missing -- previous leg died during archive/staging; restarting to retry finalization"
+                echo "run reached stop_time (t=${LAST_T} s) but run_finalized.json is missing -- previous job died during archive/staging; restarting to retry finalization"
             else
-                echo "run reached stop_time (t=${LAST_T} s) and run_finalized.json exists but its archive is missing or (with PROFILED_VIDEO_VERIFY_ARCHIVE_HASH=1) its SHA mismatches -- re-running finalization" >&2
+                echo "run reached stop_time (t=${LAST_T} s) and run_finalized.json exists but its archive is missing or empty -- re-running finalization" >&2
             fi
         fi
         echo "resuming run at t=${LAST_T} s toward stop_time ${RESTART_STOP_S} s"
     fi
 fi
 
-# Checkpoint rotation (user rule 2026-07-17: keep only the last checkpoint).
+# Checkpoint rotation: retain the newest restart anchors.
 # While WarpX runs, keep the newest TWO *COMPLETE* chk dirs and delete older
 # COMPLETE ones plus AMReX chk*.old.* renames. Incomplete/mid-write dirs are
-# never touched and never counted here, so the newest COMPLETE restart anchor
-# can never be pruned away by a pair of newer incomplete dirs (review fix
-# 2026-07-21: the rotator previously kept the newest two *numeric* dirs, which
-# could delete the only COMPLETE checkpoint). After a successful leg the
+# never touched and never counted here, so incomplete directories cannot cause
+# the newest COMPLETE restart anchor to be pruned. After a successful job the
 # scratch is pruned to the single newest COMPLETE checkpoint.
 rotate_checkpoints() {
     while true; do
@@ -311,21 +234,19 @@ rotate_checkpoints() {
     done
 }
 
-MANIFEST="${PROFILED_INTERACTION_MANIFEST}"
+TRANSPORT_CONFIG="${PROFILED_TRANSPORT_CONFIG}"
 
 if [[ -n "${PROFILED_VIDEO_CLOUD_CURRENT_CLOSURE:-}" ]]; then
-    echo "PROFILED_VIDEO_CLOUD_CURRENT_CLOSURE was removed 2026-07; unset it (PIC/fluid carrier drift is the only supported path)." >&2
+    echo "PROFILED_VIDEO_CLOUD_CURRENT_CLOSURE was removed; unset it (PIC/fluid carrier drift is the only supported path)." >&2
     exit 2
 fi
 
 test -x "${WARPX_EXE}"
 test -s EFIELD_profile/digitized_efield_profile.csv
 test -s EFIELD_profile/rrea_threshold_NRLMSISE00_gulf_284kVpm.csv
-test -s "${MANIFEST}"
+test -s "${TRANSPORT_CONFIG}"
 
 "${PYTHON_BIN}" -m py_compile \
-    scripts/rrea_file_integrity.py \
-    scripts/rrea_cd_contract.py \
     scripts/rrea_profiled_atmosphere.py \
     scripts/rrea_run_support.py \
     scripts/run_rrea_profiled_video_capture.py
@@ -335,18 +256,16 @@ CAPTURE_ARGS=(
     --warpx-exe "${WARPX_EXE}"
     --output-dir "${CAPTURE_OUT}"
     --run-root "${OUT}"
-    --manifest "${MANIFEST}"
-    --manifest-sha256 "${PROFILED_INTERACTION_MANIFEST_SHA256}"
+    --transport-config "${TRANSPORT_CONFIG}"
     --launcher srun
     --ranks "${SLURM_NTASKS:-32}"
     --cpus-per-rank "${SLURM_CPUS_PER_TASK:-1}"
-    # Keep AMReX/MLMG globally serial even when extra CPUs are allocated for
+    # Keep AMReX globally serial even when extra CPUs are allocated for
     # the scoped transport/fluid regions.
     --omp-threads "${PROFILED_VIDEO_OMP_THREADS:-1}"
     # custom mode: explicit represented electron population. Screening and
     # carrier dynamics are self-consistent.
     --e0-peak-kv-per-m "${PROFILED_VIDEO_E0_KV_PER_M}"
-    --native-ion-drift
 )
 # Every numeric capture default lives in config/rrea_defaults.json
 # (capture_defaults) and is resolved by the driver.  The sbatch passes a
@@ -363,8 +282,8 @@ append_if_set --domain-radius-m "${PROFILED_VIDEO_DOMAIN_RADIUS_M:-}"
 append_if_set --video-nr "${PROFILED_VIDEO_NR:-}"
 append_if_set --video-nz "${PROFILED_VIDEO_NZ:-}"
 # No video-extent or energy-threshold flags: the capture grid always
-# spans the full domain (full-info mandate) and the threshold is the
-# frozen video-contract constant; crop at render time only.
+# spans the full domain and the threshold is fixed by the video contract;
+# crop at render time only.
 append_if_set --dt-s "${PROFILED_VIDEO_DT_S:-}"
 append_if_set --stop-time-s "${PROFILED_VIDEO_STOP_TIME_S:-}"
 append_if_set --early-stop-s "${PROFILED_VIDEO_EARLY_STOP_S:-}"
@@ -376,11 +295,18 @@ append_if_set --positive-ion-reduced-mobility-stp-m2-per-vs "${PROFILED_POS_ION_
 append_if_set --negative-ion-reduced-mobility-stp-m2-per-vs "${PROFILED_NEG_ION_K0:-}"
 append_if_set --ion-mobility-density-ratio-floor "${PROFILED_ION_DENSITY_RATIO_FLOOR:-}"
 append_if_set --ion-drift-cfl "${PROFILED_ION_DRIFT_CFL:-}"
-append_if_set --electron-reduced-mobility-stp-m2-per-vs "${PROFILED_ELECTRON_K0:-}"
-append_if_set --attachment-nu3-stp-s "${PROFILED_ATTACHMENT_NU3:-}"
-# Unset means the deck owns the transport cutoff.  Set it only to run a
+append_if_set --material-conduction-target "${PROFILED_MATERIAL_CONDUCTION_TARGET:-}"
+append_if_set --material-conduction-guard "${PROFILED_MATERIAL_CONDUCTION_GUARD:-}"
+append_if_set --material-diffusion-target "${PROFILED_MATERIAL_DIFFUSION_TARGET:-}"
+append_if_set --material-diffusion-guard "${PROFILED_MATERIAL_DIFFUSION_GUARD:-}"
+append_if_set --material-reaction-target "${PROFILED_MATERIAL_REACTION_TARGET:-}"
+append_if_set --material-reaction-guard "${PROFILED_MATERIAL_REACTION_GUARD:-}"
+append_if_set --material-min-substeps "${PROFILED_MATERIAL_MIN_SUBSTEPS:-}"
+append_if_set --material-max-substeps "${PROFILED_MATERIAL_MAX_SUBSTEPS:-}"
+append_if_set --population-controller-rng-salt "${PROFILED_VIDEO_POPULATION_CONTROLLER_RNG_SALT:-}"
+# Unset derives the charged cutoff from the table's certified range. Set only for a
 # cutoff A/B on one executable and one bundle: the tables are general across
-# cutoffs, so the flag is the sole difference between the two legs.
+# cutoffs, so the flag is the sole difference between the two runs.
 append_if_set --low-energy-cutoff-eV "${PROFILED_VIDEO_LOW_ENERGY_CUTOFF_EV:-}"
 append_if_set --early-frames "${PROFILED_VIDEO_EARLY_FRAMES:-}"
 append_if_set --late-frames "${PROFILED_VIDEO_LATE_FRAMES:-}"
@@ -394,13 +320,13 @@ if [[ -z "${PROFILED_VIDEO_RESTART_FROM:-}" ]]; then
     CAPTURE_ARGS+=(--overwrite-output)
 fi
 
-SEED_SOURCE_MODEL="${PROFILED_VIDEO_SEED_SOURCE_MODEL:-production_mono_1mev}"
-CAPTURE_ARGS+=(--seed-source-model "${SEED_SOURCE_MODEL}")
+# Unset lets the driver resolve seed_source_model from config/rrea_defaults.json.
+append_if_set --seed-source-model "${PROFILED_VIDEO_SEED_SOURCE_MODEL:-}"
 CAPTURE_ARGS+=(--seed-realization-id "${PROFILED_VIDEO_SEED_REALIZATION_ID:-0}")
 if [[ -n "${PROFILED_VIDEO_TRANSPORT_RNG_SEED:-}" ]]; then
     CAPTURE_ARGS+=(--transport-rng-seed "${PROFILED_VIDEO_TRANSPORT_RNG_SEED}")
 fi
-if [[ "${SEED_SOURCE_MODEL}" == "coleman_dwyer_7p2mev" ]]; then
+if [[ "${PROFILED_VIDEO_SEED_SOURCE_MODEL:-}" == "coleman_dwyer_7p2mev" ]]; then
     # The default is 100k unit-weight simultaneous seeds. The only permitted
     # escalation is an explicitly labeled 200k run after inadequate 100k
     # ensemble statistics; the driver still disables population resampling.
@@ -416,10 +342,11 @@ if [[ "${SEED_SOURCE_MODEL}" == "coleman_dwyer_7p2mev" ]]; then
         )
     fi
 else
-    # Production source: the macro default comes from the single JSON source
-    # (validated bridge above); represented physical weight likewise unless
-    # a per-run override is set.
-    CAPTURE_ARGS+=(--macro-count "${PROFILED_VIDEO_MACRO_COUNT:-${JSON_SEED_MACRO_COUNT}}")
+    # Production sources: unset lets the driver resolve macro_count from the
+    # JSON per model (pulse: seed_macro_count; PARMA: parma_continuous_source
+    # .macro_count). A launcher fallback here would silently override the
+    # model-specific resolution.
+    append_if_set --macro-count "${PROFILED_VIDEO_MACRO_COUNT:-}"
     append_if_set --injected-real-electrons \
         "${PROFILED_VIDEO_INJECTED_REAL_ELECTRONS:-}"
 fi
@@ -434,10 +361,9 @@ if [[ -n "${PROFILED_VIDEO_MAX_ELECTRON_MACROS:-}" \
     CAPTURE_ARGS+=(--max-positron-macros "${PROFILED_VIDEO_MAX_POSITRON_MACROS}")
 fi
 
-# Ambient-field radial taper (default OFF; enable per run by setting BOTH
-# TAPER_R_START_M and TAPER_R_END_M). The fade must be wide: the driver
-# aborts if the estimated fringe |Er| = 1.875*(column potential/2)/width
-# exceeds 0.5*E0 (production 10 km config: 2000 -> 10000 m, ~37 kV/m).
+# The driver derives the normal radial taper from config. Setting either
+# TAPER_R_* is an explicit override and requires both; the driver audits the
+# full 2-D fringe against the local threshold before launch.
 if [[ -n "${TAPER_R_START_M:-}" ]]; then
     CAPTURE_ARGS+=(--field-taper-r-start-m "${TAPER_R_START_M}")
 fi
@@ -452,28 +378,19 @@ if [[ -n "${PROFILED_VIDEO_WARP_CAPTURE_SPEC:-}" ]]; then
     CAPTURE_ARGS+=(--warp-capture-spec "${PROFILED_VIDEO_WARP_CAPTURE_SPEC}")
     append_if_set --warp-capture-fps "${PROFILED_VIDEO_WARP_CAPTURE_FPS:-}"
 fi
-# Rank-aware max_grid_size defaulting (64, or 32 at >=64 ranks) now lives
-# in the driver next to the other json defaults; pass only an override.
+# The rank-independent max_grid_size default lives in the driver next to the
+# other JSON defaults; pass only a deliberate override.
 append_if_set --max-grid-size "${PROFILED_VIDEO_MAX_GRID_SIZE:-}"
-if [[ -n "${PROFILED_VIDEO_TRANSPORT_OMP_THREADS:-}" ]]; then
-    CAPTURE_ARGS+=(--transport-omp-threads "${PROFILED_VIDEO_TRANSPORT_OMP_THREADS}")
-fi
-if [[ -n "${PROFILED_VIDEO_FLUID_OMP_THREADS:-}" ]]; then
-    CAPTURE_ARGS+=(--fluid-omp-threads "${PROFILED_VIDEO_FLUID_OMP_THREADS}")
-fi
-# (The old 'default' sentinel that omitted the flag is retired: the json
-# default is always resolved by the driver now.)
-append_if_set --poisson-max-bottom-iterations \
-    "${PROFILED_VIDEO_POISSON_MAX_BOTTOM_ITERATIONS:-}"
+: "${PROFILED_VIDEO_TRANSPORT_OMP_THREADS:?submitter must set scoped transport threads}"
+CAPTURE_ARGS+=(--transport-omp-threads "${PROFILED_VIDEO_TRANSPORT_OMP_THREADS}")
 # Particle load balancing (the avalanche concentrates in the seed channel).
 if [[ -n "${PROFILED_VIDEO_LOAD_BALANCE_INTERVALS:-}" ]]; then
     CAPTURE_ARGS+=(--load-balance-intervals "${PROFILED_VIDEO_LOAD_BALANCE_INTERVALS}")
 fi
-# WarpX checkpoints for multi-day safety (restart leg: amr.restart <chk dir>;
-# checkpoint-v2 restore aborts unless executable, physics configuration,
-# manifest SHA, mesh, and MPI rank count match -- executable and rank count
-# relaxable ONLY via the restart-epoch escalation; checkpoint v1 is
-# unsupported).
+# WarpX checkpoints for multi-day safety (restart: amr.restart <chk dir>).
+# Checkpoint v2 validates its format, state, physics configuration and mesh;
+# intentional engine, physics-model or rank changes require a restart epoch.
+# Checkpoint v1 is unsupported.
 if [[ -n "${PROFILED_VIDEO_CHECKPOINT_INT:-}" ]]; then
     CAPTURE_ARGS+=(--checkpoint-interval "${PROFILED_VIDEO_CHECKPOINT_INT}")
     CAPTURE_ARGS+=(--checkpoint-prefix "${OUT}/chk")
@@ -486,27 +403,20 @@ fi
 if [[ -n "${PROFILED_VIDEO_RESTART_FROM:-}" ]]; then
     CAPTURE_ARGS+=(--restart-checkpoint "${PROFILED_VIDEO_RESTART_FROM}")
 fi
-# restart_epoch_2026_08: continuation-epoch escalation.  Setting the REASON
-# arms a BREAK leg (engine rebuild and/or MPI rank-count change: engine and
-# driver tolerate and RECORD the metadata deviations instead of aborting).
-# ACK=1 alone is the standing driver-side acknowledgment every later leg of
-# an epoch-broken run needs: leg-1 command.json (ranks / executable sha /
-# canonical sbatch sha) is write-once, so those provenance comparisons stay
-# mismatched forever after a break.  Cannot ride EXTRA_WARPX_ARGS -- rrea.*
-# is a protected prefix there.
+# Continuation-epoch escalation. Setting the REASON
+# arms a break restart: engine, MPI-layout or physics changes are recorded as
+# deviations instead of aborting.
+# Cannot ride EXTRA_WARPX_ARGS -- rrea.* is a protected prefix there.
 if [[ -n "${PROFILED_VIDEO_RESTART_EPOCH_REASON:-}" ]]; then
     CAPTURE_ARGS+=(
         --restart-epoch-break
         --restart-epoch-reason "${PROFILED_VIDEO_RESTART_EPOCH_REASON}"
     )
 fi
-if [[ "${PROFILED_VIDEO_RESTART_EPOCH_ACK:-0}" == "1" ]]; then
-    CAPTURE_ARGS+=(--restart-epoch-acknowledged)
-fi
 # adaptive_resample_v1 population control.  The target comes from the
 # SINGLE source config/rrea_defaults.json; do not override it here except
 # with PROFILED_VIDEO_POPULATION_TARGET=0 to disable control entirely
-# (the strict C&D campaign).  Strict-matched across restart legs.
+# (the strict C&D campaign).  Strict-matched across restarts.
 if [[ -n "${PROFILED_VIDEO_POPULATION_TARGET:-}" ]]; then
     CAPTURE_ARGS+=(--population-target-electron-macros "${PROFILED_VIDEO_POPULATION_TARGET}")
 fi
@@ -542,7 +452,7 @@ ROTATE_PID=$!
 "${PYTHON_BIN}" "${CAPTURE_ARGS[@]}"
 
 stop_rotator
-# Leg finished cleanly: prune scratch to the single newest COMPLETE
+# Job finished cleanly: prune scratch to the single newest COMPLETE
 # checkpoint (keep-only-last rule; the marker filter also drops any
 # incomplete newer dir so an incomplete chk can never be the survivor).
 mapfile -t FINAL_CHKS < <(find "${OUT}" -maxdepth 1 -type d -name 'chk*' 2>/dev/null | grep -E '/chk[0-9]+$' | sort -V)
@@ -552,8 +462,8 @@ for c in "${FINAL_CHKS[@]}"; do
 done
 for old in "${FINAL_CHKS[@]}"; do
     if [[ "${old}" != "${KEEP_CHK}" ]]; then
-        { rm -rf "${old}" && echo "post-leg prune: removed ${old}"; } \
-            || echo "WARNING: post-leg prune failed to remove ${old}" >&2
+        { rm -rf "${old}" && echo "post-run prune: removed ${old}"; } \
+            || echo "WARNING: post-run prune failed to remove ${old}" >&2
     fi
 done
 find "${OUT}" -maxdepth 1 -type d -name 'chk*.old.*' -exec rm -rf {} + 2>/dev/null || true
@@ -586,34 +496,18 @@ else
         --exclude='diags' \
         -czf "${ARCHIVE}" capture
 fi
-sha256sum "${ARCHIVE}" | tee "${ARCHIVE}.sha256"
 du -h "${ARCHIVE}"
 
-# Whole-job finalization marker (round-4 review fix 2026-07-19): written
-# ONLY after the stream checks and the archive + checksum all succeeded
-# (set -e guarantees ordering). The chained-leg no-op guard requires this
-# marker, so a leg that dies during finalization is retried rather than
-# mistaken for complete (the driver summary alone only proves the ENGINE
-# exited cleanly).
-ARCHIVE_SHA=$(cut -d' ' -f1 "${ARCHIVE}.sha256")
-shopt -s nullglob
-COMMAND_ATTEMPTS=("${CAPTURE_OUT}"/command_attempts/attempt_*.json)
-if (( ${#COMMAND_ATTEMPTS[@]} == 0 )); then
-    echo "cannot finalize: no immutable command-attempt record" >&2
-    exit 1
-fi
-LATEST_ATTEMPT=$(printf '%s\n' "${COMMAND_ATTEMPTS[@]}" | sort -V | tail -n 1)
-LATEST_ATTEMPT_SHA=$(sha256sum "${LATEST_ATTEMPT}" | cut -d' ' -f1)
-printf '{"format": "rrea_run_finalized_v2", "job_id": "%s", "finalized_utc": "%s", "archive": "%s", "archive_sha256": "%s", "attempt_record": "%s", "attempt_record_sha256": "%s"}\n' \
+# The final marker is written only after stream checks and archive creation.
+printf '{"format": "rrea_run_finalized_v2", "job_id": "%s", "finalized_utc": "%s", "archive": "%s"}\n' \
     "${SLURM_JOB_ID:-manual}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-    "${ARCHIVE}" "${ARCHIVE_SHA}" "$(basename "${LATEST_ATTEMPT}")" \
-    "${LATEST_ATTEMPT_SHA}" > "${CAPTURE_OUT}/run_finalized.json"
+    "${ARCHIVE}" > "${CAPTURE_OUT}/run_finalized.json"
 echo "finalization marker written: ${CAPTURE_OUT}/run_finalized.json"
 
 ln -sfn "${PERMANENT_OUT}" "${REMOTE_ROOT}/runs/profiled_video_schema6_latest"
 du -sh "${PERMANENT_OUT}" || true
 find "${PERMANENT_OUT}" -type f | wc -l || true
 date
-echo "profiled schema-6/video-v3 scratch output: ${OUT}"
-echo "profiled schema-6/video-v3 staged output: ${PERMANENT_OUT}"
+echo "profiled schema-6 scratch output: ${OUT}"
+echo "profiled schema-6 staged output: ${PERMANENT_OUT}"
 echo "re-render archive: ${ARCHIVE}"

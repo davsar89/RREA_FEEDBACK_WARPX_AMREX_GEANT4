@@ -3,13 +3,16 @@
 This directory contains the checked-in atmosphere and electric-field profiles
 used by production captures and Coleman-Dwyer comparisons.
 
-The simulation coordinate is:
+The simulation coordinate follows `capture_defaults` in
+`config/rrea_defaults.json`:
 
 ```text
-altitude_m = 9000 + z_m
-z = 0 m      -> 9 km MSL
-z = 5000 m   -> 14 km MSL
+altitude_m = altitude_at_z0_m + z_m
 ```
+
+The field CSV spans 4.0-16.2 km MSL and is zero above 13.7 km by data (the
+loader returns zero outside its range); the density CSV spans 0-20 km. The
+capture driver resolves and audits the configured domain against these profiles.
 
 Required CSV files:
 

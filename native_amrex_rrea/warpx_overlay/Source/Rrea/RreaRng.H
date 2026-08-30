@@ -58,8 +58,7 @@ enum class RreaRngChannel : std::uint64_t {
     PositronGsFewCount = 96,
     PositronGsFewScatter = 97,
     PositronGsFewAzimuth = 98,
-    // photon_transport_fix_2026_07/photon_interaction_point (FIX-4A): a fresh
-    // uniform placing the interaction within the selected sub-step so secondaries
+    // A fresh uniform places the interaction within the selected sub-step so secondaries
     // spawn at the true interaction point, not at end-of-step.  Keyed
     // {seed, rng_particle_id, step, selected_subcycle, PhotonInteractionFraction}.
     PhotonInteractionFraction = 99,
@@ -69,20 +68,15 @@ enum class RreaRngChannel : std::uint64_t {
     PositronBhabhaFraction = 104,
     PositronBremsFraction = 105,
     PositronAnnihilationFraction = 106,
-    // Charged competing-hazard transport. These append-only streams
-    // replace the independent per-channel Bernoulli/location draws above.  The
-    // historical event/fraction ids remain reserved so no existing numerical
-    // channel is ever reassigned.
+    // Charged competing-hazard transport. Earlier channel ids remain reserved
+    // so no numerical stream is reassigned.
     ElectronCompetingOpticalDepth = 107,
     ElectronCompetingChannel = 108,
     PositronCompetingOpticalDepth = 109,
     PositronCompetingChannel = 110,
-    // adaptive_resample_v1 (2026-07-17): step-boundary population control.
-    // One uniform per macro per thin round, keyed
-    // {seed, rng_particle_id, step, round, AdaptiveResampleRoulette};
-    // rank-order invariant like every other channel.  Append-only.
+    // Reserved retired roulette id; CIC-conserving resampling uses 131--132.
     AdaptiveResampleRoulette = 111,
-    // dt_fix_2026_07: newborn residual-advance GS elastic streams.  The child
+    // Newborn residual-advance GS elastic streams. The child
     // has no AMReX id until AddNParticles, so these streams are keyed on the
     // original tracked root and the checked 52-bit transient index packed by
     // RreaTryPackTransientRngIndex.  Append-only.
@@ -96,13 +90,10 @@ enum class RreaRngChannel : std::uint64_t {
     NewbornPositronGsFewCount = 119,
     NewbornPositronGsFewScatter = 120,
     NewbornPositronGsFewAzimuth = 121,
-    // repeated_hazard_newborn_residual_2026_07: first and subsequent optical
-    // depth/channel draws for every transient newborn.  These ids were
-    // explicitly reserved for this upgrade and are now consumed as designed.
+    // Optical-depth and channel draws for transient newborns.
     NewbornCompetingOpticalDepth = 122,
     NewbornCompetingChannel = 123,
-    // Repeated live-parent hazards use append-only channels; first-event
-    // streams above remain numerically unchanged.
+    // Continuation hazards are disjoint from the first-event streams.
     ElectronContinuationOpticalDepth = 124,
     ElectronContinuationChannel = 125,
     PositronContinuationOpticalDepth = 126,
@@ -110,9 +101,14 @@ enum class RreaRngChannel : std::uint64_t {
     PhotonContinuationOpticalDepth = 128,
     PhotonContinuationChannel = 129,
 
-    // The Bhabha azimuth previously reused PositronBhabhaEnergy, kept
-    // collision-free only by index offsets; it now owns its channel.
+    // Dedicated Bhabha azimuth channel, disjoint from the energy draw.
     PositronBhabhaAzimuth = 130,
+    // CIC-conserving adaptive resampling.  Electron and positron reductions
+    // own distinct append-only channels so equal AMReX ids cannot correlate
+    // the two species.  Keyed {seed, stable_group_id, step, reduction_index,
+    // species channel}.
+    AdaptiveResampleCicElectron = 131,
+    AdaptiveResampleCicPositron = 132,
 };
 
 class RreaRng {
@@ -122,42 +118,28 @@ public:
     static double Uniform01(RreaRngKey key) noexcept;
 };
 
-// The population-ceiling roulette's per-particle decision, extracted
-// header-inline so the native smoke can pin it -- it previously lived only
-// inside a WarpX member function, where no test could reach it, and a biased
-// roulette silently corrupts the very avalanche population Coleman-Dwyer
-// measures.
-//
-// Plain Horvitz-Thompson: each macro survives with p = 1/2 and a survivor's
-// weight is boosted w -> w/p = 2w, so E[w'] = w PER PARTICLE and every
-// weight-sum observable keeps its expectation exactly, with no orphan
-// mechanism.  The kill decision deliberately depends only on the RNG key,
-// never on the weight.  A population ceiling must roulette down, never
-// abort; this is the entire per-particle rule the coupling's thin rounds
-// apply.
-struct RreaRouletteOutcome {
-    bool kill = false;
-    double boosted_weight = 0.0;  // 2w for a survivor, 0 for a kill
+enum class RreaAdaptiveResampleSpecies : std::uint64_t {
+    Electron = 0,
+    Positron = 1,
 };
 
-[[nodiscard]] inline RreaRouletteOutcome RreaAdaptiveResampleRouletteOutcome(
+[[nodiscard]] inline double RreaAdaptiveResampleCicUniform(
     std::uint64_t rng_seed,
-    std::uint64_t rng_particle_id,
+    std::uint64_t stable_group_id,
     std::uint64_t step,
-    std::uint64_t thin_round,
-    double weight) noexcept
+    std::uint64_t reduction_index,
+    RreaAdaptiveResampleSpecies species) noexcept
 {
-    double const u = RreaRng::Uniform01(RreaRngKey{
+    RreaRngChannel const channel =
+        species == RreaAdaptiveResampleSpecies::Electron
+            ? RreaRngChannel::AdaptiveResampleCicElectron
+            : RreaRngChannel::AdaptiveResampleCicPositron;
+    return RreaRng::Uniform01(RreaRngKey{
         rng_seed,
-        rng_particle_id,
+        stable_group_id,
         step,
-        thin_round,
-        static_cast<std::uint64_t>(
-            RreaRngChannel::AdaptiveResampleRoulette)});
-    RreaRouletteOutcome outcome;
-    outcome.kill = u < 0.5;
-    outcome.boosted_weight = outcome.kill ? 0.0 : 2.0 * weight;
-    return outcome;
+        reduction_index,
+        static_cast<std::uint64_t>(channel)});
 }
 
 // The population controller's action selector, extracted header-inline so

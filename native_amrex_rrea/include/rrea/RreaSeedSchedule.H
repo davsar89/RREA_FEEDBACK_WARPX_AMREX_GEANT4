@@ -26,9 +26,7 @@ namespace rrea {
 // schedule validates under one reading and injects under the other.
 constexpr amrex::Real RreaSeedDirectionHintMaxMPerS = amrex::Real(1.0e6);
 
-// Extracted header-inline from the coupling TU (2026-07-26) so the native
-// smoke can pin it -- pinned via the exact u(rest/4) == 3c/4 identity and
-// closure through the validator's inverse algebra.
+// Pinned by u(rest/4) == 3c/4 and the validator's inverse algebra.
 [[nodiscard]] inline amrex::Real RreaElectronProperVelocityFromKineticEv(
     amrex::Real kinetic_energy_eV) noexcept
 {
@@ -92,9 +90,16 @@ enum class RreaSeedWindowClass { SkipStale, Inject, BeyondWindow };
     return RreaSeedWindowClass::Inject;
 }
 
+// Seed species ids carried by the optional species_id CSV column (absent
+// means electron).  Positrons share the electron rest mass, so the proper
+// velocity and momentum primitives above apply to both.
+constexpr int RreaSeedSpeciesElectron = 1;
+constexpr int RreaSeedSpeciesPositron = 2;
+
 struct RreaSeedEvent {
     std::string case_id;
     int macro_index = -1;
+    int species_id = RreaSeedSpeciesElectron;
     amrex::Real time_s = 0.0;
     amrex::Real x_m = 0.0;
     amrex::Real y_m = 0.0;
@@ -121,13 +126,11 @@ public:
     [[nodiscard]] bool Empty() const noexcept;
     [[nodiscard]] std::size_t Size() const noexcept;
     [[nodiscard]] std::string const& Path() const noexcept;
-    [[nodiscard]] std::string const& Sha256() const noexcept;
     [[nodiscard]] RreaSeedEvent const& Event(std::size_t index) const;
 
 private:
     std::string m_path;
     std::string m_case_id;
-    std::string m_sha256;
     amrex::Vector<RreaSeedEvent> m_events;
 };
 

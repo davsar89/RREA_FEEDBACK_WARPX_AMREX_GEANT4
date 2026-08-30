@@ -6,16 +6,15 @@
 
 namespace rrea {
 
-// Deterministic uniform expansion for rejection samplers (2026-07 Geant4 photon
-// migration, RNG policy). Some samplers receive a fixed number of pre-drawn
-// RreaRng uniforms as arguments; a rejection loop needs an
+// Deterministic uniform expansion for rejection samplers. Some samplers receive
+// fixed pre-drawn RreaRng uniforms; a rejection loop needs an
 // unbounded number.  This stream is seeded from the IEEE-754 bit
 // patterns of the two pre-drawn uniforms (via std::memcpy -- portable, no
 // std::bit_cast), so results are bit-reproducible for a fixed
 // (seed, particle, step, subcycle) key across compilers/platforms.
 //
 // Policy: the FIRST proposal round of a rejection loop consumes the pre-drawn
-// uniforms directly (so single-round events keep today's RNG provenance); only
+// uniforms directly (so single-round events keep the caller's RNG draws); only
 // later rounds -- and any accept draw -- pull from this stream.  With splitmix64
 // mixing, an accept draw that is a deterministic hash of the proposal draws is
 // statistically benign (the Tier-2 CDF-gap comparator is the guard).

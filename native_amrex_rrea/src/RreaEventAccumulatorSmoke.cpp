@@ -1,7 +1,6 @@
-// Deposit-routing smoke for RreaEventAccumulator (offrank_event_deposit_fix,
-// hardened 2026-07-10: beyond-ghost deposits are deferred and routed exactly
-// to the owning cell in one deterministic global order instead of being
-// clamped into a wrong local cell).
+// Deposit-routing smoke for RreaEventAccumulator. Beyond-ghost deposits are
+// deferred and routed to the owning cell in one deterministic global order;
+// they are never clamped into a local cell.
 //
 // The smoke runs at ANY MPI rank count and asserts bitwise the SAME per-cell
 // values against an analytic expectation that is independent of the layout:
@@ -18,6 +17,7 @@
 // MPI_Allgather/MPI_Allgatherv routing collective itself.
 
 #include "rrea/RreaEventAccumulator.H"
+#include "rrea/RreaSmokeRequire.H"
 
 #include <AMReX.H>
 #include <AMReX_BoxArray.H>
@@ -158,12 +158,7 @@ amrex::MultiFab const& field_by_id(
     throw std::runtime_error("unknown smoke field id");
 }
 
-void require(bool condition, std::string const& message)
-{
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
+using rrea::smoke::require;
 
 // Compares every locally-owned valid cell of every field against the exact
 // analytic expectation and requires the mismatch count to be globally zero.

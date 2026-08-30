@@ -342,20 +342,20 @@ int main()
             check_piece_partition(path, 3, "periodic radial clipped multiwrap");
         }
         {
-            // A Compton scatter before an old absorbing-boundary exit gets
+            // A Compton scatter before the incident absorbing-boundary exit gets
             // the unused distance from the complete push, not merely the
-            // old in-domain remainder.  An inward scatter can therefore
+            // incident in-domain remainder. An inward scatter can therefore
             // remain in the domain for the rest of the timestep.
-            auto const old_path = rrea::ClipRzTransportPath(
+            auto const incident_path = rrea::ClipRzTransportPath(
                 0.5, 0.0, 0.5, 0.5, 0.0, 1.5,
                 0.0, 1.0, 0.0, 1.0);
-            close(old_path.full_length_m, 1.0, 1.0e-14,
-                "Compton old full path");
-            close(old_path.in_domain_length_m, 0.5, 1.0e-14,
-                "Compton old clipped path");
+            close(incident_path.full_length_m, 1.0, 1.0e-14,
+                "Compton incident full path");
+            close(incident_path.in_domain_length_m, 0.5, 1.0e-14,
+                "Compton incident clipped path");
             double const interaction_distance = 0.25;
             double const unused_full_distance =
-                old_path.full_length_m - interaction_distance;
+                incident_path.full_length_m - interaction_distance;
             auto const continuation = rrea::ClipRzTransportPath(
                 0.5, 0.0, 0.75,
                 0.5, 0.0, 0.75 - unused_full_distance,
@@ -364,7 +364,7 @@ int main()
                 "Compton inward continuation distance");
             if (continuation.exits_domain) {
                 throw std::runtime_error(
-                    "inward Compton continuation inherited the old escape");
+                    "inward Compton continuation inherited the incident escape");
             }
         }
         {

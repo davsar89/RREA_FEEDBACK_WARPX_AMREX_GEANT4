@@ -11,8 +11,8 @@
 
 namespace rrea::warpx {
 
-// restart_epoch_2026_08: how one rank-local registry field maps onto a
-// different rank count.  The classification rule is semantic, not syntactic:
+// How one rank-local registry field maps onto a different rank count. The
+// classification rule is semantic, not syntactic:
 // anything produced by (or after) an MPI collective is Replicated -- identical
 // on every rank, so summing it across a fold would double-count a global.
 // Rank-local partial accumulators whose only consumer is a global sum are Sum;
@@ -46,7 +46,7 @@ inline bool RreaFoldBitsEqual(T const& a, T const& b)
 // Map saved_nprocs stored rows onto current_nprocs ranks and emit the row for
 // rank my_rank.  Row r contributes to rank r % current_nprocs, which is the
 // identity permutation when the counts match, so a same-count fold reproduces
-// the historical slice exactly.  Replicated fields are verified bit-identical
+// the stored slice exactly. Replicated fields are verified bit-identical
 // across every stored row first -- the misclassification tripwire -- and a Sum
 // that wraps (integral) or leaves the finite range (floating) is an error, so
 // a wrong fold can never restore silently.

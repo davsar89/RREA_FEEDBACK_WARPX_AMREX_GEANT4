@@ -1,4 +1,5 @@
 #include "rrea/RreaFieldGatherStencil.H"
+#include "rrea/RreaSmokeRequire.H"
 
 #include <AMReX.H>
 #include <AMReX_BoxArray.H>
@@ -19,28 +20,14 @@
 
 namespace {
 
-void require(bool condition, std::string const& message)
-{
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
-
-void require_close(double actual, double expected, std::string const& label)
-{
-    double const scale = std::max({1.0, std::abs(actual), std::abs(expected)});
-    double const tolerance = 64.0 * std::numeric_limits<double>::epsilon() * scale;
-    require(
-        std::abs(actual - expected) <= tolerance,
-        label + " mismatch: actual=" + std::to_string(actual)
-            + " expected=" + std::to_string(expected));
-}
+using rrea::smoke::require;
+using rrea::smoke::require_close;
 
 // C&D plane -> bracketing-rows mapping.  Independent references: exact
 // hand-stated outcomes at cell centers and midpoints, and edge clamping to
 // (edge, edge, 0).  The fractional coordinate itself is the already-pinned
 // RreaCellCenteredGatherIndexCoordinate, so the two call sites (field
-// gather, plane flux) now share one tested mapping.
+// gather, plane flux) share one tested mapping.
 void exercise_axial_plane_interpolation()
 {
     using rrea::RreaAxialPlaneInterpolationFor;
@@ -172,6 +159,16 @@ void exercise_gather_stencil_build()
         "bilinear does not reproduce a linear field exactly");
 }
 
+void exercise_radial_vector_parity()
+{
+    require(rrea::RreaOddRadialAxisScale(0.0, 0.0, 5.0) == 0.0,
+        "odd Er must vanish on axis");
+    require(rrea::RreaOddRadialAxisScale(1.25, 0.0, 5.0) == 0.5,
+        "odd Er must continue linearly inside the first half-cell");
+    require(rrea::RreaOddRadialAxisScale(2.5, 0.0, 5.0) == 1.0,
+        "odd Er must reproduce the first cell-centre value");
+}
+
 void run_smoke()
 {
 #if (AMREX_SPACEDIM < 2)
@@ -188,6 +185,7 @@ void run_smoke()
     exercise_axial_plane_interpolation();
     exercise_core_annulus_area();
     exercise_gather_stencil_build();
+    exercise_radial_vector_parity();
     amrex::IntVect lo(0);
     amrex::IntVect hi(0);
     hi[0] = 0;

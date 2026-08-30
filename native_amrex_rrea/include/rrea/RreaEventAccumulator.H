@@ -81,14 +81,10 @@ public:
     amrex::MultiFab const& IonizationEventCount(int lev) const;
     amrex::MultiFab const& EnergyLossDensityEvPerM3(int lev) const;
 
-    // offrank_event_deposit_fix (EM/fluid review 2026-07, hardened 2026-07-10):
-    // rank-LOCAL counters of order-1 recipient-cell contributions that missed
-    // every local valid box.
+    // Rank-local counters for order-1 contributions missing every valid box.
     // ghost = landed in a grow cell and was routed to the owner by the
     // SumBoundary in NormalizeAndSync; clamp-counter = beyond even the grown
-    // boxes and DEFERRED for exact collective routing to the true owning cell
-    // in FlushDeferredOffboxDeposits (deposits are never clamped into a wrong
-    // local cell any more; the counter keeps its checkpoint slot and name).
+    // boxes and deferred for collective routing to the true owning cell.
     std::uint64_t OffrankGhostDepositCount() const noexcept
     {
         return m_offrank_ghost_deposit_count;

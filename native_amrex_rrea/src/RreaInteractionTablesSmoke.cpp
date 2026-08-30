@@ -1,4 +1,5 @@
 #include "rrea/RreaInteractionTables.H"
+#include "rrea/RreaSmokeRequire.H"
 
 #include <AMReX.H>
 
@@ -11,22 +12,14 @@
 
 namespace {
 
-void require_close(double actual, double expected, double reltol, std::string const& label)
-{
-    double const denom = std::max(std::abs(expected), 1.0);
-    if (std::abs(actual - expected) / denom > reltol) {
-        throw std::runtime_error(
-            label + " mismatch: expected " + std::to_string(expected)
-            + " got " + std::to_string(actual));
-    }
-}
+using rrea::smoke::require_close_rel;
 
 }  // namespace
 
 int main(int argc, char** argv)
 {
     if (argc != 2) {
-        std::cerr << "usage: rrea_interaction_tables_smoke <manifest.json>\n";
+        std::cerr << "usage: rrea_interaction_tables_smoke <transport_physics.json>\n";
         return EXIT_FAILURE;
     }
     try {
@@ -40,9 +33,9 @@ int main(int argc, char** argv)
             rate.extrapolation = "forbidden";
             rate.energy_eV = {1.0e3, 1.0e4, 1.0e5};
             rate.values = {0.0, 1.0, 100.0};
-            require_close(rate.Interpolate(1.0e3), 0.0, 0.0, "threshold exact zero");
-            require_close(rate.Interpolate(1.0e5), 100.0, 0.0, "upper exact endpoint");
-            require_close(
+            require_close_rel(rate.Interpolate(1.0e3), 0.0, 0.0, "threshold exact zero");
+            require_close_rel(rate.Interpolate(1.0e5), 100.0, 0.0, "upper exact endpoint");
+            require_close_rel(
                 rate.Interpolate(std::sqrt(1.0e4 * 1.0e5)),
                 10.0,
                 1.0e-12,
@@ -91,9 +84,9 @@ int main(int argc, char** argv)
         tables.Load(argv[1]);
         // Load() throws on every failure path, so Loaded() only restates
         // SchemaVersion()'s one bit.
-        if (tables.SchemaVersion() != 6 || tables.ManifestSha256().empty()) {
+        if (tables.SchemaVersion() != 6) {
             throw std::runtime_error(
-                "smoke did not load production schema 6 with a manifest hash");
+                "smoke did not load production schema 6 with a semantic configuration");
         }
         // Production Goudsmit-Saunderson elastic + positron brems load test.
         double const lam_e = tables.ElasticMeanFreePath(false, 1.0e6, 1.0);
@@ -115,11 +108,6 @@ int main(int argc, char** argv)
         double const pk_hi = tables.SamplePositronBremsstrahlungPhotonEnergy(1.0e7, 0.9);
         if (!(pk_hi >= pk_lo && pk_lo > 0.0)) {
             throw std::runtime_error("production positron brems CDF not increasing");
-        }
-        if (tables.TableSha256s().size() != 26U) {
-            throw std::runtime_error(
-                "production loader table SHA256 count changed: "
-                + std::to_string(tables.TableSha256s().size()));
         }
         // Both empirical pair channels must return valid states above their
         // thresholds.  (The kinetic ledger closure is producer-guaranteed by
@@ -157,8 +145,7 @@ int main(int argc, char** argv)
                     "production Compton inverse-length window minimum is not positive");
             }
         }
-        std::cout << "rrea_interaction_tables_smoke passed manifest_sha256="
-                  << tables.ManifestSha256() << "\n";
+        std::cout << "rrea_interaction_tables_smoke passed\n";
     } catch (std::exception const& exc) {
         std::cerr << "rrea_interaction_tables_smoke failed: " << exc.what() << "\n";
         return EXIT_FAILURE;

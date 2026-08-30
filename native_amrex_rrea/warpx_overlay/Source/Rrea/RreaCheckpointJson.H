@@ -1,18 +1,11 @@
 #ifndef RREA_CHECKPOINT_JSON_H
 #define RREA_CHECKPOINT_JSON_H
 
-// The checkpoint sidecar JSON scanners, extracted header-inline from the
-// coupling's anonymous namespace so the native smoke can pin them -- they
-// are the SOLE parsers behind every fail-closed restart identity gate
-// (executable/rank-state/manifest digests, the required-metadata field
-// list, and the expected-literal comparisons in ReadMetadata).
-//
-// They are deliberately substring SCANNERS, not JSON parsers: no nesting,
-// no object boundaries, silent empty-string returns on malformed input.
-// Their exact behavior -- including the divergences from real JSON -- is
-// characterization-locked in RreaCheckpointJsonSmoke.cpp; do not change
-// it without updating those locks deliberately, because every change here
-// changes what a restart accepts.
+// Shared bounded scanners for the flat checkpoint-sidecar JSON written by the
+// engine. They are deliberately not general JSON parsers: no nesting or object
+// traversal is supported, and malformed or missing scalar values return an
+// empty result that the checkpoint reader rejects. The native smoke pins the
+// accepted flat syntax.
 
 #include <cctype>
 #include <cstddef>

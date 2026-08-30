@@ -45,6 +45,19 @@ inline amrex::IntVect RreaFieldGatherIndex2D(int i, int j) noexcept
     return index;
 }
 
+// Odd-vector continuation from the first cell centre to the RZ axis.
+[[nodiscard]] inline amrex::Real RreaOddRadialAxisScale(
+    amrex::Real r_m, amrex::Real prob_lo_r_m, amrex::Real dr_m) noexcept
+{
+    amrex::Real const first_center = prob_lo_r_m + amrex::Real(0.5) * dr_m;
+    if (r_m >= first_center) {
+        return amrex::Real(1.0);
+    }
+    return std::max(
+        amrex::Real(0.0),
+        (r_m - prob_lo_r_m) / (amrex::Real(0.5) * dr_m));
+}
+
 inline bool RreaFieldGatherStencilFitsFab(
     amrex::Box const& fab_box,
     RreaFieldGatherStencil2D const& stencil) noexcept

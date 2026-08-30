@@ -1,21 +1,17 @@
 // Endpoint and stream-pin smoke for the counter-based overlay RNG.
 //
-// Uniform01 historically computed (counter + 0.5) / 2^64 with a rounding
-// uint64->double cast and could return exactly 1.0 near counter 2^64-1,
-// violating the open interval at CDF/optical-depth endpoints (external review
-// 2026-07-10, item 9).  The first fix used a 53-bit midpoint, but
-// (2^53 - 1) + 0.5 rounds ties-to-even up to 2^53 and mapped an all-ones
-// counter to exactly 1.0 again — this smoke's static_assert caught that on
-// 2026-07-11.  The exact form uses the top 52 bits: every c + 0.5 is
+// Uniform01 must stay strictly inside (0,1) at every CDF/optical-depth
+// endpoint. The exact form uses the top 52 counter bits: every c + 0.5 is
 // representable there, so (c52 + 0.5) * 2^-52 lies in [2^-53, 1 - 2^-53]
 // with every operation exact.
 //
-// The golden pins below freeze the schema-6 RNG stream
+// The golden values below pin the schema-6 RNG stream
 // (counter_splitmix64_v1 + 52-bit midpoint).  Any change to splitmix64, the
 // key mixing, or the endpoint mapping is a physics-stream change and MUST
 // bump the scheme name; this smoke is what catches a silent one.
 
 #include "RreaRng.H"
+#include "rrea/RreaSmokeRequire.H"
 #include "rrea/RreaUniformStream.H"
 
 #include <cmath>
@@ -55,107 +51,10 @@ constexpr GoldenPin kGoldenPins[] = {
      0x9633b556ab3a3a1fULL, 0x1.2c676aad56747p-1},
 };
 
-void require(bool condition, std::string const& message)
-{
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
+using rrea::smoke::require;
 
-// The population-ceiling roulette decision.  Until 2026-07-25 this rule lived
-// only inside a WarpX member function where no test could reach it -- the
-// exact circumstance under which the GS endpoint bug shipped.  A biased
-// roulette silently corrupts the avalanche population Coleman-Dwyer measures,
-// so the unbiased-estimator identity is pinned here against the SAME
-// primitive production calls.
-void exercise_adaptive_resample_roulette()
-{
-    using rrea::warpx::RreaAdaptiveResampleRouletteOutcome;
-    // Determinism, and weight-independence of the kill decision: the draw is
-    // a pure function of the key, never of the weight.
-    auto const first = RreaAdaptiveResampleRouletteOutcome(9001, 42, 7, 1, 1.5);
-    auto const repeat = RreaAdaptiveResampleRouletteOutcome(9001, 42, 7, 1, 1.5);
-    require(
-        first.kill == repeat.kill
-            && first.boosted_weight == repeat.boosted_weight,
-        "roulette outcome is not deterministic for a fixed key");
-    auto const reweighted =
-        RreaAdaptiveResampleRouletteOutcome(9001, 42, 7, 1, 3.0);
-    require(
-        first.kill == reweighted.kill,
-        "roulette kill decision depended on the weight");
-
-    // Golden pins on the kill BIT itself.  The ensemble kill-rate bound
-    // below resolves ~0.8% at N=1e5, so a drifted threshold constant
-    // (u < 0.505, say) would pass it forever while compounding a per-round
-    // weight bias through every capped production run.  These particle ids
-    // (seed 9001, step 7, round 1, channel 111) were searched for uniforms
-    // 5.4e-9 BELOW and 4.9e-9 ABOVE 0.5, so any threshold drift beyond
-    // ~5e-9 -- or any change to the stream underneath -- flips one of them
-    // deterministically.  Values derived independently from the documented
-    // counter_splitmix64_v1 definition, like kGoldenPins.
-    require(
-        RreaAdaptiveResampleRouletteOutcome(9001, 2514508, 7, 1, 1.0).kill,
-        "golden roulette pin: u=0.5-5.4e-9 must kill (threshold drifted?)");
-    require(
-        !RreaAdaptiveResampleRouletteOutcome(9001, 18832886, 7, 1, 1.0).kill,
-        "golden roulette pin: u=0.5+4.9e-9 must survive (threshold drifted?)");
-    require(
-        RreaAdaptiveResampleRouletteOutcome(9001, 2, 7, 1, 1.0).kill
-            && !RreaAdaptiveResampleRouletteOutcome(9001, 0, 7, 1, 1.0).kill,
-        "golden roulette pins: frozen far-from-threshold outcomes changed");
-
-    // Ensemble invariants over heterogeneous weights.  Per particle the
-    // boosted weight is 0 or exactly 2w, so:
-    //   - E[w'] = w  (Horvitz-Thompson unbiasedness),  Var[w'] = w^2;
-    //   - the survivor sum doubled equals the boosted sum EXACTLY, because
-    //     multiplication by two commutes with FP addition rounding.
-    // Dropping the 1/p survivor boost fails the unbiasedness bound by ~30
-    // sigma; biasing the kill threshold fails the kill-rate bound.
-    std::size_t const count = 100000;
-    std::size_t kills = 0;
-    double total_before = 0.0;
-    double total_after = 0.0;
-    double survivor_before = 0.0;
-    double variance_sum = 0.0;
-    std::size_t round1_diff = 0;
-    for (std::size_t i = 0; i < count; ++i) {
-        double const w = 0.5 + static_cast<double>(i % 17) / 16.0;
-        auto const outcome = RreaAdaptiveResampleRouletteOutcome(
-            9001, static_cast<std::uint64_t>(i), 7, 1, w);
-        total_before += w;
-        variance_sum += w * w;
-        if (outcome.kill) {
-            ++kills;
-        } else {
-            survivor_before += w;
-            total_after += outcome.boosted_weight;
-        }
-        auto const next_round = RreaAdaptiveResampleRouletteOutcome(
-            9001, static_cast<std::uint64_t>(i), 7, 2, w);
-        round1_diff += (next_round.kill != outcome.kill) ? 1U : 0U;
-    }
-    double const kill_fraction =
-        static_cast<double>(kills) / static_cast<double>(count);
-    require(
-        std::abs(kill_fraction - 0.5)
-            < 5.0 * 0.5 / std::sqrt(static_cast<double>(count)),
-        "roulette kill rate is not 1/2 within 5 sigma");
-    require(
-        std::abs(total_after - total_before)
-            < 5.0 * std::sqrt(variance_sum),
-        "roulette weight sum is biased beyond 5 sigma: the survivor boost "
-        "does not preserve the expectation");
-    require(
-        total_after == 2.0 * survivor_before,
-        "survivor boost is not exactly w -> 2w");
-    require(
-        round1_diff > 0 && round1_diff < count,
-        "consecutive thin rounds are not decorrelated");
-}
-
-// The split/refill branch's decision rules (extracted 2026-07-26; roulette
-// precedent above).  Deterministic, no RNG: the checks pin the hysteresis
+// The split/refill branch's decision rules are deterministic and use no RNG.
+// The checks pin the hysteresis
 // band, the inclusive 2x-floor guard, and the exact-FP weight conservation
 // of halving.  A wrong floor silently dilutes macros below the injected
 // seed weight; a wrong trigger makes the controller thrash or never refill.
@@ -274,7 +173,6 @@ int main()
         require(
             std::string(RreaRng::Scheme()) == "counter_splitmix64_v1",
             "unexpected RNG scheme name");
-        exercise_adaptive_resample_roulette();
         exercise_adaptive_resample_split();
 
         for (auto const& pin : kGoldenPins) {

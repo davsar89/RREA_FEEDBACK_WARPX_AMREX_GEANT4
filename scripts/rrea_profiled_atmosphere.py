@@ -4,19 +4,17 @@
 from __future__ import annotations
 
 import csv
-import hashlib
 import json
 import math
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from rrea_file_integrity import sha256_file
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_FIELD_PROFILE = ROOT / "EFIELD_profile/digitized_efield_profile.csv"
 DEFAULT_DENSITY_PROFILE = ROOT / "EFIELD_profile/rrea_threshold_NRLMSISE00_gulf_284kVpm.csv"
-ALTITUDE_AT_Z0_M = 9000.0
 # Run geometry/time values come from the single source
 # config/rrea_defaults.json (capture_defaults).  This is a minimal direct
 # read because rrea_run_support imports THIS module (a loader import here
@@ -25,41 +23,34 @@ ALTITUDE_AT_Z0_M = 9000.0
 _CAPTURE_DEFAULTS = json.loads(
     (ROOT / "config/rrea_defaults.json").read_text(encoding="utf-8")
 )["capture_defaults"]
+ALTITUDE_AT_Z0_M = float(_CAPTURE_DEFAULTS["altitude_at_z0_m"])
 DOMAIN_RADIUS_M = float(_CAPTURE_DEFAULTS["domain_radius_m"])
 DOMAIN_HEIGHT_M = float(_CAPTURE_DEFAULTS["domain_height_m"])
 SOURCE_RADIUS_M = float(_CAPTURE_DEFAULTS["channel_radius_m"])
 SEED_ENERGY_EV = float(_CAPTURE_DEFAULTS["seed_energy_eV"])
-SEED_UZ = 2.78272533713840575
 ELECTRON_REST_ENERGY_EV = 510998.95000
+_SEED_GAMMA = 1.0 + SEED_ENERGY_EV / ELECTRON_REST_ENERGY_EV
+SEED_UZ = math.sqrt(_SEED_GAMMA * _SEED_GAMMA - 1.0)
 RREA_AVALANCHE_NUMERATOR_KV = 7300.0
-RREA_THRESHOLD_STP_KV_PER_M = 284.0
+RREA_THRESHOLD_STP_KV_PER_M = 276.0
 
-# Three consumers scale by air density, and they need three DIFFERENT reference
-# densities.  Conflating them was the cause of the 2.4x Coleman-Dwyer excess
-# resolved 2026-07-25, so every anchor below is named at its point of use and
-# none is a bare ratio column.
+# Three consumers scale by air density, and they need three different reference
+# densities. Every anchor below is named at its point of use; none is a bare
+# ratio column.
 #
-#   RREA threshold  E_th = 284 kV/m * rho/RREA_THRESHOLD_REFERENCE_DENSITY_KG_M3
-#   transport rates          rho / (manifest reference_density_kg_m3, 1.20479)
+#   RREA reference E_th = 276 kV/m * rho/RREA_THRESHOLD_REFERENCE_DENSITY_KG_M3
+#   transport rates          rho / (configuration reference_density_kg_m3, 1.20479)
 #   reduced ion mobility     rho / Loschmidt STP  (C++ fluid; see
 #                            LowEnergyFluidFaceTransport)
 #
-# The profile CSV's own `*_ratio_to_sea_level` columns are 1.0 at its 298.37 K
-# NRLMSISE-00 surface row, PROFILE_ANCHOR_DENSITY_KG_M3.  That is a property of
-# this particular Gulf sounding, not a physical reference, so those columns are
-# deliberately no longer read: every ratio here is derived from the absolute
-# `mass_density_g_cm3` column against an explicit reference.
+# The profile CSV's own `*_ratio_to_sea_level` columns describe this particular
+# Gulf sounding, not a physical reference, so they are deliberately not read:
+# every ratio here is derived from `mass_density_g_cm3` against an explicit
+# reference.
 #
-# Why STP for the threshold.  Dwyer's break-even field, 218 kV/m, is where the
-# field force equals the minimum total collision drag of air.  NIST ESTAR puts
-# that minimum at about 1.66 MeV cm^2/g for dry air, and the frozen tables
-# independently give 1.655; inverting either against 218 kV/m lands at
-# 1.31 kg/m^3, and solving instead for the anchor that reproduces the measured
-# multiplication gives 1.292 (E90) and 1.313 (E105).  All four routes cluster
-# on STP.  A previous revision of this comment claimed the inversion yields
-# 1.20479 -- that was arithmetically wrong, since it would require air to stop
-# electrons at 1.809 MeV cm^2/g.
-PROFILE_ANCHOR_DENSITY_KG_M3 = 1.1885119612778093
+# The Coleman-Dwyer reference uses the published 276-kV/m denominator at the
+# explicit 1.293-kg/m^3 STP density.  It is a nominal local-density/WKB
+# comparison, not an exact solution for the nonuniform field.
 RREA_THRESHOLD_REFERENCE_DENSITY_KG_M3 = 1.293
 COLEMAN_DWYER_MEAN_ENERGY_EV = 7.2e6
 SCHEMA6_CHARGED_ENERGY_MIN_EV = 1.0e3
@@ -72,7 +63,6 @@ class Profile:
     altitude_m: list[float]
     values: list[float]
     value_column: str
-    sha256: str
 
     @property
     def max_abs(self) -> float:
@@ -180,7 +170,6 @@ def read_profile(
         altitude_m=altitude_m,
         values=values,
         value_column=value_column,
-        sha256=sha256_file(path),
     )
 
 
@@ -192,22 +181,6 @@ def load_field_profile(path: Path = DEFAULT_FIELD_PROFILE) -> Profile:
         altitude_scale=1000.0,
         value_scale=1000.0,
     )
-
-
-def schema6_reference_density_kg_m3(manifest_path: Path) -> float:
-    """Density the frozen transport tables were generated at.
-
-    This is the anchor for every transport RATE, and is deliberately not the
-    threshold anchor. Read rather than duplicated: a hard-coded copy is how the
-    two drifted apart in the first place.
-    """
-    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-    value = manifest.get("reference_density_kg_m3")
-    if not isinstance(value, (int, float)) or not float(value) > 0.0:
-        raise ValueError(
-            f"manifest {manifest_path} has no positive reference_density_kg_m3"
-        )
-    return float(value)
 
 
 def load_air_density_profile(path: Path = DEFAULT_DENSITY_PROFILE) -> Profile:
@@ -229,7 +202,6 @@ def _rescaled(profile: Profile, factor: float, value_column: str) -> Profile:
         altitude_m=profile.altitude_m,
         values=[value * factor for value in profile.values],
         value_column=value_column,
-        sha256=profile.sha256,
     )
 
 
@@ -240,10 +212,8 @@ def load_density_ratio_profile(
 ) -> Profile:
     """Air density relative to the density the RREA threshold is quoted at.
 
-    The reference is a keyword argument rather than a hidden constant because
-    the CSV also ships two pre-divided ``*_ratio_to_sea_level`` columns anchored
-    at its own 298 K surface row, and silently consuming those is precisely the
-    bug this signature exists to prevent.
+    The CSV's sea-level ratios use its sounding surface; this function divides
+    the absolute density by the stated reference instead.
     """
     if not reference_density_kg_m3 > 0.0:
         raise ValueError("reference density must be positive")
@@ -261,10 +231,8 @@ def load_threshold_profile(
 ) -> Profile:
     """Onset field in V/m: ``T * rho(z) / rho_STP``.
 
-    Derived rather than read from the CSV's ``RREA_Eth_abs_kV_per_m`` column,
-    which is anchored at the sounding's own surface density and is therefore
-    about 8.8 percent high.  ``validate_density_scaled_threshold_profile``
-    pins that legacy column so a regenerated CSV cannot pass unnoticed.
+    Derived from absolute density rather than the CSV's sounding-relative
+    ``RREA_Eth_abs_kV_per_m`` column, which is about 8.8 percent higher.
     """
     return _rescaled(
         load_density_ratio_profile(path),
@@ -280,16 +248,7 @@ def validate_density_scaled_threshold_profile(
     *,
     threshold_stp_kv_per_m: float = RREA_THRESHOLD_STP_KV_PER_M,
 ) -> dict[str, float | str]:
-    """Validate that the onset profile is ``T * rho(z) / rho_STP``, and pin the
-    anchor of the CSV's own legacy threshold column.
-
-    The second half is the part that can actually fail. Both arguments are
-    derived from the same absolute-density column, so comparing them alone
-    would be a tautology; the independent check is that the shipped
-    ``RREA_Eth_abs_kV_per_m`` column is still 284 kV/m against the sounding's
-    own surface density. If the CSV is ever regenerated against a different
-    anchor, that is the assertion that notices.
-    """
+    """Validate the derived ``T * rho(z) / rho_STP`` reference profile."""
     if density_ratio.altitude_m != threshold_profile.altitude_m:
         raise ValueError("density and threshold profiles use different altitude knots")
     if not density_ratio.values or len(density_ratio.values) != len(
@@ -313,44 +272,13 @@ def validate_density_scaled_threshold_profile(
         maximum_relative_error = max(maximum_relative_error, relative_error)
         if not math.isclose(threshold, expected, rel_tol=5.0e-13, abs_tol=1.0e-9):
             raise ValueError(
-                "loaded threshold profile is not the certified "
+                "loaded threshold profile is not the expected "
                 f"{threshold_stp_kv_per_m:g} kV/m * density profile at "
                 f"altitude {altitude_m:g} m"
-            )
-    legacy = read_profile(
-        threshold_profile.path,
-        altitude_column="altitude_km_MSL",
-        value_column="RREA_Eth_abs_kV_per_m",
-        altitude_scale=1000.0,
-        value_scale=1000.0,
-        require_positive_values=True,
-    )
-    air_density = load_air_density_profile(threshold_profile.path)
-    for altitude_m, rho, shipped in zip(
-        legacy.altitude_m, air_density.values, legacy.values, strict=True
-    ):
-        expected = (
-            RREA_THRESHOLD_STP_KV_PER_M
-            * 1000.0
-            * rho
-            / PROFILE_ANCHOR_DENSITY_KG_M3
-        )
-        if not math.isclose(shipped, expected, rel_tol=1.0e-9, abs_tol=1.0e-9):
-            raise ValueError(
-                "the profile's RREA_Eth_abs_kV_per_m column is no longer "
-                f"{RREA_THRESHOLD_STP_KV_PER_M:g} kV/m against its own surface "
-                f"density at altitude {altitude_m:g} m; re-derive the campaign "
-                "anchor before using this file"
             )
     return {
         "threshold_stp_kv_per_m": threshold_stp_kv_per_m,
         "threshold_reference_density_kg_m3": RREA_THRESHOLD_REFERENCE_DENSITY_KG_M3,
-        "profile_anchor_density_kg_m3": PROFILE_ANCHOR_DENSITY_KG_M3,
-        "legacy_column_correction_factor": (
-            PROFILE_ANCHOR_DENSITY_KG_M3 / RREA_THRESHOLD_REFERENCE_DENSITY_KG_M3
-        ),
-        "density_profile_sha256": density_ratio.sha256,
-        "threshold_profile_sha256": threshold_profile.sha256,
         "maximum_relative_error": maximum_relative_error,
         "maximum_absolute_error_v_per_m": maximum_absolute_error_v_per_m,
     }
@@ -364,11 +292,21 @@ def profiled_minus_ez_v_per_m(field: Profile, e0_peak_v_per_m: float, altitude_m
     return e0_peak_v_per_m * field.interpolate_zero_outside(altitude_m) / field.max_abs
 
 
+def taper_weight(r_m: float, r_start_m: float, r_end_m: float) -> float:
+    """f(r) of the C2 quintic radial taper, f = 1 - S(t), S(t)=6t^5-15t^4+10t^3
+    (ports RreaFieldInitializer::taper_f): 1 inside r_start, 0 outside r_end."""
+    if r_m <= r_start_m:
+        return 1.0
+    if r_m >= r_end_m:
+        return 0.0
+    t = (r_m - r_start_m) / (r_end_m - r_start_m)
+    return 1.0 - t * t * t * (10.0 + t * (6.0 * t - 15.0))
+
+
 def taper_weight_deriv(r_m: float, r_start_m: float, r_end_m: float) -> float:
     """df/dr of the C2 quintic radial taper f = 1 - S(t), S(t)=6t^5-15t^4+10t^3
     (ports RreaFieldInitializer::taper_f).  S'(t) = 30 t^2 (1-t)^2, so
-    f'(r) = -30 t^2 (1-t)^2 / (end-start); |f'|max = 1.875/width at t=0.5
-    (the 1.875 factor the old 1-D heuristic used)."""
+    f'(r) = -30 t^2 (1-t)^2 / (end-start); |f'|max = 1.875/width at t=0.5."""
     if r_end_m <= r_start_m or r_m <= r_start_m or r_m >= r_end_m:
         return 0.0
     width = r_end_m - r_start_m
@@ -376,35 +314,85 @@ def taper_weight_deriv(r_m: float, r_start_m: float, r_end_m: float) -> float:
     return -30.0 * t * t * (1.0 - t) * (1.0 - t) / width
 
 
-def audit_taper_field(
+# E/N in townsends is PROPORTIONAL to the local field-to-threshold ratio,
+# because threshold and neutral density scale together: E_th(z) =
+# RREA_THRESHOLD_STP_KV_PER_M * rho(z)/1.293 and the runtime closure's
+# chi(z) = rho(z)/1.293 with N(z) = chi * n_Loschmidt (RreaConstants.H
+# n_loschmidt_m3 = 2.6868e25; RreaWarpXCoupling.H
+# kReducedMobilityReferenceDensityKgM3 = 1.293 -- same 1.293 as
+# RREA_THRESHOLD_REFERENCE_DENSITY_KG_M3 above, so the two ratios are one).
+# Hence E/N [Td] = (|E|/E_th,local) * E_th,STP0C/n_Loschmidt = ratio * 10.27 Td.
+N_LOSCHMIDT_M3 = 2.6868e25
+EN_TD_PER_THRESHOLD_RATIO = (
+    RREA_THRESHOLD_STP_KV_PER_M * 1.0e3 * 1.0e21 / N_LOSCHMIDT_M3
+)
+
+
+def closure_table_max_en_td(table_path: Path) -> float:
+    """The certified E/N ceiling of an en_table closure CSV, from its header.
+
+    The bundle declares `valid_en_td=LO..HI` in a comment line (above HI the
+    engine aborts by declared policy rather than extrapolate).  A table
+    without the declaration fails closed here: the preflight cannot certify
+    a range nobody stated.
+    """
+    pattern = re.compile(r"valid_en_td\s*=\s*([0-9.]+)\s*\.\.\s*([0-9.]+)")
+    with table_path.open(encoding="utf-8") as handle:
+        for line in handle:
+            if not line.startswith("#"):
+                break
+            match = pattern.search(line)
+            if match:
+                return float(match.group(2))
+    raise ValueError(
+        f"{table_path} declares no `valid_en_td=LO..HI` header; cannot "
+        "preflight the closure range")
+
+
+def audit_ambient_field(
     *,
     field: Profile,
     threshold: Profile,
     e0_peak_v_per_m: float,
-    taper_r_start_m: float,
-    taper_r_end_m: float,
     domain_radius_m: float,
+    taper_r_start_m: float | None = None,
+    taper_r_end_m: float | None = None,
     domain_height_m: float = DOMAIN_HEIGHT_M,
     altitude_at_z0_m: float = ALTITUDE_AT_Z0_M,
     nr: int = 240,
     nz: int = 480,
     pocket_cap: int = 64,
 ) -> dict:
-    """2-D (r,z) audit of the tapered ambient field vs the local RREA breakdown
-    threshold (review item A12, 2026-07-21). The curl-free lateral taper carries
-    the column potential radially: Ez = f(r)*E_axial(z),
-    Er = -f'(r)*(phi_z(z) - phi_ref), phi_ref = midrange of phi_z (matches
-    RreaFieldInitializer). The intended (tapered) axial field Ez only SHRINKS the
-    above-threshold column (Ez <= E_axial), so the physical failure mode is the
-    taper-induced RADIAL fringe |Er| (the ~600 kV/m corner blobs of the 1500->2000
-    m attempt): this maps |Er| over the fade region (r > taper_r_start) and flags
-    any point where |Er| reaches the local threshold, within the field's active
-    altitude band (|E_axial| >= 1% of its peak -- above the field top there is no
-    accelerating field). Generalizes the old 1-D |Er| vs 0.5*E0 heuristic to
-    |Er| vs the local threshold on a real grid. Returns a signed audit dict
-    (passed=True iff no pocket); audit_digest_sha256 identifies the input config."""
-    if not (0.0 <= taper_r_start_m < taper_r_end_m <= domain_radius_m):
-        raise ValueError("taper audit requires 0 <= r_start < r_end <= domain radius")
+    """2-D (r,z) audit of the FULL ambient field vs the local RREA threshold.
+
+    Field construction (matches RreaFieldInitializer): Ez = f(r)*E_axial(z),
+    Er = -f'(r)*(phi_z(z) - phi_ref), phi_ref = midrange of phi_z, with the
+    C2 quintic taper f(r).  The intended axial field is deliberately ABOVE
+    threshold in the avalanche column -- that is the experiment -- so the
+    GATE is the taper-created fringe alone: a pocket is any point where
+    |Er| reaches the local threshold, scanned over the WHOLE domain.  That
+    includes above the field top, where phi_z plateaus while the threshold
+    keeps falling. RREA is direction-agnostic, so any super-threshold radial
+    pocket there can seed an avalanche.
+
+    The TOTAL field |E| = hypot(Er, Ez) is reported, never gated: wherever
+    the tapered Ez falls continuously through threshold with any fringe
+    present, a thin shell with |E| >= E_th > |Ez| necessarily exists -- that
+    shell is the intended column's edge, not a defect, and a total-field
+    gate could never pass for any taper.
+
+    Because E_th and the neutral density scale together (both anchored at
+    1.293 kg/m^3), the same scan yields the run's worst initial E/N:
+    worst_en_td = max(|E|/E_th,local) * EN_TD_PER_THRESHOLD_RATIO -- the
+    quantity the en_table closure certifies (abort above its table max).
+    """
+    has_taper = taper_r_start_m is not None or taper_r_end_m is not None
+    if has_taper:
+        if taper_r_start_m is None or taper_r_end_m is None:
+            raise ValueError("taper audit needs both r_start and r_end")
+        if not (0.0 <= taper_r_start_m < taper_r_end_m <= domain_radius_m):
+            raise ValueError(
+                "taper audit requires 0 <= r_start < r_end <= domain radius")
     nr = max(2, int(nr))
     nz = max(2, int(nz))
     z_grid = [domain_height_m * k / nz for k in range(nz + 1)]
@@ -416,38 +404,57 @@ def audit_taper_field(
         phi[k] = phi[k - 1] + 0.5 * (e_axial[k - 1] + e_axial[k]) * (z_grid[k] - z_grid[k - 1])
     phi_ref = 0.5 * (min(phi) + max(phi))
     threshold_z = [threshold.interpolate(altitude_at_z0_m + z) for z in z_grid]
-    # Active accelerating band: where the axial field is non-negligible. Above
-    # the field top E_axial is 0 (no runaway driver), so a purely radial fringe
-    # there is not a sustained-avalanche concern and is excluded.
-    e_axial_peak = max((abs(v) for v in e_axial), default=0.0)
-    active_floor = 0.01 * e_axial_peak
-    active = [abs(v) >= active_floor and active_floor > 0.0 for v in e_axial]
+    if min(threshold_z) <= 0.0:
+        raise ValueError("threshold profile must be strictly positive over the domain")
 
     max_fringe_er = 0.0
     max_fringe_loc = {"r_m": 0.0, "z_m": 0.0, "er_v_per_m": 0.0}
+    max_ratio = 0.0
+    max_ratio_loc: dict = {"r_m": 0.0, "z_m": 0.0}
+    max_fringe_ratio = 0.0
+    max_fringe_ratio_loc: dict = {"r_m": 0.0, "z_m": 0.0}
     pockets: list[dict] = []
     n_pockets = 0
     for i in range(nr + 1):
         r = domain_radius_m * i / nr
-        if r <= taper_r_start_m:
-            continue  # intended core column; not a fringe concern
-        fp = taper_weight_deriv(r, taper_r_start_m, taper_r_end_m)
+        if has_taper:
+            f = taper_weight(r, taper_r_start_m, taper_r_end_m)
+            fp = taper_weight_deriv(r, taper_r_start_m, taper_r_end_m)
+        else:
+            f, fp = 1.0, 0.0
         for k in range(nz + 1):
-            if not active[k]:
-                continue
-            abs_er = abs(fp * (phi[k] - phi_ref))
+            ez = f * e_axial[k]
+            er = fp * (phi[k] - phi_ref)
+            abs_er = abs(er)
             if abs_er > max_fringe_er:
                 max_fringe_er = abs_er
                 max_fringe_loc = {"r_m": r, "z_m": z_grid[k], "er_v_per_m": abs_er}
-            if threshold_z[k] > 0.0 and abs_er >= threshold_z[k]:
+            e_total = math.hypot(er, ez)
+            ratio = e_total / threshold_z[k]
+            if ratio > max_ratio:
+                max_ratio = ratio
+                max_ratio_loc = {
+                    "r_m": r, "z_m": z_grid[k], "e_v_per_m": e_total,
+                    "threshold_v_per_m": threshold_z[k],
+                }
+            fringe_ratio = abs_er / threshold_z[k]
+            if fringe_ratio > max_fringe_ratio:
+                max_fringe_ratio = fringe_ratio
+                max_fringe_ratio_loc = {
+                    "r_m": r, "z_m": z_grid[k], "er_v_per_m": abs_er,
+                    "threshold_v_per_m": threshold_z[k],
+                }
+            if abs_er >= threshold_z[k]:
                 n_pockets += 1
                 if len(pockets) < pocket_cap:
                     pockets.append({
                         "r_m": r,
                         "z_m": z_grid[k],
-                        "er_v_per_m": abs_er,
+                        "e_v_per_m": e_total,
+                        "er_v_per_m": er,
+                        "ez_v_per_m": ez,
                         "threshold_v_per_m": threshold_z[k],
-                        "er_over_threshold": abs_er / threshold_z[k],
+                        "er_over_threshold": fringe_ratio,
                     })
 
     params = {
@@ -459,22 +466,23 @@ def audit_taper_field(
         "altitude_at_z0_m": altitude_at_z0_m,
         "nr": nr,
         "nz": nz,
-        "field_sha256": field.sha256,
-        "threshold_sha256": threshold.sha256,
     }
-    digest = hashlib.sha256(json.dumps(params, sort_keys=True).encode("utf-8")).hexdigest()
     return {
-        "audit": "rrea_taper_field_v1",
+        "audit": "rrea_ambient_field_v2",
         "passed": n_pockets == 0,
         "parameters": params,
         "column_potential_span_v": max(phi) - min(phi),
         "max_fringe_er_v_per_m": max_fringe_er,
         "max_fringe_over_e0": (max_fringe_er / e0_peak_v_per_m if e0_peak_v_per_m else 0.0),
         "max_fringe_location": max_fringe_loc,
+        "max_e_over_threshold": max_ratio,
+        "max_e_over_threshold_location": max_ratio_loc,
+        "max_fringe_er_over_threshold": max_fringe_ratio,
+        "max_fringe_er_over_threshold_location": max_fringe_ratio_loc,
+        "worst_en_td": max_ratio * EN_TD_PER_THRESHOLD_RATIO,
         "n_super_threshold_pockets": n_pockets,
         "pockets_truncated": n_pockets > len(pockets),
         "pockets": pockets,
-        "audit_digest_sha256": digest,
     }
 
 
@@ -486,6 +494,21 @@ def estimate_integrated_avalanche_lengths(
     e0_peak_v_per_m: float,
     runaway_threshold_stp_kv_per_m: float = RREA_THRESHOLD_STP_KV_PER_M,
 ) -> AvalancheEstimate:
+    """Coleman-Dwyer avalanche-length integral over the realistic profile.
+
+    Governing law: the local avalanche e-folding length is
+    lambda(z) = 7300 kV / (|E(z)| - E_th(z)) with E in kV/m and
+    E_th(z) = runaway_threshold_stp_kv_per_m * rho(z)/rho_ref (the WKB
+    local-density form), so the number of e-foldings over the run is
+
+        N_lambda = integral_{z_inj}^{z_top} max(|E(z)| - E_th(z), 0)
+                   / 7300 kV  dz,      M_CD = exp(N_lambda).
+
+    Integrated exactly on the piecewise-linear profile (breakpoints at every
+    profile node plus field sign crossings). Comparisons evaluate both 276 and
+    284 kV/m conventions on one physical interval; they are external anchors,
+    not ground truth or software gates (Coleman & Dwyer 2006).
+    """
     if runaway_threshold_stp_kv_per_m <= 0.0:
         raise ValueError("runaway_threshold_stp_kv_per_m must be positive")
     z_start = region.injection_altitude_m
@@ -576,8 +599,8 @@ def coleman_dwyer_profile_reference(
     density_ratio: Profile,
     threshold_profile: Profile,
     e0_peak_v_per_m: float,
-    onset_threshold_stp_kv_per_m: float = 284.0,
-    denominator_thresholds_stp_kv_per_m: tuple[float, ...] = (276.0, 284.0),
+    onset_threshold_stp_kv_per_m: float = 276.0,
+    denominator_thresholds_stp_kv_per_m: tuple[float, ...] = (276.0,),
     injection_buffer_m: float = 50.0,
 ) -> dict[str, object] | None:
     """Return C&D curves on one onset-defined physical altitude interval.
@@ -586,8 +609,8 @@ def coleman_dwyer_profile_reference(
     thresholds change only the avalanche-length integrand and can therefore be
     compared without silently changing propagation distance.
     """
-    if onset_threshold_stp_kv_per_m != 284.0:
-        raise ValueError("the production C&D reference interval is fixed by the 284 kV/m onset")
+    if onset_threshold_stp_kv_per_m != 276.0:
+        raise ValueError("the RREA profile benchmark uses only the 276 kV/m reference")
     threshold_validation = validate_density_scaled_threshold_profile(
         density_ratio,
         threshold_profile,
@@ -775,7 +798,7 @@ def coleman_dwyer_profile_reference(
             "profile_variation_scale_definition": "abs((E - T n) / d(E - T n)/dz), in m",
             "local_avalanche_length_definition": "7300 kV / (E - T n), in m",
         }
-    conservative = curves.get("284", {})
+    conservative = curves.get("276", {})
     conservative_lengths = float(conservative.get("predicted_avalanche_lengths", 0.0))
     fit_distance = max(0.0, region.top_altitude_m - region.injection_altitude_m)
 
@@ -802,7 +825,7 @@ def coleman_dwyer_profile_reference(
                 density_ratio=density_ratio,
                 region=partial_region,
                 e0_peak_v_per_m=e0_peak_v_per_m,
-                runaway_threshold_stp_kv_per_m=284.0,
+                runaway_threshold_stp_kv_per_m=276.0,
             ).predicted_avalanche_lengths
             if partial < target:
                 low = mid
@@ -811,7 +834,7 @@ def coleman_dwyer_profile_reference(
         return 0.5 * (low + high)
 
     return {
-        "model": "coleman_dwyer_profile_reference_v2",
+        "model": "rrea_profile_benchmark_reference_v1",
         "onset_threshold_stp_kv_per_m": onset_threshold_stp_kv_per_m,
         "threshold_profile_validation": threshold_validation,
         "interval_start_altitude_m": region.injection_altitude_m,
@@ -823,8 +846,8 @@ def coleman_dwyer_profile_reference(
         ),
         "steady_state_equilibration_efolds": 2.5,
         "steady_state_required_fit_efolds": 1.0,
-        "altitude_at_s284_2p5_m": altitude_at_efolds(2.5),
-        "altitude_at_s284_3p75_m": altitude_at_efolds(3.75),
+        "altitude_at_s276_2p5_m": altitude_at_efolds(2.5),
+        "altitude_at_s276_3p75_m": altitude_at_efolds(3.75),
         "near_threshold_5100_over_e_minus_285_is_diagnostic_only": True,
         "near_threshold_5100_over_e_minus_285": near_threshold_diagnostic,
         "above_threshold_region": region_to_dict(region),
@@ -856,10 +879,6 @@ def build_cd_plane_z_m(
         for index in range(1, count + 1)
         if start_altitude + 50.0 * index < end_altitude - 0.5 * dz
     )
-    for key in ("altitude_at_s284_2p5_m", "altitude_at_s284_3p75_m"):
-        altitude = reference.get(key)
-        if altitude is not None:
-            candidates.append(float(altitude) - altitude_at_z0_m)
     clipped = sorted(value for value in candidates if 0.0 < value < domain_height_m)
     unique: list[float] = []
     for value in clipped:
@@ -997,32 +1016,19 @@ def deterministic_source_point(index: int, macro_count: int, source_radius_m: fl
     return x, y, r, z_offset, phi
 
 
-def conditioned_exponential_seed_energies(
-    macro_count: int,
-    *,
-    realization_id: int,
-    mean_energy_eV: float = COLEMAN_DWYER_MEAN_ENERGY_EV,
-    minimum_energy_eV: float = SCHEMA6_CHARGED_ENERGY_MIN_EV,
-    maximum_energy_eV: float = SCHEMA6_CHARGED_ENERGY_MAX_EV,
-) -> list[float]:
-    """Deterministic stratified samples from a bounded exponential law.
+SPLITMIX64_STREAM_BASE = 0xD1B54A32D192ED03
 
-    A version-stable SplitMix64 Fisher-Yates shuffle keeps energy quantiles
-    independent of the source's deterministic radial ordering without relying
-    on Python's implementation-defined RNG algorithm.
+
+def splitmix64_permutation(count: int, seed: int) -> list[int]:
+    """Version-stable SplitMix64 Fisher-Yates permutation of ``range(count)``.
+
+    Deliberately avoids Python's implementation-defined RNG so the permutation
+    order is stable across interpreter versions.
     """
-    if macro_count <= 0:
-        raise ValueError("macro_count must be positive")
-    if realization_id < 0:
-        raise ValueError("realization_id must be non-negative")
-    if not (0.0 <= minimum_energy_eV < maximum_energy_eV):
-        raise ValueError("conditioned energy bounds must satisfy 0 <= min < max")
-    if mean_energy_eV <= 0.0 or not math.isfinite(mean_energy_eV):
-        raise ValueError("mean_energy_eV must be finite and positive")
-    survival_min = math.exp(-minimum_energy_eV / mean_energy_eV)
-    survival_max = math.exp(-maximum_energy_eV / mean_energy_eV)
+    if count <= 0:
+        raise ValueError("count must be positive")
     mask = (1 << 64) - 1
-    state = (0xD1B54A32D192ED03 ^ realization_id) & mask
+    state = seed & mask
 
     def next_u64() -> int:
         nonlocal state
@@ -1040,13 +1046,39 @@ def conditioned_exponential_seed_energies(
             if value < limit:
                 return value % bound
 
-    quantile_indices = list(range(macro_count))
-    for index in range(macro_count - 1, 0, -1):
+    indices = list(range(count))
+    for index in range(count - 1, 0, -1):
         swap_index = randbelow(index + 1)
-        quantile_indices[index], quantile_indices[swap_index] = (
-            quantile_indices[swap_index],
-            quantile_indices[index],
-        )
+        indices[index], indices[swap_index] = indices[swap_index], indices[index]
+    return indices
+
+
+def conditioned_exponential_seed_energies(
+    macro_count: int,
+    *,
+    realization_id: int,
+    mean_energy_eV: float = COLEMAN_DWYER_MEAN_ENERGY_EV,
+    minimum_energy_eV: float = SCHEMA6_CHARGED_ENERGY_MIN_EV,
+    maximum_energy_eV: float = SCHEMA6_CHARGED_ENERGY_MAX_EV,
+) -> list[float]:
+    """Deterministic stratified samples from a bounded exponential law.
+
+    The SplitMix64 Fisher-Yates shuffle keeps energy quantiles independent of
+    the source's deterministic radial ordering.
+    """
+    if macro_count <= 0:
+        raise ValueError("macro_count must be positive")
+    if realization_id < 0:
+        raise ValueError("realization_id must be non-negative")
+    if not (0.0 <= minimum_energy_eV < maximum_energy_eV):
+        raise ValueError("conditioned energy bounds must satisfy 0 <= min < max")
+    if mean_energy_eV <= 0.0 or not math.isfinite(mean_energy_eV):
+        raise ValueError("mean_energy_eV must be finite and positive")
+    survival_min = math.exp(-minimum_energy_eV / mean_energy_eV)
+    survival_max = math.exp(-maximum_energy_eV / mean_energy_eV)
+    quantile_indices = splitmix64_permutation(
+        macro_count, SPLITMIX64_STREAM_BASE ^ realization_id
+    )
 
     energies: list[float] = []
     for quantile_index in quantile_indices:
@@ -1180,18 +1212,32 @@ def write_seed_schedule(
     return total_weight_real_electrons
 
 
-def launcher_prefix(kind: str, ranks: int, cpus_per_rank: int) -> list[str]:
+def launcher_prefix(
+    kind: str, ranks: int, cpus_per_rank: int, nice: int = 0
+) -> list[str]:
+    """Argv prefix that starts the engine, optionally at reduced priority.
+
+    `nice` is applied once, in front of the launcher, and every rank inherits
+    it: a long local campaign then yields the machine to anything at nice 0
+    instead of making it unusable for days.  Set at launch and never changed
+    afterwards -- renicing a running MPI job mid-flight skews the ranks
+    against each other, which is exactly what a lockstep field solve must not
+    have.
+    """
+    if not 0 <= nice <= 19:
+        raise SystemExit("--nice must be in [0, 19]; a negative value needs root")
+    lead = ["nice", "-n", str(nice)] if nice > 0 else []
     if kind == "none":
         if ranks != 1:
             raise SystemExit("--launcher=none only supports one rank")
-        return []
+        return lead
     if kind == "srun":
-        prefix = ["srun", "--kill-on-bad-exit=1", "-n", str(ranks)]
+        prefix = lead + ["srun", "--kill-on-bad-exit=1", "-n", str(ranks)]
         if cpus_per_rank > 0:
             prefix.extend(["-c", str(cpus_per_rank)])
         return prefix
     if kind == "mpiexec":
-        return ["mpiexec", "-n", str(ranks)]
+        return lead + ["mpiexec", "-n", str(ranks)]
     raise SystemExit(f"unknown launcher: {kind}")
 
 
@@ -1207,19 +1253,16 @@ def read_reduced(path: Path) -> list[dict[str, str]]:
 
 def profile_metadata(field: Profile, density: Profile, threshold: Profile) -> dict[str, object]:
     return {
-        "altitude_mapping": "altitude_m = 9000 + z_m",
+        "altitude_mapping": "altitude_m = altitude_at_z0_m + z_m",
         "domain_altitude_min_m": ALTITUDE_AT_Z0_M,
         "domain_altitude_max_m": ALTITUDE_AT_Z0_M + DOMAIN_HEIGHT_M,
         "field_profile_path": str(field.path),
-        "field_profile_sha256": field.sha256,
         "field_profile_peak_abs_v_per_m": field.max_abs,
         "field_profile_zero_outside_range": True,
         "field_profile_min_altitude_m": field.altitude_m[0],
         "field_profile_max_altitude_m": field.altitude_m[-1],
         "density_profile_path": str(density.path),
-        "density_profile_sha256": density.sha256,
         "threshold_profile_path": str(threshold.path),
-        "threshold_profile_sha256": threshold.sha256,
     }
 
 

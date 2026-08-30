@@ -1,7 +1,7 @@
 # RREA schema-6 AMReX/WarpX production base template
 # This deck is intentionally runner-owned rather than directly runnable.  The
-# production capture driver must supply an explicit schedule, manifest and
-# manifest digest, source population, profile, and population-control policy.
+# production capture driver supplies the schedule, semantic transport
+# configuration, source population, profiles, and population policy.
 # Do not add particle-only external acceleration or parsed RZ grid fields.
 #
 # NOTE: geometry/seed/diag values below are PLACEHOLDERS the driver
@@ -16,8 +16,7 @@ rrea.seed_species = rrea_electrons
 rrea.electron_species = rrea_electrons
 rrea.photon_species = rrea_photons
 rrea.positron_species = rrea_positrons
-rrea.interaction_table_manifest = "__RREA_RUNNER_MUST_SET_MANIFEST__"
-rrea.interaction_table_manifest_sha256 = "RREA_RUNNER_MUST_SET_MANIFEST_SHA256"
+rrea.interaction_table_config = "__RREA_RUNNER_MUST_SET_TRANSPORT_CONFIG__"
 rrea.transport_model = rrea_mc_pic_v6_geant4_10_7_4p04
 rrea.transport_max_optical_depth_per_substep = 0.05
 rrea.transport_max_subcycles = 8192
@@ -25,9 +24,7 @@ rrea.transport_strict_guards = 1
 rrea.transport_density_ratio = my_constants.rho_air_stp_ratio
 rrea.rng_seed = 20240623
 rrea.enable = 1
-rrea.replace_warpx_poisson = 1
 rrea.field_solver_owner = AMReX_WarpX
-rrea.field_update_method = implicit_conductivity_poisson
 rrea.diag_interval = 167
 rrea.output_dir = "rrea_diag/production"
 rrea.initial_field_owner = cxx_rrea_field_initializer
@@ -35,11 +32,9 @@ rrea.particle_external_field_allowed = 0
 rrea.python_field_overwrite_allowed = 0
 rrea.acceleration_z_max_m = 400
 rrea.acceleration_field_v_per_m = -400000
-rrea.low_energy_cutoff_eV = 1000.0
-# Must equal the loaded manifest's brems_absolute_cutoff_eV -- the engine aborts
-# otherwise.  One physical quantity: below it a photon is neither created by
-# bremsstrahlung nor transported, and its energy deposits locally.
-rrea.photon_cutoff_eV = 50000.0
+# The charged handoff cutoff defaults to the selected transport bundle's
+# certified charged-energy minimum.  Its brems_absolute_cutoff_eV directly
+# owns the photon creation/transport cutoff; neither value is mirrored here.
 # The capture driver supplies population policy, target, cadence, and strict
 # ceilings from config/rrea_defaults.json.  Keeping no mirror here prevents a
 # second source of truth.
@@ -48,8 +43,8 @@ rrea.air_density_model = constant_altitude
 rrea.event_diagnostics = 1
 my_constants.rho_air_stp_ratio = 0.25
 my_constants.altitude_m = 12000
-my_constants.domain_radius_m = 1200
-my_constants.domain_height_m = 3000
+my_constants.domain_radius_m = 10000
+my_constants.domain_height_m = 7000
 my_constants.seed_energy_eV = 1000000
 my_constants.seed_uz = 2.78272533714
 my_constants.seed_macro_particle_weight = 4909.8
@@ -65,10 +60,16 @@ warpx.verbose = 1
 amr.max_level = 0
 
 geometry.dims = RZ
-amr.n_cell = 240 600
+amr.n_cell = 2000 1000
 geometry.prob_lo = 0.0 0.0
-geometry.prob_hi = 1200 3000
+geometry.prob_hi = 10000 7000
 
+# NOTE: the field-boundary, electrostatic and pusher keys below are HOOK
+# PLUMBING, not the physics: BeforeFieldSolve returns true so WarpX's
+# Poisson solver never runs (the RREA Maxwell TM solve owns the field), and
+# the WarpX push is discarded -- the engine re-integrates from the captured
+# pre-push state.  particle_shape DOES matter (the hook's own charge
+# deposition uses it).
 boundary.field_lo = none pec
 boundary.field_hi = pec pec
 boundary.particle_lo = none absorbing
