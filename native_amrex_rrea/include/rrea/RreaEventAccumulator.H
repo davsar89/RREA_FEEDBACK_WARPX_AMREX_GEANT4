@@ -1,6 +1,7 @@
 #ifndef RREA_EVENT_ACCUMULATOR_H
 #define RREA_EVENT_ACCUMULATOR_H
 
+#include <AMReX_BaseFab.H>
 #include <AMReX_Box.H>
 #include <AMReX_BoxArray.H>
 #include <AMReX_DistributionMapping.H>
@@ -11,24 +12,22 @@
 
 #include "rrea/RreaConstants.H"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <vector>
 
 namespace rrea {
 
-// RZ shell volume of radial cell i: the single source of truth for the
-// accumulator's normalization and its smoke.
-// The r < 0 clamp covers the axis guard cell.
+// RZ shell volume of radial cell i, in the accumulator's index convention
+// (index radial_domain_lo sits at r_problo).  rz_shell_volume owns the
+// formula.
 [[nodiscard]] AMREX_GPU_HOST_DEVICE inline double RreaRzShellCellVolume(
     double r_problo, double dr, double dz, int i, int radial_domain_lo) noexcept
 {
-    double const r_outer =
-        r_problo + (static_cast<double>(i - radial_domain_lo) + 1.0) * dr;
-    double const r_inner_raw =
+    double const r_inner =
         r_problo + static_cast<double>(i - radial_domain_lo) * dr;
-    double const r_inner = r_inner_raw < 0.0 ? 0.0 : r_inner_raw;
-    return pi * (r_outer * r_outer - r_inner * r_inner) * dz;
+    return rz_shell_volume(r_inner, r_inner + dr, dz);
 }
 
 struct RreaEventAccumulatorLevelBinding {
@@ -48,6 +47,9 @@ public:
     void Reset(int lev);
     void ResetAll();
 
+    // One CIC stencil for three species sources, event count and weighted energy.
+    void AddEvent(int lev, double r_m, double z_m,
+        std::array<double, 3> source_weights, double event_weight, double energy_loss_eV);
     void AddLowElectronSource(int lev, double r_m, double z_m, double weight);
     void AddPositiveIonSource(int lev, double r_m, double z_m, double weight);
     void AddDirectNegativeIonSource(int lev, double r_m, double z_m, double weight);
@@ -119,21 +121,9 @@ private:
         double value;
     };
 
-    void AddToField(
-        int lev,
-        int field_id,
-        amrex::MultiFab& field,
-        double r_m,
-        double z_m,
-        double value);
-    void AddToRecipientCell(
-        int lev,
-        int field_id,
-        amrex::MultiFab& field,
-        int i,
-        int j,
-        double value);
+    void AddToRecipientCell(int lev, int i, int j, std::array<double, 5> const& values);
     amrex::MultiFab& FieldById(int lev, int field_id);
+    void FoldScratchIntoFields(int lev);
     void FlushDeferredOffboxDeposits(int lev);
 
     amrex::Vector<RreaEventAccumulatorLevelBinding> m_levels;
@@ -146,6 +136,13 @@ private:
     // Preserve MFIter's local routing order without reconstructing it for
     // every shape-function recipient.
     amrex::Vector<std::vector<LocalFabRoute>> m_local_fab_routes;
+    amrex::Vector<std::array<std::size_t, 2>> m_last_valid_route;
+    // Deposit scratch, one FAB per local grown box with one component per
+    // event field.  Every recipient cell is written here with a plain indexed
+    // add instead of a per-recipient MultiFab index lookup and atomic; the
+    // whole scratch is folded into the fields once, at NormalizeAndSync, in
+    // the order the deposits arrived, so per-cell sums are unchanged.
+    amrex::Vector<std::vector<amrex::BaseFab<amrex::Real>>> m_scratch;
     amrex::Vector<std::vector<DeferredOffboxDeposit>> m_deferred_offbox;
     std::uint64_t m_offrank_ghost_deposit_count = 0;
     std::uint64_t m_offrank_clamp_count = 0;

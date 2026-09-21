@@ -54,7 +54,6 @@ env_map = {
     'domain_radius_m': 'PROFILED_VIDEO_DOMAIN_RADIUS_M',
     'n_cell_r': 'PROFILED_VIDEO_N_CELL_R',
     'n_cell_z': 'PROFILED_VIDEO_N_CELL_Z',
-    'injected_real_electrons': 'PROFILED_VIDEO_INJECTED_REAL_ELECTRONS',
     'checkpoint_interval': 'PROFILED_VIDEO_CHECKPOINT_INT',
 }
 for key, value in profiles[name].items():

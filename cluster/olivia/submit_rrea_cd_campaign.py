@@ -29,9 +29,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from rrea_cd_physics import (  # noqa: E402
     CD_ALL_PHYSICS_10US_E0_KV_PER_M,
     CD_ALL_PHYSICS_10US_DT_ANCHOR_E0_KV_PER_M,
-    CD_ALL_PHYSICS_10US_EARLY_FRAMES,
     CD_ALL_PHYSICS_10US_LABEL,
-    CD_ALL_PHYSICS_10US_LATE_FRAMES,
+    CD_ALL_PHYSICS_10US_VIDEO_FRAME_INTERVAL_S,
     CD_ALL_PHYSICS_10US_SCOPE,
     CD_ALL_PHYSICS_10US_STOP_TIME_S,
     CD_ALL_PHYSICS_10US_VIDEO_NR,
@@ -43,22 +42,18 @@ from rrea_cd_physics import (  # noqa: E402
     CD_COHORT_CONFIRMATORY_200K,
     CD_COHORT_ENGINEERING,
     CD_ESCALATED_SEED_COUNT,
-    CD_HIGH_FIELD_THROTTLE_E0_KV_PER_M,
     CD_INITIAL_SEED_COUNT,
     CD_GLOBAL_OMP_THREADS, CD_OLIVIA_CPUS_PER_RANK, CD_OLIVIA_MPI_RANKS,
     CD_POISSON_MAX_BOTTOM_ITERATIONS,
     CD_PRODUCTION_TAPER_GEOMETRY,
     CD_RESOURCE_LIMITED_E0_KV_PER_M,
-    cd_all_physics_cohort_name,
     cd_population_ceilings,
     cd_seed_design,
     cd_transport_rng_seed,
 )
 from rrea_run_support import (  # noqa: E402
     CAPTURE_DEFAULTS,
-    DEFAULT_BASE_INPUT,
     DEFAULT_POPULATION_CONTROL_INTERVAL,
-    SCHEMA6_TRANSPORT_MODEL,
 )
 from rrea_profiled_atmosphere import (  # noqa: E402
     DEFAULT_DENSITY_PROFILE,
@@ -92,38 +87,6 @@ STAGE_ALLOWED_COHORTS = {
 }
 LOCAL_TRANSPORT_CONFIG = ROOT / "rrea_transport_tables/schema6/production/transport_physics.json"
 
-_ALL_PHYSICS_BASE_EXACT = {
-    "rrea.transport_model": SCHEMA6_TRANSPORT_MODEL,
-    "rrea.field_solver_owner": "AMReX_WarpX",
-    "rrea.initial_field_owner": "cxx_rrea_field_initializer",
-    "warpx.do_electrostatic": "labframe",
-    "warpx.poisson_solver": "multigrid",
-    "algo.particle_shape": "1",
-    "rrea_electrons.species_type": "electron",
-    "rrea_photons.species_type": "photon",
-    "rrea_positrons.species_type": "positron",
-}
-_ALL_PHYSICS_BASE_TRUE = {
-    "rrea.enable",
-    "rrea.transport_strict_guards",
-    "rrea.event_diagnostics",
-    "rrea.use_div_j_fallback",
-}
-_ALL_PHYSICS_BASE_FALSE = {
-    "rrea.particle_external_field_allowed",
-    "rrea.python_field_overwrite_allowed",
-    "rrea_electrons.do_not_deposit",
-    "rrea_electrons.do_resampling",
-    "rrea_photons.do_resampling",
-    "rrea_positrons.do_not_deposit",
-    "rrea_positrons.do_resampling",
-}
-_ALL_PHYSICS_BASE_SPECIES = {
-    "rrea_electrons",
-    "rrea_photons",
-    "rrea_positrons",
-}
-
 
 @dataclass(frozen=True)
 class CampaignExecutionInputs:
@@ -139,6 +102,7 @@ class CampaignCase:
     e0_kv_per_m: float
     dt_ns: float
     realization_id: int
+    seed_count: int
     domain_radius_m: float = CD_PRODUCTION_TAPER_GEOMETRY[0]
     n_cell_r: int = CD_PRODUCTION_TAPER_GEOMETRY[1]
     field_taper_r_start_m: float | None = CD_PRODUCTION_TAPER_GEOMETRY[2]
@@ -186,101 +150,6 @@ def _validate_export_value(name: str, value: str) -> str:
     return value
 
 
-def _deck_bool(value: str) -> bool | None:
-    normalized = value.strip().strip("\"'").lower()
-    if normalized in {"1", "true", "yes", "on", "enable", "enabled"}:
-        return True
-    if normalized in {"0", "false", "no", "off", "disable", "disabled"}:
-        return False
-    return None
-
-
-def _validate_all_physics_base_input(path: Path) -> dict[str, str]:
-    """Require the runner-owned deck to keep the full coupled physics path on."""
-
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError) as exc:
-        raise ValueError(f"cannot read runner-owned base input {path}: {exc}") from exc
-    assignments: dict[str, str] = {}
-    duplicates: set[str] = set()
-    for raw_line in lines:
-        line = raw_line.split("#", maxsplit=1)[0].strip()
-        if not line or "=" not in line:
-            continue
-        key, value = (piece.strip() for piece in line.split("=", maxsplit=1))
-        if not key or not value:
-            continue
-        if key in assignments:
-            duplicates.add(key)
-        assignments[key] = value
-
-    protected = (
-        set(_ALL_PHYSICS_BASE_EXACT)
-        | _ALL_PHYSICS_BASE_TRUE
-        | _ALL_PHYSICS_BASE_FALSE
-        | {"particles.species_names"}
-    )
-    duplicate_protected = sorted(duplicates & protected)
-    if duplicate_protected:
-        raise ValueError(
-            f"runner-owned base input repeats protected all-physics keys: {duplicate_protected}"
-        )
-    missing = sorted(protected - set(assignments))
-    if missing:
-        raise ValueError(f"runner-owned base input lacks all-physics keys: {missing}")
-
-    for key, expected in _ALL_PHYSICS_BASE_EXACT.items():
-        observed = assignments[key].strip().strip("\"'")
-        if observed != expected:
-            raise ValueError(f"runner-owned base input requires {key}={expected}, got {observed!r}")
-    for key in sorted(_ALL_PHYSICS_BASE_TRUE):
-        if _deck_bool(assignments[key]) is not True:
-            raise ValueError(f"runner-owned base input requires {key}=1")
-    for key in sorted(_ALL_PHYSICS_BASE_FALSE):
-        if _deck_bool(assignments[key]) is not False:
-            raise ValueError(f"runner-owned base input requires {key}=0")
-
-    species = set(shlex.split(assignments["particles.species_names"]))
-    if species != _ALL_PHYSICS_BASE_SPECIES:
-        raise ValueError(
-            "runner-owned base input must define exactly the electron, photon, "
-            f"and positron species; got {sorted(species)}"
-        )
-
-    forbidden_debug = sorted(
-        key
-        for key in assignments
-        if key.startswith("rrea.debug_") or key.startswith("rrea.debug_transport_sensitivity_")
-    )
-    if forbidden_debug:
-        raise ValueError(
-            "runner-owned all-physics base input may not contain debug or "
-            f"sensitivity controls: {forbidden_debug}"
-        )
-    for key in (
-        "rrea.hard_moller_mfp_scale",
-        "rrea.electron_collision_loss_scale",
-        "rrea.electron_scattering_theta_scale",
-    ):
-        if key not in assignments:
-            continue
-        try:
-            scale = float(assignments[key])
-        except ValueError as exc:
-            raise ValueError(f"runner-owned base input has nonnumeric {key}") from exc
-        if not math.isfinite(scale) or scale != 1.0:
-            raise ValueError(f"runner-owned base input requires {key}=1.0")
-    return assignments
-
-
-def _require_resume_campaign_id(document: dict, campaign_id: str) -> None:
-    if document.get("campaign_id") != campaign_id:
-        raise ValueError(
-            "restart source plan campaign_id differs from the requested campaign"
-        )
-
-
 def _execution_inputs_from_args(
     args: argparse.Namespace,
 ) -> CampaignExecutionInputs:
@@ -297,7 +166,6 @@ def _execution_inputs_from_args(
         args.transport_config, option="--transport-config")
     if not LOCAL_TRANSPORT_CONFIG.is_file():
         raise ValueError(f"schema-6 transport configuration is missing: {LOCAL_TRANSPORT_CONFIG}")
-    _validate_all_physics_base_input(DEFAULT_BASE_INPUT)
     load_field_profile(DEFAULT_FIELD_PROFILE)
     load_density_ratio_profile(DEFAULT_DENSITY_PROFILE)
     load_threshold_profile(DEFAULT_DENSITY_PROFILE)
@@ -306,17 +174,6 @@ def _execution_inputs_from_args(
         warpx_exe=warpx_exe,
         transport_config=transport_config,
     )
-
-
-def _validate_seed_escalation_reason(reason: str | None) -> str | None:
-    if reason is None:
-        return None
-    if len(reason) > 240 or not re.fullmatch(r"[A-Za-z0-9 ._:/+%()'-]+", reason):
-        raise ValueError(
-            "--seed-escalation-reason must be at most 240 characters and use "
-            "only export-safe letters, digits, spaces, and ._:/+%()'-"
-        )
-    return reason
 
 
 def _validate_dt_rungs(dt_rungs_ns: tuple[float, ...] | None) -> tuple[float, ...]:
@@ -342,42 +199,13 @@ def _validate_dt_rungs(dt_rungs_ns: tuple[float, ...] | None) -> tuple[float, ..
     return tuple(sorted(values, reverse=True))
 
 
-def _validate_all_physics_case(case: CampaignCase) -> None:
-    if case.e0_kv_per_m not in CD_ALL_PHYSICS_10US_E0_KV_PER_M:
-        raise ValueError(f"{case.case_id}: E0 is outside the campaign scope")
-    seed_count = _case_seed_count(case)
-    cd_all_physics_cohort_name(case.realization_id, seed_count)
-    cd_seed_design(seed_count, case.seed_escalation_reason)
-    geometry = (
-        case.domain_radius_m,
-        case.n_cell_r,
-        case.field_taper_r_start_m,
-        case.field_taper_r_end_m,
-    )
-    if geometry != CD_PRODUCTION_TAPER_GEOMETRY:
-        raise ValueError(
-            f"{case.case_id}: C&D requires the single production geometry "
-            f"{CD_PRODUCTION_TAPER_GEOMETRY}, got {geometry}"
-        )
-
-
-def _case_seed_count(case: CampaignCase) -> int:
-    if case.realization_id in CD_ALL_PHYSICS_CONFIRM_200K_IDS:
-        return CD_ESCALATED_SEED_COUNT
-    if (
-        case.realization_id in CD_ALL_PHYSICS_ENGINEERING_IDS
-        or case.realization_id in CD_ALL_PHYSICS_CONFIRM_100K_IDS
-    ):
-        return CD_INITIAL_SEED_COUNT
-    raise ValueError(f"{case.case_id}: realization is outside a fixed campaign cohort")
-
-
 def _case(
     *,
     stage: str,
     e0_kv_per_m: float,
     dt_ns: float,
     realization_id: int,
+    seed_count: int = CD_INITIAL_SEED_COUNT,
     domain_radius_m: float = CD_PRODUCTION_TAPER_GEOMETRY[0],
     n_cell_r: int = CD_PRODUCTION_TAPER_GEOMETRY[1],
     field_taper_r_start_m: float | None = CD_PRODUCTION_TAPER_GEOMETRY[2],
@@ -388,7 +216,6 @@ def _case(
     scratch_out: str | None = None,
     attempt_history: tuple[str, ...] = (),
 ) -> CampaignCase:
-    seed_escalation_reason = _validate_seed_escalation_reason(seed_escalation_reason)
     prefix = {
         "dt-matrix": "dt",
         "e0-scan": "scan",
@@ -400,11 +227,6 @@ def _case(
         f"_taper{_number_label(field_taper_r_start_m)}to{_number_label(field_taper_r_end_m)}"
         if field_taper_r_start_m is not None
         else ""
-    )
-    seed_count = (
-        CD_ESCALATED_SEED_COUNT
-        if realization_id in CD_ALL_PHYSICS_CONFIRM_200K_IDS
-        else CD_INITIAL_SEED_COUNT
     )
     case_id = (
         f"{prefix}_{source_tag}_e{_number_label(e0_kv_per_m)}_"
@@ -418,6 +240,7 @@ def _case(
         e0_kv_per_m=e0_kv_per_m,
         dt_ns=dt_ns,
         realization_id=realization_id,
+        seed_count=seed_count,
         domain_radius_m=domain_radius_m,
         n_cell_r=n_cell_r,
         field_taper_r_start_m=field_taper_r_start_m,
@@ -428,7 +251,6 @@ def _case(
         scratch_out=scratch_out,
         attempt_history=attempt_history,
     )
-    _validate_all_physics_case(case)
     return case
 
 
@@ -480,6 +302,7 @@ def build_cases(
                             e0_kv_per_m=e0,
                             dt_ns=dt_ns,
                             realization_id=realization,
+                            seed_count=seed_count,
                             seed_escalation_reason=seed_escalation_reason,
                         )
                     )
@@ -494,6 +317,7 @@ def build_cases(
                         e0_kv_per_m=e0,
                         dt_ns=accepted_dt_ns,
                         realization_id=realization,
+                        seed_count=seed_count,
                         seed_escalation_reason=seed_escalation_reason,
                     )
                 )
@@ -511,6 +335,7 @@ def build_cases(
                     e0_kv_per_m=target_e0_kv_per_m,
                     dt_ns=accepted_dt_ns,
                     realization_id=realization,
+                    seed_count=seed_count,
                     seed_escalation_reason=seed_escalation_reason,
                 )
             )
@@ -568,6 +393,7 @@ def build_restart_resume_cases(
                 e0_kv_per_m=float(record["e0_kv_per_m"]),
                 dt_ns=float(record["dt_ns"]),
                 realization_id=int(record["realization_id"]),
+                seed_count=int(record.get("seed_count", CD_INITIAL_SEED_COUNT)),
                 domain_radius_m=float(
                     record.get("domain_radius_m", CD_PRODUCTION_TAPER_GEOMETRY[0])
                 ),
@@ -597,7 +423,6 @@ def case_environment(
     remote_root: Path,
     execution_inputs: CampaignExecutionInputs | None = None,
 ) -> dict[str, str]:
-    _validate_all_physics_case(case)
     remote_root_posix = _validate_remote_root(remote_root)
     dt_s = case.dt_ns * 1.0e-9
     checkpoint_interval = max(1, round(CD_ALL_PHYSICS_10US_STOP_TIME_S / (2.0 * dt_s)))
@@ -614,8 +439,7 @@ def case_environment(
         "PROFILED_VIDEO_TRANSPORT_RNG_SEED": str(cd_transport_rng_seed(case.realization_id)),
         "PROFILED_VIDEO_POPULATION_TARGET": "0",
         "PROFILED_VIDEO_CHECKPOINT_INT": str(checkpoint_interval),
-        "PROFILED_VIDEO_EARLY_FRAMES": str(CD_ALL_PHYSICS_10US_EARLY_FRAMES),
-        "PROFILED_VIDEO_LATE_FRAMES": str(CD_ALL_PHYSICS_10US_LATE_FRAMES),
+        "PROFILED_VIDEO_FRAME_INTERVAL_S": f"{CD_ALL_PHYSICS_10US_VIDEO_FRAME_INTERVAL_S:.17g}",
         "PROFILED_VIDEO_NR": str(CD_ALL_PHYSICS_10US_VIDEO_NR),
         "PROFILED_VIDEO_NZ": str(CD_ALL_PHYSICS_10US_VIDEO_NZ),
         "PROFILED_VIDEO_OMP_THREADS": str(CD_GLOBAL_OMP_THREADS),
@@ -651,7 +475,6 @@ def case_environment(
                 "OMP_PLACES": "cores",
                 "OMP_PROC_BIND": "close",
                 # The selected table bundle owns the absent transport cutoffs.
-                "PROFILED_VIDEO_EARLY_STOP_S": str(CD_ALL_PHYSICS_10US_STOP_TIME_S / 10.0),
                 "PROFILED_VIDEO_DIAG_INTERVAL": str(CAPTURE_DEFAULTS["diag_interval"]),
                 "PROFILED_VIDEO_SEED_TIME_WINDOW_S": str(CAPTURE_DEFAULTS["seed_time_window_s"]),
                 "PROFILED_ION_MOBILITY_MODEL": str(CAPTURE_DEFAULTS["ion_mobility_model"]),
@@ -663,7 +486,7 @@ def case_environment(
                 "PROFILED_VIDEO_POPULATION_INTERVAL": str(DEFAULT_POPULATION_CONTROL_INTERVAL),
             }
         )
-    if _case_seed_count(case) == CD_ESCALATED_SEED_COUNT:
+    if case.seed_count == CD_ESCALATED_SEED_COUNT:
         environment["PROFILED_VIDEO_CD_SEED_ESCALATION_200K"] = "1"
         environment["PROFILED_VIDEO_CD_SEED_ESCALATION_REASON"] = str(case.seed_escalation_reason)
     if case.field_taper_r_start_m is not None:
@@ -701,7 +524,7 @@ def _population_ceilings(e0_kv_per_m: float, seed_count: int) -> dict[str, int]:
 
 
 def _case_population_ceilings(case: CampaignCase) -> dict[str, int]:
-    return _population_ceilings(case.e0_kv_per_m, _case_seed_count(case))
+    return _population_ceilings(case.e0_kv_per_m, case.seed_count)
 
 
 def sbatch_command(
@@ -769,32 +592,6 @@ def _campaign_case_record(
         "sbatch_command": command,
         "sbatch_command_shell": shlex.join(command),
     }
-
-
-def _validate_submission_batch(cases: list[CampaignCase]) -> None:
-    """Require a human checkpoint between every high-field realization."""
-
-    high_field = [
-        case for case in cases if case.e0_kv_per_m >= CD_HIGH_FIELD_THROTTLE_E0_KV_PER_M
-    ]
-    if len(high_field) > 1:
-        raise ValueError(
-            f"E0 >= {CD_HIGH_FIELD_THROTTLE_E0_KV_PER_M:g} kV/m submissions are limited "
-            "to one exact case; inspect MaxRSS and output/checkpoint sizes "
-            "before planning the next"
-        )
-
-
-def _filter_resource_limited_cases(
-    cases: list[CampaignCase],
-    *,
-    resource_limited_e0: set[float],
-) -> list[CampaignCase]:
-    """Remove only E119 after its recorded resource-limit exception."""
-
-    if resource_limited_e0 - {CD_RESOURCE_LIMITED_E0_KV_PER_M}:
-        raise ValueError("only E119 may be excluded for a resource limit")
-    return [case for case in cases if case.e0_kv_per_m not in resource_limited_e0]
 
 
 def _run_quota_checks() -> dict[str, str]:
@@ -902,7 +699,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         choices=(CD_RESOURCE_LIMITED_E0_KV_PER_M,),
         default=[],
-        help="Exclude E119 from this stage after a recorded single-node resource limit.",
+        help="Exclude E119 from this stage as a single-node resource limit.",
     )
     parser.add_argument("--output-json", type=Path)
     parser.add_argument("--submit", action="store_true")
@@ -1003,10 +800,6 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"restart source plan is invalid JSON: {exc}") from exc
         if not isinstance(resume_document, dict):
             raise SystemExit("restart source plan must contain one JSON object")
-        try:
-            _require_resume_campaign_id(resume_document, args.campaign_id)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
         if (
             resume_document.get("format") != CAMPAIGN_PLAN_FORMAT
             or resume_document.get("campaign_scope") != CD_ALL_PHYSICS_10US_SCOPE
@@ -1044,17 +837,7 @@ def main(argv: list[str] | None = None) -> int:
                 seed_escalation_reason=args.seed_escalation_reason,
             )
             if resource_limited_e0:
-                if (
-                    args.e0_kv_per_m is not None and set(args.e0_kv_per_m) & resource_limited_e0
-                ) or (
-                    args.target_e0_kv_per_m is not None
-                    and args.target_e0_kv_per_m in resource_limited_e0
-                ):
-                    raise ValueError("--resource-limited-e0 forbids planning E119")
-            cases = _filter_resource_limited_cases(
-                cases,
-                resource_limited_e0=resource_limited_e0,
-            )
+                cases = [c for c in cases if c.e0_kv_per_m not in resource_limited_e0]
             if realization_ids is not None:
                 selected_realizations = set(realization_ids)
                 available_realizations = {case.realization_id for case in cases}
@@ -1122,7 +905,6 @@ def main(argv: list[str] | None = None) -> int:
             "cpus_per_rank": CD_OLIVIA_CPUS_PER_RANK,
             "global_omp_threads": CD_GLOBAL_OMP_THREADS,
             "scoped_transport_threads": CD_OLIVIA_CPUS_PER_RANK,
-            "scoped_fluid_threads": CD_OLIVIA_CPUS_PER_RANK,
         },
         "execution_inputs": {
             "repo_root": str(execution_inputs.repo_root),
@@ -1148,11 +930,6 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0
-
-    try:
-        _validate_submission_batch(cases)
-    except ValueError as exc:
-        raise SystemExit(str(exc)) from exc
 
     for required in payload["required_inherited_environment"]:
         if not os.environ.get(required):

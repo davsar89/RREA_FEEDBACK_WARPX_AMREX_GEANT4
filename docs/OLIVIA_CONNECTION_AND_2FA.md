@@ -11,11 +11,11 @@ transcript, or a Slurm log.
 
 ## Authentication method at a glance
 
-OLIVIA login is **account password + a TOTP 2FA code** over keyboard-interactive
-SSH. There is **no SSH private-key login**: the opener forces
-`PubkeyAuthentication=no` and
+Direct interactive OLIVIA login is **account password + a TOTP 2FA code** over
+keyboard-interactive SSH. This helper does not use private-key login: the
+opener forces `PubkeyAuthentication=no` and
 `PreferredAuthentications=keyboard-interactive,password`, so no key pair is used,
-generated, or needed. The only "key" in the login itself is the **TOTP seed**
+generated, or needed for this workflow. The only "key" in the login itself is the **TOTP seed**
 inside your authenticator app.
 
 The TOTP can be supplied three ways; the first is the default:
@@ -124,23 +124,30 @@ wsl -e zbarimg --version
 wsl -e python3 -c "import cv2"
 ```
 
+If its socket has dropped, `scripts/olivia.py` invokes the opener with
+`OLIVIA_TOTP_AUTOMATED=1`; using that helper with stored factors therefore
+authorizes an automated reopen. Direct opener calls remain interactive unless
+the flag is supplied explicitly.
+
 Explicit `OLIVIA_ENV_FILE`, `OLIVIA_QR_FILE`, `OLIVIA_KNOWN_HOSTS`, and
 `OLIVIA_STATE_DIR` overrides remain available.
 
-## Connect (this machine)
+## Connect from PowerShell
 
-Both helpers can run from any current directory. Invoke their absolute WSL
-paths from PowerShell (Git Bash path-mangles the WSL script path):
+Set the checkout path once, then invoke the helpers from PowerShell (Git Bash
+path-mangles the WSL script path):
 
 ```powershell
+$project = "/mnt/c/Users/david/Desktop/rrea_warpx_amrex"
+
 # 1. Pin the host key (scan + print only; compare with the Sigma2 page, stop on mismatch)
-wsl -e bash /mnt/c/Users/david/Desktop/rrea_warpx_amrex/scripts/olivia_pin_hostkey.sh
+wsl -e bash "$project/scripts/olivia_pin_hostkey.sh"
 
 # 2a. Default: open one reusable socket and prompt for the TOTP
-wsl -e bash /mnt/c/Users/david/Desktop/rrea_warpx_amrex/scripts/olivia_open_socket.sh
+wsl -e bash "$project/scripts/olivia_open_socket.sh"
 
 # 2b. Only after explicit authorization: use the ignored setup key or QR
-wsl -e env OLIVIA_TOTP_AUTOMATED=1 bash /mnt/c/Users/david/Desktop/rrea_warpx_amrex/scripts/olivia_open_socket.sh
+wsl -e env OLIVIA_TOTP_AUTOMATED=1 bash "$project/scripts/olivia_open_socket.sh"
 ```
 
 Authentication runs only when no usable ControlMaster socket exists. Raw

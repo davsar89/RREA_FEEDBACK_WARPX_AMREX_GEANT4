@@ -51,7 +51,7 @@ echo "RENDER_OUTPUT_DIR=${RENDER_OUTPUT_DIR}"
 which python3
 which ffmpeg
 
-# The capture does not write the top strip's slab lightcurve. Re-reduce it from
+# The capture does not write the strip's band lightcurve. Re-reduce it from
 # the frame stream before every render so a live capture cannot reuse a stale
 # sidecar.
 python3 scripts/extract_rrea_band_series.py "${RENDER_INPUT_DIR}"

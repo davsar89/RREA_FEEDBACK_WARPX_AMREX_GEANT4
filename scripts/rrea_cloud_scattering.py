@@ -47,18 +47,22 @@ from pathlib import Path
 
 import numpy as np
 
+from rrea_run_support import C
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CLOUDSCAT_DIR = REPO_ROOT / "external" / "cloudscat_cpp"
-CLOUDSCAT_BIN = CLOUDSCAT_DIR / "build" / "cloudscat_run"
+CLOUDSCAT_BIN = CLOUDSCAT_DIR / (
+    "build_gh200" if platform.machine() == "aarch64" else "build"
+) / "cloudscat_run"
 CACHE_DIR = REPO_ROOT / "tmp" / "cloudscat_runs"
 
 CLONE_HINT = (
     f"git clone https://git.app.uib.no/aloft/cloudscat_cpp.git "
     f"{CLOUDSCAT_DIR}")
 BUILD_HINT = (
-    f"wsl cmake -S {CLOUDSCAT_DIR} -B {CLOUDSCAT_DIR}/build "
+    f"wsl cmake -S {CLOUDSCAT_DIR} -B {CLOUDSCAT_BIN.parent} "
     f"-DCMAKE_BUILD_TYPE=Release -DCLOUDSCAT_BUILD_TESTS=OFF && "
-    f"wsl cmake --build {CLOUDSCAT_DIR}/build -j --target cloudscat_run")
+    f"wsl cmake --build {CLOUDSCAT_BIN.parent} -j --target cloudscat_run")
 
 # Cloud properties follow cloudscat's doc/configs/aloft_337.json except for the
 # 16 km top used for this intracloud scenario. The source altitude is measured
@@ -104,11 +108,11 @@ def ensure_cloudscat(build: bool = True) -> None:
         return
     if not build:
         raise SystemExit(f"cloudscat_run is not built\n  {BUILD_HINT}")
-    print(f"building cloudscat_run (one time) in {CLOUDSCAT_DIR / 'build'}")
+    print(f"building cloudscat_run (one time) in {CLOUDSCAT_BIN.parent}")
     for stage in (
-        ["cmake", "-S", ".", "-B", "build", "-DCMAKE_BUILD_TYPE=Release",
+        ["cmake", "-S", ".", "-B", CLOUDSCAT_BIN.parent.name, "-DCMAKE_BUILD_TYPE=Release",
          "-DCLOUDSCAT_BUILD_TESTS=OFF"],
-        ["cmake", "--build", "build", "-j", "--target", "cloudscat_run"],
+        ["cmake", "--build", CLOUDSCAT_BIN.parent.name, "-j", "--target", "cloudscat_run"],
     ):
         joined = " ".join(stage)
         cmd = (["wsl", "-e", "bash", "-lc",
@@ -357,11 +361,8 @@ def self_test() -> int:
     fluence = float(np.sum(flux) * (t_obs[1] - t_obs[0]))
     expected = total / (4.0 * np.pi * d * d)
     rel = abs(fluence / expected - 1.0)
-    print(f"PASS  direct-only fluence = {fluence:.6e} vs analytic "
-          f"{expected:.6e} (rel {rel:.2e})"
-          if rel < 1e-6 else
-          f"FAIL  direct-only fluence = {fluence:.6e} vs analytic "
-          f"{expected:.6e} (rel {rel:.2e})")
+    print(f"{'PASS' if rel < 1e-6 else 'FAIL'}  direct-only fluence = "
+          f"{fluence:.6e} vs analytic {expected:.6e} (rel {rel:.2e})")
     if rel >= 1e-6:
         failures.append("direct-only normalisation")
 
@@ -369,7 +370,7 @@ def self_test() -> int:
     # light must arrive at d/c and the last at 40 us + d/c.
     lit = t_obs[flux > 0.0]
     first, last = float(lit[0]), float(lit[-1])
-    want_first, want_last = d / 299792458.0, 40e-6 + d / 299792458.0
+    want_first, want_last = d / C, 40e-6 + d / C
     ok_time = abs(first - want_first) <= 1e-6 and abs(last - want_last) <= 1e-6
     print(f"{'PASS' if ok_time else 'FAIL'}  direct arrival window "
           f"{first*1e6:.1f}-{last*1e6:.1f} us vs expected "

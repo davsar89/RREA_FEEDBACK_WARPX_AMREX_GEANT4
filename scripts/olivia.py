@@ -2,10 +2,10 @@
 
 Every session task -- running commands, checking Slurm, moving files, building
 the engine -- goes through this tool; do not hand-write per-task ssh/scp
-scripts.  Authentication comes exclusively from the pre-established
-ControlMaster socket (open it from a Windows-side shell first, see SOCKET_HELP);
-this tool never handles credentials. Small push/pull streams use gzip;
-whole-run restart transfers use resumable rsync.
+scripts. Remote calls use the persistent ControlMaster socket. If it drops,
+the helper asks the opener to rebuild it in automated-TOTP mode from private
+local state; this module never reads or prints the credentials. Small push/pull
+streams use gzip; whole-run restart transfers use resumable rsync.
 
 Profiled captures use `script cluster/olivia/submit_profiled_video.sh
 KEY=VALUE...`; C&D cases use their campaign planner. Commands live in
@@ -18,7 +18,9 @@ configured WarpX/AMReX build.
 from __future__ import annotations
 
 import argparse
+import configparser
 import gzip
+import io
 import shlex
 import subprocess
 import sys
@@ -38,8 +40,8 @@ RSH = "ssh " + " ".join(SSH_OPTS)
 ROOT = Path(__file__).resolve().parent.parent
 BASE = "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke"
 TABLE_BUNDLE = "rrea_transport_tables/schema6/production"
-WARPX_SRC = f"{BASE}/upstream_git/WarpX-26.06-8f3ee117692d"
-AMREX_SRC = f"{BASE}/upstream_git/AMReX-26.06-bf15fdce5209"
+WARPX_SUBMODULE = "upstream/WarpX-26.06"
+AMREX_SUBMODULE = "upstream/AMReX-26.06"
 SOCKET_HELP = (
     "OLIVIA control socket is not live and could not be reopened "
     "automatically.  Open it from a Windows-side shell (never git-bash -- it "
@@ -95,10 +97,9 @@ def socket_is_live() -> bool:
 def ensure_socket() -> None:
     """Reopen the mux socket automatically when it has dropped.
 
-    Runs the opener in the session-authorized automated-TOTP mode (the opener
-    exits 0 immediately when the socket is already usable). Must be invoked
-    from a Windows-side process, never git-bash, so the WSL socket path
-    survives untranslated.
+    Runs the opener in automated-TOTP mode (the opener
+    exits 0 immediately when the socket is already usable). Runs directly on Linux; on Windows invoke from PowerShell/Python, not
+    Git Bash, to avoid rewriting the WSL socket path.
     """
     if socket_is_live():
         return
@@ -173,6 +174,15 @@ CAPTURE_OPTIONAL_FILES = (
     "rrea_video/current_profile.csv",
     "rrea_video/photon_band_series.csv",
     "rrea_video/electron_band_series.csv",
+    # Huygens/Love observer series: the waveform and spectrum panels. Produced
+    # by slurm_rrea_em_observers.sbatch, which reads the multi-GB boundary
+    # record that deliberately never leaves the cluster.
+    "rrea_video/rrea_em_observer_ground.csv",
+    "rrea_video/rrea_em_observer_ground_metadata.json",
+    "rrea_video/rrea_em_observer_aircraft.csv",
+    "rrea_video/rrea_em_observer_aircraft_metadata.json",
+    "rrea_video/rrea_em_observer_nadir.csv",
+    "rrea_video/rrea_em_observer_nadir_metadata.json",
 )
 
 # Everything scripts/run_rrea_profiled_video_capture.py demands before it will
@@ -209,6 +219,11 @@ RESTART_OPTIONAL_FILES = (
     # restart (plan_cd_plane_flux_trim) and it carries the signed plane
     # crossings the whole multiplication measurement is made of.
     "rrea_cd_plane_flux.csv",
+    # The Huygens surface record. AppendMaxwellBoundaryRecord trims it to the
+    # restart time and appends, so carrying it keeps ONE continuous radio
+    # record across a machine move; leaving it behind starts a second segment
+    # at the restart time that no observer reduction can join to the first.
+    "rrea_em_boundary.bin",
     "rrea_video/current_profile.csv",
     "rrea_video/electron_band_series.csv",
     "rrea_video/photon_band_series.csv",
@@ -229,8 +244,7 @@ def cmd_pull_capture(args: argparse.Namespace) -> None:
         print(ssh(["ls", f"{BASE}/runs"]).stdout.decode("utf-8", "replace"))
         return
     for capture in args.captures:
-        # The launcher writes into a capture/ subdirectory, but some older
-        # runs kept the CSVs at the run root; accept either, never guess.
+        # Accept the two explicit capture layouts; never guess beyond them.
         remote_dir = None
         for candidate in (f"{BASE}/runs/{capture}/capture",
                           f"{BASE}/runs/{capture}"):
@@ -285,28 +299,11 @@ def cmd_pull_capture(args: argparse.Namespace) -> None:
 def cmd_pull_checkpoint(args: argparse.Namespace) -> None:
     """Bring one engine checkpoint tree home without capture streams.
 
-    `pull` moves one file, while a checkpoint is a directory tree. Recovering
-    that state is a reason to keep a local build: its replicated Maxwell state
-    is mesh-validated and can be read at a different rank count.
-
     This fetches engine state only; a production capture continuation also
     needs its append-only streams and should use `pull-restart`.
     rrea_em_boundary.bin is omitted because the engine can start a fresh
     diagnostic record; fetch it separately only for a continuous EM record.
     """
-    # Probe both supported checkpoint layouts by content.
-    for candidate in (f"{BASE}/runs/{args.run}/capture",
-                      f"{BASE}/runs/{args.run}"):
-        probe = ssh(["bash", "-c",
-                     f"ls -d {shlex.quote(candidate)}/chk[0-9]* >/dev/null 2>&1"],
-                    check=False)
-        if probe.returncode == 0:
-            remote_dir = candidate
-            break
-    else:
-        raise SystemExit(
-            f"no chk* checkpoint under {BASE}/runs/{args.run} "
-            f"(or its capture/ subdirectory)")
     dest = args.dest / args.run
     dest.mkdir(parents=True, exist_ok=True)
     # Stream the growing checkpoint archive instead of buffering it in memory.
@@ -315,9 +312,9 @@ def cmd_pull_checkpoint(args: argparse.Namespace) -> None:
     # checkpoint is never silently substituted.
     attempts = 3 if args.checkpoint == "auto" else 1
     for attempt in range(1, attempts + 1):
-        # physics_config.txt lands third from last, long before the directory
-        # is usable; COMPLETE is the engine's atomic publication record.
-        name = _newest_complete_checkpoint(remote_dir, args.checkpoint)
+        # COMPLETE is the engine's atomic publication record for a checkpoint.
+        chosen = _newest_complete_checkpoint(f"{BASE}/runs/{args.run}", args.checkpoint)
+        remote_dir, name = chosen.rsplit("/", 1)
         remote = " ".join(shlex.quote(a) for a in
                           ["tar", "czf", "-", "-C", remote_dir, name])
         proc = subprocess.Popen(base + [remote], stdout=subprocess.PIPE)
@@ -344,17 +341,19 @@ def cmd_pull_checkpoint(args: argparse.Namespace) -> None:
 
 
 def _newest_complete_checkpoint(remote_dir: str, name: str) -> str:
-    """Resolve 'auto' to the newest checkpoint the engine finished writing."""
-    if name != "auto":
-        return name
-    listing = text(["bash", "-c",
-                    f"ls -d {remote_dir}/chk[0-9]* 2>/dev/null "
-                    "| xargs -r -n1 basename | sort -r"])
-    for candidate in listing.split():
+    """Return a complete checkpoint path in either supported run layout."""
+    roots = (remote_dir + "/capture", remote_dir)
+    if name == "auto":
+        listing = text(["bash", "-c", "ls -d " + " ".join(
+            shlex.quote(root) + "/chk[0-9]*" for root in roots) + " 2>/dev/null || true"])
+        candidates = sorted(listing.splitlines(), key=lambda p: p.rsplit("/", 1)[-1], reverse=True)
+    else:
+        candidates = [f"{root}/{name}" for root in roots]
+    for candidate in candidates:
         # COMPLETE is written last, so its presence is the only safe signal
         # that the directory is not still being filled in.
         if ssh(["test", "-f",
-                f"{remote_dir}/{candidate}/rrea_checkpoint/COMPLETE"],
+                f"{candidate}/rrea_checkpoint/COMPLETE"],
                check=False).returncode == 0:
             return candidate
     raise SystemExit(f"no COMPLETE chk* under {remote_dir}")
@@ -404,18 +403,15 @@ def _rsync(source: str, target: str, *, make_parent: str | None = None) -> None:
     print(f"-> {target}", flush=True)
     run_local_shell(
         prefix
-        + f"rsync -a --partial --inplace --info=progress2 --no-inc-recursive "
+        + f"rsync -az --partial --inplace --info=progress2 --no-inc-recursive "
           f"-e {shlex.quote(RSH)} {_tilde(source)} {_tilde(target)}")
 
 
 def cmd_pull_restart(args: argparse.Namespace) -> None:
     """Stage a cluster capture for continuation on this machine, completely.
 
-    `pull-checkpoint` brings home the state; this brings home everything the
-    driver refuses to restart without -- the checkpoint AND the append-only
-    streams it must be realigned against.  Doing it in two steps invited the
-    failure this exists to prevent: a checkpoint alone arrives, then the
-    restart aborts on a missing video_frames.bin.
+    This transfers the checkpoint and every append-only stream the driver
+    realigns to it; neither subset is a complete production restart.
 
     The destination is a LINUX path, not a Windows one, because the run
     continues under a Linux MPI build: staging onto /mnt/c and stepping there
@@ -436,10 +432,8 @@ def cmd_pull_restart(args: argparse.Namespace) -> None:
         raise SystemExit(
             f"no capture/command.json under {BASE}/runs/{args.run}; "
             "a capture that never recorded its command cannot be restarted")
-    # chk* sit beside capture/, not inside it (the driver's default prefix is
-    # output_dir.parent/"chk").
-    chk_root = capture_dir[:-len("/capture")] if capture_dir.endswith("/capture")         else capture_dir
-    name = _newest_complete_checkpoint(chk_root, args.checkpoint)
+    chosen = _newest_complete_checkpoint(f"{BASE}/runs/{args.run}", args.checkpoint)
+    chk_root, name = chosen.rsplit("/", 1)
 
     dest = args.dest.rstrip("/") + "/" + args.run
     plan = _restart_plan(
@@ -471,9 +465,8 @@ def cmd_pull_restart(args: argparse.Namespace) -> None:
 def cmd_push_restart(args: argparse.Namespace) -> None:
     """Send a locally-continued run back to the cluster, completely.
 
-    The mirror of pull-restart, for when the allocation comes back: the same
-    artifact set has to travel, because the driver refuses to restart without
-    the append-only streams whatever machine it is on.
+    The same checkpoint-plus-stream artifact set used by pull-restart travels
+    in the opposite direction.
 
     The local copy is left untouched, so a failed or cancelled cluster
     submission costs nothing -- decide afterwards which side is authoritative,
@@ -487,12 +480,13 @@ def cmd_push_restart(args: argparse.Namespace) -> None:
             "recorded its command cannot be restarted")
 
     complete = sorted(
-        d for d in source_run.glob("chk*")
-        if (d / "rrea_checkpoint" / "COMPLETE").is_file())
+        (d for root in (capture, source_run) for d in root.glob("chk*")
+         if (d / "rrea_checkpoint" / "COMPLETE").is_file()), key=lambda d: d.name)
     if args.checkpoint != "auto":
-        chosen = source_run / args.checkpoint
-        if not (chosen / "rrea_checkpoint" / "COMPLETE").is_file():
-            raise SystemExit(f"{chosen} has no rrea_checkpoint/COMPLETE marker")
+        matches = [d for d in complete if d.name == args.checkpoint]
+        if not matches:
+            raise SystemExit(f"{args.checkpoint} has no rrea_checkpoint/COMPLETE marker")
+        chosen = matches[-1]
     elif complete:
         chosen = complete[-1]
     else:
@@ -563,8 +557,8 @@ def cmd_watch(args: argparse.Namespace) -> None:
 def cmd_status(args: argparse.Namespace) -> None:
     """One-shot snapshot of jobs and their capture progress when available.
 
-    Works for any sbatch whose log echoes an OUT=<run dir> line (all capture
-    launchers do): shows Slurm state, log/stderr tails, and the tail of the
+    Capture progress is available when the sbatch log echoes OUT=<run dir>;
+    custom exec/GPU controllers may omit it. Otherwise only job/log state is shown: shows Slurm state, log/stderr tails, and the tail of the
     run's reduced diagnostics CSV. One remote round trip.
     """
     ids = args.job_ids
@@ -623,10 +617,34 @@ def head_archive() -> tuple[str, bytes]:
         print("warning: working tree dirty; archiving committed HEAD only",
               file=sys.stderr)
     tar = subprocess.run(
-        ["git", "archive", "--format=tar",
-         f"--add-virtual-file=CODEX_SOURCE_COMMIT:{commit}", "HEAD"],
+        ["git", "archive", "--format=tar", "HEAD"],
         capture_output=True, check=True).stdout
-    return commit, tar
+    payload = commit.encode()
+    buffer = io.BytesIO(tar)
+    with tarfile.open(fileobj=buffer, mode="a") as archive:
+        marker = tarfile.TarInfo("CODEX_SOURCE_COMMIT")
+        marker.size = len(payload)
+        marker.mode = 0o644
+        archive.addfile(marker, io.BytesIO(payload))
+    return commit, buffer.getvalue()
+
+
+def pinned_submodule(treeish: str, path: str) -> tuple[str, str, str]:
+    """Return the fork URL, protected branch and gitlink commit from one tree."""
+    modules_text = subprocess.run(
+        ["git", "show", f"{treeish}:.gitmodules"],
+        capture_output=True, text=True, check=True).stdout
+    modules = configparser.ConfigParser()
+    modules.read_string(modules_text)
+    section = f'submodule "{path}"'
+    url = modules[section]["url"]
+    branch = modules[section]["branch"]
+    fields = subprocess.run(
+        ["git", "ls-tree", treeish, "--", path],
+        capture_output=True, text=True, check=True).stdout.split()
+    if len(fields) < 3 or fields[0] != "160000" or len(fields[2]) != 40:
+        raise SystemExit(f"{path} is not a pinned submodule in committed HEAD")
+    return url, branch, fields[2]
 
 
 def cmd_sync(args: argparse.Namespace) -> None:
@@ -653,9 +671,28 @@ cat {repo}/CODEX_SOURCE_COMMIT"""
 
 def cmd_build(args: argparse.Namespace) -> None:
     commit, tar = head_archive()
+    warpx_url, warpx_branch, warpx_commit = pinned_submodule(commit, WARPX_SUBMODULE)
+    amrex_url, amrex_branch, amrex_commit = pinned_submodule(commit, AMREX_SUBMODULE)
     up = f"{BASE}/uploads/{commit}"
     src = f"{BASE}/sources/rrea_cd_{commit}"
+    warpx_src = f"{BASE}/upstream_git/davsar89-WarpX-{warpx_commit[:12]}"
+    amrex_src = f"{BASE}/upstream_git/davsar89-AMReX-{amrex_commit[:12]}"
     script = f"""set -euo pipefail
+ensure_upstream() {{
+    local url="$1" branch="$2" commit="$3" path="$4"
+    if [[ ! -d "$path/.git" ]]; then
+        [[ ! -e "$path" ]] || {{ echo "non-git upstream path exists: $path" >&2; exit 2; }}
+        git clone --depth 1 --branch "$branch" "$url" "$path"
+    fi
+    [[ "$(git -C "$path" remote get-url origin)" == "$url" ]] \
+        || {{ echo "upstream origin mismatch: $path" >&2; exit 2; }}
+    [[ "$(git -C "$path" rev-parse HEAD)" == "$commit" ]] \
+        || {{ echo "upstream commit mismatch: $path" >&2; exit 2; }}
+    [[ -z "$(git -C "$path" status --porcelain --untracked-files=all)" ]] \
+        || {{ echo "upstream checkout is dirty: $path" >&2; exit 2; }}
+}}
+ensure_upstream {shlex.quote(warpx_url)} {shlex.quote(warpx_branch)} {warpx_commit} {warpx_src}
+ensure_upstream {shlex.quote(amrex_url)} {shlex.quote(amrex_branch)} {amrex_commit} {amrex_src}
 mkdir -p {up} {src}
 gzip -dc > {up}/rrea_source.tar
 tar -xf {up}/rrea_source.tar -C {src}
@@ -663,8 +700,10 @@ tar -xf {up}/rrea_source.tar -C {src}
 cd {BASE}
 sbatch --parsable --export=ALL,\
 RREA_SOURCE_ARCHIVE={up}/rrea_source.tar,\
-WARPX_SRC={WARPX_SRC},\
-AMREX_SRC={AMREX_SRC},\
+WARPX_SRC={warpx_src},\
+AMREX_SRC={amrex_src},\
+EXPECTED_WARPX_COMMIT={warpx_commit},\
+EXPECTED_AMREX_COMMIT={amrex_commit},\
 RREA_INSTALL_PARENT={BASE}/opt,\
 RREA_SMOKE_TABLE_CONFIG={BASE}/repo_amrex_latest/rrea_transport_tables/schema6/production/transport_physics.json \
 {src}/cluster/olivia/slurm_build_warpx_lto_only.sbatch"""

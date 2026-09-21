@@ -1,3 +1,4 @@
+#include "rrea/RreaGpuSmoke.H"
 // Sampler-level spectrum smoke for the discrete scattering channels.
 //
 // Loads the requested semantic transport configuration and evaluates each sampler's quantile
@@ -9,7 +10,7 @@
 //   - Bhabha secondary energy vs the full Bhabha DCS CDF;
 //   - brems photon energy endpoints, the 1/k spectral shape of both species,
 //     and mean photon fraction vs an independent Geant4 holdout;
-//   - brems photon angle moments vs the Geant4/Tsai contract distribution;
+//   - bounded ModifiedTsai angle moments, support and complete brems events;
 //   - in-flight annihilation final state: energy closure, kinematic support,
 //     and mean photon energy fraction vs the Heitler spectrum.
 // (The Moller/Bhabha lab-angle kinematics are tested against the engine's own
@@ -19,6 +20,7 @@
 
 #include "rrea/RreaInteractionTables.H"
 #include "rrea/RreaTableContainer.H"
+#include "RreaChargedFinalStates.H"
 
 #include <AMReX.H>
 
@@ -40,16 +42,9 @@ constexpr double kMeC2eV = 510998.95069;
 // Transport configuration-sourced in main(): the analytic Moller/Bhabha references are built
 // at whatever hard-secondary threshold the loaded bundle declares.
 double g_hard_secondary_eV = 0.0;
-// Golden sampler outputs captured from the reference build (see the golden block
-// in main()).  Locks determinism of the Khan rejection sampler and the analytic
-// Sauter-Gavrila inverse CDF; update deliberately only when sampler physics
-// changes.
-//
-// These goldens are a DETERMINISM lock only -- they came from the code under
-// test, so they cannot catch a physics error.  The physics anchors for the
-// same two samplers are independent and live below: the Klein-Nishina
-// reference moments (kn_moments) and the Sauter-Gavrila log-t quadrature
-// reference (sauter_gavrila_reference).  Do not mistake one for the other.
+// Fixed outputs pin the deterministic mapping from uniform draws to sampler
+// states; they are not physics evidence. Independent Klein-Nishina moments and
+// Sauter-Gavrila quadrature below provide the physics anchors.
 constexpr double GOLD_C1 = 0.253592432377;  // Compton cos(theta) @ 5 MeV, u=(0.3,0.7)
 constexpr double GOLD_C2 = 0.992888749965;  // Compton cos(theta) @ 50 MeV, u=(0.9,0.1)
 constexpr double GOLD_P1 = 0.334257091114;  // photoelectron cos(theta) @ 100 keV, u=0.3
@@ -177,14 +172,16 @@ double bhabha_cdf(BhabhaRef const& ref, double eps)
     return ref.cum[lo] + t * (ref.cum[hi] - ref.cum[lo]);
 }
 
-// ---- Tsai brems-angle contract moments ------------------------------------
+// ---- Bounded ModifiedTsai reference moments -------------------------------
 
-void tsai_moments(double& mean_u, double& rms_u)
+void tsai_moments(double gamma, double& mean_u, double& rms_u)
 {
+    // Independent density quadrature, not the sampler's inverse-CDF formula.
+    // u = gamma*sqrt(2*(1-cos(theta))); condition the full density on [0,2*gamma].
     double const a = 0.625;
     double const d = 27.0;
     int const n = 200000;
-    double const umax = 40.0;
+    double const umax = std::min(2.0 * gamma, 80.0); // omitted tail < 3e-20
     double m0 = 0.0;
     double m1 = 0.0;
     double m2 = 0.0;
@@ -197,6 +194,61 @@ void tsai_moments(double& mean_u, double& rms_u)
     }
     mean_u = m1 / m0;
     rms_u = std::sqrt(m2 / m0);
+}
+
+void exercise_brems_events(rrea::RreaInteractionTables const& tables)
+{
+    using namespace rrea::warpx;
+    for (bool positron : {false, true}) {
+        bool valid = true;
+        double worst_energy = 0.0, worst_norm = 0.0;
+        int exact_backward = 0;
+        for (double energy : {56234.13251903491, 1.0e5, 1.0e6}) {
+            for (std::uint64_t i = 0; i < 5000; ++i) {
+                TransportSideEffects fx;
+                fx.SetParentContext(i, positron ? RreaSecondarySpecies::Positron
+                                               : RreaSecondarySpecies::Electron);
+                int draws = 0;
+                auto key = [&](RreaRngChannel channel) {
+                    ++draws;
+                    return RreaRngKey{8128, i, 1, 0, static_cast<std::uint64_t>(channel)};
+                };
+                amrex::Real kinetic = energy, dx = 0.0, dy = 0.0, dz = 1.0;
+                amrex::Real local = 0.0;
+                RreaInteractionSite const site{0.0, 0.0, 1.0, 0.0, 0.25};
+                RreaApplyBremsFinalState(fx, tables, key,
+                    [&](amrex::Real value) { local += value; }, site, 3.0,
+                    positron ? 1.0 : -1.0, tables.BremsAbsoluteCutoffEv(),
+                    kinetic, dx, dy, dz);
+                valid = valid && draws == 3 && !fx.group_open && fx.groups.size() == 1;
+                if (fx.groups.size() != 1 || fx.groups.front().particles.size() != 1) {
+                    valid = false;
+                    continue;
+                }
+                auto const& group = fx.groups.front();
+                auto const& photon = group.particles.front();
+                valid = valid && group.process == RreaSecondaryProcess::Bremsstrahlung
+                    && photon.species == RreaSecondarySpecies::Photon && photon.weight == 3.0
+                    && photon.birth_elapsed_step_fraction == site.elapsed_step_fraction
+                    && kinetic >= 0.0 && local == 0.0
+                    && std::isfinite(dx) && std::isfinite(dy) && std::isfinite(dz)
+                    && std::isfinite(photon.dir_x) && std::isfinite(photon.dir_y)
+                    && std::isfinite(photon.dir_z);
+                worst_energy = std::max(worst_energy,
+                    std::abs(kinetic + photon.kinetic_or_photon_energy_eV - energy) / energy);
+                worst_norm = std::max({worst_norm,
+                    std::abs(dx*dx + dy*dy + dz*dz - 1.0),
+                    std::abs(photon.dir_x*photon.dir_x + photon.dir_y*photon.dir_y
+                        + photon.dir_z*photon.dir_z - 1.0)});
+                exact_backward += photon.dir_z == -1.0;
+            }
+        }
+        check(valid && worst_energy < 1.0e-13 && worst_norm < 1.0e-13 && exact_backward == 0,
+            positron ? "positron_brems_final_state" : "electron_brems_final_state",
+            "15000 shared-path events; relative energy residual=" + std::to_string(worst_energy)
+                + ", norm residual=" + std::to_string(worst_norm)
+                + ", exactly backward=" + std::to_string(exact_backward));
+    }
 }
 
 // ---- Heitler annihilation spectrum reference -------------------------------
@@ -340,6 +392,7 @@ std::string fmt(double v)
 
 int main(int argc, char** argv)
 {
+    rrea::smoke::GpuSession gpu_runtime;
     if (argc < 2) {
         std::cerr << "usage: rrea_scattering_sampler_smoke <transport_physics.json>\n";
         return EXIT_FAILURE;
@@ -405,8 +458,7 @@ int main(int argc, char** argv)
         double const q1 = tables.SampleBremsstrahlungPhotonEnergy(k_eV, 1.0);
         // The brems CDFs are empirical Geant4 quantiles: the endpoints
         // are the smallest/largest OBSERVED photon fractions -- the bottom
-        // sits just above the exact tracked cut and the top just below
-        // K (0.998-0.9998 of K on the production campaign).
+        // sits just above the exact tracked cut and the top just below K.
         double const q0_ratio = q0 / tables.BremsAbsoluteCutoffEv();
         double const q1_ratio = q1 / k_eV;
         bool const endpoints_ok =
@@ -481,33 +533,50 @@ int main(int argc, char** argv)
         }
     }
 
-    // ---- Brems photon angle vs Tsai contract --------------------------------
+    // ---- Bounded brems angles, including mildly relativistic parents --------
     {
-        double tsai_mean = 0.0;
-        double tsai_rms = 0.0;
-        tsai_moments(tsai_mean, tsai_rms);
-        for (double e_mev : {1.0, 10.0}) {
+        for (double e_mev : {0.001, 0.05623413251903491, 0.1, 1.0, 10.0, 100.0, 1000.0, 10000.0}) {
             double const k_eV = e_mev * 1.0e6;
             double const gamma_tot = 1.0 + k_eV / kMeC2eV;
-            double m1 = 0.0;
-            double m2 = 0.0;
-            for (int i = 0; i < n_u; ++i) {
-                double const u = (i + 0.5) / n_u;
+            double tsai_mean = 0.0, tsai_rms = 0.0;
+            tsai_moments(gamma_tot, tsai_mean, tsai_rms);
+            double m1 = 0.0, m2 = 0.0, previous = 1.0;
+            bool supported = true, monotone = true;
+            int backward = 0;
+            constexpr int n_angles = 100000;
+            for (int i = 0; i < n_angles; ++i) {
+                double const u = (i + 0.5) / n_angles;
                 double const ct = tables.SampleBremsstrahlungCosTheta(k_eV, u);
-                double const theta = std::acos(std::min(std::max(ct, -1.0), 1.0));
-                double const gu = gamma_tot * theta;
+                supported = supported && std::isfinite(ct) && ct >= -1.0 && ct <= 1.0;
+                monotone = monotone && ct <= previous;
+                previous = ct;
+                backward += ct == -1.0;
+                double const gu = gamma_tot * std::sqrt(2.0 * (1.0 - ct));
                 m1 += gu;
                 m2 += gu * gu;
             }
-            m1 /= n_u;
-            m2 = std::sqrt(m2 / n_u);
-            bool const ok = std::abs(m1 / tsai_mean - 1.0) <= 0.05
-                            && std::abs(m2 / tsai_rms - 1.0) <= 0.05;
-            check(ok, "brems_angle_tsai_" + fmt(e_mev) + "MeV",
-                  "<gamma theta> = " + fmt(m1) + " (Tsai " + fmt(tsai_mean) + "), rms = "
-                      + fmt(m2) + " (Tsai " + fmt(tsai_rms) + ") (tol 5%)");
+            m1 /= n_angles;
+            m2 = std::sqrt(m2 / n_angles);
+            previous = 1.0;
+            for (double u : {0.0, std::nextafter(0.0, 1.0), 0x1.0p-53, 1.0e-12,
+                             0.5, 1.0 - 1.0e-12, std::nextafter(1.0, 0.0), 1.0}) {
+                double const ct = tables.SampleBremsstrahlungCosTheta(k_eV, u);
+                supported = supported && std::isfinite(ct) && ct >= -1.0 && ct <= 1.0;
+                monotone = monotone && ct <= previous;
+                previous = ct;
+            }
+            bool const endpoints = tables.SampleBremsstrahlungCosTheta(k_eV, 0.0) == 1.0
+                && tables.SampleBremsstrahlungCosTheta(k_eV, 1.0) == -1.0;
+            check(supported && monotone && endpoints && backward == 0
+                      && std::abs(m1 / tsai_mean - 1.0) <= 0.002
+                      && std::abs(m2 / tsai_rms - 1.0) <= 0.002,
+                  "bounded_brems_angle_" + fmt(e_mev) + "MeV",
+                  "<u>=" + fmt(m1) + " (quadrature " + fmt(tsai_mean) + "), rms="
+                      + fmt(m2) + " (quadrature " + fmt(tsai_rms)
+                      + "), exactly backward=" + std::to_string(backward));
         }
     }
+    exercise_brems_events(tables);
 
     // ---- In-flight annihilation ---------------------------------------------
     for (double e_mev : {0.3, 1.0, 5.0}) {
@@ -527,7 +596,7 @@ int main(int argc, char** argv)
             for (int j = 0; j < n3; ++j) {
                 double const u1 = (i + 0.5) / n1;
                 double const u3 = (j + 0.5) / n3;
-                auto const fs = tables.SamplePositronAnnihilationFinalState(k_eV, u1, 0.5, u3);
+                auto const fs = tables.SamplePositronAnnihilationFinalState(k_eV, u1, u3);
                 if (!fs.valid) { continue; }
                 ++n_draws;
                 double const eps = fs.photon1_energy_eV / e_total;
@@ -551,13 +620,12 @@ int main(int argc, char** argv)
                   + " (tol 1%)");
     }
 
-    // ---- Annihilation at rest, and the rejection accept draw -----------------
-    // The in-flight sweep above starts at 300 keV and pins draw_accept at 0.5,
-    // so neither the at-rest branch nor the rejection loop had ever run.  At
-    // rest is the physically common case -- it is what a thermalised positron
+    // ---- Annihilation at rest --------------------------------------------
+    // The in-flight sweep above starts at 300 keV, so the at-rest branch had
+    // never run.  At rest is the physically common case -- it is what a thermalised positron
     // does, and it is the source of the 511 keV feedback line.
     {
-        auto const rest = tables.SamplePositronAnnihilationFinalState(0.0, 0.5, 0.5, 0.25);
+        auto const rest = tables.SamplePositronAnnihilationFinalState(0.0, 0.5, 0.25);
         std::ostringstream d;
         d.precision(12);
         d << "photon1 = " << rest.photon1_energy_eV << " eV, photon2 = "
@@ -575,7 +643,7 @@ int main(int argc, char** argv)
         double mean_cos = 0.0, lowest = 2.0, highest = -2.0;
         for (int i = 0; i < n; ++i) {
             auto const st = tables.SamplePositronAnnihilationFinalState(
-                0.0, (i + 0.5) / n, 0.5, 0.25);
+                0.0, (i + 0.5) / n, 0.25);
             mean_cos += st.photon1_cos_theta;
             lowest = std::min(lowest, st.photon1_cos_theta);
             highest = std::max(highest, st.photon1_cos_theta);
@@ -586,37 +654,6 @@ int main(int argc, char** argv)
         di << "<cos> = " << mean_cos << " over [" << lowest << ", " << highest << "]";
         check(std::abs(mean_cos) <= 1.0e-3 && lowest < -0.999 && highest > 0.999,
               "annihilation at rest is isotropic", di.str());
-    }
-    for (double e_mev : {0.3, 5.0}) {
-        double const k_eV = e_mev * 1.0e6;
-        double const e_total = k_eV + 2.0 * kMeC2eV;
-        double eps_lo = 0.0, eps_hi = 0.0, mean_ref = 0.0;
-        heitler_reference(k_eV, eps_lo, eps_hi, mean_ref);
-        int const n1 = 401, n2 = 41;
-        long n_valid = 0, n_out = 0;
-        double mean_eps = 0.0, worst_closure = 0.0;
-        for (int i = 0; i < n1; ++i) {
-            for (int j = 0; j < n2; ++j) {
-                auto const fs = tables.SamplePositronAnnihilationFinalState(
-                    k_eV, (i + 0.5) / n1, (j + 0.5) / n2, 0.25);
-                if (!fs.valid) { continue; }
-                ++n_valid;
-                double const eps = fs.photon1_energy_eV / e_total;
-                mean_eps += eps;
-                if (eps < eps_lo - 1.0e-9 || eps > eps_hi + 1.0e-9) { ++n_out; }
-                worst_closure = std::max(worst_closure,
-                    std::abs((fs.photon1_energy_eV + fs.photon2_energy_eV) / e_total - 1.0));
-            }
-        }
-        mean_eps /= std::max<long>(n_valid, 1);
-        std::ostringstream d;
-        d.precision(6);
-        d << "E=" << e_mev << "MeV over " << n_valid << " (draw_energy, draw_accept) pairs: <eps> = "
-          << mean_eps << " Heitler " << mean_ref << ", " << n_out
-          << " outside support, worst closure " << worst_closure;
-        check(n_out == 0 && worst_closure <= 1.0e-8
-                  && std::abs(mean_eps - mean_ref) <= 0.02 * mean_ref,
-              "annihilation survives sweeping the rejection accept draw", d.str());
     }
 
     // ---- Photoelectric subshell and binding energy ---------------------------
@@ -742,7 +779,7 @@ int main(int argc, char** argv)
         }
     }
 
-    // ---- Compton Klein-Nishina final state (Khan rejection) -----------------
+    // ---- Compton Klein-Nishina final state (Butcher-Messel rejection) -------
     for (double e_mev : {0.5, 5.0, 50.0}) {
         double const e_eV = e_mev * 1.0e6;
         double const alpha = e_eV / kMeC2eV;
@@ -976,7 +1013,7 @@ int main(int argc, char** argv)
         }
     }
 
-    // ---- Determinism + golden-value lock -----------------------------------
+    // ---- Deterministic mapping pins -----------------------------------------
     {
         double const c1 = tables.SampleComptonKleinNishinaFinalState(5.0e6, 0.3, 0.7).cos_theta;
         double const c2 = tables.SampleComptonKleinNishinaFinalState(5.0e6, 0.3, 0.7).cos_theta;
@@ -1009,10 +1046,15 @@ int main(int argc, char** argv)
     {
         double const transition_eV = 1.0e8;
         double const above_eV = std::nextafter(transition_eV, 1.0e9);
+        auto const view = tables.View();
+        rrea::GpuVector<double> samples(2);
+        auto* values = samples.data();
         for (bool is_positron : {false, true}) {
             char const* species = is_positron ? "positron" : "electron";
-            double const at = tables.SampleGsCosTheta(is_positron, transition_eV, 10.0, 0.5);
-            double const above = tables.SampleGsCosTheta(is_positron, above_eV, 10.0, 0.5);
+            rrea::GpuFor(rrea::GpuModule::Always, 2, [=] RREA_DEVICE(std::size_t i) noexcept {
+                values[i] = view.SampleGsCosTheta(is_positron, i ? above_eV : transition_eV, 10.0, 0.5);
+            });
+            double const at = samples[0], above = samples[1];
             std::ostringstream d;
             d.precision(6);
             d << species << " 1-cos at 1e8 eV = " << (1.0 - at)
@@ -1108,6 +1150,7 @@ int main(int argc, char** argv)
     // unexercised on half the data it runs against in production.
     {
         int const gs_samples = 20001;
+        auto const view = tables.View();
         for (bool is_positron : {false, true}) {
             char const* species = is_positron ? "positron" : "electron";
             for (double k_eV : {1.0e5, 1.0e6, 7.2e6, 1.5e8, 1.0e9, 5.0e9}) {
@@ -1118,12 +1161,11 @@ int main(int argc, char** argv)
                 double prev_n = 0.0;
                 double prev_defl = 0.0;
                 for (double n : {10.0, 40.0, 160.0}) {
-                    double gs = 0.0;
-                    for (int i = 0; i < gs_samples; ++i) {
-                        double const u = (i + 0.5) / gs_samples;
-                        gs += tables.SampleGsCosTheta(is_positron, k_eV, n, u);
-                    }
-                    gs /= static_cast<double>(gs_samples);
+                    // Exercise the actual CPU or CUDA sampler against the same composition law.
+                    double const gs = rrea::GpuSum2D(rrea::GpuModule::Always, 0, gs_samples, 0, 1,
+                        [=] RREA_HOST_DEVICE(int i, int) noexcept {
+                            return view.SampleGsCosTheta(is_positron, k_eV, n, (i + 0.5) / gs_samples);
+                        }) / gs_samples;
                     double const defl = 1.0 - gs;
                     // Exact Legendre composition law for n independent
                     // scatters: <cos theta_n> = <cos theta_1>^n.
@@ -1213,10 +1255,10 @@ int main(int argc, char** argv)
     // ---- Production-bundle quarter-point replay: every charged rate and drag ----
     //
     // The bundle ships a Geant4-referenced holdout
-    // (validation/charged_transport_quarterpoints_air.csv: 11 species-channel
-    // curves x 6099 energies) that nothing re-evaluated: the SHA pins
-    // authenticate the BYTES but cannot see the runtime evaluation path
-    // (interpolation, density_ratio scaling, unit convention).  Replay it
+    // (validation/charged_transport_quarterpoints_air.csv.rtb: every charged
+    // species/channel). Container validation cannot see
+    // the runtime evaluation path (interpolation, density-ratio scaling, unit
+    // convention), so replay it
     // against the LOADED accessors so a wrong column, shifted grid, unit slip,
     // or wrong density exponent in any charged channel fails loudly.
     // reference_value is the independent Geant4 side; runtime_value is the
@@ -1369,9 +1411,8 @@ int main(int argc, char** argv)
             check(tally.bad == 0,
                   "quarterpoints replay: " + key + " matches its Geant4 reference",
                   d.str());
-            // The density exponent lives in C++ (the accessor's density_ratio
-            // multiply), which no hashed artifact protects: rates and stopping
-            // powers must both scale exactly linearly.
+            // The density exponent lives in the accessor's C++ multiply, so
+            // rates and stopping powers must both scale exactly linearly.
             if (tally.linear_probe_e_eV > 0.0) {
                 std::string const channel = key.substr(key.find('/') + 1);
                 double const full =

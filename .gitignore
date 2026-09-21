@@ -81,9 +81,6 @@ validation/
 tmp/
 warpx_used_inputs*
 diags/
-cases/rrea/final_solver_*_smoke/
-cases/rrea/final_solver_execution_scaffold/
-cases/rrea/final_solver_provenance_rehearsal/
 *.bp
 *.bp4
 *.bp5
@@ -133,5 +130,11 @@ docs/*.synctex.gz
 # Deliverable products (see docs/README.md). GB-scale MP4s and rendered
 # figures -- build products of a capture, never sources.
 # Retired generated products remain ignored until their deliberate cleanup.
-/e125_radio/
-/e125_videos/
+/e[0-9]*_radio/
+/e[0-9]*_videos/
+
+# ChatGPT review-loop scratch (see docs/CHATGPT_REVIEW_LOOP.md): the uploaded
+# source zips are regenerated from the tree each round, and REVIEW_GPU/ holds
+# the reviewer's own returned artifacts. Neither is a source.
+/*.zip
+/REVIEW_GPU/

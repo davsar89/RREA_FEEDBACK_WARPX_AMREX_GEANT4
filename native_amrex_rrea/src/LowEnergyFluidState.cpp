@@ -9,7 +9,9 @@
 #include <AMReX_GpuLaunch.H>
 #include <AMReX_Math.H>
 #include <AMReX_MFIter.H>
+#include <AMReX_MFParallelFor.H>
 #include <AMReX_ParallelDescriptor.H>
+#include <AMReX_Reduce.H>
 
 #include <algorithm>
 #include <cmath>
@@ -30,58 +32,6 @@ std::unique_ptr<amrex::MultiFab> make_scalar_field(
     int n_grow)
 {
     return std::make_unique<amrex::MultiFab>(ba, dm, 1, n_grow);
-}
-
-double density_ratio_value(
-    amrex::Array4<amrex::Real const> const& density,
-    bool has_density,
-    int i,
-    int j,
-    int k,
-    double scalar_density)
-{
-    double const value = has_density ? static_cast<double>(density(i, j, k)) : scalar_density;
-    // The density profile is validated strictly positive at load
-    // (RreaAltitudeProfile require_positive), and the
-    // scalar fallback is validated > 0 at parse, so a nonpositive value here is
-    // an engine bug, not data to mask. Assert it in debug; keep the positive
-    // fallback in release as a backstop so a stray value never enters transport.
-    AMREX_ASSERT(std::isfinite(value) && value > 0.0);
-    if (!std::isfinite(value) || value <= 0.0) {
-        return scalar_density > 0.0 ? scalar_density : 1.0;
-    }
-    return value;
-}
-
-// Resolve the mobility model once per call, outside the innermost face-flux
-// loops. mobility_from then evaluates the selected arithmetic
-// (reduced / max(dens, floor) or the absolute constant).
-struct MobilityParams {
-    bool reduced = false;
-    double absolute = 0.0;
-    double reduced_mobility = 0.0;
-    double floor = 1.0;
-};
-
-MobilityParams make_mobility_params(
-    std::string const& model,
-    double absolute_mobility,
-    double reduced_mobility,
-    double density_floor)
-{
-    MobilityParams params;
-    params.reduced = model == "reduced_stp_density_scaled";
-    params.absolute = absolute_mobility;
-    params.reduced_mobility = reduced_mobility;
-    params.floor = density_floor;
-    return params;
-}
-
-inline double mobility_from(MobilityParams const& params, double dens) noexcept
-{
-    return params.reduced
-        ? params.reduced_mobility / std::max(dens, params.floor)
-        : params.absolute;
 }
 
 // Exact nonnegative update for one binary pair-loss channel
@@ -129,8 +79,7 @@ LowEnergyFluidState::LowEnergyFluidState(
       m_s_direct_negative_ion(make_scalar_field(ba, dm, n_grow)),
       m_sigma(make_scalar_field(ba, dm, n_grow)),
       m_tau_m(make_scalar_field(ba, dm, n_grow)),
-      m_rho_fluid(make_scalar_field(ba, dm, n_grow)),
-      m_charge_residual(make_scalar_field(ba, dm, 0))
+      m_rho_fluid(make_scalar_field(ba, dm, n_grow))
 {
     SetVal(0.0);
 }
@@ -146,7 +95,6 @@ void LowEnergyFluidState::SetVal(double value)
     m_sigma->setVal(value);
     m_tau_m->setVal(value);
     m_rho_fluid->setVal(value);
-    m_charge_residual->setVal(0.0);
     m_last_carrier_drift = LowEnergyCarrierDriftDiagnostics{};
     m_last_reaction_charge_residual = 0.0;
     m_positive_ion_initial_center_set = false;
@@ -157,7 +105,6 @@ void LowEnergyFluidState::SetVal(double value)
 void LowEnergyFluidState::UpdateFromIonizationSource(
     double dt,
     LowEnergyFluidConfig const& config,
-    amrex::MultiFab const* density_ratio,
     amrex::MultiFab const* attachment_frequency_cell,
     bool clear_sources)
 {
@@ -176,13 +123,6 @@ void LowEnergyFluidState::UpdateFromIonizationSource(
         throw std::runtime_error(
             "en_table_attachment_v1 requires exactly its evaluated "
             "attachment-frequency cell field (and no other model may bind one)");
-    }
-    if (table_attachment
-        && (attachment_frequency_cell->contains_nan(0, 1, 0, false)
-            || attachment_frequency_cell->min(0, 0, false) < 0.0)) {
-        throw std::runtime_error(
-            "en_table_attachment_v1 attachment-frequency field must be "
-            "finite and non-negative");
     }
 
     double const attachment_frequency = std::max(config.attachment_frequency_s, 0.0);
@@ -206,151 +146,113 @@ void LowEnergyFluidState::UpdateFromIonizationSource(
     double const detachment_fraction =
         detachment > 0.0 ? -std::expm1(-detachment * dt) : 0.0;
 
-    amrex::Array4<amrex::Real const> attach_factors_default{};
+    amrex::MultiArray4<amrex::Real const> attach_factors_default{};
+    amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpMax> audit;
+    amrex::ReduceData<double, double> audit_data(audit);
+    using Audit = decltype(audit_data)::Type;
 
-    for (amrex::MFIter mfi(*m_ne_low, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.tilebox();
-        auto const ne = m_ne_low->array(mfi);
-        auto const np = m_n_pos->array(mfi);
-        auto const nn = m_n_neg->array(mfi);
-        auto const src_low_electron = m_s_low_electron->array(mfi);
-        auto const src_positive_ion = m_s_positive_ion->array(mfi);
-        auto const src_direct_negative_ion = m_s_direct_negative_ion->array(mfi);
-        auto const fluid_charge = m_rho_fluid->array(mfi);
-        auto const expected_species_charge = m_charge_residual->array(mfi);
-        auto const attach_nu_cell = table_attachment
-            ? attachment_frequency_cell->const_array(mfi)
-            : attach_factors_default;
-        amrex::ParallelFor(
-            bx,
-            [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                // The constant model keeps the precomputed scalar factors.
-                // The en_table path reads the caller-evaluated nu(E/N, rho)
-                // field, which changes every step with the field, and uses
-                // expm1 so the source integral stays accurate at small nu*dt.
-                double nu = attachment_frequency;
-                double decay = attachment_decay;
-                double source_factor = source_attachment_factor;
-                if (table_attachment) {
-                    nu = static_cast<double>(attach_nu_cell(i, j, k));
-                    double const x = nu * dt;
-                    decay = std::exp(-x);
-                    source_factor = (nu > 0.0) ? -std::expm1(-x) / nu : dt;
-                }
-                double const low_electron_source_rate =
-                    amrex::max(src_low_electron(i, j, k), 0.0);
-                double const positive_ion_source_density =
-                    amrex::max(src_positive_ion(i, j, k), 0.0) * dt;
-                double const direct_negative_ion_source_density =
-                    amrex::max(src_direct_negative_ion(i, j, k), 0.0) * dt;
-                double const low_electron_source_density = low_electron_source_rate * dt;
-                double const old_ne = amrex::max(ne(i, j, k), 0.0);
-                double const old_np = amrex::max(np(i, j, k), 0.0);
-                double const old_nn = amrex::max(nn(i, j, k), 0.0);
+    auto const ne = m_ne_low->arrays();
+    auto const np = m_n_pos->arrays();
+    auto const nn = m_n_neg->arrays();
+    auto const src_low_electron = m_s_low_electron->arrays();
+    auto const src_positive_ion = m_s_positive_ion->arrays();
+    auto const src_direct_negative_ion = m_s_direct_negative_ion->arrays();
+    auto const fluid_charge = m_rho_fluid->arrays();
+    auto const attach_nu_cell = table_attachment
+        ? attachment_frequency_cell->const_arrays()
+        : attach_factors_default;
+    audit.eval(*m_ne_low, amrex::IntVect(0), audit_data,
+        [=] AMREX_GPU_DEVICE(int box, int i, int j, int k) noexcept -> Audit {
+            bool const bad_input = !std::isfinite(ne[box](i,j,k))
+                || !std::isfinite(np[box](i,j,k)) || !std::isfinite(nn[box](i,j,k))
+                || !std::isfinite(src_low_electron[box](i,j,k))
+                || !std::isfinite(src_positive_ion[box](i,j,k))
+                || !std::isfinite(src_direct_negative_ion[box](i,j,k));
+            // The constant model keeps the precomputed scalar factors.
+            // The en_table path reads the caller-evaluated nu(E/N, rho)
+            // field, which changes every step with the field, and uses
+            // expm1 so the source integral stays accurate at small nu*dt.
+            double nu = attachment_frequency;
+            double decay = attachment_decay;
+            double source_factor = source_attachment_factor;
+            if (table_attachment) {
+                nu = static_cast<double>(attach_nu_cell[box](i, j, k));
+                double const x = nu * dt;
+                decay = std::exp(-x);
+                source_factor = (nu > 0.0) ? -std::expm1(-x) / nu : dt;
+            }
+            double const low_electron_source_rate =
+                amrex::max(src_low_electron[box](i, j, k), 0.0);
+            double const positive_ion_source_density =
+                amrex::max(src_positive_ion[box](i, j, k), 0.0) * dt;
+            double const direct_negative_ion_source_density =
+                amrex::max(src_direct_negative_ion[box](i, j, k), 0.0) * dt;
+            double const low_electron_source_density = low_electron_source_rate * dt;
+            double const old_ne = amrex::max(ne[box](i, j, k), 0.0);
+            double const old_np = amrex::max(np[box](i, j, k), 0.0);
+            double const old_nn = amrex::max(nn[box](i, j, k), 0.0);
 
-                // Attachment transfers one electron to one negative ion and
-                // recombination removes an equal positive/negative pair.
-                // Therefore only the explicit source channels change the
-                // authoritative conservative fluid charge.  Update it from
-                // its prior persisted value rather than reconstructing a
-                // cancellation-prone difference of three large densities.
-                fluid_charge(i, j, k) += qe * (
-                    positive_ion_source_density
-                    - direct_negative_ion_source_density
-                    - low_electron_source_density);
+            // Attachment transfers one electron to one negative ion and
+            // recombination removes an equal positive/negative pair.
+            // Therefore only the explicit source channels change the
+            // authoritative conservative fluid charge.  Update it from
+            // its prior persisted value rather than reconstructing a
+            // cancellation-prone difference of three large densities.
+            fluid_charge[box](i, j, k) += qe * (
+                positive_ion_source_density
+                - direct_negative_ion_source_density
+                - low_electron_source_density);
 
-                // Independently derive the species-space expected value so
-                // the charge-conserving reactions can still be audited.
-                expected_species_charge(i, j, k) = qe * (
-                    old_np + positive_ion_source_density
-                    - old_nn - direct_negative_ion_source_density
-                    - old_ne - low_electron_source_density);
+            // Independently derive the species-space expected value so
+            // the charge-conserving reactions can still be audited.
+            double const expected = qe * (
+                old_np + positive_ion_source_density
+                - old_nn - direct_negative_ion_source_density
+                - old_ne - low_electron_source_density);
 
-                // Exact update for dne/dt = S_low - nu_att*ne over this step,
-                // assuming the ionization source is constant during dt.
-                double const new_ne = (nu > 0.0)
-                    ? old_ne * decay
-                        + low_electron_source_rate * source_factor
-                    : old_ne + low_electron_source_density;
-                double const attached = amrex::max(
-                    old_ne + low_electron_source_density - new_ne,
-                    0.0);
+            // Exact dne/dt = S_low - nu_att*ne for a constant source.
+            double new_ne = nu > 0.0
+                ? old_ne * decay + low_electron_source_rate * source_factor
+                : old_ne + low_electron_source_density;
+            double const attached = std::max(old_ne + low_electron_source_density - new_ne, 0.0);
+            new_ne = std::max(new_ne, 0.0);
+            double new_np = old_np + positive_ion_source_density;
+            double new_nn = old_nn + direct_negative_ion_source_density + attached;
+            // Exact detachment transfers n_neg to n_e without changing charge.
+            if (detachment_fraction > 0.0) {
+                double const freed = new_nn * detachment_fraction;
+                new_nn -= freed;
+                new_ne += freed;
+            }
+            // Preserve the model's electron-ion, then ion-ion pair-loss order.
+            double const ei_loss = exact_pair_loss(new_ne, new_np, electron_ion_recombination, dt);
+            new_ne = std::max(new_ne - ei_loss, 0.0);
+            new_np = std::max(new_np - ei_loss, 0.0);
+            double const ii_loss = exact_pair_loss(new_np, new_nn, ion_ion_recombination, dt);
+            ne[box](i,j,k) = new_ne;
+            np[box](i,j,k) = std::max(new_np - ii_loss, 0.0);
+            nn[box](i,j,k) = std::max(new_nn - ii_loss, 0.0);
 
-                ne(i, j, k) = amrex::max(new_ne, 0.0);
-                np(i, j, k) = old_np + positive_ion_source_density;
-                nn(i, j, k) = old_nn
-                    + direct_negative_ion_source_density + attached;
-
-                // Detachment n_neg -> n_e (exact linear transfer, charge
-                // conserving; np - nn - ne is invariant).
-                if (detachment_fraction > 0.0) {
-                    double const freed = nn(i, j, k) * detachment_fraction;
-                    nn(i, j, k) -= freed;
-                    ne(i, j, k) += freed;
-                }
-
-                // Effective O4+ electron-ion recombination, followed by the
-                // separate positive/negative-ion channel.  Each substep is
-                // exact for its governing pair ODE; the explicit order is the
-                // project model and converges under the timestep ladder.
-                double const electron_ion_loss = exact_pair_loss(
-                    ne(i, j, k),
-                    np(i, j, k),
-                    electron_ion_recombination,
-                    dt);
-                ne(i, j, k) = amrex::max(
-                    ne(i, j, k) - electron_ion_loss, 0.0);
-                np(i, j, k) = amrex::max(
-                    np(i, j, k) - electron_ion_loss, 0.0);
-
-                double const ion_ion_loss = exact_pair_loss(
-                    np(i, j, k),
-                    nn(i, j, k),
-                    ion_ion_recombination,
-                    dt);
-                np(i, j, k) = amrex::max(
-                    np(i, j, k) - ion_ion_loss, 0.0);
-                nn(i, j, k) = amrex::max(
-                    nn(i, j, k) - ion_ion_loss, 0.0);
-
-                if (clear_sources) {
-                    src_low_electron(i, j, k) = 0.0;
-                    src_positive_ion(i, j, k) = 0.0;
-                    src_direct_negative_ion(i, j, k) = 0.0;
-                }
-            });
-    }
-
-    // Fail closed if any nominally charge-conserving attachment or
-    // recombination path changes charge.  Normalize cell-by-cell by the
-    // participating charge magnitudes so a neutral, high-density plasma does
-    // not use a near-zero net-charge denominator.
-    for (amrex::MFIter mfi(*m_ne_low, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.tilebox();
-        auto const ne = m_ne_low->const_array(mfi);
-        auto const np = m_n_pos->const_array(mfi);
-        auto const nn = m_n_neg->const_array(mfi);
-        auto const residual = m_charge_residual->array(mfi);
-        amrex::ParallelFor(
-            bx,
-            [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                double const expected = residual(i, j, k);
-                double const actual = qe * (
-                    np(i, j, k) - nn(i, j, k) - ne(i, j, k));
-                double const scale = std::max(
-                    std::abs(expected)
-                        + qe * (std::abs(np(i, j, k))
-                            + std::abs(nn(i, j, k))
-                            + std::abs(ne(i, j, k))),
-                    std::numeric_limits<double>::min());
-                residual(i, j, k) = std::abs(actual - expected) / scale;
-            });
-    }
-    bool const reaction_residual_nonfinite =
-        m_charge_residual->contains_nan(0, 1, 0, false);
-    m_last_reaction_charge_residual = reaction_residual_nonfinite
-        ? std::numeric_limits<double>::quiet_NaN()
-        : static_cast<double>(m_charge_residual->norm0(0, 0, false));
+            if (clear_sources) {
+                src_low_electron[box](i, j, k) = 0.0;
+                src_positive_ion[box](i, j, k) = 0.0;
+                src_direct_negative_ion[box](i, j, k) = 0.0;
+            }
+            // Scale by participating charges, not the nearly cancelling net charge.
+            double const actual = qe * (np[box](i,j,k) - nn[box](i,j,k) - ne[box](i,j,k));
+            double const scale = std::max(std::abs(expected)
+                + qe * (std::abs(np[box](i,j,k)) + std::abs(nn[box](i,j,k)) + std::abs(ne[box](i,j,k))),
+                std::numeric_limits<double>::min());
+            double const residual = std::abs(actual - expected) / scale;
+            bool const bad = bad_input || !std::isfinite(residual)
+                || !std::isfinite(fluid_charge[box](i,j,k));
+            return Audit{bad ? 0.0 : residual, bad ? 1.0 : 0.0};
+        });
+    auto const result = audit_data.value();
+    double maxima[2] = {amrex::get<0>(result), amrex::get<1>(result)};
+    amrex::ParallelDescriptor::ReduceRealMax(maxima, 2);
+    m_last_reaction_charge_residual = maxima[1] > 0.0
+        ? std::numeric_limits<double>::quiet_NaN() : std::max(maxima[0], 0.0);
     double const reaction_tolerance = 512.0
         * static_cast<double>(std::numeric_limits<amrex::Real>::epsilon());
     if (!std::isfinite(m_last_reaction_charge_residual)
@@ -379,26 +281,30 @@ double LowEnergyFluidState::MaxReactionFrequency(
     double const detachment = std::max(config.detachment_frequency_s, 0.0);
     double const alpha_ei = config.electron_ion_recombination_coefficient_m3_per_s;
     double const alpha_ii = config.ion_ion_recombination_coefficient_m3_per_s;
-    amrex::Array4<amrex::Real const> nu_default{};
-    for (amrex::MFIter mfi(*m_ne_low, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.tilebox();
-        auto const ne = m_ne_low->const_array(mfi);
-        auto const np = m_n_pos->const_array(mfi);
-        auto const nn = m_n_neg->const_array(mfi);
-        auto const rate = m_charge_residual->array(mfi);
-        auto const nu = table_attachment
-            ? attachment_frequency_cell->const_array(mfi) : nu_default;
-        amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-            double const attachment = table_attachment
-                ? static_cast<double>(nu(i, j, k)) : nu_constant;
-            rate(i, j, k) = attachment + detachment
-                + alpha_ei * (amrex::max(ne(i, j, k), 0.0)
-                              + amrex::max(np(i, j, k), 0.0))
-                + alpha_ii * (amrex::max(np(i, j, k), 0.0)
-                              + amrex::max(nn(i, j, k), 0.0));
-        });
-    }
-    return static_cast<double>(m_charge_residual->norm0(0, 0, false));
+    amrex::MultiArray4<amrex::Real const> nu_default{};
+    amrex::ReduceOps<amrex::ReduceOpMax> op;
+    amrex::ReduceData<double> data(op);
+    auto const ne = m_ne_low->const_arrays();
+    auto const np = m_n_pos->const_arrays();
+    auto const nn = m_n_neg->const_arrays();
+    auto const nu = table_attachment
+        ? attachment_frequency_cell->const_arrays() : nu_default;
+    op.eval(*m_ne_low, amrex::IntVect(0), data, [=] AMREX_GPU_DEVICE(int box, int i, int j, int k) noexcept
+        -> amrex::GpuTuple<double> {
+        double const attachment = table_attachment
+            ? static_cast<double>(nu[box](i, j, k)) : nu_constant;
+        double const rate = attachment + detachment
+            + alpha_ei * (amrex::max(ne[box](i, j, k), 0.0)
+                          + amrex::max(np[box](i, j, k), 0.0))
+            + alpha_ii * (amrex::max(np[box](i, j, k), 0.0)
+                          + amrex::max(nn[box](i, j, k), 0.0));
+        bool const finite = std::isfinite(rate) && std::isfinite(ne[box](i,j,k))
+            && std::isfinite(np[box](i,j,k)) && std::isfinite(nn[box](i,j,k));
+        return amrex::GpuTuple<double>{finite ? std::abs(rate) : std::numeric_limits<double>::infinity()};
+    });
+    double maximum = std::max(amrex::get<0>(data.value()), 0.0);
+    amrex::ParallelDescriptor::ReduceRealMax(maximum);
+    return maximum;
 }
 
 void LowEnergyFluidState::ComputeConductivity(
@@ -421,14 +327,13 @@ void LowEnergyFluidState::ComputeConductivity(
             "en_table_flux_v1 diagnostic conductivity requires exactly its "
             "evaluated electron-mobility cell field");
     }
-    // Branch on the mobility model outside the
-    // per-cell loop (identical arithmetic; see MobilityParams).
-    MobilityParams const mob_pos = make_mobility_params(
+    // Resolve the mobility law outside the per-cell loop.
+    MobilityLaw const mob_pos = resolve_mobility_law(
         config.ion_mobility_model,
         config.positive_ion_mobility_m2_per_vs,
         config.positive_ion_reduced_mobility_stp_m2_per_vs,
         config.ion_mobility_density_ratio_floor);
-    MobilityParams const mob_neg = make_mobility_params(
+    MobilityLaw const mob_neg = resolve_mobility_law(
         config.ion_mobility_model,
         config.negative_ion_mobility_m2_per_vs,
         config.negative_ion_reduced_mobility_stp_m2_per_vs,
@@ -439,52 +344,43 @@ void LowEnergyFluidState::ComputeConductivity(
     // No reduced arm for electrons: "absolute" reads the constant and
     // "en_table_flux_v1" reads the caller-evaluated cell field, so the
     // reduced-mobility slot is never consulted.
-    MobilityParams const mob_ele = make_mobility_params(
+    MobilityLaw const mob_ele = resolve_mobility_law(
         config.electron_mobility_model,
         config.electron_mobility_m2_per_vs,
         0.0,
         config.ion_mobility_density_ratio_floor);
     double const scalar_density_ratio = config.transport_density_ratio;
-    for (amrex::MFIter mfi(*m_sigma, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.tilebox();
-        auto const ne = m_ne_low->const_array(mfi);
-        auto const np = m_n_pos->const_array(mfi);
-        auto const nn = m_n_neg->const_array(mfi);
-        auto const den = density_ratio ? density_ratio->const_array(mfi) : amrex::Array4<amrex::Real const>{};
-        bool const has_density = density_ratio != nullptr;
-        auto const mu_e_cell = electron_mobility_from_field
-            ? electron_mobility_cell->const_array(mfi)
-            : amrex::Array4<amrex::Real const>{};
-        auto const sigma = m_sigma->array(mfi);
-        auto const tau = m_tau_m->array(mfi);
-        amrex::ParallelFor(
-            bx,
-            [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                double const dens = density_ratio_value(
-                    den,
-                    has_density,
-                    i,
-                    j,
-                    k,
-                    scalar_density_ratio);
-                double value = 0.0;
-                if (include_electrons) {
-                    double const mu_e_local = electron_mobility_from_field
-                        ? static_cast<double>(mu_e_cell(i, j, k))
-                        : mobility_from(mob_ele, dens);
-                    value += mu_e_local * amrex::max(ne(i, j, k), 0.0);
-                }
-                if (include_ions) {
-                    value += mobility_from(mob_pos, dens)
-                            * amrex::max(np(i, j, k), 0.0)
-                        + mobility_from(mob_neg, dens)
-                            * amrex::max(nn(i, j, k), 0.0);
-                }
-                value *= qe;
-                sigma(i, j, k) = amrex::max(value, 0.0);
-                tau(i, j, k) = (sigma(i, j, k) > 0.0) ? eps0 / sigma(i, j, k) : 1.0e300;
-            });
-    }
+    auto const ne = m_ne_low->const_arrays();
+    auto const np = m_n_pos->const_arrays();
+    auto const nn = m_n_neg->const_arrays();
+    auto const den = density_ratio ? density_ratio->const_arrays() : amrex::MultiArray4<amrex::Real const>{};
+    bool const has_density = density_ratio != nullptr;
+    auto const mu_e_cell = electron_mobility_from_field
+        ? electron_mobility_cell->const_arrays()
+        : amrex::MultiArray4<amrex::Real const>{};
+    auto const sigma = m_sigma->arrays();
+    auto const tau = m_tau_m->arrays();
+    amrex::ParallelFor(
+        *m_sigma, amrex::IntVect(0),
+        [=] AMREX_GPU_DEVICE(int box, int i, int j, int k) noexcept {
+            double const dens = checked_density_ratio(
+                has_density ? den[box] : amrex::Array4<amrex::Real const>{}, has_density, i, j, k, scalar_density_ratio);
+            double value = 0.0;
+            if (include_electrons) {
+                double const mu_e_local = electron_mobility_from_field
+                    ? static_cast<double>(mu_e_cell[box](i, j, k))
+                    : mob_ele.At(dens);
+                value += mu_e_local * amrex::max(ne[box](i, j, k), 0.0);
+            }
+            if (include_ions) {
+                value += mob_pos.At(dens) * amrex::max(np[box](i, j, k), 0.0)
+                    + mob_neg.At(dens) * amrex::max(nn[box](i, j, k), 0.0);
+            }
+            value *= qe;
+            sigma[box](i, j, k) = amrex::max(value, 0.0);
+            tau[box](i, j, k) = (sigma[box](i, j, k) > 0.0) ? eps0 / sigma[box](i, j, k) : 1.0e300;
+        });
+    GpuSynchronize();  // Preserve the host-visible conductivity contract.
 }
 
 void LowEnergyFluidState::ComputeFluidChargeDensity()

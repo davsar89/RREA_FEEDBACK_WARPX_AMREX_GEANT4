@@ -24,12 +24,12 @@ rrea.transport_strict_guards = 1
 rrea.transport_density_ratio = my_constants.rho_air_stp_ratio
 rrea.rng_seed = 20240623
 rrea.enable = 1
-rrea.field_solver_owner = AMReX_WarpX
+# Deployment default for the validated RTX 4060 Ti / WSL2 configuration: GPU
+# kinetics costs +12.1 s of a 22.4 s run here and has never won at any measured
+# scale. GPU kinetics stays an explicit option and keeps its regression arm.
+rrea.kinetic_backend = cpu
 rrea.diag_interval = 167
 rrea.output_dir = "rrea_diag/production"
-rrea.initial_field_owner = cxx_rrea_field_initializer
-rrea.particle_external_field_allowed = 0
-rrea.python_field_overwrite_allowed = 0
 rrea.acceleration_z_max_m = 400
 rrea.acceleration_field_v_per_m = -400000
 # The charged handoff cutoff defaults to the selected transport bundle's
@@ -38,9 +38,7 @@ rrea.acceleration_field_v_per_m = -400000
 # The capture driver supplies population policy, target, cadence, and strict
 # ceilings from config/rrea_defaults.json.  Keeping no mirror here prevents a
 # second source of truth.
-rrea.use_div_j_fallback = 1
 rrea.air_density_model = constant_altitude
-rrea.event_diagnostics = 1
 my_constants.rho_air_stp_ratio = 0.25
 my_constants.altitude_m = 12000
 my_constants.domain_radius_m = 10000
@@ -48,7 +46,6 @@ my_constants.domain_height_m = 7000
 my_constants.seed_energy_eV = 1000000
 my_constants.seed_uz = 2.78272533714
 my_constants.seed_macro_particle_weight = 4909.8
-my_constants.expected_seed_macro_particles = 0
 my_constants.injected_physical_electrons_at_final_time = 49098000
 my_constants.final_time_s = 1.67e-06
 my_constants.dt_const = 2.5e-09

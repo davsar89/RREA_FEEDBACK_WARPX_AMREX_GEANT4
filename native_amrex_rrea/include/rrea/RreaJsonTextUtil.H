@@ -1,7 +1,7 @@
 #ifndef RREA_JSON_TEXT_UTIL_H
 #define RREA_JSON_TEXT_UTIL_H
 
-// One reader for a JSON string value, shared by the transport-table manifest
+// One reader for a JSON string value, shared by the transport configuration
 // and the RREATBL container header.  Deliberately not a JSON parser: it finds
 // "key" : "value" and decodes the escapes, which is the whole of what either
 // caller needs.  Kept beside RreaCsvTextUtil.H for the same reason -- a second

@@ -2,6 +2,7 @@
 #define WARPX_RREA_RNG_H
 
 #include <cstdint>
+#include "rrea/RreaKineticSupport.H"
 
 namespace rrea::warpx {
 
@@ -34,17 +35,13 @@ enum class RreaRngChannel : std::uint64_t {
     PairInvariant = 66,
     PairLeptonPolar = 67,
     PairLeptonAzimuth = 68,
-    ThinningRoulette = 71,
     PositronBhabhaEvent = 73,
     PositronBhabhaEnergy = 74,
-    PositronBremsEvent = 75,
     PositronBremsPhotonEnergy = 76,
     PositronBremsPhotonAngle = 77,
     PositronBremsPhotonAzimuth = 78,
-    PositronAnnihilationEvent = 79,
     PositronAnnihilationPolar = 80,
     PositronAnnihilationAzimuth = 81,
-    PositronAnnihilationAccept = 88,
     // Goudsmit-Saunderson elastic streams.
     // The few-collision Poisson branch varies interaction_index by the sub-scatter
     // index k so each single scatter draws an independent (cos,phi) stream.
@@ -58,16 +55,6 @@ enum class RreaRngChannel : std::uint64_t {
     PositronGsFewCount = 96,
     PositronGsFewScatter = 97,
     PositronGsFewAzimuth = 98,
-    // A fresh uniform places the interaction within the selected sub-step so secondaries
-    // spawn at the true interaction point, not at end-of-step.  Keyed
-    // {seed, rng_particle_id, step, selected_subcycle, PhotonInteractionFraction}.
-    PhotonInteractionFraction = 99,
-    // Pre-boundary transport interaction locations.
-    ElectronHardMollerFraction = 102,
-    ElectronBremsFraction = 103,
-    PositronBhabhaFraction = 104,
-    PositronBremsFraction = 105,
-    PositronAnnihilationFraction = 106,
     // Charged competing-hazard transport. Earlier channel ids remain reserved
     // so no numerical stream is reassigned.
     ElectronCompetingOpticalDepth = 107,
@@ -113,9 +100,9 @@ enum class RreaRngChannel : std::uint64_t {
 
 class RreaRng {
 public:
-    static char const* Scheme() noexcept;
-    static std::uint64_t Counter(RreaRngKey key) noexcept;
-    static double Uniform01(RreaRngKey key) noexcept;
+    RREA_HOST_DEVICE static char const* Scheme() noexcept;
+    RREA_HOST_DEVICE static std::uint64_t Counter(RreaRngKey key) noexcept;
+    RREA_HOST_DEVICE static double Uniform01(RreaRngKey key) noexcept;
 };
 
 enum class RreaAdaptiveResampleSpecies : std::uint64_t {
@@ -123,7 +110,7 @@ enum class RreaAdaptiveResampleSpecies : std::uint64_t {
     Positron = 1,
 };
 
-[[nodiscard]] inline double RreaAdaptiveResampleCicUniform(
+[[nodiscard]] RREA_HOST_DEVICE inline double RreaAdaptiveResampleCicUniform(
     std::uint64_t rng_seed,
     std::uint64_t stable_group_id,
     std::uint64_t step,
@@ -150,7 +137,7 @@ enum class RreaAdaptiveResampleSpecies : std::uint64_t {
 // Deterministic, no RNG.
 enum class RreaResampleAction { None, Thin, Split };
 
-[[nodiscard]] inline RreaResampleAction RreaAdaptiveResampleAction(
+[[nodiscard]] RREA_HOST_DEVICE inline RreaResampleAction RreaAdaptiveResampleAction(
     long count, long target, double split_min_weight) noexcept
 {
     if (count > target + target / 4) {
@@ -174,7 +161,7 @@ struct RreaSplitOutcome {
     double child_weight = 0.0;  // parent's new weight AND the clone weight
 };
 
-[[nodiscard]] inline RreaSplitOutcome RreaAdaptiveResampleSplitOutcome(
+[[nodiscard]] RREA_HOST_DEVICE inline RreaSplitOutcome RreaAdaptiveResampleSplitOutcome(
     double weight, double split_min_weight) noexcept
 {
     if (!(split_min_weight > 0.0) || weight < 2.0 * split_min_weight) {
@@ -182,6 +169,48 @@ struct RreaSplitOutcome {
     }
     return RreaSplitOutcome{true, 0.5 * weight};
 }
+
+
+
+namespace rng_detail {
+
+RREA_HOST_DEVICE inline std::uint64_t splitmix64(std::uint64_t value) noexcept
+{
+    value += 0x9e3779b97f4a7c15ULL;
+    value = (value ^ (value >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27U)) * 0x94d049bb133111ebULL;
+    return value ^ (value >> 31U);
+}
+
+}  // namespace
+
+RREA_HOST_DEVICE inline char const* RreaRng::Scheme() noexcept
+{
+    return "counter_splitmix64_v1";
+}
+
+RREA_HOST_DEVICE inline std::uint64_t RreaRng::Counter(RreaRngKey key) noexcept
+{
+    std::uint64_t state = rng_detail::splitmix64(key.seed);
+    state ^= rng_detail::splitmix64(key.particle_id + 0x100000001b3ULL);
+    state ^= rng_detail::splitmix64(key.step + 0x9e3779b97f4a7c15ULL);
+    state ^= rng_detail::splitmix64(key.interaction_index + 0xbf58476d1ce4e5b9ULL);
+    state ^= rng_detail::splitmix64(key.channel_id + 0x94d049bb133111ebULL);
+    return rng_detail::splitmix64(state);
+}
+
+RREA_HOST_DEVICE inline double RreaRng::Uniform01(RreaRngKey key) noexcept
+{
+    // Midpoint sampling on the top 52 bits with exact double arithmetic.
+    // A uint64-to-double conversion near 2^64 can round to exactly 1.0, and
+    // (2^53 - 1) + 0.5 is also not representable. With 52 bits every c + 0.5
+    // is representable (spacing at most 0.5 below
+    // 2^52), so each operation is exact and the result lies in
+    // [2^-53, 1 - 2^-53].
+    constexpr double scale = 0x1.0p-52;
+    return (static_cast<double>(Counter(key) >> 12U) + 0.5) * scale;
+}
+
 
 }  // namespace rrea::warpx
 

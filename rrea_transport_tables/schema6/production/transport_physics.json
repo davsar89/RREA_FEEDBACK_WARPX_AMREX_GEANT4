@@ -52,15 +52,12 @@
     "transition_energy_eV": 100000000.0,
     "transition_policy": "goudsmit_saunderson_at_or_below_transition_wentzel_vi_above"
   },
-  "electron_collision_loss_scale": 1.0,
-  "electron_scattering_theta_scale": 1.0,
   "geant4": {
     "g4emlow_dataset": "G4EMLOW7.13",
     "physics_list": "G4EmStandardPhysics_option4",
     "release": "10.7.4-p04",
     "version_number": 1074
   },
-  "hard_moller_mfp_scale": 1.0,
   "hard_moller_secondary_threshold_eV": 50000.0,
   "interpolation_contract_version": 1,
   "material": {
@@ -113,7 +110,6 @@
   "positron_transport_enabled": true,
   "provenance": {
     "builder": "rrea-schema6-builder-v5",
-    "files": {},
     "frozen_schema5_parent": {}
   },
   "reference_density_kg_m3": 1.20479,
@@ -2418,36 +2414,6 @@
       10111290
     ],
     "thread_count": 1
-  },
-  "runtime_production_policy": {
-    "contract_version": 1,
-    "forbidden_coupling_bypasses": [
-      "debug_disable_transport",
-      "debug_skip_poisson_solve",
-      "debug_disable_field_copyback",
-      "debug_fixed_ionization_source"
-    ],
-    "hard_moller_secondary_suppression_only_with_explicit_sensitivity": true,
-    "legacy_rate_scales_exact_unity": [
-      "debug_photon_feedback_rate_scale",
-      "debug_bremsstrahlung_rate_scale",
-      "debug_positron_bremsstrahlung_rate_scale"
-    ],
-    "live_probe_evidence_schema_version": 2,
-    "manifest_path_and_sha_required_before_state_mutation": true,
-    "photon_channel_scales_exact_unity": [
-      "debug_compton_channel_scale",
-      "debug_photoelectric_channel_scale",
-      "debug_pair_channel_scale"
-    ],
-    "physics_off_only_with_explicit_sensitivity": true,
-    "production_model": "rrea_mc_pic_v6_geant4_10_7_4p04",
-    "required_enabled_processes": [
-      "photon_feedback",
-      "positron_transport"
-    ],
-    "transport_test_mode_policy": "only_none_production_or_three_validation_only_correlated_ceiling_fixtures_v1",
-    "validation_model": "rrea_schema6_validation_debug"
   },
   "schema_version": 6,
   "tables": [

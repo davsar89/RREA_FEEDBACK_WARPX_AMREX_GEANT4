@@ -6,7 +6,6 @@
 #include <AMReX_GpuQualifiers.H>
 #include <AMReX_GpuLaunch.H>
 #include <AMReX_IntVect.H>
-#include <AMReX_Loop.H>
 #include <AMReX_MFIter.H>
 
 #include <algorithm>
@@ -145,20 +144,6 @@ void validate_taper(
 #endif
 }
 
-// Tapered background potential. With the taper off, use the z-only profile.
-double background_phi(
-    double r,
-    double z,
-    double phi_ref,
-    FieldInitializerConfig const& config)
-{
-    if (!config.TaperActive()) {
-        return background_phi_from_z(z, config);
-    }
-    double const f = taper_f(r, config);
-    return phi_ref + f * (background_phi_from_z(z, config) - phi_ref);
-}
-
 void validate_periodic_background(
     amrex::Geometry const& geom,
     FieldInitializerConfig const& config)
@@ -212,59 +197,6 @@ amrex::Real RreaFieldInitializer::EvaluateBackgroundEz(
         * ez_from_z(static_cast<double>(z_m), config));
 }
 
-void RreaFieldInitializer::InitializeZero(amrex::MultiFab& field)
-{
-    field.setVal(0.0);
-}
-
-void RreaFieldInitializer::InitializeEz(
-    amrex::MultiFab& ez,
-    amrex::Geometry const& geom,
-    FieldInitializerConfig const& config)
-{
-    validate_periodic_background(geom, config);
-    validate_taper(geom, config);
-    ez.setVal(0.0);
-    auto const dx = geom.CellSizeArray();
-    auto const plo = geom.ProbLoArray();
-    auto const domain = geom.Domain();
-    bool const periodic_z = geom.isPeriodic(axial_dir);
-    int const zlo = domain.smallEnd(axial_dir);
-    int const zhi = domain.bigEnd(axial_dir);
-#if (AMREX_SPACEDIM >= 2)
-    int const rlo = domain.smallEnd(0);
-#endif
-
-    for (amrex::MFIter mfi(ez, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.tilebox();
-        auto const arr = ez.array(mfi);
-        amrex::LoopOnCpu(
-            bx,
-            [&](int i, int j, int k) {
-#if (AMREX_SPACEDIM == 1)
-                int const iz = periodic_z ? wrap_periodic_index(i, zlo, zhi) : i;
-                double const z = plo[0]
-                    + (static_cast<double>(iz - zlo) + 0.5) * dx[0];
-                arr(i, j, k) = RreaFieldInitializer::EvaluateBackgroundEz(
-                    amrex::Real(0.0), static_cast<amrex::Real>(z), config);
-#else
-                int const iz = periodic_z ? wrap_periodic_index(j, zlo, zhi) : j;
-                double const z = plo[1]
-                    + (static_cast<double>(iz - zlo) + 0.5) * dx[1];
-                double const r = plo[0]
-                    + (static_cast<double>(i - rlo) + 0.5) * dx[0];
-                arr(i, j, k) = RreaFieldInitializer::EvaluateBackgroundEz(
-                    static_cast<amrex::Real>(r),
-                    static_cast<amrex::Real>(z),
-                    config);
-#endif
-            });
-    }
-    if (periodic_z) {
-        ez.FillBoundary(geom.periodicity());
-    }
-}
-
 void RreaFieldInitializer::InitializePhi(
     amrex::MultiFab& phi,
     amrex::Geometry const& geom,
@@ -292,47 +224,52 @@ void RreaFieldInitializer::InitializePhi(
     double const r_face_hi = geom.ProbHi(0);
 #endif
 
+    // Integrate each axial profile point ONCE, rather than once per radial
+    // cell. Only the compact profiles are built on the host; their tensor
+    // product fills the mesh on the GPU. Physical-face ghost coordinates,
+    // the periodic wrap and the tapered-potential gauge are unchanged.
+    int const profile_zlo = zlo - phi.nGrowVect()[z_dir];
+    int const profile_zhi = zhi + phi.nGrowVect()[z_dir];
+    GpuVector<double> axial_phi(profile_zhi - profile_zlo + 1);
+    for (int iz = profile_zlo; iz <= profile_zhi; ++iz) {
+        double z;
+        if (periodic_z) {
+            int const wrapped = wrap_periodic_index(iz, zlo, zhi);
+            z = plo[z_dir] + (wrapped - zlo + 0.5) * dx[z_dir];
+        } else if (iz < zlo) {
+            z = z_face_lo;
+        } else if (iz > zhi) {
+            z = z_face_hi;
+        } else {
+            z = plo[z_dir] + (iz - zlo + 0.5) * dx[z_dir];
+        }
+        axial_phi[iz - profile_zlo] = background_phi_from_z(z, config);
+    }
+#if (AMREX_SPACEDIM >= 2)
+    int const profile_rlo = rlo - phi.nGrowVect()[0];
+    int const profile_rhi = rhi + phi.nGrowVect()[0];
+    GpuVector<double> radial_taper(profile_rhi - profile_rlo + 1);
+    for (int i = profile_rlo; i <= profile_rhi; ++i) {
+        double const radius = i < rlo ? r_face_lo : i > rhi ? r_face_hi
+            : plo[0] + (i - rlo + 0.5) * dx[0];
+        radial_taper[i - profile_rlo] = taper_f(radius, config);
+    }
+    auto const* const taper = radial_taper.data();
+#endif
+    auto const* const profile = axial_phi.data();
     for (amrex::MFIter mfi(phi, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         amrex::Box const bx = mfi.growntilebox(phi.nGrowVect());
         auto const arr = phi.array(mfi);
-        amrex::LoopOnCpu(
-            bx,
-            [&](int i, int j, int k) {
+        amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
 #if (AMREX_SPACEDIM == 1)
-                int const iz = i;
+            arr(i, j, k) = profile[i - profile_zlo];
 #else
-                int const iz = j;
+            arr(i, j, k) = phi_ref + taper[i - profile_rlo]
+                * (profile[j - profile_zlo] - phi_ref);
 #endif
-                double z = 0.0;
-                if (periodic_z) {
-                    int const wrapped = wrap_periodic_index(iz, zlo, zhi);
-                    z = plo[z_dir]
-                        + (static_cast<double>(wrapped - zlo) + 0.5) * dx[z_dir];
-                } else if (iz < zlo) {
-                    z = z_face_lo;
-                } else if (iz > zhi) {
-                    z = z_face_hi;
-                } else {
-                    z = plo[z_dir]
-                        + (static_cast<double>(iz - zlo) + 0.5) * dx[z_dir];
-                }
-                double r = 0.0;
-#if (AMREX_SPACEDIM >= 2)
-                // Ghost values sit ON the physical faces (levelbc contract):
-                // clamp r the same way z is clamped above.  The low-r ghost
-                // is behind the zero-flux axis face and is never read.
-                if (i < rlo) {
-                    r = r_face_lo;
-                } else if (i > rhi) {
-                    r = r_face_hi;
-                } else {
-                    r = plo[0]
-                        + (static_cast<double>(i - rlo) + 0.5) * dx[0];
-                }
-#endif
-                arr(i, j, k) = background_phi(r, z, phi_ref, config);
-            });
+        });
     }
+    GpuSynchronize();  // local profile storage must outlive every fill kernel
     if (periodic_z) {
         phi.FillBoundary(geom.periodicity());
     }

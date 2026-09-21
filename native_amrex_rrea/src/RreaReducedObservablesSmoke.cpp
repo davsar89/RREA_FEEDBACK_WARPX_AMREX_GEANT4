@@ -1,3 +1,4 @@
+#include "rrea/RreaGpuSmoke.H"
 // Analytic pins for the field-based reduced-CSV observables
 // (rrea/RreaReducedObservables.H) -- the numbers every analysis quotes.
 // Each case is exact by construction on a 4x4 RZ box with dr = dz = 1:
@@ -30,7 +31,7 @@ struct TestDomain {
     amrex::DistributionMapping dm;
 };
 
-TestDomain make_domain(int nr, int nz)
+TestDomain make_domain(int nr, int nz, bool split)
 {
     amrex::IntVect lo(0);
     amrex::IntVect hi(0);
@@ -51,6 +52,15 @@ TestDomain make_domain(int nr, int nz)
         domain, &real_box, 0,
         amrex::Vector<int>(AMREX_SPACEDIM, 0).data());
     out.ba = amrex::BoxArray(domain);
+    if (split) {
+        auto left = domain;
+        auto right = domain;
+        left.setBig(0, 0);
+        right.setSmall(0, 1);
+        out.ba.resize(2);
+        out.ba.set(0, left);
+        out.ba.set(1, right);
+    }
     out.dm = amrex::DistributionMapping(out.ba);
     return out;
 }
@@ -76,15 +86,16 @@ void fill(amrex::MultiFab& mf, F&& f)
     for (amrex::MFIter mfi(mf); mfi.isValid(); ++mfi) {
         auto const bx = mfi.validbox();
         auto arr = mf.array(mfi);
+        rrea::GpuSynchronize();
         amrex::LoopOnCpu(bx, [&](int i, int j, int k) {
             arr(i, j, k) = static_cast<amrex::Real>(f(i, j));
         });
     }
 }
 
-void run()
+void run(bool split = false)
 {
-    auto const dom = make_domain(4, 4);
+    auto const dom = make_domain(4, 4, split);
     amrex::MultiFab ez(dom.ba, dom.dm, 1, 0);
     amrex::MultiFab er(dom.ba, dom.dm, 1, 0);
     amrex::MultiFab aux(dom.ba, dom.dm, 1, 0);
@@ -92,6 +103,18 @@ void run()
     // Total region volume: pi r_max^2 H = pi * 4^2 * 4 (radial ring volumes
     // pi(2i+1) summed over i = 0..3 give 16 pi per unit z, times nz = 4).
     double const v_total = 64.0 * kPi;
+
+    // Shared raw sums, physical integrals and extrema on every tile/layout.
+    fill(ez, [](int i, int) { return i+1.0; });
+    er.setVal(2.0); aux.setVal(3.0); aux2.setVal(4.0);
+    {
+        auto const m = rrea::fluid_census_rz(ez, er, aux, aux2, aux, er, dom.geom);
+        check(m.sums == std::array<amrex::Real,4>{40,32,48,64}
+            && close(m.integrals[0], 200*kPi) && close(m.integrals[1], 128*kPi)
+            && close(m.integrals[2], 192*kPi) && close(m.integrals[3], 256*kPi)
+            && m.max_ne == 4.0 && m.max_sigma == 3.0 && m.min_tau == 2.0,
+            "shared fluid census: analytic weighted integrals, raw sums and extrema");
+    }
 
     // --- acceleration_field_metrics_rz: uniform field ------------------
     fill(ez, [](int, int) { return -80.0; });
@@ -138,6 +161,15 @@ void run()
         check(close(m.fraction, (3.0 * 0.4 + 5.0 * 1.0) / 8.0)
                   && close(m.weight_integral, 8.0 * kPi),
               "weighted fraction: exact two-cell weighted mean 0.775");
+    }
+
+    {
+        auto const m = rrea::weighted_field_fractions_rz(ez, aux, dom.geom, 100, 0, 4,
+            {0.25, 0.5, 1.5, 2.5, 4.0});
+        check(m[0].weight_integral == 0.0 && std::isnan(m[0].fraction)
+            && close(m[1].fraction, 0.4) && close(m[1].weight_integral, 3*kPi)
+            && close(m[2].fraction, 0.4) && close(m[3].fraction, 0.775)
+            && close(m[4].weight_integral, 8*kPi), "five radii: inclusive edges and empty region");
     }
 
     // --- en_td_region_metrics_rz: uniform 10 Td ------------------------
@@ -233,8 +265,13 @@ void run()
 
 int main(int argc, char** argv)
 {
-    amrex::Initialize(argc, argv);
+    rrea::smoke::InitializeAmrexSmoke(argc, argv);
     run();
+    // Tiling must not change an extensive observable. Unequal radial boxes
+    // also expose repeated valid-box scans hidden by normalized ratios.
+    amrex::FabArrayBase::mfiter_tile_size = amrex::IntVect(2);
+    run();
+    run(true);
     std::cout << "rrea_reduced_observables_smoke: all pins passed\n";
     amrex::Finalize();
     return 0;

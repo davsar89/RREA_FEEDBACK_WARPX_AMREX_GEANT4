@@ -18,6 +18,4 @@ struct RreaDebugTransportSensitivityOptions {
 [[nodiscard]] RreaDebugTransportSensitivityOptions const&
 DebugTransportSensitivityOptions();
 
-[[nodiscard]] amrex::Real DebugSensitivityScale(amrex::Real value);
-
 } // namespace rrea

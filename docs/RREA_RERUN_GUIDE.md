@@ -6,19 +6,40 @@ Local and OLIVIA runs use the same canonical values in
 
 ## Before a run
 
-1. Validate the transport data semantically:
+Clone with the dependency forks and their exact commits:
 
-   ```text
-   python scripts/validate_rrea_full_transport_tables.py
-   ```
+```text
+git clone --recurse-submodules <this-repository-url>
+```
 
-   The packed schema-6 bundle is tracked and travels with every clone and
-   `olivia.py sync`; there is no separate table transfer.
+For an existing clone, run `git submodule update --init`. The gitlinks under
+`upstream/` are the single version pins; `.gitmodules` points at the `davsar89`
+forks. Local source preparation uses the WarpX submodule by default; the OLIVIA
+build helper uses the pinned WarpX/AMReX refs and commits.
 
-2. Run the focused Python and native physics tests.
-3. Build from the pinned pristine WarpX source through
-   `scripts/prepare_rrea_warpx_source.py`.
-4. For OLIVIA, check `olivia.py jobs` and `olivia.py quota`, then run
+`upstream/Geant4-10.7.4` pins the source for future schema-6 regeneration; the
+generation tools still need restoration, and the existing tables' original
+source commit is unverified. Download
+[G4EMLOW 7.13](https://cern.ch/geant4-data/datasets/G4EMLOW.7.13.tar.gz)
+separately, unpack it outside this repository, and set `G4LEDATA` to the
+extracted `G4EMLOW7.13` directory. Running the shipped tables needs neither
+Geant4 nor this raw dataset.
+
+The packed schema-6 bundle is tracked and travels with every clone and
+`olivia.py sync`; there is no separate table transfer. Its semantics belong to
+the C++ loader (`RreaInteractionTables::Load`), which rejects a bundle the
+engine cannot run.
+
+1. Prepare a fresh source/build directory from the pinned submodules, compile
+   the full production WarpX RZ executable, and run the registered RREA tests.
+   Run `python3 -m pytest -q scripts` under Linux/WSL for Python checks;
+   Windows skips POSIX launcher fixtures. These do not replace native tests.
+   `scripts/prepare_rrea_warpx_source.py` defaults to the pinned WarpX
+   submodule; configure CMake with
+   `-DWarpX_amrex_src=<repo>/upstream/AMReX-26.06`,
+   `-DRREA_AMREX_OVERLAY=<repo>/native_amrex_rrea`, and
+   `-DRREA_AMREX_BUILD_TESTS=ON`. Limit the build to 12 parallel jobs.
+2. For OLIVIA, check `olivia.py jobs` and `olivia.py quota`, then run
    `olivia.py sync`.
 
 ## Seed source
@@ -39,6 +60,18 @@ directory; every restart regenerates the schedule from that stored table
 alone, so continuations on any machine need neither PARMA nor gfortran.
 The table travels with `olivia.py pull-restart`/`push-restart`.
 
+The first requested duration fixes the PARMA sampling interval: extending a
+run preserves its bath, particle weights, initial splitting threshold and
+previous events, and appends independently permuted intervals at the same
+sampling rate. `--macro-count`
+is the budget per initial interval, not a lifetime cap. Partial intervals
+retain that resolution; their weighted counts approximate rate times duration
+to within the discrete event weights. Zero/subthreshold PARMA controls are
+allowed and have no Coleman-Dwyer multiplication reference.
+Scheduled charge enters the continuity reference without an injection current.
+Material continuity therefore does not establish Gauss-law closure across
+injection; inspect the Gauss residual separately, particularly in zero-field controls.
+
 ## Local capture
 
 Pass the executable, direct schema-6 transport configuration, output root and
@@ -57,18 +90,24 @@ python scripts/run_rrea_profiled_video_capture.py \
 ## Restart
 
 Use the same driver with `--restart-checkpoint`. Machine, launcher and paths
-change freely. A **rank-count, engine or physics-model change** needs
-`--restart-epoch-break --restart-epoch-reason <short_reason>`: rank-local
-counters have to be refolded, and the engine aborts without that opt-in. This
-is the sanctioned route for moving a checkpoint between OLIVIA and this laptop
-at a different rank count. The engine's checkpoint physics-configuration
-comparison owns restart compatibility; execution paths, launcher and output
-cadences are not physics. Growing a capture past its
-original stop time is allowed, but the existing `video_capture_steps.csv` must
-stay an exact PREFIX of the regenerated schedule, so pass the SAME stop time
-you are continuing from (or a longer one) and change nothing that moves an
-already-captured frame. A shorter stop time replaces the late window and is
-refused before anything is modified.
+change freely. Implicit checkpoints live at `<output-dir>/chkNNNNNN`; `auto`
+searches only that namespace (or the explicit prefix's parent). Supply an
+explicit path for an older sibling checkpoint. The native EM writer removes
+torn tails and records beyond the restored state before appending, preserving
+valid restart replacements. Declare a **rank-count, engine or physics-model change** with
+`--restart-epoch-break --restart-epoch-reason <short_reason>`. The opt-in
+permits supported rank-count and reduced-schema deviations; incompatible state
+or mesh formats remain fatal. This is the sanctioned route for moving a
+checkpoint between OLIVIA and this laptop at a different rank count. The
+checkpoint reader owns format, dimensions and state consistency; the recorded
+configuration is provenance for interpretation, never a gate, and execution
+paths, launcher and output cadences are not physics.
+A reduced-CSV schema change is an epoch deviation: the engine archives the old
+stream as `rrea_reduced_pre_<step>.csv` itself. Growing a capture past its
+original stop time appends frames on the same uniform grid, including a
+partial final interval, without moving existing capture indices. Keep the
+frame interval and warp settings unchanged. A shorter stop time is refused by
+the schedule check.
 
 A restart that changes a physics closure must use an epoch break and record the
 checkpoint time as a model discontinuity; pre- and post-epoch diagnostics are
@@ -102,34 +141,13 @@ E/N means and quantiles, material substeps and stiffness, controller exact
 capacity/geometric floor, plus per-species effective sample size and maximum
 macro weight. Time-integrate the weighted-mean series for an exposure; the
 engine does not invent values between diagnostic rows.
-When introducing this schema at a checkpoint, archive the old
-`rrea_reduced.csv` first and restart with an epoch break so the engine creates
-a new, unambiguously versioned stream.
-
-To continue an OLIVIA capture on this machine, stage it in one step with
-`python scripts/olivia.py pull-restart <run>`: it fetches the newest COMPLETE
-checkpoint plus every artifact the driver refuses to restart without. A
-long frame stream can be large; its compressed size is data-dependent,
-so budget from the uncompressed estimate printed at launch and the realized
-frame metadata. Stage onto a Linux filesystem, not `/mnt/c`, because the run
-steps and checkpoints there.
-
-On OLIVIA, keep the same `RUN_TAG` and use
-`PROFILED_VIDEO_RESTART_FROM=auto`; the newest complete checkpoint is selected
-semantically; the submitter reuses an existing scratch directory only when
-`PROFILED_VIDEO_RESTART_FROM` is literally `auto`, and refuses an explicit
-`chkNNNNNN` path there even though the driver itself accepts one. A capture
-directory does not imply that a job is active--check `olivia.py jobs` before
-submitting. For an executable or rank change also set
-`PROFILED_VIDEO_RESTART_EPOCH_REASON=<short_token>`. Each submission is one
-explicit job; there is no dependent wall-time chain.
 
 ## Coleman-Dwyer campaign
 
 Use `cluster/olivia/submit_rrea_cd_campaign.py`. The campaign keeps its fixed
 field grid, 10 us observation window, complete-realization statistics,
 all-physics interactions and separate seed cohorts. The planner and driver
-validate these values directly; there is no hashed execution contract.
+validate these values directly.
 
 The primary observable is cumulative signed local-runaway plane flux, with
 all-tracked signed flux as the recrossing audit. A completed endpoint also
@@ -137,14 +155,45 @@ reports the 8/9/10 us downstream-flux growth and measured plane-arrival speed.
 
 ## Products
 
-- The standard multiband model-scope figure and separate direct off-axis
-  Huygens CSV/metadata products.
-- The standard six-panel MP4s.
+Unqualified video/radio requests use these defaults: one six-panel MP4
+(electron, ion, photon, positron, absolute field, field fraction), with the
+population and optical strips, and the standard multiband radio figure.
+The video optical strip uses cloud-transported irradiance for completed
+captures and source rates for previews; the radio figure includes cloud
+transport by default. Keep the renderer's fixed scales, full scheduled timeline and
+default encoding. Explicit requests can override these choices.
 
-`scripts/plot_rrea_radio_multiband.py` draws thin-slab populations, optical source
-rates, z-resolved line-source EFCM/LIP fields, and current-moment ground
-LF/VLF curves. Those panels are approximations with their validity limits
-printed on the figure; they are not the direct Huygens field.
+For E120 use `results/E120`, replacing superseded previews. Run the existing
+tools from the repository root:
+
+```bash
+capture=/path/to/capture
+products=results/E120
+mkdir -p "$products"
+python3 scripts/extract_rrea_band_series.py "$capture"
+while read -r altitude offset tag; do
+    python3 scripts/compute_rrea_em_radio.py "$capture" --time-stride 4 \
+        --observer-altitude-km "$altitude" --observer-offset-km "$offset" \
+        --out "$capture/rrea_video/rrea_em_observer_$tag.csv"
+done <<'OBSERVERS'
+0 100 ground
+20 5 aircraft
+20 0 nadir
+OBSERVERS
+python3 scripts/plot_rrea_radio_multiband.py "$capture" --output "$products/radio_multiband.png"
+python3 scripts/render_rrea_profiled_video.py "$capture" --output-dir "$products/video"
+```
+
+Recompute the band and observer series after extending a capture. They must
+cover the current record before drawing the figure. These commands preserve
+the default observer geometry: ground at 100 km offset, and aircraft at
+20 km altitude with 5 km offset and at nadir. Check the MP4 with a full FFmpeg
+decode and inspect the final frame and figure before delivery.
+
+`scripts/plot_rrea_radio_multiband.py` draws the above-12-km band populations, optical source
+rates and the reduced Huygens observer waveforms when available. Otherwise it
+uses explicitly labelled compact-source approximations; the point dipole
+remains a comparison, not a ground-truth reference.
 `compute_rrea_em_radio.py --observer-offset-km ...` evaluates the closed
 Maxwell surface and is the direct free-space off-axis result. It applies no
 ground reflection, ionosphere, terrain, or antenna gain; optional EFCM
@@ -155,4 +204,5 @@ radial mean, current radial mean, and red `r = 0` curve. The latter is the
 first cell-centred radial sample, labelled `r = 0` by convention.
 
 Reduce and render on the capture host before pulling large products. Current
-OLIVIA commands live only in `docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md`.
+OLIVIA commands are indexed by `docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md`;
+GPU launch and transfer instructions are in `docs/OLIVIA_GPU.md`.

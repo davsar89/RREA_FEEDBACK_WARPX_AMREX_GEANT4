@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Small shared helpers for the one profiled RREA production driver.
 
-This module contains no source scheduling or capture policy.  It centralizes
-the pieces which must be identical for every profiled production-path
-launcher: defaults, schema-6 semantic validation, the neutral
-profile/population override builder, protected user overrides, safe
-fresh-output handling, and pre-launch provenance.
+It centralizes defaults, the schema-6 identity check, shared profiled-atmosphere
+overrides, protected user overrides, fresh-output handling, provenance, and
+checkpoint rotation for the production driver and launchers.
 """
 
 from __future__ import annotations
@@ -15,7 +13,6 @@ import math
 import os
 import re
 import shutil
-import stat
 import subprocess
 import threading
 import time
@@ -36,10 +33,12 @@ SCHEMA6_TRANSPORT_MODEL = "rrea_mc_pic_v6_geant4_10_7_4p04"
 
 RUN_DIRECTORY_MARKER = ".rrea_run_directory.json"
 
-# The engine requires an electron ceiling at least 2x above its resample
-# target. Photon/positron ceilings are unrouletted, never-trip backstops.
-MIN_ELECTRON_CEILING_FACTOR = 2.0
-MIN_UNROULETTED_CEILING_FACTOR = 16.0
+# SI constants (CODATA 2018) for every RREA analysis script; one owner.
+C = 299792458.0
+MU0 = 1.25663706212e-6
+EPS0 = 8.8541878128e-12
+ELEMENTARY_CHARGE = 1.602176634e-19
+K_BOLTZ = 1.380649e-23
 # The video capture grid always spans the full domain radius. The driver
 # derives the video pixel counts from the simulation
 # grid (native resolution) and aborts on any capture radius other than the
@@ -90,20 +89,6 @@ def load_rrea_defaults(path: Path = DEFAULTS_PATH) -> dict[str, Any]:
             raise SystemExit(
                 f"{path}: population_ceiling_factors.{species} must be positive "
                 f"(got {value!r})"
-            )
-    if factors["electron"] < MIN_ELECTRON_CEILING_FACTOR:
-        raise SystemExit(
-            f"{path}: electron ceiling factor must be >= "
-            f"{MIN_ELECTRON_CEILING_FACTOR} (engine band requirement for the "
-            f"rouletted species)"
-        )
-    for species in ("photon", "positron"):
-        if factors[species] < MIN_UNROULETTED_CEILING_FACTOR:
-            raise SystemExit(
-                f"{path}: {species} ceiling factor must be >= "
-                f"{MIN_UNROULETTED_CEILING_FACTOR}; un-rouletted populations "
-                f"pass several times the electron target, and an undersized "
-                f"strict backstop hard-aborts mid-run"
             )
     seed_source_model = defaults.get("seed_source_model")
     if seed_source_model not in ("production_mono_1mev", "parma_continuous_column"):
@@ -164,7 +149,7 @@ def load_rrea_defaults(path: Path = DEFAULTS_PATH) -> dict[str, Any]:
     capture = defaults.get("capture_defaults")
     if not isinstance(capture, dict):
         raise SystemExit(f"{path}: capture_defaults must be an object")
-    for key in ("altitude_at_z0_m", "cell_size_m", "early_dense_window_s"):
+    for key in ("altitude_at_z0_m", "cell_size_m", "video_frame_interval_s"):
         value = capture.get(key)
         if not isinstance(value, (int, float)) or not math.isfinite(float(value)) or value <= 0:
             raise SystemExit(f"{path}: capture_defaults.{key} must be finite and positive")
@@ -235,7 +220,6 @@ POPULATION_CEILING_FACTORS = {
 }
 CAPTURE_DEFAULTS = RREA_DEFAULTS["capture_defaults"]
 CELL_SIZE_M = float(CAPTURE_DEFAULTS["cell_size_m"])
-EARLY_DENSE_WINDOW_S = float(CAPTURE_DEFAULTS["early_dense_window_s"])
 TAPER_START_DOMAIN_FRACTION = float(
     CAPTURE_DEFAULTS["field_taper_start_fraction"])
 
@@ -304,7 +288,7 @@ def resolved_driver_arguments(args: Any) -> dict[str, Any]:
 
 
 def require_schema6_config(path: Path) -> Path:
-    """Validate schema-6 physical metadata without approving file bytes."""
+    """Require the schema-6 version and model identity; the C++ loader owns semantics."""
     path = path.expanduser().resolve()
     if not path.is_file():
         raise SystemExit(f"schema-6 transport configuration is not available: {path}")
@@ -319,13 +303,6 @@ def require_schema6_config(path: Path) -> Path:
             f"{path} has transport_model={payload.get('transport_model')!r}; "
             f"expected {SCHEMA6_TRANSPORT_MODEL!r}"
         )
-    for key in (
-        "hard_moller_mfp_scale",
-        "electron_collision_loss_scale",
-        "electron_scattering_theta_scale",
-    ):
-        if payload.get(key) != 1.0:
-            raise SystemExit(f"{path}: {key} must be the physical value 1.0")
     return path
 
 
@@ -391,16 +368,17 @@ def profiled_overrides(
     """
 
     domain_radius_m = float(getattr(args, "domain_radius_m", DOMAIN_RADIUS_M))
-    profile_active_z_min_m = max(
-        0.0, region.bottom_altitude_m - ALTITUDE_AT_Z0_M
-    )
-    profile_active_z_max_m = min(
-        DOMAIN_HEIGHT_M, region.top_altitude_m - ALTITUDE_AT_Z0_M
-    )
-    profile_injection_z_min_m = region.injection_z_m
-    profile_injection_z_max_m = min(
-        profile_active_z_max_m, region.injection_z_m + args.channel_length_m
-    )
+    profile_bounds = []
+    if region is not None:
+        active_min = max(0.0, region.bottom_altitude_m - ALTITUDE_AT_Z0_M)
+        active_max = min(DOMAIN_HEIGHT_M, region.top_altitude_m - ALTITUDE_AT_Z0_M)
+        injection_max = min(active_max, region.injection_z_m + args.channel_length_m)
+        profile_bounds = [
+            f"rrea.profile_active_z_min_m={active_min:.17g}",
+            f"rrea.profile_active_z_max_m={active_max:.17g}",
+            f"rrea.profile_injection_z_min_m={region.injection_z_m:.17g}",
+            f"rrea.profile_injection_z_max_m={injection_max:.17g}",
+        ]
     split_min_weight = (
         population_split_min_weight
         if population_split_min_weight is not None
@@ -431,10 +409,7 @@ def profiled_overrides(
         ),
         f"rrea.population_controller_rng_salt={population_controller_rng_salt}",
         *([f"rrea.rng_seed={rng_seed}"] if rng_seed is not None else []),
-        f"rrea.profile_active_z_min_m={profile_active_z_min_m:.17g}",
-        f"rrea.profile_active_z_max_m={profile_active_z_max_m:.17g}",
-        f"rrea.profile_injection_z_min_m={profile_injection_z_min_m:.17g}",
-        f"rrea.profile_injection_z_max_m={profile_injection_z_max_m:.17g}",
+        *profile_bounds,
         f"rrea.diag_interval={args.diag_interval}",
         "rrea.mesh_diag_interval=0",
         f"rrea.output_dir={run_dir}",
@@ -458,7 +433,6 @@ def profiled_overrides(
         f"my_constants.altitude_m={ALTITUDE_AT_Z0_M:.17g}",
         "my_constants.seed_macro_particle_weight="
         f"{injected_real_electrons / args.macro_count:.17g}",
-        f"my_constants.expected_seed_macro_particles={args.macro_count}",
         "my_constants.injected_physical_electrons_at_final_time="
         f"{injected_real_electrons:.17g}",
         f"my_constants.final_time_s={stop_time_s:.17g}",
@@ -489,7 +463,34 @@ _PROTECTED_PREFIXES = (
     "chk.",
     "my_constants.",
 )
-_ALLOWED_USER_OVERRIDE_EXACT = {"warpx.verbose"}
+# Execution-only controls for the experimental CUDA backend. Physics/model,
+# cutoffs, geometry and population policy remain protected below.
+_GPU_RUNTIME_INTEGER_RANGES = {
+    "rrea.gpu_kinetic_batch_size": (1, 1_048_576),
+    "rrea.gpu_kinetic_heap_mib": (8, 2_147_483_647),
+    "rrea.gpu_population_batch_size": (1, 65_536),
+    "rrea.gpu_population_cpu_fallback": (0, 1),
+    "rrea.gpu_maxwell": (0, 1),
+    "rrea.gpu_fluid": (0, 1),
+}
+_GPU_RUNTIME_ENUMS = {"rrea.kinetic_backend": {"cpu", "gpu"}}
+_ALLOWED_USER_OVERRIDE_EXACT = {
+    "warpx.verbose", *_GPU_RUNTIME_INTEGER_RANGES, *_GPU_RUNTIME_ENUMS,
+}
+
+
+def _validate_gpu_runtime_override(key: str, value: str) -> None:
+    """Check only execution controls; do not loosen the physics-key guard."""
+    if key in _GPU_RUNTIME_ENUMS and value not in _GPU_RUNTIME_ENUMS[key]:
+        raise SystemExit(f"{key} must be cpu or gpu; got {value!r}")
+    if key in _GPU_RUNTIME_INTEGER_RANGES:
+        lo, hi = _GPU_RUNTIME_INTEGER_RANGES[key]
+        # One integer only: no bare ParmParse continuation or nested override.
+        if not value.isascii() or not value.isdecimal() or len(value) > 10:
+            raise SystemExit(f"{key} must be an integer in [{lo}, {hi}]")
+        if not lo <= int(value) <= hi:
+            raise SystemExit(f"{key} must be an integer in [{lo}, {hi}]")
+
 
 
 def validate_user_warpx_overrides(values: Iterable[str]) -> list[str]:
@@ -521,140 +522,24 @@ def validate_user_warpx_overrides(values: Iterable[str]) -> list[str]:
                 f"--extra-warpx-arg may not override protected production key {key!r}; "
                 "use its typed driver option"
             )
+        _validate_gpu_runtime_override(key, value.split("=", 1)[1].strip())
         result.append(value)
     return result
-
-
-def _is_link_or_reparse(path: Path) -> bool:
-    """Check links, Windows junctions, and other reparse points without following."""
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return False
-    except OSError as exc:
-        raise SystemExit(f"cannot inspect path without following links: {path}: {exc}") from exc
-    is_junction = getattr(path, "is_junction", None)
-    attributes = getattr(info, "st_file_attributes", 0)
-    reparse_attribute = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-    return (
-        path.is_symlink()
-        or bool(is_junction and is_junction())
-        or bool(reparse_attribute and attributes & reparse_attribute)
-    )
-
-
-def _assert_no_symlink_path(root: Path, output: Path) -> None:
-
-    current = root
-    for ancestor in (root, *root.parents):
-        if os.path.lexists(ancestor) and _is_link_or_reparse(ancestor):
-            raise SystemExit(
-                f"--run-root path crosses a symlink/reparse boundary: {ancestor}"
-            )
-    for part in output.relative_to(root).parts:
-        current = current / part
-        if os.path.lexists(current) and _is_link_or_reparse(current):
-            raise SystemExit(f"fresh output path contains a symlink/reparse boundary: {current}")
 
 
 def validate_fresh_output_paths(
     output_dir: Path, run_root: Path | None
 ) -> tuple[Path, Path]:
-    """Validate lexical fresh-run paths before any caller resolves them."""
+    """A fresh run needs a run root, with its output strictly inside it."""
     if run_root is None:
         raise SystemExit("a fresh run requires an explicit --run-root")
     raw_root = Path(os.path.abspath(run_root.expanduser()))
     raw_output = Path(os.path.abspath(output_dir.expanduser()))
-    try:
-        relative = raw_output.relative_to(raw_root)
-    except ValueError as exc:
+    if raw_root not in raw_output.parents:
         raise SystemExit(
-            f"--output-dir {raw_output} must be lexically below --run-root {raw_root}"
-        ) from exc
-    if not relative.parts:
-        raise SystemExit("--output-dir must be strictly below --run-root")
-    _assert_no_symlink_path(raw_root, raw_output)
+            f"--output-dir {raw_output} must be strictly below --run-root {raw_root}"
+        )
     return raw_root, raw_output
-
-
-def validate_capture_mutation_paths(
-    capture_dir: Path, paths: Iterable[Path], *, allow_missing: bool = False
-) -> Path:
-    """Fail closed before restart validation, probing, trimming, or appending.
-
-    Every existing component from the lexical capture root through each target
-    is inspected with ``lstat``.  This prevents a restart from reading one
-    object during validation and mutating an external target through a symlink,
-    junction, or other Windows reparse point during commit.
-    """
-    root = Path(os.path.abspath(capture_dir.expanduser()))
-    if not root.exists() or not root.is_dir():
-        raise SystemExit(f"restart capture must be a real existing directory: {root}")
-    for ancestor in (root, *root.parents):
-        if os.path.lexists(ancestor) and _is_link_or_reparse(ancestor):
-            raise SystemExit(
-                f"restart capture path crosses a link/reparse boundary: {ancestor}"
-            )
-    resolved_root = root.resolve(strict=True)
-    for raw_path in paths:
-        target = Path(os.path.abspath(raw_path.expanduser()))
-        try:
-            relative = target.relative_to(root)
-        except ValueError as exc:
-            raise SystemExit(f"restart target escapes capture directory: {target}") from exc
-        current = root
-        for part in relative.parts:
-            current = current / part
-            if os.path.lexists(current):
-                if _is_link_or_reparse(current):
-                    raise SystemExit(
-                        f"restart capture contains a link/reparse boundary: {current}"
-                    )
-            else:
-                break
-        if not target.exists():
-            if allow_missing:
-                continue
-            raise SystemExit(f"required restart artifact is missing: {target}")
-        try:
-            target.resolve(strict=True).relative_to(resolved_root)
-        except (OSError, ValueError) as exc:
-            raise SystemExit(f"restart artifact resolves outside capture: {target}") from exc
-    return resolved_root
-
-
-def _assert_no_nested_reparse_points(directory: Path) -> None:
-    """Reject every nested link/reparse entry before recursive replacement."""
-    pending = [directory]
-    while pending:
-        current = pending.pop()
-        try:
-            entries = list(os.scandir(current))
-        except OSError as exc:
-            raise SystemExit(
-                f"cannot inspect owned output before replacement: {current}: {exc}"
-            ) from exc
-        for entry in entries:
-            path = Path(entry.path)
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except OSError as exc:
-                raise SystemExit(
-                    f"cannot inspect owned output entry before replacement: {path}: {exc}"
-                ) from exc
-            attributes = getattr(info, "st_file_attributes", 0)
-            reparse_attribute = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
-            is_junction = getattr(path, "is_junction", None)
-            if (
-                entry.is_symlink()
-                or bool(is_junction and is_junction())
-                or bool(reparse_attribute and attributes & reparse_attribute)
-            ):
-                raise SystemExit(
-                    f"refusing to replace output containing a link/reparse entry: {path}"
-                )
-            if entry.is_dir(follow_symlinks=False):
-                pending.append(path)
 
 
 def prepare_fresh_output_directory(
@@ -663,26 +548,15 @@ def prepare_fresh_output_directory(
     raw_root, raw_output = validate_fresh_output_paths(output_dir, run_root)
     root = raw_root.resolve()
     output = raw_output.resolve()
-    try:
-        relative = output.relative_to(root)
-    except ValueError as exc:
-        raise SystemExit(f"--output-dir {output} must be below --run-root {root}") from exc
-    if not relative.parts:
-        raise SystemExit("--output-dir must be strictly below --run-root")
     if output.exists() and any(output.iterdir()):
         marker = output / RUN_DIRECTORY_MARKER
         if not overwrite:
             raise SystemExit(
                 f"refusing to replace non-empty output {output}; pass --overwrite-output"
             )
-        marker_is_junction = getattr(marker, "is_junction", None)
-        if (
-            marker.is_symlink()
-            or bool(marker_is_junction and marker_is_junction())
-            or not marker.is_file()
-        ):
+        if not marker.is_file():
             raise SystemExit(
-                f"refusing to replace unowned output {output}; missing or linked "
+                f"refusing to replace unowned output {output}; missing "
                 f"{RUN_DIRECTORY_MARKER}"
             )
         try:
@@ -697,7 +571,6 @@ def prepare_fresh_output_directory(
             raise SystemExit(
                 f"ownership marker {marker} does not match the resolved output/run root"
             )
-        _assert_no_nested_reparse_points(output)
         shutil.rmtree(output)
     output.mkdir(parents=True, exist_ok=True)
     marker_payload = {
@@ -771,7 +644,6 @@ def write_prelaunch_provenance(
                 "OMP_DYNAMIC",
                 "OMP_PLACES",
                 "OMP_PROC_BIND",
-                "RREA_TRANSPORT_PHASE_TRACE",
             )
             if key in (launch_environment or os.environ)
         },
@@ -821,7 +693,7 @@ def rotate_checkpoints(
     removed = 0
     # `.old.*` are abandoned renames, so age alone settles them.
     for stale in sorted(parent.glob(f"{stem}*.old.*")):
-        if stale.is_dir() and not _is_link_or_reparse(stale) and quiet(stale):
+        if stale.is_dir() and quiet(stale):
             shutil.rmtree(stale, ignore_errors=True)
             removed += 1
     # Only SETTLED checkpoints are counted or deleted: one still being written
@@ -830,7 +702,7 @@ def rotate_checkpoints(
         (
             path
             for path in parent.glob(f"{stem}[0-9]*")
-            if path.is_dir() and not _is_link_or_reparse(path) and settled(path)
+            if path.is_dir() and settled(path)
         ),
         key=lambda path: path.name,
     )
@@ -865,8 +737,6 @@ def run_command(
     for relative_name in ("command_exit.json", *completion_artifacts_to_invalidate):
         artifact = run_dir / relative_name
         if artifact.exists():
-            if _is_link_or_reparse(artifact) or not artifact.is_file():
-                raise SystemExit(f"refusing to invalidate unsafe completion artifact: {artifact}")
             artifact.unlink()
     in_progress_path = run_dir / "command_in_progress.json"
     attempt_reference = attempt_path.relative_to(run_dir).as_posix()

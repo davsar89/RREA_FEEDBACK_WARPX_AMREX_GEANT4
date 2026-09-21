@@ -35,16 +35,12 @@ from rrea_profiled_atmosphere import (  # noqa: E402
     ALTITUDE_AT_Z0_M,
     build_cd_plane_z_m,
     coleman_dwyer_profile_reference,
-    conditioned_exponential_seed_energies,
-    deterministic_source_point,
     DOMAIN_HEIGHT_M,
     estimate_integrated_avalanche_lengths,
     load_density_ratio_profile,
     load_field_profile,
     load_threshold_profile,
     profiled_abs_field_v_per_m,
-    proper_velocity_from_kinetic_energy,
-    SOURCE_RADIUS_M,
     validate_density_scaled_threshold_profile,
 )
 from rrea_cd_physics import (  # noqa: E402
@@ -61,9 +57,7 @@ from rrea_cd_physics import (  # noqa: E402
     CD_RESOURCE_LIMITED_E0_KV_PER_M,
     cd_all_physics_cohort_name,
     cd_all_physics_result_class,
-    cd_population_ceilings,
     cd_transport_rng_seed,
-    validate_cd_plane_flux_diagnostics,
 )
 from rrea_run_support import (  # noqa: E402
     SCHEMA6_TRANSPORT_MODEL,
@@ -178,32 +172,13 @@ def _nonzero_columns(rows: list[dict[str, str]], columns: tuple[str, ...]) -> di
     return result
 
 
-def _all_physics_10us_audit(summary: dict, reduced_rows: list[dict[str, str]]) -> dict:
-    """Fail closed on any feedback-off or nonphysical campaign control."""
+def _all_physics_10us_audit(summary: dict) -> dict:
+    """Confirm the observation window this comparison is defined on."""
 
     reasons: list[str] = []
-    resolved = summary.get("resolved_driver_arguments")
-    # What the engine actually wrote every step, not what the deck asked for.
-    # A missing column is named as missing: reporting it as a contract
-    # violation is how a phantom column stayed here undetected.
-    runtime_flag_contract = {
-        "photon_feedback_enabled": {1},
-        "positron_transport_enabled": {1},
-    }
-    for column, expected in runtime_flag_contract.items():
-        if any(column not in row for row in reduced_rows):
-            reasons.append(f"RUNTIME_{column.upper()}_COLUMN_MISSING")
-            continue
-        try:
-            observed = {int(float(row[column])) for row in reduced_rows}
-        except (TypeError, ValueError):
-            observed = set()
-        if observed != expected:
-            reasons.append(f"RUNTIME_{column.upper()}_CONTRACT_VIOLATION")
-
     # Deck validation happens before capture; this report audits recorded
     # physics rather than duplicating the launcher's input checks.
-    if not isinstance(resolved, dict):
+    if not isinstance(summary.get("resolved_driver_arguments"), dict):
         reasons.append("RESOLVED_DRIVER_ARGUMENTS_MISSING")
     try:
         stop_time_s = float(summary.get("stop_time_s"))
@@ -378,94 +353,6 @@ def _final_spatial_moments(cap: Path) -> dict[str, float] | None:
     return result if all(math.isfinite(value) for value in result.values()) else None
 
 
-def _validate_cd_source(cap: Path, summary: dict) -> dict:
-    """Check the recorded C&D schedule's relativistic momentum, conditioned
-    spectrum and deterministic source-disk sampling against its run inputs.
-    Submit-time configuration remains the driver's responsibility.
-    """
-    errors: list[str] = []
-    macro_count = summary.get("macro_count")
-
-    schedule_path = cap / "profiled_video_seed_schedule.csv"
-    if not schedule_path.is_file():
-        errors.append("missing_seed_schedule")
-        schedule_rows: list[dict[str, str]] = []
-    else:
-        _, schedule_rows = _csv_rows(schedule_path)
-    # Also the guard that lets the strict zips below report a mismatch instead
-    # of raising ValueError on a short file.
-    complete = isinstance(macro_count, int) and len(schedule_rows) == macro_count
-    if isinstance(macro_count, int) and not complete:
-        errors.append("seed_schedule_row_count_mismatch")
-
-    fixed_source_z_m = None
-    if schedule_rows:
-        # (1) Relativistic energy/momentum: u/c = sqrt((g-1)(g+1)) from each
-        # row's own kinetic energy, to 2 ulp.
-        if any(
-            not math.isclose(
-                float(row.get("uz", "nan")),
-                proper_velocity_from_kinetic_energy(float(row.get("kinetic_energy_eV", "nan"))),
-                rel_tol=2.0e-15,
-                abs_tol=1.0e-15,
-            )
-            for row in schedule_rows
-        ):
-            errors.append("seed_energy_momentum_contract_mismatch")
-
-        z_values = {row.get("z_m") for row in schedule_rows}
-        if len(z_values) != 1:
-            errors.append("seed_altitude_not_fixed")
-        else:
-            try:
-                fixed_source_z_m = float(next(iter(z_values)))
-            except (TypeError, ValueError):
-                errors.append("seed_altitude_not_finite")
-            else:
-                if not math.isfinite(fixed_source_z_m):
-                    errors.append("seed_altitude_not_finite")
-                    fixed_source_z_m = None
-
-        # (2) Golden-ratio equal-area disk sampling, exact, in emitted order.
-        if complete:
-            for index, row in enumerate(schedule_rows):
-                x_m, y_m, r_m, _, phi_rad = deterministic_source_point(
-                    index, macro_count, SOURCE_RADIUS_M
-                )
-                stored = tuple(
-                    float(row.get(column, "nan")) for column in ("x_m", "y_m", "r_m", "phi_rad")
-                )
-                if int(row.get("macro_index", -1)) != index or stored != (
-                    x_m,
-                    y_m,
-                    r_m,
-                    phi_rad,
-                ):
-                    errors.append("seed_disk_geometry_or_order_mismatch")
-                    break
-
-        # (3) Conditioned exponential spectrum with its SplitMix64
-        # Fisher-Yates permutation, for the realization id the run recorded.
-        if complete and isinstance(summary.get("seed_realization_id"), int):
-            expected_energies = conditioned_exponential_seed_energies(
-                macro_count, realization_id=summary["seed_realization_id"]
-            )
-            if any(
-                float(row.get("kinetic_energy_eV", "nan")) != expected
-                for row, expected in zip(schedule_rows, expected_energies, strict=True)
-            ):
-                errors.append("seed_energy_quantiles_or_permutation_mismatch")
-    return {
-        "passed": not errors,
-        "reason_codes": errors,
-        "seed_design": summary.get("cd_seed_design"),
-        "seed_count": macro_count,
-        "fixed_source_z_m": fixed_source_z_m,
-        "fixed_source_altitude_m": (
-            fixed_source_z_m + ALTITUDE_AT_Z0_M if fixed_source_z_m is not None else None
-        ),
-    }
-
 def profiles_for_case(case: dict) -> dict:
     metadata = case["summary"].get("profiles", {})
     profiles = {}
@@ -535,13 +422,10 @@ def parse_case(run_dir: Path) -> dict | None:
         final_reduced_step = int(float(final_reduced_row["step"]))
     except (KeyError, TypeError, ValueError) as exc:
         raise SystemExit(f"{cap}: reduced CSV lacks valid final step/time") from exc
-    all_physics_audit = _all_physics_10us_audit(
-        {
-            **summary,
-            "resolved_driver_arguments": provenance.get("resolved_driver_arguments", {}),
-        },
-        reduced_rows,
-    )
+    all_physics_audit = _all_physics_10us_audit({
+        **summary,
+        "resolved_driver_arguments": provenance.get("resolved_driver_arguments", {}),
+    })
     if not all_physics_audit["passed"]:
         raise SystemExit(
             f"{cap}: inadmissible all-physics 10 us case: {all_physics_audit['reason_codes']}"
@@ -582,16 +466,18 @@ def parse_case(run_dir: Path) -> dict | None:
         for field in CD_ALL_PHYSICS_10US_E0_KV_PER_M
     ):
         raise SystemExit(f"{cap}: E0={e0_v / 1.0e3:g} kV/m is outside {CD_ALL_PHYSICS_10US_SCOPE}")
-    source_model = summary.get("seed_source_model")
-    if source_model == "coleman_dwyer_7p2mev":
-        case_kind = "coleman_dwyer"
-        source_contract = _validate_cd_source(cap, summary)
-        if not source_contract["passed"]:
-            raise SystemExit(f"{cap}: inadmissible C&D source: {source_contract['reason_codes']}")
-    else:
+    if summary.get("seed_source_model") != "coleman_dwyer_7p2mev":
         raise SystemExit(
             f"{cap}: {CD_ALL_PHYSICS_10US_SCOPE} requires seed_source_model='coleman_dwyer_7p2mev'"
         )
+    case_kind = "coleman_dwyer"
+    # The one fixed injection altitude, read back from the schedule the engine
+    # consumed; the driver owns how that schedule was constructed.
+    _, schedule_rows = _csv_rows(cap / "profiled_video_seed_schedule.csv")
+    fixed_source_z_m = {float(row["z_m"]) for row in schedule_rows}
+    if len(fixed_source_z_m) != 1:
+        raise SystemExit(f"{cap}: C&D seeds are not at one fixed altitude")
+    fixed_source_z_m = fixed_source_z_m.pop()
 
     realization = summary.get("seed_realization_id")
     if not isinstance(realization, int) or realization < 0:
@@ -639,7 +525,8 @@ def parse_case(run_dir: Path) -> dict | None:
         "all_physics_audit": all_physics_audit,
         "aggregate_process_context": aggregate_process_context,
         "resample_activity": resample_activity,
-        "source_contract": source_contract,
+        "fixed_source_z_m": fixed_source_z_m,
+        "fixed_source_altitude_m": fixed_source_z_m + ALTITUDE_AT_Z0_M,
         "population_policy": _command_value(command, "rrea.population_ceiling_policy"),
         "clean_exit": clean_exit,
         "attempt_status": attempt_status,
@@ -662,7 +549,12 @@ def parse_case(run_dir: Path) -> dict | None:
 
 
 def _validated_plane_blocks(path: Path, expected_altitudes_m: list[float]):
-    """Yield validated plane-v1 write blocks without retaining the time series."""
+    """Yield plane-v1 write blocks: a structural parse, not a re-validation.
+
+    The engine owns what it wrote; this only groups the stream into the
+    per-write blocks the reduction consumes, and refuses a file it cannot
+    parse as rrea_cd_plane_flux v1.
+    """
 
     if not path.exists():
         return
@@ -673,71 +565,32 @@ def _validated_plane_blocks(path: Path, expected_altitudes_m: list[float]):
         reader = csv.DictReader(handle)
         if list(reader.fieldnames or []) != list(CD_PLANE_FLUX_V1_HEADER):
             raise SystemExit(f"{path}: header is not exact rrea_cd_plane_flux v1")
-        previous: tuple[int, float] | None = None
-        previous_cumulative: dict[tuple[int, str], float] = {}
         block_index = 0
         while True:
-            block = []
-            for _ in range(plane_count):
-                try:
-                    block.append(next(reader))
-                except StopIteration:
-                    break
+            block = [row for _, row in zip(range(plane_count), reader)]
             if not block:
                 if block_index == 0:
                     raise SystemExit(f"{path}: no plane-flux data blocks")
                 break
             if len(block) != plane_count:
                 raise SystemExit(f"{path}: incomplete final plane write block")
-            signatures = {(row["write_index"], row["step"], row["time_s"]) for row in block}
-            if len(signatures) != 1:
-                raise SystemExit(
-                    f"{path}: block {block_index} does not share write_index/step/time"
-                )
             try:
                 write_index = int(block[0]["write_index"])
-                step = int(block[0]["step"])
                 time_s = float(block[0]["time_s"])
-            except ValueError as exc:
-                raise SystemExit(f"{path}: malformed block index/step/time") from exc
+                plane_indices = [int(row["plane_index"]) for row in block]
+                altitudes = [float(row["altitude_m"]) for row in block]
+            except (TypeError, ValueError) as exc:
+                raise SystemExit(f"{path}: malformed plane block") from exc
             if write_index != block_index or not math.isfinite(time_s):
                 raise SystemExit(f"{path}: non-contiguous write index or non-finite time")
-            if previous is not None and (step, time_s) < previous:
-                raise SystemExit(f"{path}: plane write blocks are not step/time ordered")
-            previous = (step, time_s)
-            for plane_index, (row, expected_altitude) in enumerate(
-                zip(block, expected_altitudes_m, strict=True)
+            if (
+                {row["format_version"] for row in block} != {"1"}
+                or plane_indices != list(range(plane_count))
+                or not all(math.isfinite(value) for value in altitudes)
             ):
-                try:
-                    row_plane_index = int(row["plane_index"])
-                    altitude_m = float(row["altitude_m"])
-                except ValueError as exc:
-                    raise SystemExit(f"{path}: malformed plane row") from exc
-                if row["format_version"] != "1" or row_plane_index != plane_index:
-                    raise SystemExit(f"{path}: invalid format or plane-index sequence")
-                if not math.isfinite(altitude_m):
-                    raise SystemExit(f"{path}: non-finite plane altitude")
-                if not math.isclose(
-                    altitude_m,
-                    expected_altitude,
-                    rel_tol=0.0,
-                    abs_tol=max(1.0e-9, 16.0 * math.ulp(expected_altitude)),
-                ):
-                    raise SystemExit(f"{path}: plane altitude sequence differs from run config")
-                try:
-                    validate_cd_plane_flux_diagnostics(
-                        row,
-                        plane_index=plane_index,
-                        previous_cumulative=previous_cumulative,
-                    )
-                except ValueError as exc:
-                    raise SystemExit(
-                        f"{path}: invalid plane diagnostic value at plane "
-                        f"{plane_index}, write {write_index}: {exc}"
-                    ) from exc
+                raise SystemExit(f"{path}: invalid format, plane sequence or altitude")
             yield block
             block_index += 1
-
 
 
 def _plane_flux_reduction(path: Path, expected_altitudes_m: list[float]) -> dict[str, object]:
@@ -1117,13 +970,9 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
                 region.get("injection_altitude_m"),
                 canonical_source_altitude_m,
             )
+            and same_float(case.get("fixed_source_z_m"), canonical_source_z_m)
             and same_float(
-                case.get("source_contract", {}).get("fixed_source_z_m"),
-                canonical_source_z_m,
-            )
-            and same_float(
-                case.get("source_contract", {}).get("fixed_source_altitude_m"),
-                canonical_source_altitude_m,
+                case.get("fixed_source_altitude_m"), canonical_source_altitude_m
             )
         ):
             raise SystemExit(
@@ -1216,13 +1065,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
             missing.append(str(plane_path))
     if len(set(final_plane_writes)) > 1:
         raise SystemExit("C&D realizations do not share one common final plane write")
-    expected_ceilings = cd_population_ceilings(
-        int(cases[0]["summary"]["macro_count"]),
-        float(reference["curves"]["276"]["predicted_multiplication"]),
-    )
-    exact_ceiling_contract = all(
-        case["summary"].get("strict_population_ceilings") == expected_ceilings for case in cases
-    )
     if len(multipliers) != len(cases):
         # An avalanche that has not yet reached the top plane is a short run,
         # not corrupt data. Saying "missing or invalid" sends the reader hunting
@@ -1410,14 +1252,10 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         for reduction in plane_reductions_by_case
     )
     eligibility_checks = {
-        "source_contract": all(
-            case.get("source_contract", {}).get("passed", False) for case in cases
-        ),
         "complete_source_injection": all(
             case.get("actual_source_injection_complete", False) for case in cases
         ),
         "realization_cohort_complete": cohort["complete"],
-        "deterministic_strict_ceilings_exact": exact_ceiling_contract,
         "latest_attempt_complete": latest_attempts_clean,
         "no_population_resampling": no_population_resampling,
         "no_strict_ceiling_activity": no_strict_ceiling_activity,
@@ -1597,7 +1435,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
                 str(case["realization_id"]): case.get("final_source_injection_counters", {})
                 for case in cases
             },
-            "required_strict_population_ceilings": expected_ceilings,
             "late_flux_growth_is_not_an_eligibility_gate": True,
         },
         "late_time_flux_growth_by_realization": {

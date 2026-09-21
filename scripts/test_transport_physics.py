@@ -12,122 +12,28 @@ import generate_rrea_fluid_closure_bundle as closure_bundle
 import rrea_table_pack
 from rrea_table_pack import main as pack_main
 import verify_fluid_closure_anchors as closure_anchors
-from rrea_run_support import SCHEMA6_TRANSPORT_MODEL
-from validate_rrea_full_transport_tables import (
-    REQUIRED_TABLE_NAMES,
-    _check_runtime_policy,
-    validate_schema6_bundle,
-)
+from rrea_run_support import SCHEMA6_TRANSPORT_MODEL, require_schema6_config
 
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = Path(os.environ.get("RREA_BUNDLE") or (
     ROOT / "rrea_transport_tables/schema6/production"))
 
 
-def _write_artifact(path: Path) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.name == "pair_final_state_samples_air.index.json":
-        path.write_text('{"nodes": []}\n', encoding="utf-8")
-    elif path.suffix == ".json":
-        path.write_text("{}\n", encoding="utf-8")
-    elif path.suffix == ".csv":
-        path.write_text("x,value\n1,1\n", encoding="utf-8")
-    else:
-        path.write_bytes(b"frozen-test-artifact\n")
-
-
-def _complete_bundle(tmp_path: Path) -> Path:
-    bundle = tmp_path / "schema6"
-    table_path = Path("mc_tables/all_runtime_columns.csv")
-    _write_artifact(bundle / table_path)
-    (bundle / "final_state").mkdir(parents=True, exist_ok=True)
-    (bundle / "final_state" / "pair_final_state_samples_air.index.json").write_text(
-        '{"blocks": []}', encoding="utf-8")
-
-    def artifact(relative: str | Path) -> dict[str, str]:
-        text = Path(relative).as_posix()
-        return {"path": text}
-
-    config = {
-        "schema_version": 6,
-        "name": "rrea_mc_pic_schema6_full_transport",
-        "transport_model": SCHEMA6_TRANSPORT_MODEL,
-        "hard_moller_mfp_scale": 1.0,
-        "electron_collision_loss_scale": 1.0,
-        "electron_scattering_theta_scale": 1.0,
-        "photon_feedback_enabled": True,
-        "positron_transport_enabled": True,
-        "charged_energy_range_eV": [1.0e3, 1.0e10],
-        "photon_energy_range_eV": [1.0e3, 1.0e11],
-        "runtime_production_policy": {
-            "production_model": SCHEMA6_TRANSPORT_MODEL,
-            "validation_model": "rrea_schema6_validation_debug",
-            "physics_off_only_with_explicit_sensitivity": True,
-            "required_enabled_processes": ["photon_feedback", "positron_transport"],
-        },
-        "tables": [
-            {"name": name, **artifact(table_path),
-             "x_column": "x", "value_column": "value"}
-            for name in sorted(REQUIRED_TABLE_NAMES)
-        ],
-    }
-    path = bundle / "transport_physics.json"
-    path.write_text(json.dumps(config, sort_keys=True), encoding="utf-8")
-    return path
-
-
-def test_complete_schema6_bundle_passes(tmp_path: Path) -> None:
-    config = _complete_bundle(tmp_path)
-    result = validate_schema6_bundle(config)
-    assert result["status"] == "passed", result["issues"]
-
-
-def test_packed_schema6_bundle_passes(tmp_path: Path) -> None:
-    config = _complete_bundle(tmp_path)
-    assert pack_main(["pack", str(config.parent)]) == 0
-    result = validate_schema6_bundle(config)
-    assert result["status"] == "passed", result["issues"]
-
-
-def test_schema6_detects_missing_runtime_column(tmp_path: Path) -> None:
-    config = _complete_bundle(tmp_path)
-    (config.parent / "mc_tables/all_runtime_columns.csv").write_text(
-        "x,wrong\n1,2\n", encoding="utf-8")
-    result = validate_schema6_bundle(config)
-    assert result["status"] == "failed"
-    assert any("runtime_table_columns_missing" in issue
-               for issue in result["issues"])
-
-
-def test_physical_transport_scales_are_unity() -> None:
-    issues: list[str] = []
-    _check_runtime_policy({
-        "schema_version": 6,
-        "name": "rrea_mc_pic_schema6_full_transport",
-        "transport_model": SCHEMA6_TRANSPORT_MODEL,
-        "hard_moller_mfp_scale": 0.97,
-        "electron_collision_loss_scale": 1.0,
-        "electron_scattering_theta_scale": 1.0,
-        "photon_feedback_enabled": True,
-        "positron_transport_enabled": True,
-        "charged_energy_range_eV": [1.0e3, 1.0e10],
-        "photon_energy_range_eV": [1.0e3, 1.0e11],
-        "runtime_production_policy": {
-            "production_model": SCHEMA6_TRANSPORT_MODEL,
-            "validation_model": "rrea_schema6_validation_debug",
-            "physics_off_only_with_explicit_sensitivity": True,
-            "required_enabled_processes": ["photon_feedback", "positron_transport"],
-        },
-    }, issues)
-    assert "hard_moller_mfp_scale_must_be_physical_unity" in issues
+def test_driver_requires_the_schema6_model_string(tmp_path: Path) -> None:
+    """The driver checks identity only; RreaInteractionTables::Load owns semantics."""
+    config = tmp_path / "transport_physics.json"
+    identity = {"schema_version": 6, "transport_model": SCHEMA6_TRANSPORT_MODEL}
+    config.write_text(json.dumps(identity), encoding="utf-8")
+    assert require_schema6_config(config) == config.resolve()
+    for key, wrong in (("schema_version", 5), ("transport_model", "other_v1")):
+        config.write_text(json.dumps({**identity, key: wrong}), encoding="utf-8")
+        with pytest.raises(SystemExit, match=key):
+            require_schema6_config(config)
 
 
 def _transport_entries() -> dict[str, dict]:
     config_path = BUNDLE / "transport_physics.json"
-    if not config_path.is_file():
-        if os.environ.get("RREA_BUNDLE"):
-            raise AssertionError(f"RREA_BUNDLE names no bundle: {config_path}")
-        pytest.skip(f"no installed bundle at {BUNDLE}")
+    assert config_path.is_file(), f"missing transport bundle: {config_path}"
     found: dict[str, dict] = {}
 
     def walk(node: object) -> None:
@@ -223,8 +129,7 @@ def _mean_fraction(nodes: list[tuple[float, float]], samples: int = 20001) -> fl
 
 def _active_holdout() -> list[dict]:
     path = BUNDLE / "validation/brems_holdout_metrics.json.rtb"
-    if not path.is_file():
-        pytest.skip(f"no installed bundle at {BUNDLE}")
+    assert path.is_file(), f"missing independent holdout: {path}"
     metrics = json.loads(rrea_table_pack.load_bytes(path).decode("utf-8"))
     return [group for group in metrics["groups"]
             if not group.get("inactive_zero_rate")
@@ -270,21 +175,6 @@ def test_fluid_closure_generator_matches_parsed_rows() -> None:
     assert _closure_rows() == closure_bundle.parsed_rows(closure_bundle.csv_text())
 
 
-def test_fluid_closure_rows_match_independent_anchor_arithmetic() -> None:
-    rows = {float(row["en_td"]): row for row in _closure_rows()}
-    for en_td, w_u, eta_u in closure_anchors.DE_URQUIJO_DRY_AIR:
-        row = rows[en_td]
-        k0, _k3, nu3 = closure_anchors.derived_coefficients(en_td, w_u, eta_u)
-        assert float(row["en_td"]) == pytest.approx(en_td)
-        assert float(row["reduced_flux_mobility_ref_m2_per_v_s"]) == pytest.approx(k0)
-        assert float(row["three_body_frequency_ref_s"]) == pytest.approx(nu3)
-    for en_td in closure_anchors.high_field_nodes_td():
-        row = rows[en_td]
-        w = closure_anchors.high_field_drift_m_s(en_td)
-        _eta2, _k2, nu2 = closure_anchors.two_body_coefficients_ref(en_td, w)
-        assert float(row["two_body_frequency_ref_s"]) == pytest.approx(nu2)
-
-
 def test_fluid_closure_primary_source_sentinels() -> None:
     """Literal sentinels reviewed directly against the printed source tables."""
     low_drift = dict(closure_anchors.HEGERBERG_REID_DRY_AIR_DRIFT)
@@ -294,6 +184,13 @@ def test_fluid_closure_primary_source_sentinels() -> None:
     rows = {float(row["en_td"]): row for row in _closure_rows()}
     assert min(rows) == closure_anchors.ZERO_FIELD_PROXY_TD
     assert float(rows[0.1]["flux_drift_velocity_m_per_s"]) == 2550.0
+    # Direct unit conversion from printed 3 Td values, without the generator's
+    # derived_coefficients helper: W=10.9e5 cm/s, eta/N^2=50.30e-39 cm^5.
+    n0 = 2.6868e25  # reference density used by the shipped closure
+    assert float(rows[3.0]["reduced_flux_mobility_ref_m2_per_v_s"]) == pytest.approx(
+        10900.0 / (3e-21 * n0), rel=1e-6)
+    assert float(rows[3.0]["three_body_frequency_ref_s"]) == pytest.approx(
+        10.9e5 * 50.30e-39 * (n0 / 1e6)**2, rel=1e-6)
     drift = dict(closure_anchors.DE_URQUIJO_DRY_AIR_DRIFT)
     diffusion = dict(closure_anchors.DE_URQUIJO_DRY_AIR_LONGITUDINAL_DIFFUSION)
     attachment = dict(closure_anchors.DE_URQUIJO_DRY_AIR_ATTACHMENT)

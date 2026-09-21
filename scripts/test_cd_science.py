@@ -1,4 +1,4 @@
-"""Lean Coleman-Dwyer analytic and all-physics campaign contracts."""
+"""Focused Coleman-Dwyer analytic and all-physics campaign checks."""
 
 from __future__ import annotations
 
@@ -25,15 +25,12 @@ from rrea_cd_physics import (
     CD_ALL_PHYSICS_10US_DT_ANCHOR_E0_KV_PER_M,
     CD_ALL_PHYSICS_10US_E0_KV_PER_M,
     CD_ALL_PHYSICS_10US_STOP_TIME_S,
-    CD_ALL_PHYSICS_CONFIRM_100K_IDS,
-    CD_ALL_PHYSICS_CONFIRM_200K_IDS,
-    CD_ALL_PHYSICS_ENGINEERING_IDS,
     CD_INITIAL_SEED_COUNT,
     CD_PRODUCTION_TAPER_GEOMETRY,
     cd_all_physics_cohort_name,
     cd_seed_design,
 )
-from rrea_run_support import CAPTURE_DEFAULTS, CELL_SIZE_M, TAPER_START_DOMAIN_FRACTION
+from rrea_run_support import CAPTURE_DEFAULTS, CELL_SIZE_M
 from rrea_profiled_atmosphere import ALTITUDE_AT_Z0_M, DOMAIN_HEIGHT_M, SOURCE_RADIUS_M
 from rrea_profiled_atmosphere import (
     Profile,
@@ -46,14 +43,6 @@ from rrea_profiled_atmosphere import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def test_default_geometry_is_the_real_production_taper() -> None:
-    radius, nr, taper_start, taper_end = CD_PRODUCTION_TAPER_GEOMETRY
-    assert radius == float(CAPTURE_DEFAULTS["domain_radius_m"])
-    assert nr == round(radius / CELL_SIZE_M)
-    assert taper_start == pytest.approx(TAPER_START_DOMAIN_FRACTION * radius)
-    assert taper_end == radius
 
 
 def test_production_driver_rejects_every_other_geometry() -> None:
@@ -127,15 +116,10 @@ def test_campaign_status_uses_definitive_scan_not_timestep_engineering() -> None
     ) == "COMPLETE_ALL_PHYSICS_10US_CD_DEVIATION_CAMPAIGN"
 
 
-def test_campaign_grid_and_independent_cohorts() -> None:
+def test_campaign_grid_stays_below_the_feedback_field() -> None:
+    """The scan is strictly ascending and stays under a 120 kV/m peak imposed field."""
     grid = CD_ALL_PHYSICS_10US_E0_KV_PER_M
     assert grid and all(a < b < 120.0 for a, b in zip(grid, grid[1:]))
-    all_ids = (
-        *CD_ALL_PHYSICS_ENGINEERING_IDS,
-        *CD_ALL_PHYSICS_CONFIRM_100K_IDS,
-        *CD_ALL_PHYSICS_CONFIRM_200K_IDS,
-    )
-    assert len(all_ids) == len(set(all_ids))
 
 
 def test_cohort_identity_pins_seed_weight() -> None:

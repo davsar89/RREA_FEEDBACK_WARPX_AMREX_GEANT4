@@ -16,9 +16,17 @@ implementation with the far-field one.
 The current capture contract records the current moments every diagnostic
 interval in global_jz_kinetic_e_A_m (all kinetic electrons),
 global_jz_positron_A_m, and global_jz_fluid_A_m (sigma*Ez conduction,
-including low-energy electron and both ion drift channels). M(t) is their
-sum. The companion global_jz_kinetic_e_ge_1MeV_A_m column is retained as a
-diagnostic component. All four columns are required and must be finite.
+including low-energy electron and both ion drift channels). M(t) is
+maxwell_jz_moment_A_m, the moment Ampere's law is actually sourced from
+(chord-averaged kinetic + fluid face current, averaged over substeps), and
+falls back to the sum of those three columns when it is absent. The companion
+global_jz_kinetic_e_ge_1MeV_A_m column is the >= 1 MeV runaway moment, used
+for N_re and Omega. All four columns are required and must be finite.
+
+M(t) is the moment of the TRUNCATED source: an electron absorbed at the top
+boundary stops contributing, so an escape burst injects a spurious dM/dt.
+The escaped-charge diagnostic flags this truncation; it does not bound the
+waveform error.
 """
 
 from __future__ import annotations
@@ -32,11 +40,8 @@ from pathlib import Path
 import numpy as np
 
 from rrea_video_contract import dedup_reduced_rows_by_step
-
-C_LIGHT = 299792458.0  # m/s
-MU0 = 1.25663706212e-6  # V*s/(A*m)
-EPS0 = 8.8541878128e-12  # F/m
-ELEMENTARY_CHARGE_C = 1.602176634e-19
+from rrea_run_support import (  # SI constants have one owner
+    C as C_LIGHT, ELEMENTARY_CHARGE as ELEMENTARY_CHARGE_C, EPS0, MU0)
 
 # Dwyer & Cummer reference values used to normalize this run against an
 # average TGF: the RREA front speed (Coleman & Dwyer 2006, their section 10.4),
@@ -53,8 +58,7 @@ EXACT_JZ_COLUMNS = (
     "global_jz_fluid_A_m",
 )
 
-# CSV helpers duplicated from scripts/rrea_profiled_atmosphere.py (read_reduced
-# / as_float) so this file runs self-contained against bare CSVs on OLIVIA.
+# Local CSV conversion for the radio-waveform inputs.
 def read_csv_rows(path: Path) -> list[dict[str, str]]:
     if not path.exists():
         raise SystemExit(f"missing input file: {path}")
@@ -108,8 +112,8 @@ def load_reduced(path: Path) -> dict:
         values = np.array([as_float(row, "maxwell_jz_moment_A_m") for row in ordered])
         if np.all(np.isfinite(values)):
             out["maxwell_jz_moment_A_m"] = values
-    # Fluid Maxwell time (domain min), nan-tolerant: older captures may
-    # predate the column, and eps_QE degrades rather than failing the run.
+    # Fluid Maxwell time (domain min) is optional; eps_QE degrades rather than
+    # failing when the column is absent.
     out["min_tau_m"] = np.array([as_float(r, "min_tau_m") for r in ordered])
     # sigma|Ez|-weighted conduction-current moments; nan-tolerant for captures
     # that do not carry these optional columns.
@@ -228,7 +232,7 @@ def current_moment_series(
     capture_dir: Path,
     min_frame_macros: int = 10,
 ) -> dict:
-    """Return the exact uniform-grid vertical current moment M(t) [A*m]."""
+    """Return the recorded vertical current moment on a uniform time grid [A*m]."""
     reduced = load_reduced(capture_dir / "rrea_reduced.csv")
     geometry = None
     try:
@@ -251,7 +255,12 @@ def current_moment_series(
         + reduced["global_jz_positron_A_m"]
         + reduced["global_jz_fluid_A_m"]
     )
-    authoritative = reduced.get("maxwell_jz_moment_A_m", proxy_total)
+    if "maxwell_jz_moment_A_m" in reduced:
+        authoritative = reduced["maxwell_jz_moment_A_m"]
+        moment_label = "Maxwell face-current moment"
+    else:
+        authoritative = proxy_total
+        moment_label = "component-sum current proxy"
     t_u, (jk, jg, jp, jf, n1, nk, ja), dt = regrid_uniform(
         reduced["time_s"],
         [
@@ -268,7 +277,7 @@ def current_moment_series(
         "t_s": t_u,
         "dt_s": dt,
         "m_moment": ja,
-        "label": "authoritative Maxwell face-current moment",
+        "label": moment_label,
         "proxy_total_moment": jk + jp + jf,
         "components": {
             "kinetic_e": jk,
@@ -392,9 +401,10 @@ def dipole_field_terms(
     constant static offset per element. The RC high-pass hides it on EFCM panels;
     the field-mill and static panels wear it.
 
-    Jefimenko's equation for a compact vertical current element (Dwyer &
-    Cummer eq 12) expanded into the standard dipole terms, with the charge
-    moment p(t) = integral M dt:
+    The retarded Hertzian-dipole field of a compact vertical current element
+    (the standard result, e.g. Jackson, Classical Electrodynamics sec. 9.2;
+    Dwyer & Cummer's eq 12 is the companion B, induction + radiation only,
+    with no electrostatic term), with p(t) = integral M dt:
 
         E_theta = sin(theta)/(4 pi eps0) [p/R^3 + M/(c R^2)] + radiation
         E_r     = 2 cos(theta)/(4 pi eps0) [p/R^3 + M/(c R^2)]
@@ -430,6 +440,9 @@ def dipole_field_terms(
         "e_theta_radiation": sin_theta * radiation,
         "e_r_static": 2.0 * cos_theta * static,
         "e_r_induction": 2.0 * cos_theta * induction,
+        # The full components; the terms above are the decomposition.
+        "e_theta": sin_theta * (static + induction + radiation),
+        "e_r": 2.0 * cos_theta * (static + induction),
     }
 
 
@@ -511,12 +524,7 @@ def finite_source_fields(
         dm_b = np.interp(t_bin, t_prof, dm_src, left=0.0, right=0.0)
         terms = dipole_field_terms(
             m_b, dt, r_b, theta_b, p_moment=p_b, dm_dt=dm_b)
-        e_r = terms["e_r_static"] + terms["e_r_induction"]
-        e_theta = (
-            terms["e_theta_static"]
-            + terms["e_theta_induction"]
-            + terms["e_theta_radiation"]
-        )
+        e_r, e_theta = terms["e_r"], terms["e_theta"]
         sin_t, cos_t = math.sin(theta_b), math.cos(theta_b)
         e_z += e_r * cos_t - e_theta * sin_t
         e_h += e_r * sin_t + e_theta * cos_t
@@ -557,7 +565,7 @@ def source_context(
       component dominating the recorded current supplies its own corner;
     * the runaway count and path length the recorded current implies
       (their eq B2, I_re = e v N_re on the >= 1 MeV moment, which is the
-      population their N_TGF counts, and Omega = sqrt(2 pi) k N), against an
+      population their N_TGF counts, and Omega = int |I_re| dt / e), against an
       average TGF, because the absolute field amplitudes scale with the seed
       normalization of the run and not with any observed TGF.
     """
@@ -565,6 +573,10 @@ def source_context(
     i_peak = int(np.argmax(np.abs(m_moment)))
     m_kinetic = series["components"]["kinetic_e_ge_1MeV"]
     j_peak = int(np.argmax(np.abs(m_kinetic)))
+    # D&C's Omega ([53], eq. 36) is the total runaway path length
+    # int N_re v dt = int |I_re| dt / e: positive definite, so abs goes inside.
+    omega_m = float(cumulative_charge_moment(
+        np.abs(m_kinetic), series["dt_s"])[-1] / ELEMENTARY_CHARGE_C)
     n_re = abs(m_kinetic[j_peak]) / (
         ELEMENTARY_CHARGE_C * BETA_AVALANCHE * C_LIGHT
     )
@@ -580,12 +592,11 @@ def source_context(
         "n_re_ratio": float(n_re / DC_N_TGF),
         "dipole_error": math.nan,
         "dipole_error_rms": math.nan,
-        "omega_m": math.nan,
-        "omega_ratio": math.nan,
+        "omega_m": omega_m,
+        "omega_ratio": omega_m / DC_OMEGA_M,
     }
     geometry = series["source_geometry"]
     if geometry is not None:
-        omega_m = math.sqrt(2.0 * math.pi) * geometry["peak_rms_z_m"] * n_re
         context.update(
             dipole_error=(geometry["peak_span_z_m"] / distance_m) ** 2,
             # The span is an extremal statistic that can saturate at the mesh,
@@ -607,9 +618,9 @@ def source_context(
         f"({context['m_peak_A_m'] / 1e6:.0f} kA*km, fluid conduction "
         f"{context['fluid_fraction'] * 100.0:.0f}% of it) at "
         f"t = {context['t_peak_s'] * 1e6:.1f} us; implied N_re = "
-        f"{context['n_re']:.2e} ({context['n_re_ratio']:.0f}x the average-TGF "
+        f"{context['n_re']:.2e} ({context['n_re_ratio']:.2g}x the average-TGF "
         f"N_TGF = {DC_N_TGF:.0e}), Omega = {context['omega_m']:.2e} m "
-        f"({context['omega_ratio']:.0f}x {DC_OMEGA_M:.1e} m) -- absolute "
+        f"({context['omega_ratio']:.2g}x {DC_OMEGA_M:.1e} m) -- absolute "
         "amplitudes scale with this run's seed normalization, not with an "
         "observed TGF.\n"
         f"  at R = {distance_m / 1e3:.1f} km, theta = "
@@ -636,6 +647,14 @@ def source_context(
                 f"(rms_r {context['fluid_rms_r_m'] / 1e3:.2f} km) at the |M| "
                 f"peak -> (2*rms_z/R)^2 = {context['dipole_error_fluid']:.3g}"
             )
+            # Collapsed onto the axis the current loses its broadside phase
+            # spread k rms_r sin(theta); the compact source overestimates above.
+            context["radial_corner_hz"] = C_LIGHT / (
+                2.0 * math.pi * context["fluid_rms_r_m"] * math.sin(zenith_rad))
+            context["summary"] += (
+                f"; radial corner c/(2 pi rms_r sin theta) = "
+                f"{context['radial_corner_hz'] / 1e3:.0f} kHz, above which the "
+                "collapsed dipole overestimates the radiation")
     return context
 
 
@@ -673,7 +692,11 @@ def spectral_energy_density(
     comes free when E already carries image_factor = 2.
     """
     freq, spec = amplitude_spectrum(e_field, dt, window, gain="power")
-    return freq, 2.0 * C_LIGHT * EPS0 * spec**2
+    density = 2.0 * C_LIGHT * EPS0 * spec**2
+    density[0] *= 0.5                     # DC, and the even-N Nyquist bin,
+    if e_field.size % 2 == 0:             # occur once in the two-sided sum
+        density[-1] *= 0.5
+    return freq, density
 
 
 def figure_argument_parser(
@@ -746,7 +769,7 @@ def main() -> None:
     m_smooth = boxcar(m_moment, dt, args.smooth_us * 1e-6)
     image = 2.0 if args.ground_image else 1.0
     terms = dipole_field_terms(m_smooth, dt, distance_m, zenith_rad, image)
-    e_raw = terms["e_theta_radiation"]
+    e_raw = terms["e_theta"]
     freq_mask = np.fft.rfftfreq(len(e_raw), dt)
     mask_h = butterworth_band_mask(freq_mask, args.band[0], args.band[1])
     e_band = np.fft.irfft(np.fft.rfft(e_raw) * mask_h, n=len(e_raw))
@@ -756,7 +779,7 @@ def main() -> None:
     print(
         f"|E| peak = {np.max(np.abs(e_raw)):.2f} V/m at R={args.distance_km:.0f} km, "
         f"theta={args.zenith_deg:.0f} deg, image x{image:.0f}. Dwyer & Cummer 2013: "
-        "~20 kA*km for the relativistic-feedback model (Fig B1; their lightning-"
+        "~14 kA*km for the relativistic-feedback model (Fig B1; their lightning-"
         "source models reach 50-100+), peak current ~10-100 kA (section 13); the "
         "two measured LF events give ~0.45-1.2 V/m at 470-500 km (Figs 8-9, E = cB "
         "from 1.5/4 nT) after sensor response and ground-wave attenuation, so that "
@@ -842,7 +865,7 @@ def main() -> None:
         "free-space leading current-dipole field with no ground or ionosphere; "
         f"point-dipole error (L/R)^2 = {context['dipole_error']:.3g}. "
         "Amplitudes scale with this run's seed normalization: "
-        f"implied N_re = {context['n_re']:.2e} = {context['n_re_ratio']:.0f}x the "
+        f"implied N_re = {context['n_re']:.2e} = {context['n_re_ratio']:.2g}x the "
         "average-TGF value. Method: Dwyer & Cummer, JGR 2013, "
         "doi:10.1002/jgra.50188."
     )

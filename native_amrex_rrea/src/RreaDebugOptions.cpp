@@ -64,9 +64,4 @@ RreaDebugTransportSensitivityOptions const& DebugTransportSensitivityOptions()
     return options;
 }
 
-amrex::Real DebugSensitivityScale(amrex::Real value)
-{
-    return DebugTransportSensitivityOptions().enable ? value : amrex::Real(1.0);
-}
-
 } // namespace rrea

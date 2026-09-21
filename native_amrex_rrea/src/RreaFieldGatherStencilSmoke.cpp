@@ -1,3 +1,4 @@
+#include "rrea/RreaGpuSmoke.H"
 #include "rrea/RreaFieldGatherStencil.H"
 #include "rrea/RreaSmokeRequire.H"
 
@@ -221,6 +222,7 @@ void run_smoke()
     for (amrex::MFIter mfi(field, false); mfi.isValid(); ++mfi) {
         auto const valid = mfi.validbox();
         auto const values = field.array(mfi);
+        rrea::GpuSynchronize();
         amrex::LoopOnCpu(
             valid,
             [=](int i, int j, int k) noexcept {
@@ -282,7 +284,7 @@ void run_smoke()
 
 int main(int argc, char** argv)
 {
-    amrex::Initialize(argc, argv);
+    rrea::smoke::InitializeAmrexSmoke(argc, argv);
     int result = 0;
     try {
         run_smoke();

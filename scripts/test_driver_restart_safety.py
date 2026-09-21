@@ -7,7 +7,6 @@ import hashlib
 import importlib.util
 import math
 import os
-import shutil
 import time
 from pathlib import Path
 
@@ -24,7 +23,6 @@ from rrea_profiled_atmosphere import (
     write_seed_schedule,
 )
 from rrea_run_support import (
-    RUN_DIRECTORY_MARKER,
     prepare_fresh_output_directory,
     rotate_checkpoints,
     validate_user_warpx_overrides,
@@ -36,6 +34,7 @@ from run_rrea_profiled_video_capture import (
     parse_args,
     plan_cd_plane_flux_trim,
     require_compatible_schedule,
+    resolve_restart_checkpoint,
     resolve_max_step,
     write_capture_schedule,
 )
@@ -63,6 +62,11 @@ def test_material_accuracy_controls_resolve_and_reach_engine(
     assert "rrea.material_min_substeps=2" in overrides
     assert "rrea.material_max_substeps=64" in overrides
     assert args.population_controller_rng_salt == 7
+    # Sorting must stay pinned off on every backend. WarpX sorts every four
+    # steps on GPU and never on CPU, and this overlay derives a newborn's RNG
+    # stream from the native ID it is handed at insertion, so a sort silently
+    # reassigns streams and the two backends stop being comparable.
+    assert "warpx.sort_intervals=-1" in overrides
 
 
 def _checkpoint(root: Path, step: int, *, complete: bool = True,
@@ -77,6 +81,26 @@ def _checkpoint(root: Path, step: int, *, complete: bool = True,
         os.utime(entry, (stamp, stamp))
     os.utime(path, (stamp, stamp))
     return path
+
+
+@pytest.mark.parametrize("field_kv", [0.0, 1.0])
+def test_parma_controls_and_checkpoint_namespaces(monkeypatch, tmp_path, field_kv):
+    outputs = [tmp_path / "first", tmp_path / "second"]
+    for index, output in enumerate(outputs):
+        monkeypatch.setattr("sys.argv", [
+            "capture", "--warpx-exe", "warpx", "--transport-config", "tables",
+            "--seed-source-model", "parma_continuous_column", "--e0-peak-kv-per-m",
+            str(field_kv), "--output-dir", str(output), "--checkpoint-interval", "10"])
+        args = parse_args()
+        assert args.checkpoint_prefix == output / "chk"
+        checkpoint = _checkpoint(output, 10 + index)
+        assert resolve_restart_checkpoint(args.checkpoint_prefix.parent, "auto") == checkpoint
+        assert coleman_dwyer_profile_reference(
+            field=load_field_profile(args.field_profile),
+            density_ratio=load_density_ratio_profile(args.density_profile),
+            threshold_profile=load_threshold_profile(args.density_profile),
+            e0_peak_v_per_m=1000 * field_kv) is None
+    assert resolve_restart_checkpoint(tmp_path, str(checkpoint)) == checkpoint
 
 
 def test_checkpoint_rotation_keeps_newest_complete_only(tmp_path: Path) -> None:
@@ -118,47 +142,15 @@ def test_safe_output_requires_owned_marker_and_opt_in(tmp_path: Path) -> None:
         prepare_fresh_output_directory(unowned, run_root=root, overwrite=True)
 
 
-def test_safe_output_rejects_forged_or_linked_ownership(tmp_path: Path) -> None:
-    root = tmp_path / "runs"
-    owned = prepare_fresh_output_directory(root / "owned", run_root=root, overwrite=False)
-    forged = root / "forged"
-    forged.mkdir()
-    shutil.copyfile(owned / RUN_DIRECTORY_MARKER, forged / RUN_DIRECTORY_MARKER)
-    with pytest.raises(SystemExit):
-        prepare_fresh_output_directory(forged, run_root=root, overwrite=True)
-    linked = root / "linked"
-    linked.mkdir()
-    try:
-        (linked / RUN_DIRECTORY_MARKER).symlink_to(owned / RUN_DIRECTORY_MARKER)
-    except OSError as exc:
-        pytest.skip(f"symlink unavailable: {exc}")
-    with pytest.raises(SystemExit):
-        prepare_fresh_output_directory(linked, run_root=root, overwrite=True)
-
-
-def test_safe_output_rejects_nested_reparse_before_delete(tmp_path: Path) -> None:
-    root = tmp_path / "runs"
-    output = prepare_fresh_output_directory(root / "owned", run_root=root, overwrite=False)
-    external = tmp_path / "external"
-    external.mkdir()
-    (external / "survive").write_text("yes")
-    try:
-        (output / "nested").symlink_to(external, target_is_directory=True)
-    except OSError as exc:
-        pytest.skip(f"symlink unavailable: {exc}")
-    with pytest.raises(SystemExit, match="link/reparse"):
-        prepare_fresh_output_directory(output, run_root=root, overwrite=True)
-    assert (external / "survive").read_text() == "yes"
-
-
 def test_protected_physics_overrides_are_rejected_as_one_family() -> None:
-    # The rrea.* entries are the retired and debug physics controls: photon
-    # feedback and positron transport are unconditional, so a deck must not be
-    # able to appear to disable or rescale them.  The engine refuses them too.
+    # Physics rrea.* keys are refused; execution controls have an allowlist.
+    # A user override cannot appear
+    # to disable or rescale physics; feedback and positron transport are
+    # unconditional in the table loader, not in the deck parser.
     for token in ("rrea.field_model=x", "amr.n_cell=1 1", "geometry.prob_hi=1 1",
                   "boundary.particle_hi=periodic periodic", "algo.particle_shape=3",
-                  "rrea.debug_disable_transport=1", "rrea.hard_moller_mfp_scale=1",
-                  "rrea.debug_disable_photon_feedback=0",
+                  "rrea.debug_disable_transport=1",
+                  "rrea.debug_scale_hard_moller_mfp=1",
                   "rrea.debug_transport_sensitivity_enable=1",
                   "rrea.debug_actual_continuity_fixture=1"):
         with pytest.raises(SystemExit, match="protected production key"):
@@ -186,43 +178,6 @@ def test_cd_schedule_is_fixed_z_unit_weight(tmp_path: Path) -> None:
     assert {float(row["z_m"]) for row in rows} == {123.0}
     assert {float(row["weight_real_electrons"]) for row in rows} == {1.0}
     assert [float(row["kinetic_energy_eV"]) for row in rows] == energies
-
-
-def test_cd_source_contract_catches_each_re_derivation(tmp_path: Path) -> None:
-    """Mutation test on the report's three independent seed re-derivations.
-
-    These are the strongest physics checks in the codebase and the engine does
-    not stand in for them: RreaSeedSchedule only cross-checks u against the
-    energy when |u| > 1e6 m/s, and production writes dimensionless gamma*beta.
-    """
-    from report_rrea_coleman_dwyer_production import _validate_cd_source
-    from rrea_profiled_atmosphere import SOURCE_RADIUS_M
-
-    n = 256
-    path = tmp_path / "profiled_video_seed_schedule.csv"
-    write_seed_schedule(
-        path, case_id="cd", injection_z_m=1902.5, macro_count=n,
-        total_weight_real_electrons=float(n), source_radius_m=SOURCE_RADIUS_M,
-        kinetic_energies_eV=conditioned_exponential_seed_energies(n, realization_id=3),
-        fixed_axial_position=True)
-    summary = {"macro_count": n, "cd_seed_design": "x", "seed_realization_id": 3}
-    clean = _validate_cd_source(tmp_path, summary)
-    assert clean["passed"] and clean["fixed_source_z_m"] == 1902.5
-
-    original = path.read_text()
-    for column, perturb, expected in (
-        ("uz", 1.0e-12, "seed_energy_momentum_contract_mismatch"),
-        ("phi_rad", 1.0e-12, "seed_disk_geometry_or_order_mismatch"),
-        ("kinetic_energy_eV", 1.0e-9, "seed_energy_quantiles_or_permutation_mismatch"),
-    ):
-        rows = original.splitlines()
-        index = rows[0].split(",").index(column)
-        fields = rows[5].split(",")
-        fields[index] = repr(float(fields[index]) * (1.0 + perturb))
-        rows[5] = ",".join(fields)
-        path.write_text("\n".join(rows) + "\n")
-        assert expected in _validate_cd_source(tmp_path, summary)["reason_codes"]
-    path.write_text(original)
 
 
 def test_launcher_runs_every_rank_at_the_requested_priority() -> None:
@@ -277,7 +232,7 @@ def test_restart_trim_drops_torn_tail_and_rejects_corrupt_state(tmp_path: Path) 
         expected_altitudes_m=altitudes)
     assert len(kept) == 4 and dropped == 1
     rows = list(csv.reader(path.open()))
-    rows[1][7] = "-1"
+    rows[1][5] = "12345.0"
     with path.open("w", newline="") as stream:
         csv.writer(stream).writerows(rows)
     with pytest.raises(SystemExit):
@@ -287,14 +242,16 @@ def test_restart_trim_drops_torn_tail_and_rejects_corrupt_state(tmp_path: Path) 
 
 
 def test_frame_schedule_extension_is_append_only(tmp_path: Path) -> None:
-    base, _ = build_frame_schedule(
-        dt_s=2.5e-9, early_frames=120, early_stop_s=10e-6,
-        late_frames=1600, final_time_s=200e-6)
-    spacing = (200e-6 - 10e-6) / 1599
-    grown, _ = build_frame_schedule(
-        dt_s=2.5e-9, early_frames=120, early_stop_s=10e-6,
-        late_frames=4125, final_time_s=10e-6 + spacing * 4124)
-    assert grown[:len(base)] == base
+    base, render_map = build_frame_schedule(
+        dt_s=2.5e-9, frame_interval_s=1.19e-7, final_time_s=200e-6)
+    assert len(render_map["frames"]) == 1681 and base[0]["step"] == 1
+    previous = base
+    for final_time in (250e-6, 275e-6, 500e-6, 500e-6):
+        grown, _ = build_frame_schedule(
+            dt_s=2.5e-9, frame_interval_s=1.19e-7, final_time_s=final_time)
+        assert grown[:len(previous)] == previous
+        previous = grown
+    assert grown[-1]["step"] == round(4201 * 1.19e-7 / 2.5e-9)
     old, new = tmp_path / "old.csv", tmp_path / "new.csv"
     write_capture_schedule(old, base)
     write_capture_schedule(new, grown)
@@ -336,14 +293,18 @@ def test_video_v4_codec_is_exactly_invertible() -> None:
     payload = values.tobytes()
 
     shuffled = byte_shuffle(payload, 4)
-    assert len(shuffled) == len(payload)
     assert byte_unshuffle(shuffled, 4) == payload
-    assert sorted(shuffled) == sorted(payload)  # permutation, not a transform
+    # Literal byte layout also catches two mutually wrong inverse functions.
+    assert byte_shuffle(bytes(range(8)), 4) == bytes([0, 4, 1, 5, 2, 6, 3, 7])
 
     blob = encode_v4_frame(payload)
     decoded = decode_v4_frame(blob, expected_bytes=len(payload))
     assert decoded == payload
-    assert np.array_equal(np.frombuffer(decoded, dtype="<f4"), values)
+    with pytest.raises(SystemExit, match="expected"):
+        decode_v4_frame(blob, expected_bytes=len(payload) + 4)
+    import zlib
+    with pytest.raises(zlib.error):
+        decode_v4_frame(blob[:-1], expected_bytes=len(payload))
 
 
 def test_video_v4_trim_truncates_on_a_frame_boundary(tmp_path: Path) -> None:

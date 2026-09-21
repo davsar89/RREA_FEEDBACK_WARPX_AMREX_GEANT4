@@ -84,7 +84,7 @@ from rrea_profiled_atmosphere import (
 
 
 def relativistic_beta(kinetic_energy_eV: float) -> float:
-    """Exact v/c for an e+- of the given kinetic energy (same rest mass)."""
+    """Exact v/c for an electron or positron of the given kinetic energy."""
     gamma = 1.0 + kinetic_energy_eV / ELECTRON_REST_ENERGY_EV
     return math.sqrt(max(1.0 - 1.0 / (gamma * gamma), 0.0))
 
@@ -830,19 +830,13 @@ def write_parma_seed_schedule(
     realization_id: int,
     stop_time_s: float,
     source_radius_m: float,
+    sampling_interval_s: float | None = None,
 ) -> tuple[float, dict]:
-    """Write the continuous-source schedule; returns (Ndot_tot*T, audit).
+    """Stratified source intervals with weight = rate * interval / count.
 
-    Two independent Latin-hypercube event streams, one per species: time
-    strictly stratified over [0, T) within each species; altitude, energy,
-    zenith, radius and both azimuths each consume the stratified quantile
-    set under an independent SplitMix64 permutation (salted per channel AND
-    per species), so every marginal is exact at any macro resolution while
-    the joint stream stays decorrelated and reproducible from (table,
-    arguments) alone, with only last-ulp libm variation across platforms.
-    Macros are allocated in proportion to each
-    species' physical rate, so weights are uniform within a species and
-    agree between species to O(1/N).
+    The first interval fixes weights and the stationary bath. Extensions use
+    independent permutations at the same resolution, never resampling history.
+    Returns the scheduled weight (bath included) and its physical-rate audit.
     """
     if macro_count <= 0:
         raise ValueError("macro_count must be positive")
@@ -850,6 +844,10 @@ def write_parma_seed_schedule(
         raise ValueError("realization_id must be non-negative")
     if stop_time_s <= 0.0 or not math.isfinite(stop_time_s):
         raise ValueError("stop_time_s must be finite and positive")
+    if sampling_interval_s is None:
+        sampling_interval_s = stop_time_s
+    if not 0.0 < sampling_interval_s <= stop_time_s:
+        raise ValueError("sampling_interval_s must be positive and no longer than stop_time_s")
     if source_radius_m <= 0.0 or not math.isfinite(source_radius_m):
         raise ValueError("source_radius_m must be finite and positive")
     prepared = PreparedParmaSource(table)
@@ -872,7 +870,7 @@ def write_parma_seed_schedule(
         counts["electron"] = min(max(electron_count, 1), macro_count - 1)
         counts["positron"] = macro_count - counts["electron"]
     weights = {
-        name: (ndot[name] * stop_time_s / counts[name]) if counts[name] else 0.0
+        name: (ndot[name] * sampling_interval_s / counts[name]) if counts[name] else 0.0
         for name in SPECIES
     }
     # Stationary bath at t=0, at the same per-species weight as the stream.
@@ -904,8 +902,8 @@ def write_parma_seed_schedule(
             for channel, channel_salt in _CHANNEL_SALTS.items()
         }
 
-    stream_perms = channel_permutations(counts, 0)
     bath_perms = channel_permutations(bath_counts, _BATH_SALT)
+    stream_counts = dict.fromkeys(SPECIES, 0)
 
     fieldnames = [
         "case_id", "macro_index", "time_s", "x_m", "y_m", "r_m", "z_m",
@@ -943,7 +941,7 @@ def write_parma_seed_schedule(
             sin_theta = math.sqrt(max(1.0 - mu * mu, 0.0))
             # PARMA mu=1 is downward; simulation +z is up.  Unit direction
             # hint; the injection primitive derives proper velocity from the
-            # kinetic energy (same e+- rest mass).
+            # kinetic energy (the electron and positron rest masses agree).
             writer.writerow(
                 {
                     "case_id": case_id,
@@ -993,10 +991,19 @@ def write_parma_seed_schedule(
                     2.0 * math.pi * bq("direction_azimuth"),
                     "parma_column_bath",
                 )
-        # Continuous stream: time strictly stratified per species.
-        for name in SPECIES:
-            block = counts[name]
-            for index in range(block):
+        for interval in range(math.ceil(stop_time_s / sampling_interval_s)):
+            stream_perms = channel_permutations(counts, interval * 0x9E3779B97F4A7C15)
+            events = [
+                (interval * sampling_interval_s
+                 + sampling_interval_s * (index + 0.5) / counts[name], name, index)
+                for name in SPECIES for index in range(counts[name])
+            ]
+            if interval:
+                events.sort()
+            for event_time, name, index in events:
+                if event_time >= stop_time_s:
+                    continue
+                block = counts[name]
                 def sq(channel: str) -> float:
                     return (stream_perms[(name, channel)][index] + 0.5) / block
 
@@ -1006,7 +1013,7 @@ def write_parma_seed_schedule(
                 )
                 emit_row(
                     name,
-                    stop_time_s * (index + 0.5) / block,
+                    event_time,
                     altitude_km,
                     energy_eV,
                     prepared.sample_mu(sq("mu"), altitude_km, energy_eV),
@@ -1015,16 +1022,19 @@ def write_parma_seed_schedule(
                     2.0 * math.pi * sq("direction_azimuth"),
                     "parma_column_cylinder",
                 )
+                stream_counts[name] += 1
     bath_total = sum(
         bath_counts[name] * weights[name] for name in SPECIES
     )
-    injected_total = ndot_total * stop_time_s + bath_total
+    injected_total = sum(stream_counts[name] * weights[name] for name in SPECIES) + bath_total
     audit.update(
         {
             "macro_count": macro_count,
             "realization_id": realization_id,
             "stop_time_s": stop_time_s,
-            "species_macro_counts": dict(counts),
+            "sampling_interval_s": sampling_interval_s,
+            "species_macro_counts": stream_counts,
+            "expected_continuous_real_particles": ndot_total * stop_time_s,
             "species_macro_weights": dict(weights),
             "bath_macro_counts": dict(bath_counts),
             "bath_injected_real_particles": bath_total,

@@ -1,10 +1,15 @@
 #ifndef RREA_LOW_ENERGY_FLUID_STATE_H
 #define RREA_LOW_ENERGY_FLUID_STATE_H
 
+#include "rrea/RreaGpu.H"
+
 #include <AMReX_Array.H>
+#include <AMReX_Array4.H>
 #include <AMReX_Geometry.H>
 #include <AMReX_MultiFab.H>
 
+#include <algorithm>
+#include <cmath>
 #include <limits>
 #include <memory>
 #include <string>
@@ -12,6 +17,64 @@
 namespace rrea {
 
 class LowEnergyElectronClosure;
+
+// The ONE carrier mobility law, shared by the cell-centred conductivity build
+// and the face-flux drift:
+//   "reduced_stp_density_scaled":  mu = mu_reduced / max(n/n_L, floor)
+//   "absolute" (anything else):    mu = mu_absolute
+// A REDUCED mobility is defined at Loschmidt (dry air, 0 C, 1 atm), so the
+// density_ratio argument must be the Loschmidt-relative one
+// (RreaWarpXCoupling::MobilityDensityRatioAtZ), never the transport ratio the
+// Monte Carlo uses -- they differ by 7 percent.  The floor bounds the drift
+// speed where the profile density goes to zero.  Resolve once per call,
+// outside the innermost loops.
+struct MobilityLaw {
+    bool reduced = false;
+    double absolute = 0.0;
+    double reduced_mobility = 0.0;
+    double density_floor = 1.0;
+
+    [[nodiscard]] RREA_HOST_DEVICE double At(double density_ratio) const noexcept
+    {
+        return reduced
+            ? reduced_mobility / std::max(density_ratio, density_floor)
+            : absolute;
+    }
+};
+
+[[nodiscard]] inline MobilityLaw resolve_mobility_law(
+    std::string const& model,
+    double absolute_mobility,
+    double reduced_mobility,
+    double density_floor)
+{
+    return MobilityLaw{
+        model == "reduced_stp_density_scaled",
+        absolute_mobility,
+        reduced_mobility,
+        density_floor};
+}
+
+// The density ratio at one cell: the bound profile field where there is one,
+// else the deck's scalar.  The profile is validated strictly positive at load
+// (RreaAltitudeProfile) and the scalar at parse, so a nonpositive or
+// non-finite entry is an engine bug, not data to mask; the positive fallback
+// is a release backstop so no such value reaches transport.
+[[nodiscard]] RREA_HOST_DEVICE inline double checked_density_ratio(
+    amrex::Array4<amrex::Real const> const& density,
+    bool has_density,
+    int i,
+    int j,
+    int k,
+    double scalar_density) noexcept
+{
+    double const value =
+        has_density ? static_cast<double>(density(i, j, k)) : scalar_density;
+    if (!std::isfinite(value) || value <= 0.0) {
+        return scalar_density > 0.0 ? scalar_density : 1.0;
+    }
+    return value;
+}
 
 struct LowEnergyFluidConfig {
     double electron_mobility_m2_per_vs = 0.1;
@@ -193,7 +256,6 @@ public:
     void UpdateFromIonizationSource(
         double dt,
         LowEnergyFluidConfig const& config,
-        amrex::MultiFab const* density_ratio = nullptr,
         amrex::MultiFab const* attachment_frequency_cell = nullptr,
         bool clear_sources = true);
     // Spectral-rate bound for the local reaction Jacobian,
@@ -295,10 +357,6 @@ private:
     std::unique_ptr<amrex::MultiFab> m_sigma;
     std::unique_ptr<amrex::MultiFab> m_tau_m;
     std::unique_ptr<amrex::MultiFab> m_rho_fluid;
-    // Scratch used only to audit that attachment/recombination preserve the
-    // species-derived charge.  The authoritative conservative rho field is
-    // never overwritten with a normalized residual.
-    std::unique_ptr<amrex::MultiFab> m_charge_residual;
     LowEnergyCarrierDriftDiagnostics m_last_carrier_drift;
     double m_last_reaction_charge_residual = 0.0;
     bool m_positive_ion_initial_center_set = false;
@@ -308,6 +366,9 @@ private:
     std::unique_ptr<amrex::MultiFab> m_transport_old_neg;
     std::unique_ptr<amrex::MultiFab> m_transport_old_ele;
     std::unique_ptr<amrex::MultiFab> m_transport_den_g;
+    // Per-donor-cell/species positivity limiter of one transport update,
+    // reallocated only when the layout changes.
+    std::unique_ptr<amrex::MultiFab> m_outflow_scale;
     bool m_explicit_transport_prepared = false;
 };
 

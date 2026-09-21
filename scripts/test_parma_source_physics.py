@@ -315,6 +315,42 @@ def test_every_channel_is_an_exact_stratified_quantile_set(tmp_path):
     assert sorted(energies) == pytest.approx(sorted(other_energies))
 
 
+def test_extensions_keep_the_original_bath_weights_and_events(tmp_path):
+    table = synthetic_table(electron_fn=lambda energy, altitude: 3e-4,
+                            positron_fn=lambda energy, altitude: 1e-4)
+    interval, radius, count = 2e-4, 2000.0, 40
+    arguments = dict(table=table, case_id="extension", macro_count=count,
+                     realization_id=7, source_radius_m=radius)
+    original = tmp_path / "original.csv"
+    write_parma_seed_schedule(original, stop_time_s=interval, **arguments)
+    previous = read_schedule(original)
+    bath = [row for row in previous if row["source_region"] == "parma_column_bath"]
+    expected_weight = (math.pi * (100 * radius)**2 * 4e-4
+                       * (MAX_EV - MIN_EV) / 1e6 * interval / count)
+    for duration in (1.37 * interval, 2 * interval, 5 * interval):
+        target = tmp_path / "extended.csv"
+        total, audit = write_parma_seed_schedule(
+            target, stop_time_s=duration, sampling_interval_s=interval, **arguments)
+        rows = read_schedule(target)
+        assert rows[:len(previous)] == previous
+        assert [row for row in rows if row["source_region"] == "parma_column_bath"] == bath
+        assert len({row["macro_index"] for row in rows}) == len(rows)
+        assert all(float(row["time_s"]) < duration for row in rows)
+        stream = [row for row in rows if row["source_region"] == "parma_column_cylinder"]
+        assert abs(len(stream) - count * duration / interval) <= 1
+        assert all(math.isclose(float(row["weight_real_electrons"]), expected_weight,
+                                rel_tol=1e-12) for row in rows)
+        assert math.isclose(total, expected_weight * len(rows), rel_tol=1e-12)
+        assert audit["sampling_interval_s"] == interval
+        previous = rows
+    electrons = [row for row in stream if row["species_id"] == "1"]
+    first_energies = [row["kinetic_energy_eV"] for row in electrons
+                      if float(row["time_s"]) < interval]
+    second_energies = [row["kinetic_energy_eV"] for row in electrons
+                       if interval <= float(row["time_s"]) < 2 * interval]
+    assert first_energies != second_energies
+
+
 def test_domain_bounds_directions_and_species_columns(tmp_path):
     table = synthetic_table(
         electron_fn=lambda e, a: (1.0e6 / e) * (1.0 + 0.1 * (a - 9.0)),

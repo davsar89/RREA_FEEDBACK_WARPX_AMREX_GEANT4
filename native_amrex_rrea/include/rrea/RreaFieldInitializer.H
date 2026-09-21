@@ -31,26 +31,19 @@ struct FieldInitializerConfig {
 
 class RreaFieldInitializer {
 public:
-    // Evaluate the same analytic axial background field used by InitializeEz.
-    // This is intentionally the single source for diagnostics that compare a
-    // solved field with its imposed ambient profile, including the radial
-    // potential taper.
+    // The analytic axial ambient at a point, including the radial potential
+    // taper: the single source for diagnostics that compare a solved field
+    // with its imposed profile.  The field the run evolves is the compatible
+    // face gradient of InitializePhi's potential (RreaAmrexAdvance).
     [[nodiscard]] static amrex::Real EvaluateBackgroundEz(
         amrex::Real r_m,
         amrex::Real z_m,
-        FieldInitializerConfig const& config);
-
-    static void InitializeEz(
-        amrex::MultiFab& ez,
-        amrex::Geometry const& geom,
         FieldInitializerConfig const& config);
 
     static void InitializePhi(
         amrex::MultiFab& phi,
         amrex::Geometry const& geom,
         FieldInitializerConfig const& config);
-
-    static void InitializeZero(amrex::MultiFab& field);
 };
 
 }  // namespace rrea

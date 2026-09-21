@@ -1,12 +1,15 @@
 #ifndef WARPX_RREA_WARPX_COUPLING_H
 #define WARPX_RREA_WARPX_COUPLING_H
 
-#include "RreaAirInteraction.H"
 #include "RreaCheckpointRankState.H"
+#include "RreaParticleInteraction.H"
 #include "RreaSolvePurpose.H"
+#include "RreaManagedSpeciesContract.H"
+#include "RreaKineticEnvironment.H"
 
 #include "rrea/RreaAmrexAdvance.H"
 #include "rrea/RreaAltitudeProfile.H"
+#include "rrea/RreaConstants.H"
 #include "rrea/RreaEventAccumulator.H"
 #include "rrea/RreaEventLedger.H"
 #include "rrea/RreaInteractionTables.H"
@@ -35,50 +38,13 @@ namespace rrea::warpx {
 
 struct RreaSecondaryParticle;
 
-struct RreaFieldSample {
-    amrex::Real er_v_per_m = amrex::Real(0.0);
-    amrex::Real ez_v_per_m = amrex::Real(0.0);
-    amrex::Real btheta_t = amrex::Real(0.0);
-};
+
 
 struct RreaVideoFrameRequest {
     int capture_index = 0;
     int step = 0;
     amrex::Real target_time_s = amrex::Real(0.0);
 };
-
-// Managed species are not aliases for arbitrary WarpX containers.  The RREA
-// transport equations assume these exact physical identities, including the
-// effective mass and charge after WarpX has parsed all species overrides.
-// Keeping the predicate pure gives startup fail-closed behavior focused native
-// coverage without constructing a WarpX singleton in the smoke executable.
-[[nodiscard]] inline bool RreaManagedSpeciesIdentityMatches(
-    std::string const& effective_type,
-    amrex::Real effective_mass_kg,
-    amrex::Real effective_charge_c,
-    std::string const& expected_type,
-    amrex::Real expected_mass_kg,
-    amrex::Real expected_charge_c) noexcept
-{
-    return effective_type == expected_type
-        && std::isfinite(static_cast<double>(effective_mass_kg))
-        && std::isfinite(static_cast<double>(effective_charge_c))
-        && effective_mass_kg == expected_mass_kg
-        && effective_charge_c == expected_charge_c;
-}
-
-[[nodiscard]] inline bool RreaManagedSpeciesNamesAreDistinct(
-    std::string const& electron_name,
-    std::string const& photon_name,
-    std::string const& positron_name) noexcept
-{
-    return !electron_name.empty()
-        && !photon_name.empty()
-        && !positron_name.empty()
-        && electron_name != photon_name
-        && electron_name != positron_name
-        && photon_name != positron_name;
-}
 
 class RreaWarpXCoupling {
 public:
@@ -87,6 +53,8 @@ public:
     [[nodiscard]] rrea::RreaEventLedger const& Ledger() const noexcept { return m_ledger; }
 
     bool Enabled() const noexcept;
+    [[nodiscard]] KineticEnvironment KineticView() const;
+    operator KineticEnvironment() const {return KineticView();}
 
     void InitFromWarpX(WarpX& warpx);
 
@@ -325,9 +293,7 @@ private:
     void AdaptiveResampleOneSpecies(
         WarpX& warpx,
         std::string const& species_name,
-        long target,
-        int step,
-        bool track_kinetic_energy);
+        long target);
     // Validation-only end-to-end Maxwell continuity fixture.  It mutates the
     // actual managed WarpX containers and the real fluid/event/current paths;
     // production transport rejects the enabling flag before initialization.
@@ -336,20 +302,8 @@ private:
     void VerifyActualContinuityFixtureAfterAdvance(WarpX& warpx, int step);
     void DepositParticleChargeToRreaGrid(WarpX& warpx);
     void CopyAdaptersToWarpXFields();
-    void BuildPicCurrentDivergenceFallback(amrex::Real dt_s);
     void AuditLevelLayouts(int lev) const;
-    bool AllRhoPicOldInitialized() const;
-    // Checks N consensus values with a single
-    // min + max allreduce pair instead of one pair per value.
-    void ValidateMPIConsensusBatch(
-        std::initializer_list<std::pair<char const*, int>> values) const;
     void WriteMeshFields(std::string const& dir) const;
-    void WriteCheckpointSidecars(std::string const& dir) const;
-    void ValidateCheckpointSidecars(
-        std::string const& dir,
-        std::string const& metadata_text) const;
-    std::string CanonicalPhysicsConfiguration() const;
-    std::string CanonicalMeshLayout() const;
     void WriteRankState(std::string const& dir) const;
     void ReadRankState(std::string const& dir);
     // Registry values and their fold classes are
@@ -368,29 +322,11 @@ private:
     // Abort (no opt-in) or record + report a tolerated continuation-epoch
     // deviation.  `description` names the gate and both values.
     void ToleratedRestartEpochDeviationOrAbort(std::string const& description) const;
+    bool ArchiveCsvIfHeaderChanged(
+        std::string const& path, std::string const& header, int step) const;
     void RestoreRankState(
         std::vector<std::uint64_t> const& integers,
         std::vector<amrex::Real> const& reals);
-    // Per-level cell-to-Fab lookup for GatherFieldRZ so
-    // the per-particle field gather no longer constructs an MFIter (also a
-    // prerequisite for threading the interaction loop: MFIter cannot be used
-    // inside an OpenMP parallel region).  Rebuilt in the post-push hook before
-    // material transport; entries hold Array4 views into one-ghost Er/Ez
-    // copies, which stay alive for the whole transport pass.
-    struct GatherFabEntry {
-        amrex::Box valid;
-        amrex::Box er_box;
-        amrex::Array4<amrex::Real const> ez;
-        amrex::Array4<amrex::Real const> er;
-        bool has_er = false;
-    };
-    void BuildGatherFieldCache();
-    bool TryGatherFieldRZOnThisRank(
-        int lev,
-        amrex::Real r_m,
-        amrex::Real z_m,
-        bool allow_ghost_anchor,
-        RreaFieldSample& sample) const;
     bool EventSourcePositionInDomain(
         int lev,
         amrex::Real r_m,
@@ -425,8 +361,6 @@ private:
     // states.  Re-prime rho^n from an actual WarpX deposit after it occurs,
     // before the newly injected particles move.
     bool m_maxwell_continuity_reprime_required = true;
-    bool m_use_div_j_fallback = true;
-    bool m_force_field_adapters = false;
     bool m_debug_disable_transport = false;
     bool m_debug_disable_diagnostics = false;
     bool m_debug_disable_field_copyback = false;
@@ -441,7 +375,6 @@ private:
     std::uint64_t m_actual_continuity_fixture_annihilations = 0;
     std::uint64_t m_actual_continuity_fixture_native_escapes = 0;
     std::uint64_t m_actual_continuity_fixture_newborn_escapes = 0;
-    bool m_cloud_current_closure = false;
     amrex::Real m_profile_active_z_min_m = std::numeric_limits<amrex::Real>::quiet_NaN();
     amrex::Real m_profile_active_z_max_m = std::numeric_limits<amrex::Real>::quiet_NaN();
     amrex::Real m_profile_injection_z_min_m = std::numeric_limits<amrex::Real>::quiet_NaN();
@@ -475,8 +408,9 @@ private:
     // A REDUCED mobility is defined at Loschmidt number density, i.e. dry air
     // at 0 C and 1 atm.  That is not the density the transport tables were
     // generated at (20 C, 1.20479), so the two must never share a ratio.
+    // Derived from n_loschmidt_m3 rather than quoted: 1.29230 kg/m^3.
     static constexpr amrex::Real kReducedMobilityReferenceDensityKgM3 =
-        amrex::Real(1.293);
+        amrex::Real(rrea::rho_loschmidt_kg_m3);
     std::string m_case_id;
     std::string m_seed_schedule_path;
     std::string m_seed_species_name = "rrea_electrons";
@@ -492,19 +426,13 @@ private:
     std::string m_video_diag_output_dir;
     std::string m_video_diag_frame_schedule_path;
     std::string m_pending_checkpoint_dir;
-    // Explicit escalation for an intentional engine,
-    // MPI-layout or physics-model transition. Both keys are
-    // required together; neither enters CanonicalPhysicsConfiguration (the
-    // escalation must not gate itself out of the byte-compared config).
+    // Explicit escalation for an intentional engine, MPI-layout or
+    // physics-model transition; both keys are required together.
     // Deviations are recorded (mutable: the gates live in const validators)
     // and emitted into the next checkpoint metadata as provenance.
     bool m_allow_restart_epoch_change = false;
     std::string m_restart_epoch_change_reason;
     mutable std::vector<std::string> m_restart_epoch_deviations;
-    std::uint64_t m_pending_video_frame_write_count = 0;
-    bool m_pending_video_frame_write_count_set = false;
-    std::uint64_t m_pending_cd_plane_write_count = 0;
-    bool m_pending_cd_plane_write_count_set = false;
     bool m_schedule_loaded = false;
     bool m_interaction_tables_loaded = false;
     RreaSeedSchedule m_seed_schedule;
@@ -539,6 +467,7 @@ private:
     // See TransportOmpThreads().
     int m_transport_omp_threads = 0;
     amrex::Real m_transport_density_ratio = amrex::Real(1.0);
+    mutable rrea::GpuVector<amrex::Real> m_kinetic_plane_z;
     bool m_transport_density_profile_enabled = false;
     amrex::Real m_profile_altitude_msl_at_z0_m = amrex::Real(0.0);
     std::string m_initial_field_mode = "constant";
@@ -555,11 +484,6 @@ private:
     // per-realization CIC-charge-exact resample; 0 = disabled for that
     // species).  Strict ceilings above stay as fail-closed backstops.
     long m_population_target_electron_macros = 0;
-    // Fixed at zero: photon roulette would change the realized alive photon
-    // energy, which the strict photon transport ledger cannot account for.
-    // Not settable; it stays a member because physics_config.txt and the
-    // checkpoint metadata both carry it as provenance.
-    long m_population_target_photon_macros = 0;
     long m_population_target_positron_macros = 0;
     // No native policy default: production runners/decks own this value via
     // config/rrea_defaults.json.  Adaptive mode rejects a missing/zero value.
@@ -570,15 +494,14 @@ private:
     // epoch).  The grid is padded by two cells beyond the physical domain in
     // +r and both z directions so boundary-adjacent CIC support never clamps
     // (clamping breaks the discrete continuity identity; the axis fold is
-    // exact and needs no pad).  rho holds CIC(end) - CIC(start), so the
-    // per-cell residual is rho + dt * div_idx(J).
+    // exact and needs no pad).  rho carries only the escape primitive's
+    // endpoint closure for the cloud that leaves the domain.
     rrea::SegmentGridRZ m_netchord_grid;
     int m_netchord_physical_nr = 0;
     int m_netchord_physical_nz = 0;
     int m_netchord_physical_z_begin = 0;
     amrex::Real m_netchord_dt_s = amrex::Real(0.0);
     std::uint64_t m_netchord_segment_count = 0;
-    amrex::Real m_netchord_abs_charge_e = amrex::Real(0.0);
     amrex::Real m_netchord_z_displacement_e_m = amrex::Real(0.0);
     amrex::Real m_netchord_created_charge_e = amrex::Real(0.0);
     amrex::Real m_netchord_escaped_charge_e = amrex::Real(0.0);
@@ -606,36 +529,27 @@ private:
     std::uint64_t m_video_frame_write_count = 0;
     std::uint64_t m_checkpoint_write_count = 0;
     std::uint64_t m_checkpoint_read_count = 0;
-    amrex::Real m_last_dt_s = amrex::Real(0.0);
 
     RreaAmrexAdvanceConfig m_advance_config;
-    RreaAirInteractionConfig m_air_config;
+    RreaParticleInteractionConfig m_transport_config;
     std::unique_ptr<RreaAmrexAdvance> m_advance;
     std::unique_ptr<RreaEventAccumulator> m_events;
-    std::unique_ptr<RreaAirInteraction> m_air_interaction;
+    std::unique_ptr<RreaParticleInteraction> m_air_interaction;
+    // Single level throughout (amr.max_level = 0 is a startup contract), so
+    // every field below is level 0.  WarpX's rho_fp is nodal while the RREA
+    // solver, the event sources and the fluid are cell-centred, so the
+    // cell-centred adapters are unconditional: the engine deposits, solves and
+    // gathers on them and CopyAdaptersToWarpXFields interpolates back.
     amrex::Vector<rrea::RreaAmrexLevelBinding> m_level_bindings;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_rho_pic_old;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_div_j_pic;
-    amrex::Vector<int> m_rho_pic_old_initialized;
-    amrex::Vector<amrex::MultiFab*> m_native_phi;
-    amrex::Vector<amrex::MultiFab*> m_native_rho;
-    amrex::Vector<amrex::MultiFab*> m_native_er;
-    amrex::Vector<amrex::MultiFab*> m_native_ez;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_phi_adapter;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_rho_adapter;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_er_adapter;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_ez_adapter;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_density_ratio_fields;
+    amrex::MultiFab* m_native_er = nullptr;
+    amrex::MultiFab* m_native_ez = nullptr;
+    std::unique_ptr<amrex::MultiFab> m_rho_adapter;
+    std::unique_ptr<amrex::MultiFab> m_er_adapter;
+    std::unique_ptr<amrex::MultiFab> m_ez_adapter;
+    std::unique_ptr<amrex::MultiFab> m_density_ratio_field;
     // The static z-profile density ratio is
     // refreshed once per (re)binding instead of every step.
-    bool m_density_ratio_fields_refreshed = false;
-    // See BuildGatherFieldCache.
-    amrex::Vector<std::vector<GatherFabEntry>> m_gather_fab_cache;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_gather_er;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_gather_ez;
-    bool m_gather_fab_cache_valid = false;
-
-    bool m_using_field_adapters = false;
+    bool m_density_ratio_field_refreshed = false;
     bool m_video_schedule_loaded = false;
     bool m_video_stream_initialized = false;
     std::size_t m_next_video_frame = 0;

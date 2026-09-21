@@ -52,17 +52,7 @@ def test_xu_enhancement_is_not_extrapolated_below_16_td() -> None:
     assert values[4] > values[3]
 
 
-def test_conservative_ion_translation_is_not_an_optical_source() -> None:
-    # A translated ion packet has zero signed inventory change; reconstructing
-    # a source as clip(delta n_+, 0) would invent light.
-    before = np.array([2.0, 1.0, 0.0, 0.0])
-    after = np.array([0.0, 2.0, 1.0, 0.0])
-    delta = after - before
-    assert np.sum(delta) == 0.0
-    assert np.sum(np.clip(delta, 0.0, None)) > 0.0
-
-    # The native event source correctly remains zero and smoothing cannot
-    # turn transport of existing ions into pair creation.
+def test_zero_native_pair_source_is_rejected() -> None:
     native_cumulative = np.zeros(5)
     with pytest.raises(SystemExit, match="no positive native ion-pair source"):
         native_pair_source_series(
@@ -84,7 +74,7 @@ def test_native_source_moments_recover_rate_and_altitude() -> None:
     np.testing.assert_allclose(mean_z, [100.0, 150.0, 250.0, 300.0])
 
 
-def test_varying_altitude_clear_air_timing_stays_on_absolute_clock(
+def test_cloudscat_boundary_preserves_timeline_geometry_and_normalization(
     monkeypatch,
 ) -> None:
     c = 299792458.0
@@ -93,7 +83,14 @@ def test_varying_altitude_clear_air_timing_stays_on_absolute_clock(
     observer_m = 20_000.0
     expected_arrival = emission_t + (observer_m - altitude_m) / c
 
-    monkeypatch.setattr(cloud, "run_cached", lambda config: Path("unused"))
+    def record_config(config):
+        points = config["source"]["points"]
+        assert [p["time"] for p in points] == list(emission_t)
+        assert [p["position"][2] for p in points] == list(altitude_m)
+        assert config["params"]["sigma_ray"] == 0
+        return Path("unused")
+
+    monkeypatch.setattr(cloud, "run_cached", record_config)
     monkeypatch.setattr(
         cloud,
         "read_timeline",
@@ -111,5 +108,6 @@ def test_varying_altitude_clear_air_timing_stays_on_absolute_clock(
 
     np.testing.assert_array_equal(returned_t, expected_arrival)
     assert returned_t[1] - emission_t[1] != returned_t[0] - emission_t[0]
-    assert np.all(flux > 0.0)
+    # Trapezoidal emitted photons = (1e12 + 2e12) * 10 us / 2.
+    np.testing.assert_allclose(flux, np.array([3.0, 4.0]) * 1.5e7)
     assert captured == 1.0

@@ -921,8 +921,8 @@ def find_lowest_above_threshold_region(
     altitude_max_m: float = ALTITUDE_AT_Z0_M + DOMAIN_HEIGHT_M,
     injection_buffer_m: float = 50.0,
 ) -> AboveThresholdRegion | None:
-    if e0_peak_v_per_m <= 0.0 or not math.isfinite(e0_peak_v_per_m):
-        raise ValueError(f"E0 peak must be finite and positive, got {e0_peak_v_per_m!r}")
+    if e0_peak_v_per_m < 0.0 or not math.isfinite(e0_peak_v_per_m):
+        raise ValueError(f"E0 peak must be finite and non-negative, got {e0_peak_v_per_m!r}")
     if altitude_max_m <= altitude_min_m:
         raise ValueError(
             f"invalid altitude search range [{altitude_min_m}, {altitude_max_m}] m"

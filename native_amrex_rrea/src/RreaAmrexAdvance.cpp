@@ -1,19 +1,22 @@
 #include "rrea/RreaAmrexAdvance.H"
 
 #include "rrea/RreaConstants.H"
-#include "rrea/RreaFieldHandoff.H"
+#include "rrea/RreaFieldGatherStencil.H"
 #include "rrea/RreaSegmentDepositionRZ.H"
 #include "rrea/RreaInteractionTables.H"
+#include "rrea/RreaTransportStorage.H"
 
 #include <AMReX_Array4.H>
 #include <AMReX_MFIter.H>
+#include <AMReX_GpuAtomic.H>
+#include <AMReX_GpuLaunch.H>
+#include <AMReX_Reduce.H>
 #include <AMReX_ParallelDescriptor.H>
+#include <AMReX_ParmParse.H>
 
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <cstdint>
-#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -26,19 +29,109 @@ namespace rrea {
 
 namespace {
 
+struct MaterialContinuityArrayView {
+    MaxwellTMRZLayout layout;
+    double dt, allowance;
+    double const* jr;
+    double const* jz;
+    amrex::Array4<amrex::Real const> old_charge, new_charge, particles, fluid;
+    amrex::Array4<amrex::Real const> source_e, source_pos, source_neg;
+
+    RREA_HOST_DEVICE MaterialContinuitySample operator()(int i, int j, int k) const noexcept
+    {
+        return EvaluateMaterialContinuity(layout, i, j, dt, allowance,
+            {static_cast<double>(old_charge(i,j,k)),
+             static_cast<double>(new_charge(i,j,k)),
+             static_cast<double>(particles(i,j,k)),
+             static_cast<double>(fluid(i,j,k)),
+             static_cast<double>(source_e(i,j,k)),
+             static_cast<double>(source_pos(i,j,k)),
+             static_cast<double>(source_neg(i,j,k))}, jr, jz);
+    }
+};
+
+// Public POD call operators, rather than extended lambdas in private
+// RreaAmrexAdvance methods (an NVCC language restriction).
+struct ContinuityReduction {
+    MaterialContinuityArrayView view;
+    RREA_HOST_DEVICE amrex::GpuTuple<double, double, double>
+    operator()(int i, int j, int k) const noexcept
+    {
+        auto const value = view(i, j, k);
+        return {value.relative, value.absolute_e, value.signed_e};
+    }
+};
+
+struct ContinuityLocation {
+    MaterialContinuityArrayView view;
+    double maximum;
+    int nr;
+    RREA_HOST_DEVICE amrex::GpuTuple<amrex::Long>
+    operator()(int i, int j, int k) const noexcept
+    {
+        return {view(i,j,k).relative == maximum
+            ? static_cast<amrex::Long>(i) + static_cast<amrex::Long>(nr) * j
+            : std::numeric_limits<amrex::Long>::max()};
+    }
+};
+
+struct ContinuityWitness {
+    MaterialContinuityArrayView view;
+    int i, j;
+    double* out;
+    RREA_HOST_DEVICE void operator()(std::size_t) const noexcept
+    {
+        auto const value = view(i,j,0);
+        out[0] = value.old_charge; out[1] = value.new_charge;
+        out[2] = value.divergence; out[3] = value.residual;
+        out[4] = value.absolute_e;
+    }
+};
+
+struct GaussReduction {
+    MaxwellTMRZConstView field;
+    amrex::Array4<amrex::Real const> rho;
+    RREA_HOST_DEVICE amrex::GpuTuple<double, double>
+    operator()(int i, int j, int k) const noexcept
+    {
+        double const density = static_cast<double>(rho(i,j,k));
+        double const residual = std::abs(
+            eps0 * field.DivergenceRZ(field.er, field.ez, i, j) - density);
+        double const invalid = std::numeric_limits<double>::infinity();
+        return {std::isfinite(residual) ? residual : invalid,
+                std::isfinite(density) ? std::abs(density) : invalid};
+    }
+};
+
+struct CellFieldFromFaces {
+    MaxwellTMRZLayout field;
+    double const* er;
+    double const* ez;
+    amrex::Array4<amrex::Real> ex, ez_cell;
+    RREA_HOST_DEVICE void operator()(int i, int j, int k) const noexcept
+    {
+        ex(i,j,k) = static_cast<amrex::Real>(0.5 * (
+            er[field.ErIndex(i,j)] + er[field.ErIndex(i+1,j)]));
+        ez_cell(i,j,k) = static_cast<amrex::Real>(0.5 * (
+            ez[field.EzIndex(i,j)] + ez[field.EzIndex(i,j+1)]));
+    }
+};
+
 using FaceFabArray =
     amrex::Array<std::unique_ptr<amrex::MultiFab>, AMREX_SPACEDIM>;
 
 FaceFabArray make_face_fields(
     amrex::BoxArray const& cell_ba,
     amrex::DistributionMapping const& dm,
-    int ncomp)
+    int ncomp, bool transport_workspace = false)
 {
     FaceFabArray fields;
     for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
         amrex::BoxArray face_ba = cell_ba;
         face_ba.surroundingNodes(dir);
-        fields[dir] = std::make_unique<amrex::MultiFab>(face_ba, dm, ncomp, 0);
+        fields[dir] = transport_workspace
+            ? MakeTransportWorkspaceField(face_ba, dm, ncomp, 0)
+            : std::make_unique<amrex::MultiFab>(face_ba, dm, ncomp, 0);
         fields[dir]->setVal(0.0);
     }
     return fields;
@@ -57,6 +150,155 @@ bool table_attachment_selected(LowEnergyFluidConfig const& fluid)
     return fluid.attachment_model == "en_table_attachment_v1";
 }
 
+// Build the analytic ambient directly as the compatible Yee-face gradient of
+// one scalar potential.  This is stronger than averaging cell-centered
+// derivatives: the mixed face differences commute exactly, so the interior
+// discrete curl seen by MaxwellAdvanceB is round-off zero.  The physical
+// boundary ghosts written by InitializePhi live on the boundary face, hence
+// the half-cell denominator at non-periodic high/low faces.
+void compatible_gradient_to_faces(
+    amrex::MultiFab const& phi,
+    amrex::Geometry const& geom,
+    FaceFabArray& faces)
+{
+    auto const dx = geom.CellSizeArray();
+    auto const domain = geom.Domain();
+    bool const periodic_z = geom.isPeriodic(1);
+    for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
+        auto& face = *faces[dir];
+        for (amrex::MFIter mfi(face); mfi.isValid(); ++mfi) {
+            auto const box = mfi.validbox();
+            auto const p = phi.const_array(mfi);
+            auto const e = face.array(mfi);
+            amrex::ParallelFor(box, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                if (dir == 0) {
+                    int const ilo = domain.smallEnd(0);
+                    int const ihi = domain.bigEnd(0);
+                    if (i <= ilo) {
+                        e(i, j, k) = 0.0;  // axis symmetry
+                    } else {
+                        double const spacing = i > ihi
+                            ? 0.5 * dx[0]
+                            : dx[0];
+                        e(i, j, k) = -(
+                            static_cast<double>(p(i, j, k))
+                            - static_cast<double>(p(i - 1, j, k)))
+                            / spacing;
+                    }
+                }
+#if (AMREX_SPACEDIM >= 2)
+                else {
+                    int const jlo = domain.smallEnd(1);
+                    int const jhi = domain.bigEnd(1);
+                    double spacing = dx[1];
+                    if (!periodic_z && (j <= jlo || j > jhi)) {
+                        spacing = 0.5 * dx[1];
+                    }
+                    e(i, j, k) = -(
+                        static_cast<double>(p(i, j, k))
+                        - static_cast<double>(p(i, j - 1, k)))
+                        / spacing;
+                }
+#endif
+            });
+        }
+        face.OverrideSync(geom.periodicity());
+    }
+}
+
+// Owner multiplicity of every face of the replicated layout: adjacent boxes
+// share interface faces with identical values, so a reduced sum is divided
+// by this once-computed count.
+GpuVector<double> face_multiplicity(
+    amrex::MultiFab const& faces, int stride, std::size_t size)
+{
+    GpuVector<double> count(size);
+    double* const out = count.data();
+    GpuFill(GpuModule::Fluid, out, size, 0.0);
+    for (amrex::MFIter mfi(faces); mfi.isValid(); ++mfi) {
+        amrex::ParallelFor(mfi.validbox(),
+            [=] AMREX_GPU_DEVICE(int i, int j, int) noexcept {
+                amrex::Gpu::Atomic::Add(out + static_cast<std::size_t>(i)
+                    + static_cast<std::size_t>(stride) * j, 1.0);
+            });
+    }
+    GpuSynchronize(); // MPI below is a host consumer; all MFIter streams join.
+    amrex::ParallelDescriptor::ReduceRealSum(
+        count.data(), static_cast<int>(count.size()));
+    return count;
+}
+
+// Weighted component sum of a face MultiFab into a RANK-LOCAL span, already
+// divided by the replicated owner multiplicity so the caller's single
+// Allreduce of the concatenated buffer recovers the replicated face value.
+void face_to_full_vector(
+    amrex::MultiFab const& faces,
+    std::initializer_list<double> component_weights,
+    int stride,
+    GpuVector<double> const& count,
+    double* value_out,
+    std::size_t value_size,
+    double const* additive_current = nullptr)
+{
+    if (component_weights.size() > 3 || component_weights.size() >
+        static_cast<std::size_t>(faces.nComp())) {
+        throw std::runtime_error("invalid component count in face assembly");
+    }
+    amrex::GpuArray<double, 3> weights{};
+    int ncomp = 0;
+    for (double weight : component_weights) { weights[ncomp++] = weight; }
+    double const* const multiplicity = count.data();
+    GpuFill(GpuModule::Fluid, value_out, value_size, 0.0);
+    for (amrex::MFIter mfi(faces); mfi.isValid(); ++mfi) {
+        auto const arr = faces.const_array(mfi);
+        amrex::ParallelFor(mfi.validbox(),
+            [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+                std::size_t const f = static_cast<std::size_t>(i)
+                    + static_cast<std::size_t>(stride) * j;
+                double value = 0.0;
+                for (int c = 0; c < ncomp; ++c) {
+                    value += weights[c] * static_cast<double>(arr(i, j, k, c));
+                }
+                // Face copies in different boxes can run on different streams.
+                amrex::Gpu::Atomic::Add(value_out + f, value);
+            });
+    }
+    GpuSynchronize();
+    GpuFor(GpuModule::Fluid, value_size, [=] RREA_HOST_DEVICE(std::size_t f) {
+        if (multiplicity[f] > 0.0) { value_out[f] /= multiplicity[f]; }
+        if (additive_current) value_out[f] += additive_current[f];
+    });
+}
+
+struct SplitFaceCurrent {
+    double const* combined;
+    double* radial;
+    double* axial;
+    std::size_t nr, nz;
+    RREA_HOST_DEVICE void operator()(std::size_t f) const noexcept {
+        if (f < nr) radial[f] = combined[f];
+        if (f < nz) axial[f] = combined[nr+f];
+    }
+};
+
+// Write a replicated full-domain face vector back into a face MultiFab.
+void full_vector_to_face(
+    GpuVector<double> const& values,
+    int stride,
+    amrex::MultiFab& faces)
+{
+    double const* const input = values.data();
+    for (amrex::MFIter mfi(faces); mfi.isValid(); ++mfi) {
+        auto const arr = faces.array(mfi);
+        amrex::ParallelFor(mfi.validbox(),
+            [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            arr(i, j, k) = static_cast<amrex::Real>(
+                input[static_cast<std::size_t>(i)
+                       + static_cast<std::size_t>(stride) * j]);
+        });
+    }
+}
+
 }  // namespace
 
 RreaAmrexAdvance::RreaAmrexAdvance(
@@ -64,6 +306,7 @@ RreaAmrexAdvance::RreaAmrexAdvance(
     int fluid_n_grow)
     : m_levels(std::move(level_bindings))
 {
+    RequireHybridManagedMemory();
     ValidateLevelBindings();
     m_fluids.reserve(m_levels.size());
     m_rho_total.reserve(m_levels.size());
@@ -74,10 +317,23 @@ RreaAmrexAdvance::RreaAmrexAdvance(
             level.box_array, level.distribution_map, 1, 0));
         m_rho_total.back()->setVal(0.0);
         m_face_efield.push_back(make_face_fields(
-            level.box_array, level.distribution_map, 1));
+            level.box_array, level.distribution_map, 1, true));
         m_face_number_flux.push_back(make_face_fields(
-            level.box_array, level.distribution_map, 3));
+            level.box_array, level.distribution_map, 3, true));
     }
+    auto const& geom = m_levels[0].geom;
+    m_maxwell.nr = geom.Domain().length(0);
+    m_maxwell.nz = geom.Domain().length(1);
+    m_maxwell.dr = geom.CellSize(0);
+    m_maxwell.dz = geom.CellSize(1);
+    m_maxwell.z_lo = geom.ProbLo(1);
+    m_maxwell.resize();
+    m_ambient = m_maxwell;
+    m_ambient.btheta = {};
+    m_er_face_count = face_multiplicity(
+        *m_face_efield[0][0], m_maxwell.nr + 1, m_maxwell.er.size());
+    m_ez_face_count = face_multiplicity(
+        *m_face_efield[0][1], m_maxwell.nr, m_maxwell.ez.size());
 }
 
 int RreaAmrexAdvance::FinestLevel() const noexcept
@@ -95,29 +351,60 @@ LowEnergyFluidState const& RreaAmrexAdvance::Fluid(int lev) const
     return *m_fluids.at(static_cast<std::size_t>(lev));
 }
 
+// The static ambient is reconstructed from its analytic potential rather than
+// checkpointed.  Taking its gradient directly on the Maxwell faces makes the
+// discrete curl identically zero; in particular the production radial taper
+// retains the Er fringe that cancels d(Ez)/dr.
 void RreaAmrexAdvance::InitializeBackgroundState(
-    FieldInitializerConfig const& config,
-    BackgroundFieldInitializationMode mode)
+    FieldInitializerConfig const& config)
 {
-    if (mode != BackgroundFieldInitializationMode::InitializeAnalyticField
-        && mode != BackgroundFieldInitializationMode::PreserveBoundField) {
-        throw std::runtime_error(
-            "unknown RREA background-field initialization mode");
-    }
-    for (int lev = 0; lev < static_cast<int>(m_levels.size()); ++lev) {
-        auto const& level = m_levels[lev];
-        if (mode == BackgroundFieldInitializationMode::InitializeAnalyticField) {
-            RreaFieldInitializer::InitializeZero(*level.efield_x);
-            RreaFieldInitializer::InitializeEz(
-                *level.efield_z, level.geom, config);
-            RreaFieldInitializer::InitializePhi(
-                *level.phi, level.geom, config);
+    auto const& level = m_levels[0];
+    amrex::MultiFab phi(level.box_array, level.distribution_map, 1, 1);
+    RreaFieldInitializer::InitializePhi(phi, level.geom, config);
+    FaceFabArray faces = make_face_fields(
+        level.box_array, level.distribution_map, 1);
+    compatible_gradient_to_faces(phi, level.geom, faces);
+    face_to_full_vector(
+        *faces[0], {1.0}, m_maxwell.nr + 1, m_er_face_count,
+        m_ambient.er.data(), m_ambient.er.size());
+    face_to_full_vector(
+        *faces[1], {1.0}, m_maxwell.nr, m_ez_face_count,
+        m_ambient.ez.data(), m_ambient.ez.size());
+    amrex::ParallelDescriptor::ReduceRealSum(
+        m_ambient.er.data(), static_cast<int>(m_ambient.er.size()));
+    amrex::ParallelDescriptor::ReduceRealSum(
+        m_ambient.ez.data(), static_cast<int>(m_ambient.ez.size()));
+
+    // The ambient must be curl-free BY CONSTRUCTION (both face families are
+    // differences of the one phi, so the discrete (curl E)_theta telescopes
+    // to exact cancellation): verify it at every interior Btheta corner
+    // rather than document it.  A violation means the construction changed
+    // and the retained radial fringe is no longer the legitimate curl-free
+    // complement of the tapered column -- fail closed at initialization.
+    double curl_max = 0.0;
+    double scale_max = 0.0;
+    for (int j = 1; j < m_maxwell.nz; ++j) {
+        for (int i = 1; i < m_maxwell.nr; ++i) {
+            double const er_hi = m_ambient.Er(i, j);
+            double const er_lo = m_ambient.Er(i, j - 1);
+            double const ez_hi = m_ambient.Ez(i, j);
+            double const ez_lo = m_ambient.Ez(i - 1, j);
+            curl_max = std::max(curl_max, std::abs(
+                (er_hi - er_lo) / m_maxwell.dz
+                - (ez_hi - ez_lo) / m_maxwell.dr));
+            scale_max = std::max(scale_max,
+                (std::abs(er_hi) + std::abs(er_lo)) / m_maxwell.dz
+                + (std::abs(ez_hi) + std::abs(ez_lo)) / m_maxwell.dr);
         }
-        InitializePhysicalFaceElectricField(
-            amrex::GetArrOfPtrs(m_face_efield[lev]),
-            *level.efield_x, *level.efield_z, level.geom);
+    }
+    if (!(curl_max <= 1.0e-12 * std::max(scale_max, 1.0))) {
+        throw std::runtime_error(
+            "ambient field construction is no longer curl-free: "
+            "max |curl_theta| = " + std::to_string(curl_max)
+            + " against gradient scale " + std::to_string(scale_max));
     }
     m_background_field_initialized = true;
+    CommitMaxwellTotalField();
 }
 
 void RreaAmrexAdvance::EvaluateClosureFields(
@@ -139,7 +426,7 @@ void RreaAmrexAdvance::EvaluateClosureFields(
             }
             fields.reserve(m_levels.size());
             for (auto const& level : m_levels) {
-                fields.push_back(std::make_unique<amrex::MultiFab>(
+                fields.push_back(MakeTransportWorkspaceField(
                     level.box_array, level.distribution_map, ncomp, 1));
                 fields.back()->setVal(0.0);
             }
@@ -288,139 +575,6 @@ void RreaAmrexAdvance::EvaluateClosureFields(
         conductivity_fraction);
 }
 
-void RreaAmrexAdvance::AdvanceOneStep(
-    double dt_s,
-    RreaAmrexAdvanceConfig const& config)
-{
-    if (!std::isfinite(dt_s) || dt_s <= 0.0) {
-        throw std::runtime_error(
-            "RreaAmrexAdvance requires finite, positive dt");
-    }
-    AdvanceOneStepMaxwell(dt_s, config);
-}
-
-// ---------------------------------------------------------------------------
-// Maxwell TM branch (field_model = maxwell_rz_yee_material_coupled).
-//
-// Governing update per step (SI, axisymmetric m=0, TM triplet Er/Ez/Btheta):
-//     d(E_scattered)/dt = c^2 curl B - J_total / eps0
-//     d(Btheta)/dt      = -(curl E)_theta
-// with the static ambient profile E_amb carried separately (its sources are
-// the thundercloud, quasi-static on our record).  Conduction enters through
-// J_total = J_fluid + J_kinetic where J_fluid is the fluid's OWN committed
-// donor-upwind face current (which responded to E_total), so there is no
-// sigma term to double count, and fluid continuity and the field equation
-// share one identical current. Each adaptive material substep is certified
-// against the configured conductive, diffusive and reaction guards below.
-// ---------------------------------------------------------------------------
-
-namespace {
-
-// Build the analytic ambient directly as the compatible Yee-face gradient of
-// one scalar potential.  This is stronger than averaging cell-centered
-// derivatives: the mixed face differences commute exactly, so the interior
-// discrete curl seen by MaxwellAdvanceB is round-off zero.  The physical
-// boundary ghosts written by InitializePhi live on the boundary face, hence
-// the half-cell denominator at non-periodic high/low faces.
-void compatible_gradient_to_faces(
-    amrex::MultiFab const& phi,
-    amrex::Geometry const& geom,
-    amrex::Array<std::unique_ptr<amrex::MultiFab>, AMREX_SPACEDIM>& faces)
-{
-    auto const dx = geom.CellSizeArray();
-    auto const domain = geom.Domain();
-    for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
-        auto& face = *faces[dir];
-        for (amrex::MFIter mfi(face); mfi.isValid(); ++mfi) {
-            auto const box = mfi.validbox();
-            auto const p = phi.const_array(mfi);
-            auto const e = face.array(mfi);
-            amrex::LoopOnCpu(box, [&](int i, int j, int k) {
-                if (dir == 0) {
-                    int const ilo = domain.smallEnd(0);
-                    int const ihi = domain.bigEnd(0);
-                    if (i <= ilo) {
-                        e(i, j, k) = 0.0;  // axis symmetry
-                    } else {
-                        double const spacing = i > ihi
-                            ? 0.5 * dx[0]
-                            : dx[0];
-                        e(i, j, k) = -(
-                            static_cast<double>(p(i, j, k))
-                            - static_cast<double>(p(i - 1, j, k)))
-                            / spacing;
-                    }
-                }
-#if (AMREX_SPACEDIM >= 2)
-                else {
-                    int const jlo = domain.smallEnd(1);
-                    int const jhi = domain.bigEnd(1);
-                    double spacing = dx[1];
-                    if (!geom.isPeriodic(1) && (j <= jlo || j > jhi)) {
-                        spacing = 0.5 * dx[1];
-                    }
-                    e(i, j, k) = -(
-                        static_cast<double>(p(i, j, k))
-                        - static_cast<double>(p(i, j - 1, k)))
-                        / spacing;
-                }
-#endif
-            });
-        }
-        face.OverrideSync(geom.periodicity());
-    }
-}
-
-// Reduce a face MultiFab component to one replicated full-domain vector.
-// Adjacent boxes share interface faces with identical values, so the robust
-// reduction is sum(value)/sum(count).
-void face_to_full_vector(
-    amrex::MultiFab const& faces,
-    int component,
-    int stride,
-    std::vector<double>& value_out,
-    std::vector<double>& scratch_count)
-{
-    std::fill(value_out.begin(), value_out.end(), 0.0);
-    scratch_count.assign(value_out.size(), 0.0);
-    for (amrex::MFIter mfi(faces); mfi.isValid(); ++mfi) {
-        auto const box = mfi.validbox();
-        auto const arr = faces.const_array(mfi);
-        amrex::LoopOnCpu(box, [&](int i, int j, int k) {
-            std::size_t const f = static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(stride) * j;
-            value_out[f] += static_cast<double>(arr(i, j, k, component));
-            scratch_count[f] += 1.0;
-        });
-    }
-    amrex::ParallelDescriptor::ReduceRealSum(
-        value_out.data(), static_cast<int>(value_out.size()));
-    amrex::ParallelDescriptor::ReduceRealSum(
-        scratch_count.data(), static_cast<int>(scratch_count.size()));
-    for (std::size_t f = 0; f < value_out.size(); ++f) {
-        if (scratch_count[f] > 0.0) { value_out[f] /= scratch_count[f]; }
-    }
-}
-
-// Write a replicated full-domain face vector back into a face MultiFab.
-void full_vector_to_face(
-    std::vector<double> const& values,
-    int stride,
-    amrex::MultiFab& faces)
-{
-    for (amrex::MFIter mfi(faces); mfi.isValid(); ++mfi) {
-        auto const box = mfi.validbox();
-        auto const arr = faces.array(mfi);
-        amrex::LoopOnCpu(box, [&](int i, int j, int k) {
-            std::size_t const f = static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(stride) * j;
-            arr(i, j, k) = static_cast<amrex::Real>(values[f]);
-        });
-    }
-}
-
-}  // namespace
-
 void RreaAmrexAdvance::BindKineticCurrent(
     std::vector<double> const* jr_index,
     std::vector<double> const* jz_index,
@@ -435,108 +589,15 @@ void RreaAmrexAdvance::BindKineticCurrent(
 
 void RreaAmrexAdvance::PrimeMaxwellContinuityReference()
 {
-    if (m_levels.size() != 1) {
-        throw std::runtime_error(
-            "the Maxwell continuity reference is single-level");
-    }
     if (!m_maxwell_rho_previous) {
         auto const& level = m_levels[0];
         m_maxwell_rho_previous = std::make_unique<amrex::MultiFab>(
             level.box_array, level.distribution_map, 1, 0);
     }
-    AssembleTotalCharge(false);
+    AssembleTotalCharge();
     amrex::MultiFab::Copy(
         *m_maxwell_rho_previous, *m_rho_total[0], 0, 0, 1, 0);
     m_maxwell_continuity_primed = true;
-}
-
-void RreaAmrexAdvance::InitializeMaxwellState()
-{
-    if (m_levels.size() != 1) {
-        throw std::runtime_error(
-            "the Maxwell TM branch is single-level (pinned mode contract)");
-    }
-    auto const& geom = m_levels[0].geom;
-    auto const& domain = geom.Domain();
-    m_maxwell.nr = domain.length(0);
-    m_maxwell.nz = domain.length(1);
-    m_maxwell.dr = geom.CellSize(0);
-    m_maxwell.dz = geom.CellSize(1);
-    m_maxwell.z_lo = geom.ProbLo(1);
-    m_maxwell.resize();
-    m_maxwell_er_ambient.assign(m_maxwell.er.size(), 0.0);
-    m_maxwell_ez_ambient.assign(m_maxwell.ez.size(), 0.0);
-    m_maxwell_ambient_initialized = false;
-    m_maxwell_initialized = true;
-}
-
-// The static ambient is reconstructed from its analytic potential rather than
-// checkpointed.  Taking its gradient directly on the Maxwell faces makes the
-// discrete curl identically zero; in particular the production radial taper
-// retains the Er fringe that cancels d(Ez)/dr.
-void RreaAmrexAdvance::InitializeMaxwellAmbient(
-    RreaAmrexAdvanceConfig const& config)
-{
-    auto const& level = m_levels[0];
-    amrex::MultiFab phi(level.phi->boxArray(),
-                        level.phi->DistributionMap(), 1, level.phi->nGrow());
-    RreaFieldInitializer::InitializePhi(
-        phi, level.geom, config.field_initializer);
-
-    FaceFabArray faces;
-    for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
-        faces[dir] = std::make_unique<amrex::MultiFab>(
-            amrex::convert(level.efield_x->boxArray(),
-                           amrex::IntVect::TheDimensionVector(dir)),
-            level.efield_x->DistributionMap(), 1, 0);
-    }
-    compatible_gradient_to_faces(phi, level.geom, faces);
-    std::vector<double> count;
-    face_to_full_vector(
-        *faces[0], 0, m_maxwell.nr + 1, m_maxwell_er_ambient, count);
-    face_to_full_vector(
-        *faces[1], 0, m_maxwell.nr, m_maxwell_ez_ambient, count);
-
-    // The ambient must be curl-free BY CONSTRUCTION (both face families are
-    // differences of the one phi, so the discrete (curl E)_theta telescopes
-    // to exact cancellation): verify it at every interior Btheta corner
-    // rather than document it.  A violation means the construction changed
-    // and the retained radial fringe is no longer the legitimate curl-free
-    // complement of the tapered column -- fail closed at initialization.
-    {
-        double curl_max = 0.0;
-        double scale_max = 0.0;
-        for (int j = 1; j < m_maxwell.nz; ++j) {
-            for (int i = 1; i < m_maxwell.nr; ++i) {
-                double const er_hi = m_maxwell_er_ambient[
-                    static_cast<std::size_t>(i)
-                    + static_cast<std::size_t>(m_maxwell.nr + 1) * j];
-                double const er_lo = m_maxwell_er_ambient[
-                    static_cast<std::size_t>(i)
-                    + static_cast<std::size_t>(m_maxwell.nr + 1) * (j - 1)];
-                double const ez_hi = m_maxwell_ez_ambient[
-                    static_cast<std::size_t>(i)
-                    + static_cast<std::size_t>(m_maxwell.nr) * j];
-                double const ez_lo = m_maxwell_ez_ambient[
-                    static_cast<std::size_t>(i - 1)
-                    + static_cast<std::size_t>(m_maxwell.nr) * j];
-                double const curl_theta = (er_hi - er_lo) / m_maxwell.dz
-                    - (ez_hi - ez_lo) / m_maxwell.dr;
-                double const scale = (std::abs(er_hi) + std::abs(er_lo))
-                        / m_maxwell.dz
-                    + (std::abs(ez_hi) + std::abs(ez_lo)) / m_maxwell.dr;
-                curl_max = std::max(curl_max, std::abs(curl_theta));
-                scale_max = std::max(scale_max, scale);
-            }
-        }
-        if (!(curl_max <= 1.0e-12 * std::max(scale_max, 1.0))) {
-            throw std::runtime_error(
-                "ambient field construction is no longer curl-free: "
-                "max |curl_theta| = " + std::to_string(curl_max)
-                + " against gradient scale " + std::to_string(scale_max));
-        }
-    }
-    m_maxwell_ambient_initialized = true;
 }
 
 // Publish the authoritative total Yee faces to every consumer and rebuild the
@@ -546,66 +607,69 @@ void RreaAmrexAdvance::InitializeMaxwellAmbient(
 void RreaAmrexAdvance::CommitMaxwellTotalField()
 {
     auto const& level = m_levels[0];
-    std::vector<double> total_r(m_maxwell.er.size());
-    std::vector<double> total_z(m_maxwell.ez.size());
-    for (std::size_t f = 0; f < total_r.size(); ++f) {
-        total_r[f] = m_maxwell.er[f] + m_maxwell_er_ambient[f];
-    }
-    for (std::size_t f = 0; f < total_z.size(); ++f) {
-        total_z[f] = m_maxwell.ez[f] + m_maxwell_ez_ambient[f];
-    }
-    full_vector_to_face(total_r, m_maxwell.nr + 1, *m_face_efield[0][0]);
-    full_vector_to_face(total_z, m_maxwell.nr, *m_face_efield[0][1]);
+    auto& total_r = m_total_er;
+    auto& total_z = m_total_ez;
+    total_r.resize(m_maxwell.er.size());
+    total_z.resize(m_maxwell.ez.size());
+    auto const field = m_maxwell.view();
+    auto const ambient = m_ambient.view();
+    auto* const er = total_r.data();
+    auto* const ez = total_z.data();
+    GpuAdd(GpuModule::Fluid, field.er, ambient.er, er, total_r.size());
+    GpuAdd(GpuModule::Fluid, field.ez, ambient.ez, ez, total_z.size());
+    full_vector_to_face(total_r, field.nr + 1, *m_face_efield[0][0]);
+    full_vector_to_face(total_z, field.nr, *m_face_efield[0][1]);
 
     for (amrex::MFIter mfi(*level.efield_x); mfi.isValid(); ++mfi) {
-        auto const box = mfi.validbox();
         auto const ex = level.efield_x->array(mfi);
         auto const ez_cell = level.efield_z->array(mfi);
-        amrex::LoopOnCpu(box, [&](int i, int j, int k) {
-            std::size_t const r_lo_f = static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(m_maxwell.nr + 1) * j;
-            std::size_t const z_lo_f = static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(m_maxwell.nr) * j;
-            ex(i, j, k) = static_cast<amrex::Real>(
-                0.5 * (total_r[r_lo_f] + total_r[r_lo_f + 1]));
-            ez_cell(i, j, k) = static_cast<amrex::Real>(
-                0.5 * (total_z[z_lo_f]
-                       + total_z[z_lo_f + m_maxwell.nr]));
-        });
+        amrex::ParallelFor(mfi.validbox(), CellFieldFromFaces{field, er, ez, ex, ez_cell});
     }
     level.efield_x->FillBoundary(level.geom.periodicity());
     level.efield_z->FillBoundary(level.geom.periodicity());
 }
 
-double RreaAmrexAdvance::MaxwellBthetaAt(double r_m, double z_m) const noexcept
+RreaKineticFieldView RreaAmrexAdvance::KineticFieldView() const noexcept
 {
-    if (!m_maxwell_initialized || m_maxwell.nr <= 0 || m_maxwell.nz <= 0
-        || r_m <= 0.0) {
-        return 0.0;
-    }
-    double const fr = std::clamp(r_m / m_maxwell.dr, 0.0,
-        static_cast<double>(m_maxwell.nr));
-    double const fz = std::clamp((z_m - m_maxwell.z_lo) / m_maxwell.dz, 0.0,
-        static_cast<double>(m_maxwell.nz));
-    int const i0 = std::min(static_cast<int>(std::floor(fr)), m_maxwell.nr - 1);
-    int const j0 = std::min(static_cast<int>(std::floor(fz)), m_maxwell.nz - 1);
-    int const i1 = i0 + 1;
-    int const j1 = j0 + 1;
-    double const tr = fr - i0;
-    double const tz = fz - j0;
-    return (1.0 - tr) * ((1.0 - tz) * m_maxwell.Bt(i0, j0)
-                         + tz * m_maxwell.Bt(i0, j1))
-        + tr * ((1.0 - tz) * m_maxwell.Bt(i1, j0)
-                + tz * m_maxwell.Bt(i1, j1));
+    auto const& geom=m_levels[0].geom;
+    auto const& domain=geom.Domain();
+    return {m_maxwell.view(), m_ambient.view(), geom.ProbLo(0), geom.ProbLo(1),
+        {domain.smallEnd(0),domain.smallEnd(1)}, {domain.bigEnd(0),domain.bigEnd(1)},
+        geom.isPeriodic(1)};
 }
 
-void RreaAmrexAdvance::AdvanceOneStepMaxwell(
-    double dt_s, RreaAmrexAdvanceConfig const& config)
+double RreaAmrexAdvance::MaxwellBthetaAt(double r_m,double z_m) const noexcept
 {
-    ValidateEvolutionConfig(config);
-    if (!m_maxwell_initialized) {
-        InitializeMaxwellState();
+    return KineticFieldView().MaxwellBthetaAt(r_m,z_m);
+}
+void RreaAmrexAdvance::GatherTotalFieldRZ(double r_m,double z_m,
+    double& er,double& ez,double& btheta) const noexcept
+{
+    KineticFieldView().Gather(r_m,z_m,er,ez,btheta);
+}
+
+
+// ---------------------------------------------------------------------------
+// Governing update per step (SI, axisymmetric m=0, TM triplet Er/Ez/Btheta):
+//     d(E_scattered)/dt = c^2 curl B - J_total / eps0
+//     d(Btheta)/dt      = -(curl E)_theta
+// with the static ambient profile E_amb carried separately (its sources are
+// the thundercloud, quasi-static on our record).  Conduction enters through
+// J_total = J_fluid + J_kinetic where J_fluid is the fluid's OWN committed
+// donor-upwind face current (which responded to E_total), so there is no
+// sigma term to double count, and fluid continuity and the field equation
+// share one identical current. Each adaptive material substep is certified
+// against the configured conductive, diffusive and reaction guards below.
+// ---------------------------------------------------------------------------
+void RreaAmrexAdvance::AdvanceOneStep(
+    double dt_s,
+    RreaAmrexAdvanceConfig const& config)
+{
+    if (!std::isfinite(dt_s) || dt_s <= 0.0) {
+        throw std::runtime_error(
+            "RreaAmrexAdvance requires finite, positive dt");
     }
+    ValidateEvolutionConfig(config);
     double const maxwell_cfl = m_maxwell.CflNumber(dt_s);
     if (!std::isfinite(maxwell_cfl) || !(maxwell_cfl < 1.0)) {
         throw std::runtime_error(
@@ -613,18 +677,19 @@ void RreaAmrexAdvance::AdvanceOneStepMaxwell(
             "c*dt*sqrt(dr^-2+dz^-2)=" + std::to_string(maxwell_cfl)
             + " must be finite and < 1");
     }
-    if (!m_maxwell_ambient_initialized) {
-        InitializeMaxwellAmbient(config);
-        // Fresh runs and restarts both enter here.  Recommit from the exact
-        // Yee checkpoint state plus the reconstructed analytic ambient before
-        // closure/drift consumes the field.
-        CommitMaxwellTotalField();
-    }
     if (m_kinetic_jr_index == nullptr || m_kinetic_jz_index == nullptr) {
         throw std::runtime_error(
             "the Maxwell TM step requires the kinetic net-chord current to "
             "be bound before AdvanceOneStep");
     }
+    // Kinetic transport is a retained host stage. Its outer-step current is
+    // constant during all adaptive fluid/Maxwell substeps: stage it once.
+    GpuSynchronize();
+    ConvertPaddedIndexCurrentToPhysicalRZ(
+        m_maxwell.nr, m_maxwell.nz, m_maxwell.dr, m_maxwell.dz,
+        m_kinetic_pad_cells, m_kinetic_charge_per_index_flux_c,
+        *m_kinetic_jr_index, *m_kinetic_jz_index, m_jr_kinetic, m_jz_kinetic);
+
     m_last_diagnostics.max_normalized_reaction_charge_residual = 0.0;
     m_last_diagnostics.closure_evaluated = false;
     m_last_diagnostics.closure_min_en_td = 0.0;
@@ -633,7 +698,6 @@ void RreaAmrexAdvance::AdvanceOneStepMaxwell(
     m_last_diagnostics.closure_max_held_below_electron_fraction = 0.0;
     m_last_diagnostics.closure_max_held_below_source_fraction = 0.0;
     m_last_diagnostics.closure_max_held_below_conductivity_fraction = 0.0;
-    m_last_diagnostics.maxwell_active = true;
     m_last_diagnostics.maxwell_charge_continuity_max_relative = 0.0;
     m_last_diagnostics.maxwell_charge_continuity_max_abs_e_per_cell = 0.0;
     m_last_diagnostics.maxwell_max_dt_sigma_face_over_eps0 = 0.0;
@@ -654,16 +718,14 @@ void RreaAmrexAdvance::AdvanceOneStepMaxwell(
     }
 
     // Reactions, carrier transport and Maxwell share equal adaptive material
-    // substeps.  The outer-step source rates remain intact until the final
-    // half reaction, so their known time integral is distributed uniformly.
+    // substeps. The outer-step source rates remain intact through the
+    // continuity gate, so their known time integral is distributed uniformly
+    // and their gross accumulation scale remains available to that gate.
     auto& fluid = *m_fluids[0];
     auto const& level = m_levels[0];
     // A tiny non-mutating face build measures the current stiffness.  Choose
     // enough shared fluid/Maxwell steps to meet all configured accuracy
     // targets; the realized transport and reaction builds enforce guards.
-    fluid.ComputeConductivity(
-        config.fluid, level.density_ratio,
-        mobility_table ? m_mu_e_cell[0].get() : nullptr);
     fluid.PrepareExplicitCarrierTransport(
         level.geom, config.fluid, level.density_ratio);
     double constexpr probe_fraction = 1.0e-6;
@@ -703,12 +765,9 @@ void RreaAmrexAdvance::AdvanceOneStepMaxwell(
         m_maxwell_coupling_substeps = coupling_substeps;
     }
     double const coupling_dt_s = dt_s / static_cast<double>(coupling_substeps);
-    std::vector<double> jr_total;
-    std::vector<double> jz_total;
-    std::vector<double> jr_average(m_maxwell.er.size(), 0.0);
-    std::vector<double> jz_average(m_maxwell.ez.size(), 0.0);
-    double const energy_before = MaxwellFieldEnergyChangeFromAmbient(
-        m_maxwell, m_maxwell_er_ambient, m_maxwell_ez_ambient);
+    m_jr_average.resize(m_maxwell.er.size());
+    m_jz_average.resize(m_maxwell.ez.size());
+    double const energy_before = MaxwellFieldEnergy(m_maxwell, &m_ambient);
     double const b_restagger_dt = 0.5 * (dt_s - coupling_dt_s);
     MaxwellAdvanceB(m_maxwell, b_restagger_dt);
     auto const advance_half_reaction = [&](bool clear_sources) {
@@ -725,7 +784,7 @@ void RreaAmrexAdvance::AdvanceOneStepMaxwell(
                 + std::to_string(config.material_reaction_guard));
         }
         fluid.UpdateFromIonizationSource(
-            0.5 * coupling_dt_s, config.fluid, level.density_ratio,
+            0.5 * coupling_dt_s, config.fluid,
             attachment_table ? m_nu_att_cell[0].get() : nullptr,
             clear_sources);
         m_last_diagnostics.max_normalized_reaction_charge_residual = std::max(
@@ -733,15 +792,7 @@ void RreaAmrexAdvance::AdvanceOneStepMaxwell(
             fluid.LastReactionChargeConservationResidual());
     };
     for (int substep = 0; substep < coupling_substeps; ++substep) {
-        if (substep > 0 && mobility_table) {
-            EvaluateClosureFields(
-                config, true, false,
-                "beginning of fluid/Maxwell substep");
-        }
         advance_half_reaction(false);
-        fluid.ComputeConductivity(
-            config.fluid, level.density_ratio,
-            mobility_table ? m_mu_e_cell[0].get() : nullptr);
         fluid.PrepareExplicitCarrierTransport(
             level.geom, config.fluid, level.density_ratio);
         auto const face_transport = fluid.BuildExplicitFaceTransport(
@@ -753,7 +804,6 @@ void RreaAmrexAdvance::AdvanceOneStepMaxwell(
         amrex::Real max_dt_sigma_over_eps0 = static_cast<amrex::Real>(
             coupling_dt_s
             * face_transport.max_face_conductivity_siemens_per_m / eps0);
-        amrex::ParallelDescriptor::ReduceRealMax(max_dt_sigma_over_eps0);
         m_last_diagnostics.maxwell_max_dt_sigma_face_over_eps0 = std::max(
             m_last_diagnostics.maxwell_max_dt_sigma_face_over_eps0,
             static_cast<double>(max_dt_sigma_over_eps0));
@@ -780,37 +830,54 @@ void RreaAmrexAdvance::AdvanceOneStepMaxwell(
             amrex::GetArrOfPtrs(m_face_number_flux[0]), config.fluid,
             level.density_ratio, config.collect_ion_drift_center_diagnostics);
 
-        AssembleTotalFaceCurrent(jr_total, jz_total);
-        for (std::size_t f = 0; f < jr_total.size(); ++f) {
-            jr_average[f] += jr_total[f] / coupling_substeps;
-        }
-        for (std::size_t f = 0; f < jz_total.size(); ++f) {
-            jz_average[f] += jz_total[f] / coupling_substeps;
-        }
-        double const poynting_before = MaxwellBoundaryPoyntingPower();
-        double const joule_before = MaxwellJoulePowerAndJzMoment(
-            jr_total, jz_total);
-        MaxwellStep(
+        AssembleTotalFaceCurrent();
+        auto* const jr_average = m_jr_average.data();
+        auto* const jz_average = m_jz_average.data();
+        auto const* const jr_total = m_jr_total.data();
+        auto const* const jz_total = m_jz_total.data();
+        auto const nr = m_jr_total.size(), nz = m_jz_total.size();
+        GpuFor(GpuModule::Fluid, std::max(nr,nz), [=] RREA_HOST_DEVICE(std::size_t f) {
+            if (f < nr) jr_average[f] = (substep == 0 ? 0.0 : jr_average[f]) + jr_total[f]/coupling_substeps;
+            if (f < nz) jz_average[f] = (substep == 0 ? 0.0 : jz_average[f]) + jz_total[f]/coupling_substeps;
+        });
+        // Leapfrog B -> absorber -> E.  Joule work and the discrete boundary
+        // term are bilinear in E, so their mean over E^m and E^{m+1} at the
+        // fixed half-step B is the exact work of this Ampere update.
+        MaxwellAdvanceB(m_maxwell, coupling_dt_s, true);
+        double const poynting_before =
+            MaxwellBoundaryPoyntingPower(m_maxwell, &m_ambient);
+        double const joule_before = MaxwellJoulePower(
+            m_maxwell, &m_ambient, m_jr_total, m_jz_total,
+            &m_last_diagnostics.maxwell_jz_moment_a_m);
+        MaxwellAdvanceE(
             m_maxwell, coupling_dt_s, nullptr, nullptr,
-            &jr_total, &jz_total, nullptr, nullptr);
+            &m_jr_total, &m_jz_total, nullptr, nullptr);
         m_last_diagnostics.maxwell_joule_work_j += 0.5 * coupling_dt_s
             * (joule_before
-               + MaxwellJoulePowerAndJzMoment(jr_total, jz_total, false));
-        m_last_diagnostics.maxwell_poynting_out_j += coupling_dt_s * 0.5
-            * (poynting_before + MaxwellBoundaryPoyntingPower());
+               + MaxwellJoulePower(
+                   m_maxwell, &m_ambient, m_jr_total, m_jz_total));
+        m_last_diagnostics.maxwell_poynting_out_j += 0.5 * coupling_dt_s
+            * (poynting_before
+               + MaxwellBoundaryPoyntingPower(m_maxwell, &m_ambient));
         CommitMaxwellTotalField();
-        if (attachment_table) {
+        // ONE closure evaluation per substep, on the field just committed:
+        // the mobility it builds is exactly what the next substep's transport
+        // would have re-derived from that same field, and the attachment is
+        // what this substep's second half reaction needs.
+        if (mobility_table || attachment_table) {
             EvaluateClosureFields(
-                config, false, true, "end of fluid/Maxwell substep");
+                config, mobility_table, attachment_table,
+                "end of fluid/Maxwell substep");
         }
-        advance_half_reaction(substep + 1 == coupling_substeps);
+        advance_half_reaction(false);
     }
     // Checkpoints and Huygens frames retain the outer leapfrog convention:
     // E(t), B(t-dt/2).  This also makes changing the next step's adaptive
     // count independent of the previous count.
-    MaxwellAdvanceB(m_maxwell, -b_restagger_dt);
-    MaxwellSilverMueller(m_maxwell);
+    MaxwellAdvanceB(m_maxwell, -b_restagger_dt, true);
     m_last_diagnostics.maxwell_jz_moment_a_m /= coupling_substeps;
+    // Evolution uses face conductivity; publish cell sigma/tau only for the
+    // end-of-step diagnostics and checkpoint consumers.
     fluid.ComputeConductivity(
         config.fluid, level.density_ratio,
         mobility_table ? m_mu_e_cell[0].get() : nullptr);
@@ -819,18 +886,15 @@ void RreaAmrexAdvance::AdvanceOneStepMaxwell(
         throw std::runtime_error(
             "Maxwell material continuity reference was not primed before the step");
     }
-    AssembleTotalCharge(false);
-    VerifyMaterialContinuity(config, dt_s, jr_average, jz_average);
-    m_last_diagnostics.maxwell_btheta_max_t = 0.0;
-    for (double const value : m_maxwell.btheta) {
-        m_last_diagnostics.maxwell_btheta_max_t = std::max(
-            m_last_diagnostics.maxwell_btheta_max_t, std::abs(value));
-    }
-    m_last_diagnostics.maxwell_scattered_energy_j =
-        MaxwellFieldEnergy(m_maxwell);
-    m_last_diagnostics.maxwell_energy_change_from_ambient_j =
-        MaxwellFieldEnergyChangeFromAmbient(
-            m_maxwell, m_maxwell_er_ambient, m_maxwell_ez_ambient);
+    AssembleTotalCharge();
+    VerifyMaterialContinuity(config, dt_s, m_jr_average, m_jz_average);
+    fluid.LowElectronSourceRate().setVal(0.0);
+    fluid.PositiveIonSourceRate().setVal(0.0);
+    fluid.DirectNegativeIonSourceRate().setVal(0.0);
+    auto const field_metrics = MaxwellFieldDiagnostics(m_maxwell, &m_ambient);
+    m_last_diagnostics.maxwell_btheta_max_t = field_metrics.max_btheta_t;
+    m_last_diagnostics.maxwell_scattered_energy_j = field_metrics.scattered_energy_j;
+    m_last_diagnostics.maxwell_energy_change_from_ambient_j = field_metrics.relative_energy_j;
     m_last_diagnostics.maxwell_energy_balance_residual_j =
         m_last_diagnostics.maxwell_energy_change_from_ambient_j - energy_before
         + m_last_diagnostics.maxwell_joule_work_j
@@ -843,67 +907,43 @@ void RreaAmrexAdvance::AdvanceOneStepMaxwell(
     m_kinetic_jz_index = nullptr;
 }
 
-void RreaAmrexAdvance::AssembleTotalFaceCurrent(
-    std::vector<double>& jr_total, std::vector<double>& jz_total)
+void RreaAmrexAdvance::AssembleTotalFaceCurrent()
 {
-    // J_total on the faces: fluid committed currents (qe * [Gamma+ - Gamma-
-    // - Gamma_e], species components 0/1/2) plus the kinetic net-chord
-    // deposit converted from index-space flux to A/m^2.
-    jr_total.assign(m_maxwell.er.size(), 0.0);
-    jz_total.assign(m_maxwell.ez.size(), 0.0);
-    {
-        std::vector<double> species(m_maxwell.er.size(), 0.0);
-        std::vector<double> count;
-        for (int comp = 0; comp < 3; ++comp) {
-            double const sign = comp == 0 ? 1.0 : -1.0;
-            face_to_full_vector(
-                *m_face_number_flux[0][0], comp, m_maxwell.nr + 1,
-                species, count);
-            for (std::size_t f = 0; f < jr_total.size(); ++f) {
-                jr_total[f] += sign * qe * species[f];
-            }
-        }
-        species.assign(m_maxwell.ez.size(), 0.0);
-        for (int comp = 0; comp < 3; ++comp) {
-            double const sign = comp == 0 ? 1.0 : -1.0;
-            face_to_full_vector(
-                *m_face_number_flux[0][1], comp, m_maxwell.nr,
-                species, count);
-            for (std::size_t f = 0; f < jz_total.size(); ++f) {
-                jz_total[f] += sign * qe * species[f];
-            }
-        }
-    }
-    {
-        // Kinetic: rank-local padded index-space sums -> physical faces.  The
-        // conversion is shared with the standalone continuity smoke so the
-        // RZ areas and absorbing-boundary loss of transverse pad support are
-        // tested, not only documented.  Normal current on the physical
-        // boundary face is retained; no guard current is clamped inward.
-        std::vector<double> jr_kin;
-        std::vector<double> jz_kin;
-        ConvertPaddedIndexCurrentToPhysicalRZ(
-            m_maxwell.nr, m_maxwell.nz, m_maxwell.dr, m_maxwell.dz,
-            m_kinetic_pad_cells, m_kinetic_charge_per_index_flux_c,
-            *m_kinetic_jr_index, *m_kinetic_jz_index, jr_kin, jz_kin);
-        amrex::ParallelDescriptor::ReduceRealSum(
-            jr_kin.data(), static_cast<int>(jr_kin.size()));
-        amrex::ParallelDescriptor::ReduceRealSum(
-            jz_kin.data(), static_cast<int>(jz_kin.size()));
-        for (std::size_t f = 0; f < jr_total.size(); ++f) {
-            jr_total[f] += jr_kin[f];
-        }
-        for (std::size_t f = 0; f < jz_total.size(); ++f) {
-            jz_total[f] += jz_kin[f];
-        }
-    }
+    // Fluid: qe * [Gamma+ - Gamma- - Gamma_e] from the committed species
+    // number fluxes (components 0/1/2).  Kinetic: rank-local padded
+    // index-space sums -> physical faces; that conversion is shared with the
+    // standalone continuity smoke so the RZ areas and the absorbing-boundary
+    // loss of transverse pad support are tested, not only documented.  Normal
+    // current on the physical boundary face is retained; no guard current is
+    // clamped inward.  Both arms are rank-local, so both directions of both
+    // arms concatenate into ONE Allreduce per substep.
+    std::size_t const er_faces = m_maxwell.er.size();
+    std::size_t const ez_faces = m_maxwell.ez.size();
+    m_current_buffer.resize(er_faces + ez_faces);
+    face_to_full_vector(
+        *m_face_number_flux[0][0], {qe, -qe, -qe}, m_maxwell.nr + 1,
+        m_er_face_count, m_current_buffer.data(), er_faces, m_jr_kinetic.data());
+    face_to_full_vector(
+        *m_face_number_flux[0][1], {qe, -qe, -qe}, m_maxwell.nr,
+        m_ez_face_count, m_current_buffer.data() + er_faces, ez_faces, m_jz_kinetic.data());
+    auto* const buffer = m_current_buffer.data();
+    // Retains the replicated MPI layout. On one rank this is a no-op; a
+    // distributed Maxwell layout is a separate multi-GPU scalability task.
+    amrex::ParallelDescriptor::ReduceRealSum(
+        buffer, static_cast<int>(m_current_buffer.size()));
+    m_jr_total.resize(er_faces);
+    m_jz_total.resize(ez_faces);
+    auto* const jr = m_jr_total.data();
+    auto* const jz = m_jz_total.data();
+    GpuFor(GpuModule::Fluid, std::max(er_faces, ez_faces),
+        SplitFaceCurrent{buffer, jr, jz, er_faces, ez_faces});
 }
 
 void RreaAmrexAdvance::VerifyMaterialContinuity(
     RreaAmrexAdvanceConfig const& config,
     double dt_s,
-    std::vector<double> const& jr_total,
-    std::vector<double> const& jz_total)
+    GpuVector<double> const& jr_total,
+    GpuVector<double> const& jz_total)
 {
     // End-to-end MATERIAL continuity before publishing the outer step. rho^n was
     // captured from the actual bound WarpX particle deposit plus persisted
@@ -916,79 +956,30 @@ void RreaAmrexAdvance::VerifyMaterialContinuity(
     auto const& level = m_levels[0];
     auto& fluid = *m_fluids[0];
     double const absolute_allowance_e = kMaterialContinuityAbsoluteMacroFraction
-        * config.minimum_represented_charge_e;
-    double local_max_relative = 0.0;
-    double local_max_abs_e = 0.0;
-    int local_max_i = -1;
-    int local_max_j = -1;
-    double local_max_old = 0.0;
-    double local_max_new = 0.0;
-    double local_max_divergence = 0.0;
-    double local_max_residual = 0.0;
-    double local_max_residual_e = 0.0;
+        * config.maximum_represented_charge_e;
     auto const& rho_new = *m_rho_total[0];
     auto const& rho_old = *m_maxwell_rho_previous;
+    auto const view_for = [&](amrex::MFIter const& mfi) {
+        return MaterialContinuityArrayView{
+            static_cast<MaxwellTMRZLayout const&>(m_maxwell), dt_s,
+            absolute_allowance_e, jr_total.data(), jz_total.data(),
+            rho_old.const_array(mfi), rho_new.const_array(mfi),
+            level.rho_c_per_m3->const_array(mfi),
+            fluid.FluidChargeDensity().const_array(mfi),
+            fluid.LowElectronSourceRate().const_array(mfi),
+            fluid.PositiveIonSourceRate().const_array(mfi),
+            fluid.DirectNegativeIonSourceRate().const_array(mfi)};
+    };
+    amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpMax, amrex::ReduceOpSum> op;
+    amrex::ReduceData<double, double, double> data(op);
     for (amrex::MFIter mfi(rho_new); mfi.isValid(); ++mfi) {
-        auto const box = mfi.validbox();
-        auto const new_arr = rho_new.const_array(mfi);
-        auto const old_arr = rho_old.const_array(mfi);
-        auto const particle_arr = level.rho_c_per_m3->const_array(mfi);
-        auto const fluid_arr = fluid.FluidChargeDensity().const_array(mfi);
-        amrex::LoopOnCpu(box, [&](int i, int j, int k) {
-            double const r_lo_face = i * m_maxwell.dr;
-            double const r_hi_face = (i + 1) * m_maxwell.dr;
-            double const r_c = (i + 0.5) * m_maxwell.dr;
-            std::size_t const jr_lo_f = static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(m_maxwell.nr + 1) * j;
-            std::size_t const jr_hi_f = jr_lo_f + 1;
-            std::size_t const jz_lo_f = static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(m_maxwell.nr) * j;
-            std::size_t const jz_hi_f = jz_lo_f + m_maxwell.nr;
-            double const radial_hi =
-                r_hi_face * jr_total[jr_hi_f] / (r_c * m_maxwell.dr);
-            double const radial_lo =
-                r_lo_face * jr_total[jr_lo_f] / (r_c * m_maxwell.dr);
-            double const axial_hi = jz_total[jz_hi_f] / m_maxwell.dz;
-            double const axial_lo = jz_total[jz_lo_f] / m_maxwell.dz;
-            double const old_value = static_cast<double>(old_arr(i, j, k));
-            double const new_value = static_cast<double>(new_arr(i, j, k));
-            double const residual = new_value - old_value
-                + dt_s * (radial_hi - radial_lo + axial_hi - axial_lo);
-            double const particle_value = static_cast<double>(
-                particle_arr(i, j, k));
-            double const fluid_value = static_cast<double>(
-                fluid_arr(i, j, k));
-            double const relative_scale = std::abs(particle_value)
-                + std::abs(fluid_value) + std::abs(old_value)
-                + dt_s * (std::abs(radial_hi) + std::abs(radial_lo)
-                          + std::abs(axial_hi) + std::abs(axial_lo));
-            double const cell_volume = pi
-                * (r_hi_face * r_hi_face - r_lo_face * r_lo_face)
-                * m_maxwell.dz;
-            double const residual_e = std::abs(residual)
-                * cell_volume / qe;
-            double const absolute_floor = absolute_allowance_e * qe
-                / (cell_volume * kMaterialContinuityRelativeTolerance);
-            double relative = std::abs(residual) / std::max(
-                {relative_scale, absolute_floor,
-                 std::numeric_limits<double>::min()});
-            if (!std::isfinite(relative)) {
-                relative = std::numeric_limits<double>::infinity();
-            }
-            local_max_abs_e = std::max(local_max_abs_e, residual_e);
-            if (relative > local_max_relative) {
-                local_max_relative = relative;
-                local_max_i = i;
-                local_max_j = j;
-                local_max_old = old_value;
-                local_max_new = new_value;
-                local_max_divergence =
-                    radial_hi - radial_lo + axial_hi - axial_lo;
-                local_max_residual = residual;
-                local_max_residual_e = residual_e;
-            }
-        });
+        auto const view = view_for(mfi);
+        op.eval(mfi.validbox(), data, ContinuityReduction{view});
     }
+    auto const result = data.value();
+    double local_max_relative = amrex::get<0>(result);
+    double local_max_abs_e = amrex::get<1>(result);
+    double local_signed_e = amrex::get<2>(result);
     double const rank_local_max_relative = local_max_relative;
     double maxima[2] = {local_max_relative, local_max_abs_e};
     amrex::ParallelDescriptor::ReduceRealMax(maxima, 2);
@@ -998,19 +989,44 @@ void RreaAmrexAdvance::VerifyMaterialContinuity(
         local_max_relative;
     m_last_diagnostics.maxwell_charge_continuity_max_abs_e_per_cell =
         local_max_abs_e;
+    amrex::ParallelDescriptor::ReduceRealSum(local_signed_e);
+    m_last_diagnostics.maxwell_charge_continuity_signed_accum_e += local_signed_e;
     if (!std::isfinite(local_max_relative)
         || local_max_relative > kMaterialContinuityRelativeTolerance) {
         int owner_rank = rank_local_max_relative == local_max_relative
             ? amrex::ParallelDescriptor::MyProc()
             : std::numeric_limits<int>::max();
         amrex::ParallelDescriptor::ReduceIntMin(owner_rank);
-        int location[2] = {local_max_i, local_max_j};
-        double details[5] = {
-            local_max_old,
-            local_max_new,
-            local_max_divergence,
-            local_max_residual,
-            local_max_residual_e};
+        int location[2] = {-1, -1};
+        double details[5] = {};
+        if (amrex::ParallelDescriptor::MyProc() == owner_rank) {
+            // Only a failing step pays for locating a witness. No full-grid
+            // copy or host scan is needed on the normal path.
+            amrex::ReduceOps<amrex::ReduceOpMin> where_op;
+            amrex::ReduceData<amrex::Long> where_data(where_op);
+            int const nr = m_maxwell.nr;
+            for (amrex::MFIter mfi(rho_new); mfi.isValid(); ++mfi) {
+                auto const view = view_for(mfi);
+                where_op.eval(mfi.validbox(), where_data,
+                    ContinuityLocation{view, local_max_relative, nr});
+            }
+            auto const q = amrex::get<0>(where_data.value());
+            if (q != std::numeric_limits<amrex::Long>::max()) {
+                int const i = static_cast<int>(q % nr);
+                int const j = static_cast<int>(q / nr);
+                location[0] = i; location[1] = j;
+                GpuVector<double> witness(5);
+                auto* const out = witness.data();
+                for (amrex::MFIter mfi(rho_new); mfi.isValid(); ++mfi) {
+                    if (!mfi.validbox().contains(amrex::IntVect(AMREX_D_DECL(i,j,0)))) {
+                        continue;
+                    }
+                    auto const view = view_for(mfi);
+                    GpuFor(GpuModule::Fluid, 1, ContinuityWitness{view, i, j, out});
+                }
+                std::copy(witness.begin(), witness.end(), details);
+            }
+        }
         amrex::ParallelDescriptor::Bcast(location, 2, owner_rank);
         amrex::ParallelDescriptor::Bcast(details, 5, owner_rank);
         std::ostringstream message;
@@ -1027,334 +1043,42 @@ void RreaAmrexAdvance::VerifyMaterialContinuity(
                 << ", residual=" << details[3]
                 << ", residual_e_per_cell=" << details[4]
                 << ", absolute_allowance_e=" << absolute_allowance_e
-                << ", minimum_represented_charge_e="
-                << config.minimum_represented_charge_e;
+                << ", maximum_represented_charge_e="
+                << config.maximum_represented_charge_e;
         throw std::runtime_error(message.str());
     }
 }
 
-double RreaAmrexAdvance::MaxwellBoundaryPoyntingPower() const
-{
-    // Boundary Poynting power of the TOTAL field: (E x B)/mu0 . dA over the
-    // outer radial ring and the top/bottom annuli, trapezoid-centred on the
-    // staggered samples.
-    double power = 0.0;
-    double const r_outer = m_maxwell.nr * m_maxwell.dr;
-    for (int j = 0; j < m_maxwell.nz; ++j) {
-        double const ez_total = 0.5 * (
-            m_maxwell.Ez(m_maxwell.nr - 1, j)
-            + m_maxwell_ez_ambient[static_cast<std::size_t>(m_maxwell.nr - 1)
-                + static_cast<std::size_t>(m_maxwell.nr) * j]
-            + m_maxwell.Ez(m_maxwell.nr - 1, j + 1)
-            + m_maxwell_ez_ambient[static_cast<std::size_t>(m_maxwell.nr - 1)
-                + static_cast<std::size_t>(m_maxwell.nr) * (j + 1)]);
-        double const bt = 0.5 * (
-            m_maxwell.Bt(m_maxwell.nr, j)
-            + m_maxwell.Bt(m_maxwell.nr, j + 1));
-        power += (-ez_total * bt / kMaxwellMu0)
-            * (2.0 * pi * r_outer * m_maxwell.dz);
-    }
-    for (int i = 0; i < m_maxwell.nr; ++i) {
-        double const r_lo = i * m_maxwell.dr;
-        double const r_hi = (i + 1) * m_maxwell.dr;
-        double const area = pi * (r_hi * r_hi - r_lo * r_lo);
-        auto er_total = [this](int face_i, int j) {
-            std::size_t const f = static_cast<std::size_t>(face_i)
-                + static_cast<std::size_t>(m_maxwell.nr + 1) * j;
-            return m_maxwell.Er(face_i, j) + m_maxwell_er_ambient[f];
-        };
-        double const er_top = 0.5 * (
-            er_total(i, m_maxwell.nz - 1)
-            + er_total(i + 1, m_maxwell.nz - 1));
-        double const bt_top = 0.5 * (
-            m_maxwell.Bt(i, m_maxwell.nz)
-            + m_maxwell.Bt(i + 1, m_maxwell.nz));
-        double const er_bottom = 0.5 * (er_total(i, 0) + er_total(i + 1, 0));
-        double const bt_bottom = 0.5 * (
-            m_maxwell.Bt(i, 0) + m_maxwell.Bt(i + 1, 0));
-        power += (er_top * bt_top - er_bottom * bt_bottom)
-            / kMaxwellMu0 * area;
-    }
-    return power;
-}
-
-double RreaAmrexAdvance::MaxwellJoulePowerAndJzMoment(
-    std::vector<double> const& jr_total,
-    std::vector<double> const& jz_total,
-    bool accumulate_jz_moment)
-{
-    // Joule power Sum J . E_total dV over both face families (dual volumes;
-    // the z-face endpoints carry half cells).  The Jz current-moment
-    // diagnostic shares the same sweep.
-    double joule_power = 0.0;
-    for (int j = 0; j < m_maxwell.nz; ++j) {
-        for (int i = 0; i <= m_maxwell.nr; ++i) {
-            double const r_lo = std::max(0.0, (i - 0.5) * m_maxwell.dr);
-            double const r_hi = std::min(
-                m_maxwell.nr * m_maxwell.dr, (i + 0.5) * m_maxwell.dr);
-            double const volume = pi * (r_hi * r_hi - r_lo * r_lo)
-                * m_maxwell.dz;
-            std::size_t const f = static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(m_maxwell.nr + 1) * j;
-            joule_power += jr_total[f]
-                * (m_maxwell.er[f] + m_maxwell_er_ambient[f]) * volume;
-        }
-    }
-    for (int j = 0; j <= m_maxwell.nz; ++j) {
-        double const dz_dual = m_maxwell.dz
-            * ((j == 0 || j == m_maxwell.nz) ? 0.5 : 1.0);
-        for (int i = 0; i < m_maxwell.nr; ++i) {
-            double const r_lo = i * m_maxwell.dr;
-            double const r_hi = (i + 1) * m_maxwell.dr;
-            double const volume = pi * (r_hi * r_hi - r_lo * r_lo) * dz_dual;
-            std::size_t const f = static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(m_maxwell.nr) * j;
-            joule_power += jz_total[f]
-                * (m_maxwell.ez[f] + m_maxwell_ez_ambient[f]) * volume;
-            if (accumulate_jz_moment) {
-                m_last_diagnostics.maxwell_jz_moment_a_m += jz_total[f] * volume;
-            }
-        }
-    }
-    return joule_power;
-}
-
 void RreaAmrexAdvance::RecordGaussMonitor()
 {
-    // eps0-Gauss MONITOR (never a gate): the fail-closed material-continuity
-    // identity keeps the initial defect invariant.  The accepted
-    // current-free seed injection remains in that baseline.  Normalization by
-    // max |rho| is diagnostic, not a direct bound on longitudinal E error.
-    // m_rho_total already holds rho^{n+1} from the continuity gate.
+    // Scattered Gauss law: E_s starts at zero and evolves by exactly
+    // -div(J)/eps0 (discrete div curl = 0), so eps0 div(E_s) tracks the FREE
+    // charge; the ambient never enters the scattered divergence.  Every
+    // material channel is fail-closed by the continuity gate, so the
+    // residual retains only charge injected WITHOUT a current -- the seed
+    // stream, teleported in by design and growing under a continuous source --
+    // plus round-off drift.  Normalization by max |rho| is diagnostic, not
+    // a direct bound on longitudinal E error.  m_rho_total already holds
+    // rho^{n+1} from the continuity gate.
     double residual_max = 0.0;
     double scale_max = 0.0;
     auto const& rho = *m_rho_total[0];
+    auto const field = std::as_const(m_maxwell).view();
+    amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpMax> op;
+    amrex::ReduceData<double, double> data(op);
     for (amrex::MFIter mfi(rho); mfi.isValid(); ++mfi) {
-        auto const box = mfi.validbox();
         auto const rho_arr = rho.const_array(mfi);
-        amrex::LoopOnCpu(box, [&](int i, int j, int k) {
-            double const r_lo_face = i * m_maxwell.dr;
-            double const r_hi_face = (i + 1) * m_maxwell.dr;
-            double const r_c = (i + 0.5) * m_maxwell.dr;
-            double const er_lo = m_maxwell.er[
-                static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(m_maxwell.nr + 1) * j];
-            double const er_hi = m_maxwell.er[
-                static_cast<std::size_t>(i + 1)
-                + static_cast<std::size_t>(m_maxwell.nr + 1) * j];
-            double const ez_lo = m_maxwell.ez[
-                static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(m_maxwell.nr) * j];
-            double const ez_hi = m_maxwell.ez[
-                static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(m_maxwell.nr) * (j + 1)];
-            // Scattered Gauss law: E_s starts at zero and evolves by
-            // exactly -div(J)/eps0, so eps0 div(E_s) tracks the FREE
-            // charge (the ambient never enters the scattered divergence).
-            // All material channels are fail-closed by the continuity gate,
-            // so the residual retains only injected seed charge (teleported
-            // in with no current -- inherited modeling choice) plus
-            // round-off drift.
-            double const div_s =
-                (r_hi_face * er_hi - r_lo_face * er_lo)
-                    / (r_c * m_maxwell.dr)
-                + (ez_hi - ez_lo) / m_maxwell.dz;
-            double const rho_value =
-                static_cast<double>(rho_arr(i, j, k));
-            residual_max = std::max(
-                residual_max, std::abs(eps0 * div_s - rho_value));
-            scale_max = std::max(scale_max, std::abs(rho_value));
-        });
+        op.eval(mfi.validbox(), data, GaussReduction{field, rho_arr});
     }
+    auto const result = data.value();
+    residual_max = amrex::get<0>(result);
+    scale_max = amrex::get<1>(result);
     amrex::ParallelDescriptor::ReduceRealMax(residual_max);
     amrex::ParallelDescriptor::ReduceRealMax(scale_max);
     m_last_diagnostics.maxwell_gauss_residual_normalized =
-        scale_max > 0.0 ? residual_max / scale_max : 0.0;
-}
-
-// EM near-to-far Huygens record: per call, one binary frame of the SCATTERED
-// fields on a closed surface (the static ambient does not radiate).
-//
-// The surface sits kRreaEmSurfaceMarginCells INSIDE the open boundaries, not
-// on them.  On the boundary itself Silver-Mueller ALGEBRAICALLY slaves Btheta
-// to the tangential E (Bt = -+E/c), so a record taken there carries no
-// independent magnetic information and inherits the absorber residual, which
-// the near-cancellation between the charge and current terms then
-// amplifies.  One cell inward the fields are ordinary solver output, and every
-// tangential E is obtained by INTERPOLATION between two Yee samples that
-// bracket the surface rather than extrapolation off the end of the mesh.
-//
-// E is at the integer frame time; Btheta is the leapfrog half-step value at
-// frame_time - dt/2 (the analysis carries a separate B time axis).
-//
-// Frame layout (all doubles, rank 0 only), with (ns_r, ns_z) the SURFACE
-// dimensions and indices local to the surface box:
-//   time_s,
-//   top    z_top: Er_surface(i) i=0..ns_r | Ez(i) i=0..ns_r-1 | Bt(i) i=0..ns_r
-//   bottom z_bot: same three, on the lower face
-//   side   r_side: Er(j) j=0..ns_z-1 | Ez_surface(j) j=0..ns_z | Bt(j) j=0..ns_z
-// Header: 4 int64 (magic 0x52454D42, version, ns_r, ns_z) + 3 doubles
-// (dr, dz, z of the surface's lower face).  The analysis therefore needs no
-// knowledge of the margin: the header already describes the surface itself.
-// Restart appends require an identical header.
-void RreaAmrexAdvance::AppendMaxwellBoundaryRecord(double time_s) const
-{
-    if (m_maxwell_boundary_dir.empty() || !m_maxwell_initialized
-        || !amrex::ParallelDescriptor::IOProcessor()) {
-        return;
-    }
-    // Surface indices: radial face i_side, axial faces j_bot/j_top.
-    int const margin = std::min(
-        kRreaEmSurfaceMarginCells,
-        std::min(m_maxwell.nr / 4, m_maxwell.nz / 4));
-    int const i_side = m_maxwell.nr - margin;
-    int const j_bot = margin;
-    int const j_top = m_maxwell.nz - margin;
-    int const ns_r = i_side;
-    int const ns_z = j_top - j_bot;
-    if (ns_r < 2 || ns_z < 2) {
-        throw std::runtime_error(
-            "EM Huygens surface does not fit inside this mesh");
-    }
-
-    std::string const path =
-        m_maxwell_boundary_dir + "/rrea_em_boundary.bin";
-    bool const fresh = !std::ifstream(path).good();
-    std::int64_t constexpr record_version = 3;
-    if (!fresh) {
-        std::ifstream existing(path, std::ios::binary);
-        std::int64_t existing_header[4] = {0, 0, 0, 0};
-        existing.read(
-            reinterpret_cast<char*>(existing_header), sizeof(existing_header));
-        if (!existing || existing_header[0] != 0x52454D42
-            || existing_header[1] != record_version
-            || existing_header[2] != ns_r
-            || existing_header[3] != ns_z) {
-            throw std::runtime_error(
-                "existing EM boundary record is incompatible with this run: "
-                + path);
-        }
-    }
-    std::ofstream out(path, std::ios::binary | std::ios::app);
-    if (!out) {
-        throw std::runtime_error("cannot append EM boundary record " + path);
-    }
-    if (fresh) {
-        std::int64_t const header[4] = {
-            0x52454D42, record_version, ns_r, ns_z};
-        double const mesh[3] = {
-            m_maxwell.dr, m_maxwell.dz,
-            m_maxwell.z_lo + j_bot * m_maxwell.dz};
-        out.write(reinterpret_cast<char const*>(header), sizeof(header));
-        out.write(reinterpret_cast<char const*>(mesh), sizeof(mesh));
-    }
-
-    // Tangential E straddles the surface: Er samples sit at z=(j+1/2)dz, so
-    // the z faces average rows j-1 and j; Ez samples sit at r=(i+1/2)dr, so
-    // the side face averages columns i-1 and i.  Normal E and Btheta already
-    // lie exactly on the surface.
-    auto er_on_z_face = [this](int i, int j_face) {
-        return 0.5 * (m_maxwell.Er(i, j_face - 1) + m_maxwell.Er(i, j_face));
-    };
-    auto ez_on_r_face = [this](int i_face, int j) {
-        return 0.5 * (m_maxwell.Ez(i_face - 1, j) + m_maxwell.Ez(i_face, j));
-    };
-
-    std::vector<double> frame;
-    frame.reserve(1 + 4 * (ns_r + 1) + 2 * ns_r + ns_z + 2 * (ns_z + 1));
-    frame.push_back(time_s);
-    for (int i = 0; i <= ns_r; ++i) { frame.push_back(er_on_z_face(i, j_top)); }
-    for (int i = 0; i < ns_r; ++i) { frame.push_back(m_maxwell.Ez(i, j_top)); }
-    for (int i = 0; i <= ns_r; ++i) { frame.push_back(m_maxwell.Bt(i, j_top)); }
-    for (int i = 0; i <= ns_r; ++i) { frame.push_back(er_on_z_face(i, j_bot)); }
-    for (int i = 0; i < ns_r; ++i) { frame.push_back(m_maxwell.Ez(i, j_bot)); }
-    for (int i = 0; i <= ns_r; ++i) { frame.push_back(m_maxwell.Bt(i, j_bot)); }
-    for (int j = j_bot; j < j_top; ++j) {
-        frame.push_back(m_maxwell.Er(i_side, j));
-    }
-    for (int j = j_bot; j <= j_top; ++j) {
-        frame.push_back(ez_on_r_face(i_side, j));
-    }
-    for (int j = j_bot; j <= j_top; ++j) {
-        frame.push_back(m_maxwell.Bt(i_side, j));
-    }
-    out.write(reinterpret_cast<char const*>(frame.data()),
-              static_cast<std::streamsize>(frame.size() * sizeof(double)));
-}
-
-void RreaAmrexAdvance::WriteMaxwellState(
-    std::string const& checkpoint_dir) const
-{
-    if (!amrex::ParallelDescriptor::IOProcessor()) {
-        return;
-    }
-    if (!m_maxwell_initialized) {
-        // A checkpoint taken before the first Maxwell step: the scattered
-        // field is identically zero, so write that rather than nothing --
-        // the restart path requires the file to exist.
-        MaxwellTMRZ empty;
-        auto const& geom = m_levels[0].geom;
-        empty.nr = geom.Domain().length(0);
-        empty.nz = geom.Domain().length(1);
-        empty.resize();
-        std::ofstream zero(
-            checkpoint_dir + "/maxwell_tm_state.bin", std::ios::binary);
-        std::int64_t const header[2] = {empty.nr, empty.nz};
-        zero.write(reinterpret_cast<char const*>(header), sizeof(header));
-        auto write_zero = [&zero](std::vector<double> const& values) {
-            zero.write(reinterpret_cast<char const*>(values.data()),
-                       static_cast<std::streamsize>(
-                           values.size() * sizeof(double)));
-        };
-        write_zero(empty.er);
-        write_zero(empty.ez);
-        write_zero(empty.btheta);
-        return;
-    }
-    std::ofstream out(
-        checkpoint_dir + "/maxwell_tm_state.bin", std::ios::binary);
-    if (!out) {
-        throw std::runtime_error(
-            "cannot write Maxwell TM state to " + checkpoint_dir);
-    }
-    std::int64_t const header[2] = {m_maxwell.nr, m_maxwell.nz};
-    out.write(reinterpret_cast<char const*>(header), sizeof(header));
-    auto write_vector = [&out](std::vector<double> const& values) {
-        out.write(reinterpret_cast<char const*>(values.data()),
-                  static_cast<std::streamsize>(
-                      values.size() * sizeof(double)));
-    };
-    write_vector(m_maxwell.er);
-    write_vector(m_maxwell.ez);
-    write_vector(m_maxwell.btheta);
-}
-
-void RreaAmrexAdvance::ReadMaxwellState(std::string const& checkpoint_dir)
-{
-    InitializeMaxwellState();
-    std::ifstream in(
-        checkpoint_dir + "/maxwell_tm_state.bin", std::ios::binary);
-    if (!in) {
-        throw std::runtime_error(
-            "Maxwell TM state is missing from checkpoint " + checkpoint_dir);
-    }
-    std::int64_t header[2] = {0, 0};
-    in.read(reinterpret_cast<char*>(header), sizeof(header));
-    if (header[0] != m_maxwell.nr || header[1] != m_maxwell.nz) {
-        throw std::runtime_error(
-            "Maxwell TM state mesh does not match this run's domain");
-    }
-    auto read_vector = [&in](std::vector<double>& values) {
-        in.read(reinterpret_cast<char*>(values.data()),
-                static_cast<std::streamsize>(values.size() * sizeof(double)));
-    };
-    read_vector(m_maxwell.er);
-    read_vector(m_maxwell.ez);
-    read_vector(m_maxwell.btheta);
-    if (!in) {
-        throw std::runtime_error(
-            "Maxwell TM state in " + checkpoint_dir + " is truncated");
-    }
+        !std::isfinite(residual_max) || !std::isfinite(scale_max)
+            ? std::numeric_limits<double>::infinity()
+            : (scale_max > 0.0 ? residual_max / scale_max : 0.0);
 }
 
 void RreaAmrexAdvance::ValidateEvolutionConfig(
@@ -1364,10 +1088,10 @@ void RreaAmrexAdvance::ValidateEvolutionConfig(
         throw std::runtime_error(
             "RreaAmrexAdvance background state is not initialized; call InitializeBackgroundState explicitly");
     }
-    if (!std::isfinite(config.minimum_represented_charge_e)
-        || !(config.minimum_represented_charge_e > 0.0)) {
+    if (!std::isfinite(config.maximum_represented_charge_e)
+        || !(config.maximum_represented_charge_e > 0.0)) {
         throw std::runtime_error(
-            "RreaAmrexAdvance requires a positive finite minimum represented charge");
+            "RreaAmrexAdvance requires a positive finite maximum represented charge");
     }
     double const controls[] = {
         config.material_conduction_target,
@@ -1396,7 +1120,7 @@ void RreaAmrexAdvance::ValidateEvolutionConfig(
     }
 }
 
-void RreaAmrexAdvance::AssembleTotalCharge(bool)
+void RreaAmrexAdvance::AssembleTotalCharge()
 {
     for (int lev = 0; lev < static_cast<int>(m_levels.size()); ++lev) {
         auto const& level = m_levels[lev];
@@ -1410,29 +1134,29 @@ void RreaAmrexAdvance::AssembleTotalCharge(bool)
 
 void RreaAmrexAdvance::ValidateLevelBindings() const
 {
-    if (m_levels.empty()) {
-        throw std::runtime_error("RreaAmrexAdvance requires at least one AMReX level");
+    if (m_levels.size() != 1) {
+        throw std::runtime_error(
+            "RreaAmrexAdvance is single-level: the Maxwell TM state is one "
+            "replicated mesh");
     }
-    for (int lev = 0; lev < static_cast<int>(m_levels.size()); ++lev) {
-        auto const& level = m_levels[lev];
-        if (level.phi == nullptr || level.rho_c_per_m3 == nullptr
-            || level.efield_x == nullptr || level.efield_z == nullptr) {
-            throw std::runtime_error("RreaAmrexAdvance level has null field binding");
-        }
-        if (level.box_array.empty()) {
-            throw std::runtime_error("RreaAmrexAdvance level has empty BoxArray");
-        }
-        double const axis_tolerance = 64.0
-            * static_cast<double>(std::numeric_limits<amrex::Real>::epsilon())
-            * std::max(
-                1.0,
-                std::abs(static_cast<double>(level.geom.ProbHi(0))));
-        if (std::abs(static_cast<double>(level.geom.ProbLo(0)))
-            > axis_tolerance) {
-            throw std::runtime_error(
-                "RreaAmrexAdvance requires the physical r=0 axis; "
-                "annular/nonzero ProbLo(r) RZ domains are uncertified");
-        }
+    auto const& level = m_levels[0];
+    if (level.rho_c_per_m3 == nullptr
+        || level.efield_x == nullptr || level.efield_z == nullptr) {
+        throw std::runtime_error("RreaAmrexAdvance level has null field binding");
+    }
+    if (level.box_array.empty()) {
+        throw std::runtime_error("RreaAmrexAdvance level has empty BoxArray");
+    }
+    double const axis_tolerance = 64.0
+        * static_cast<double>(std::numeric_limits<amrex::Real>::epsilon())
+        * std::max(
+            1.0,
+            std::abs(static_cast<double>(level.geom.ProbHi(0))));
+    if (std::abs(static_cast<double>(level.geom.ProbLo(0)))
+        > axis_tolerance) {
+        throw std::runtime_error(
+            "RreaAmrexAdvance requires the physical r=0 axis; "
+            "annular/nonzero ProbLo(r) RZ domains are uncertified");
     }
 }
 

@@ -6,6 +6,12 @@ endif()
 file(REMOVE_RECURSE "${OUTPUT_DIR}")
 file(MAKE_DIRECTORY "${OUTPUT_DIR}")
 set(command "${WARPX_EXE}" "${INPUT}" "rrea.output_dir=${OUTPUT_DIR}")
+if(RREA_CUDA)
+    # Must precede AMReX arena creation, not be set later in a callback.
+    # AMReX reserves 3/4 of the card by default; see docs/GPU_PORT.md.
+    list(APPEND command "amrex.the_arena_is_managed=1"
+                        "amrex.the_arena_init_size=0")
+endif()
 if(DEFINED MPIEXEC)
     if(NOT DEFINED MPI_NUMPROC_FLAG OR NOT DEFINED MPI_NUMPROCS)
         message(FATAL_ERROR "MPI WarpX smoke is missing rank-count arguments")

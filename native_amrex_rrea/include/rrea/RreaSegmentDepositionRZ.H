@@ -396,13 +396,14 @@ inline EscapingSegmentDepositResult DepositEscapingSegmentRZ(
 // clamping that current back onto the edge cell violates cellwise continuity.
 // A worldline that exits still carries its normal current on the physical
 // boundary face, including the explicit residual-cloud flux above.
+template<class RadialOutput, class AxialOutput>
 inline void ConvertPaddedIndexCurrentToPhysicalRZ(
     int nr, int nz, double dr, double dz, int pad_cells,
     double charge_per_index_flux_c,
     std::vector<double> const& jr_index,
     std::vector<double> const& jz_index,
-    std::vector<double>& jr_a_per_m2,
-    std::vector<double>& jz_a_per_m2)
+    RadialOutput& jr_a_per_m2,
+    AxialOutput& jz_a_per_m2)
 {
     double constexpr pi = 3.14159265358979323846;
     int const nr_pad = nr + pad_cells;
@@ -452,28 +453,20 @@ inline void ConvertPaddedIndexCurrentToPhysicalRZ(
     }
 }
 
-// The r-weighted discrete divergence the identity is asserted against --
-// the SAME weighting the Maxwell continuity divergence applies (r_f on radial
-// faces, 1/r_c on the cell), so a deposit passing here is consistent with
-// the field machinery this repo already trusts.
+// Index-space divergence the deposit identity is asserted against.  The RZ
+// metric factors cancel between J and the divergence when both are built
+// from the same face/cell radii, so the plain difference is what telescopes;
+// ConvertPaddedIndexCurrentToPhysicalRZ owns the A/m^2 conversion and
+// MaxwellTMRZ::DivergenceRZ the physical-space operator.
 inline double WeightedDivergence(
     SegmentGridRZ const& g, int i, int j)
 {
-    double const r_c = g.r_center(i);
-    double const jr_lo = g.jr[static_cast<std::size_t>(i)
-                              + static_cast<std::size_t>(g.nr + 1) * j];
-    double const jr_hi = g.jr[static_cast<std::size_t>(i + 1)
-                              + static_cast<std::size_t>(g.nr + 1) * j];
-    double const jz_lo = g.jz[static_cast<std::size_t>(i)
-                              + static_cast<std::size_t>(g.nr) * j];
-    double const jz_hi = g.jz[static_cast<std::size_t>(i)
-                              + static_cast<std::size_t>(g.nr) * (j + 1)];
-    // Index-space fluxes: the metric factors cancel between J and the
-    // divergence when both are built from the same face/cell radii. The
-    // index-space identity is what telescopes; the maps own the physical-units
-    // conversion (A/m^2 with face areas).
-    (void)r_c;
-    return (jr_hi - jr_lo) / 1.0 + (jz_hi - jz_lo) / 1.0;
+    std::size_t const jr_lo = static_cast<std::size_t>(i)
+        + static_cast<std::size_t>(g.nr + 1) * j;
+    std::size_t const jz_lo = static_cast<std::size_t>(i)
+        + static_cast<std::size_t>(g.nr) * j;
+    return (g.jr[jr_lo + 1] - g.jr[jr_lo])
+        + (g.jz[jz_lo + g.nr] - g.jz[jz_lo]);
 }
 
 } // namespace rrea

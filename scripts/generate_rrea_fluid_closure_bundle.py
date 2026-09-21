@@ -17,9 +17,8 @@ Scope and policy, deliberately explicit:
 - ABOVE 100 Td evaluation is forbidden: the engine must abort, not clamp.
 - Blank dry-air Table-5 cells are filled by log-linear interpolation between
   adjacent printed dry-air nodes.  Values in humid columns are never used.
-- The uncertainty columns are the paper's broad reported ranges (~1.5% W_F,
-  ~10% dry-air eta/N^2), carried as placeholders for the envelope campaign;
-  they are not a point-by-point uncertainty model.
+- The uncertainty columns are broad source-wide ranges (~1.5% W_F,
+  ~10% dry-air eta/N^2), not a point-by-point uncertainty model.
 
 Usage:
     python scripts/generate_rrea_fluid_closure_bundle.py [--check]

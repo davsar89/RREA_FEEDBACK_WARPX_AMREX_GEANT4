@@ -2,6 +2,7 @@
 #define RREA_UNIFORM_STREAM_H
 
 #include <cstdint>
+#include "rrea/RreaKineticSupport.H"
 #include <cstring>
 
 namespace rrea {
@@ -20,16 +21,19 @@ namespace rrea {
 // statistically benign (the Tier-2 CDF-gap comparator is the guard).
 class RreaUniformStream {
 public:
-    RreaUniformStream(double u1, double u2) {
+    RREA_HOST_DEVICE RreaUniformStream(double u1, double u2) {
         std::uint64_t b1 = 0;
         std::uint64_t b2 = 0;
-        std::memcpy(&b1, &u1, sizeof(b1));
-        std::memcpy(&b2, &u2, sizeof(b2));
+        auto* p1=reinterpret_cast<unsigned char*>(&b1);
+        auto* p2=reinterpret_cast<unsigned char*>(&b2);
+        auto const* q1=reinterpret_cast<unsigned char const*>(&u1);
+        auto const* q2=reinterpret_cast<unsigned char const*>(&u2);
+        for (std::size_t i=0;i<sizeof(b1);++i) { p1[i]=q1[i]; p2[i]=q2[i]; }
         m_state = splitmix64(b1) ^ rotl64(splitmix64(b2), 32);
     }
 
     // One splitmix64 step -> a double in [0, 1).
-    double Next() {
+    RREA_HOST_DEVICE double Next() {
         m_state += 0x9E3779B97F4A7C15ULL;
         std::uint64_t z = m_state;
         z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
@@ -39,13 +43,13 @@ public:
     }
 
 private:
-    static std::uint64_t splitmix64(std::uint64_t x) {
+    RREA_HOST_DEVICE static std::uint64_t splitmix64(std::uint64_t x) {
         x += 0x9E3779B97F4A7C15ULL;
         x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
         x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
         return x ^ (x >> 31);
     }
-    static std::uint64_t rotl64(std::uint64_t x, int r) {
+    RREA_HOST_DEVICE static std::uint64_t rotl64(std::uint64_t x, int r) {
         return (x << r) | (x >> (64 - r));
     }
 

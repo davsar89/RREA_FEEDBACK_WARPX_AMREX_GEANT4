@@ -22,7 +22,9 @@ time (R is constant on the ring) and only E_z survives:
 with [] at t_r = t - R/c (piecewise-linear interpolation and its slope).
 The minus sign is (R_hat x M)_z = -(r_s/R) M_theta for an observer on the
 axis. E samples are at the integer frame time; leapfrog Btheta samples are at
-frame_time - dt/2 and are interpolated on that separate time axis. Radial J_s
+frame_time - dt/2 and are interpolated on that separate time axis. Legacy v3
+labels were one outer step ahead of E; exported times remove that offset.
+Radial J_s
 rings on the top and bottom faces integrate to zero on axis by symmetry. The
 ambient is static and absent from the scattered record.
 
@@ -50,48 +52,134 @@ unit-gain EFCM fast/slow responses.
 from __future__ import annotations
 
 import argparse
-from bisect import bisect_right
 import json
 import math
 import struct
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
 
+from compute_rrea_optical_emissions import capture_altitude_z0_m
 from compute_rrea_radio_waveform import rc_highpass
+from rrea_run_support import C, MU0
 
-EPS0 = 8.8541878128e-12
-MU0 = 1.25663706212e-6
-C = 299792458.0
 MAGIC = 0x52454D42
 
 
 def read_boundary(path: Path):
-    raw = path.read_bytes()
-    magic, version, nr, nz = struct.unpack_from("<4q", raw, 0)
-    if magic != MAGIC or version not in (1, 2, 3):
-        raise SystemExit(f"{path}: not a supported v1/v2/v3 EM boundary record")
-    dr, dz, z_lo = struct.unpack_from("<3d", raw, 32)
-    frame_len = 1 + 4 * (nr + 1) + 2 * nr + nz + 2 * (nz + 1)
-    payload = memoryview(raw)[56:]
-    n_frames = len(payload) // (frame_len * 8)
-    frames = []
-    for k in range(n_frames):
-        frames.append(
-            struct.unpack_from(f"<{frame_len}d", payload, k * frame_len * 8)
+    """Memory-map the record as (n_frames, frame_len) float64; a production
+    capture is several GB, and the reductions copy their geometry-fixed delay
+    window out of the map in blocks (_row_windows)."""
+    with path.open("rb") as handle:
+        header = handle.read(56)
+    if len(header) != 56:
+        raise SystemExit(f"{path}: incomplete EM boundary header")
+    magic, version, nr, nz = struct.unpack_from("<4q", header, 0)
+    if magic != MAGIC:
+        raise SystemExit(f"{path}: not an EM boundary record")
+    if version not in (3, 4):
+        raise SystemExit(
+            f"{path}: unsupported EM boundary record version {version}; expected 3 or 4"
         )
+    dr, dz, z_lo = struct.unpack_from("<3d", header, 32)
+    frame_len = 1 + 4 * (nr + 1) + 2 * nr + nz + 2 * (nz + 1)
+    n_frames, trailing_bytes = divmod(path.stat().st_size - 56, frame_len * 8)
+    if trailing_bytes:
+        print(f"{path}: ignoring {trailing_bytes} bytes of an incomplete trailing frame",
+              file=sys.stderr)
+    frames = np.memmap(path, dtype="<f8", mode="r", offset=56,
+                       shape=(int(n_frames), frame_len))
     # A restarted capture may append overlapping times; keep the last record.
-    by_time = {}
-    for frame in frames:
-        by_time[frame[0]] = frame
-    ordered = [by_time[t] for t in sorted(by_time)]
-    return version, nr, nz, dr, dz, z_lo, ordered, frame_len
+    # As a ROW INDEX, never a gather: the engine only ever appends, so this is
+    # the ordinary production case, and materializing it would reinstate the
+    # multi-GB copy this reader exists to avoid.
+    times = np.asarray(frames[:, 0])
+    order = np.argsort(times, kind="stable")
+    rows = order[np.append(np.diff(times[order]) > 0.0, True)]
+    return version, nr, nz, dr, dz, z_lo, frames, frame_len, rows
+
+
+def load_observer_series(capture_dir: Path, tag: str, retard_ref_m: float,
+                         *, offset_m: float, altitude_msl_m: float):
+    """One reduced observer series, moved onto the figure's SOURCE-time axis.
+
+    The surface integral returns OBSERVER time, while every other panel of the
+    multiband figure is on source time with the common R/c deliberately
+    unapplied. Removing the geometric delay to the observer here is what lets
+    the exact and compact-source curves be compared on one axis. Returns None
+    when the host-side reduction has not been run for this capture.
+
+    The reduction fixes the observer position hours before the figure is drawn,
+    so the sidecar's own metadata is the owner and a geometry the caller does
+    not agree with is refused: relabelling a 100 km series as 200 km, shifting
+    it by the wrong delay and projecting it with the wrong zenith would all be
+    silent.
+    """
+    base = Path(capture_dir) / "rrea_video" / f"rrea_em_observer_{tag}"
+    csv_path = base.with_name(base.name + ".csv")
+    meta_path = base.with_name(base.name + "_metadata.json")
+    if not (csv_path.is_file() and meta_path.is_file()):
+        return None
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    for key, want in (("observer_r_m", offset_m),
+                      ("observer_altitude_msl_m", altitude_msl_m)):
+        got = meta.get(key)
+        if got is None or abs(float(got) - want) > 1.0:
+            raise SystemExit(
+                f"{csv_path.name} was reduced at {key} = {got}, but the figure "
+                f"asks for {want:.6g}; rerun the host-side reduction at this "
+                "geometry or drop the override")
+    table = np.genfromtxt(csv_path, delimiter=",", names=True)
+    series = {name: np.atleast_1d(table[name]) for name in table.dtype.names}
+    if "boundary_record_time_offset_s" not in meta:
+        source_dt = meta.get("dt_source_s")
+        if source_dt is None:
+            source_dt = 2 * (meta["source_time_max_e_s"] - meta["source_time_max_b_s"])
+        series["time_s"] -= source_dt
+    series["metadata"] = meta
+    series["t_source_s"] = series["time_s"] - retard_ref_m / C
+    series["dt_s"] = float(series["time_s"][1] - series["time_s"][0])
+    return series
+
+
+def _progress(label: str, index: int, total: int, started: float) -> None:
+    """Periodic stderr heartbeat: a multi-hour reduction must be diagnosable."""
+    if index % 512 or not index:
+        return
+    done = index / total
+    left = (time.time() - started) / done * (1.0 - done) / 60.0
+    sys.stderr.write(f"\r{label} {done:6.1%} ({index}/{total}), {left:.1f} min left")
+    sys.stderr.flush()
+
+
+_BLOCK = 4096   # output samples per owned row window; tests shrink it
+
+
+def _row_windows(data, rows, bracket, out_times):
+    """Stage chronological interpolation brackets in one reusable RAM slab."""
+    bounds = []
+    for start in range(0, len(out_times), _BLOCK):
+        stop = min(start + _BLOCK, len(out_times))
+        k0 = int(bracket(out_times[start])[1].min())
+        k1 = int(bracket(out_times[stop - 1])[1].max()) + 2
+        bounds.append((start, stop, k0, k1))
+    capacity = max((k1 - k0 for _, _, k0, k1 in bounds), default=0)
+    buffer = np.empty((capacity, data.shape[1]), dtype=data.dtype)
+    for start, stop, k0, k1 in bounds:
+        selected = rows[k0:k1]
+        breaks = np.r_[0, np.flatnonzero(np.diff(selected) != 1) + 1, selected.size]
+        for left, right in zip(breaks[:-1], breaks[1:]):
+            physical = int(selected[left])
+            buffer[left:right] = data[physical:physical + right - left]
+        yield start, stop, k0, buffer[:k1 - k0]
 
 
 def off_axis_fields(
     *,
-    frames: list[tuple[float, ...]],
+    frames,
+    rows=None,
     nr: int,
     nz: int,
     dr: float,
@@ -107,14 +195,15 @@ def off_axis_fields(
     Surface geometry and retarded kernel coefficients are built once. The
     time loop then performs only piecewise-linear retarded interpolation and
     vector reductions. This deliberately transparent implementation is the
-    reference against which a future FFT-convolution accelerator must agree.
+    reference for any FFT-convolution accelerator.
     """
     if azimuth_samples < 8 or azimuth_samples % 2:
         raise ValueError("azimuth_samples must be an even integer >= 8")
     if time_stride < 1:
         raise ValueError("time_stride must be positive")
-    data = np.asarray(frames, dtype=np.float64)
-    times = data[:, 0]
+    data = np.asarray(frames)
+    rows = np.arange(data.shape[0]) if rows is None else rows
+    times = data[rows, 0]
     if times.size < 3:
         raise ValueError("at least three Huygens frames are required")
     dt = float(times[1] - times[0])
@@ -126,7 +215,9 @@ def off_axis_fields(
     off = _boundary_record_offsets(nr, nz)
 
     # kind, offset, r, z, dl, sign, basis.  rho multiplies the scalar normal
-    # field; J uses raw Btheta (Htheta=Btheta/mu0); M uses tangential E.
+    # field, and rho_s = eps0 E_n cancels Jefimenko's 1/(4 pi eps0), so its
+    # kernel carries NO eps0; J uses raw Btheta (Htheta=Btheta/mu0, mu0
+    # cancels likewise); M uses tangential E.
     elements: list[tuple[str, int, float, float, float, float, str]] = []
     for i in range(nr + 1):
         r = i * dr
@@ -181,8 +272,8 @@ def off_axis_fields(
         bv = np.zeros_like(rhat)
         bd = np.zeros_like(rhat)
         if kind == "rho":
-            ev = area_over_4pi * sign * rhat / (EPS0 * distance[:, None] ** 2)
-            ed = area_over_4pi * sign * rhat / (EPS0 * C * distance[:, None])
+            ev = area_over_4pi * sign * rhat / distance[:, None] ** 2
+            ed = area_over_4pi * sign * rhat / (C * distance[:, None])
         else:
             basis = {"er": er_basis, "ephi": ephi_basis, "ez": ez_basis}[basis_name]
             if kind == "J":
@@ -210,26 +301,34 @@ def off_axis_fields(
     ed_a = np.concatenate(e_derivative)
     bv_a = np.concatenate(b_value)
     bd_a = np.concatenate(b_derivative)
+    del offsets, is_b, delays, e_value, e_derivative, b_value, b_derivative
     sample_t0 = np.where(is_b_a, times[0] - 0.5 * dt, times[0])
     sample_t1 = np.where(is_b_a, times[-1] - 0.5 * dt, times[-1])
-    observer_start = times[0] + float(np.min(delays_a))
+    arrival_times = sample_t0 + delays_a
+    observer_start = float(np.min(arrival_times))
     observer_end = float(np.min(sample_t1 + delays_a))
-    out_times = np.arange(
-        observer_start, observer_end + 0.25 * dt * time_stride,
-        dt * time_stride, dtype=np.float64)
+    count = math.floor((observer_end - observer_start) / (dt * time_stride) + 1e-12)
+    out_times = observer_start + dt * time_stride * np.arange(count + 1)
     e_out = np.zeros((out_times.size, 3), dtype=np.float64)
     b_out = np.zeros_like(e_out)
-    for out_index, observer_time in enumerate(out_times):
-        x = (observer_time - delays_a - sample_t0) / dt
-        valid = (x >= 0.0) & (x <= data.shape[0] - 1)
-        k = np.clip(np.floor(x).astype(np.int64), 0, data.shape[0] - 2)
-        fraction = np.clip(x - k, 0.0, 1.0)
-        v0 = data[k, offsets_a]
-        v1 = data[k + 1, offsets_a]
-        value = np.where(valid, v0 + fraction * (v1 - v0), 0.0)
-        derivative = np.where(valid, (v1 - v0) / dt, 0.0)
-        e_out[out_index] = np.sum(ev_a * value[:, None] + ed_a * derivative[:, None], axis=0)
-        b_out[out_index] = np.sum(bv_a * value[:, None] + bd_a * derivative[:, None], axis=0)
+
+    def bracket(t):
+        x = np.minimum((t - delays_a - sample_t0) / dt, rows.size - 1.0)
+        return x, np.clip(np.floor(x).astype(np.int64), 0, rows.size - 2)
+
+    started = time.time()
+    for start, stop, k0, window in _row_windows(data, rows, bracket, out_times):
+        for out_index in range(start, stop):
+            _progress("off-axis", out_index, out_times.size, started)
+            x, k = bracket(out_times[out_index])
+            valid = out_times[out_index] >= arrival_times
+            fraction = np.clip(x - k, 0.0, 1.0)
+            v0 = window[k - k0, offsets_a]
+            v1 = window[k - k0 + 1, offsets_a]
+            value = np.where(valid, v0 + fraction * (v1 - v0), 0.0)
+            derivative = np.where(valid, (v1 - v0) / dt, 0.0)
+            e_out[out_index] = value @ ev_a + derivative @ ed_a
+            b_out[out_index] = value @ bv_a + derivative @ bd_a
     metadata = {
         "dt_source_s": dt,
         "dt_observer_s": dt * time_stride,
@@ -263,6 +362,7 @@ def _boundary_record_offsets(nr: int, nz: int) -> dict[str, int]:
 def on_axis_longitudinal_fields(
     *,
     frames,
+    rows=None,
     times,
     bt_times,
     nr: int,
@@ -272,6 +372,7 @@ def on_axis_longitudinal_fields(
     z_lo: float,
     observer_z_m: float,
     dt: float,
+    time_stride: int = 1,
 ):
     """Exact-axis longitudinal E_z(t) from the closed inset Huygens surface.
 
@@ -288,8 +389,8 @@ def on_axis_longitudinal_fields(
     axis by symmetry.  Ring weights are trapezoid for node-centred samples
     (endpoints half) and full intervals for midpoint samples; the i = 0 ring
     has zero area and is skipped.  Retarded times interpolate linearly
-    inside a sample interval, are zero before the record (the fields ARE
-    zero before the run), and post-record extrapolation is FORBIDDEN: the
+    inside a sample interval, assume zero prehistory (unrecorded fields
+    are not reconstructed), and post-record extrapolation is FORBIDDEN: the
     observer series ends at the last time every ring's retarded time is
     still inside its own E or B record (B lives on its own half-step axis,
     bt_times).
@@ -351,91 +452,64 @@ def on_axis_longitudinal_fields(
     observer_step_count = int(
         math.floor((observer_supported_end_s - times[0]) / dt + 1.0e-12)
     )
-    observer_times = [times[0] + k * dt for k in range(observer_step_count + 1)]
+    observer_times = [times[0] + k * dt
+                      for k in range(0, observer_step_count + 1, time_stride)]
 
-    def value(kind_offset, k):
-        return frames[k][kind_offset]
-
-    def retarded(kind_offset, t_r, sample_times):
-        # Linear interpolation; zero before the record starts (fields ARE zero
-        # before the run). Never extrapolate after the record: doing so invents
-        # a boundary source and can create an artificial pulse tail.
-        if t_r < sample_times[0]:
-            return 0.0, 0.0
-        end_tolerance = 64.0 * sys.float_info.epsilon * max(
-            abs(sample_times[-1]), dt
-        )
-        if t_r > sample_times[-1] + end_tolerance:
-            raise RuntimeError(
-                "observer time requires post-record boundary-field extrapolation"
-            )
-        if t_r >= sample_times[-1]:
-            k = len(sample_times) - 2
-            t_r = sample_times[-1]
+    # Per-ring kernel coefficients, built once: ez_total = sum(c_val f +
+    # c_ddt df/dt) and the reported derivative column is sum(c_ddt df/dt).
+    # rho_s = eps0 (n.E) cancels the Coulomb 1/(4 pi eps0) and H = B/mu0
+    # cancels the mu0 of the dJ/dt term, so neither constant appears here.
+    # Radial J_s rings on the z faces cancel on axis and keep zero
+    # coefficients; they stay in the list so the supported-window bound above
+    # still sees their B time axis.
+    data = np.asarray(frames)
+    rows = np.arange(len(times)) if rows is None else rows
+    ring_offsets = np.array([o for _, o, _, _, _ in rings], dtype=np.int64)
+    r_geo = np.asarray(ring_distances, dtype=np.float64)
+    on_b_axis = np.array([face.endswith("_bt") for face, _, _, _, _ in rings])
+    c_val = np.zeros(len(rings))
+    c_ddt = np.zeros(len(rings))
+    for index, ((face, _, r_s, z_s, dl), r_g) in enumerate(zip(rings, r_geo)):
+        ring = 0.5 * r_s * dl                      # 2 pi r_s dl / (4 pi)
+        if face == "side_er" or face in ("top_ez", "bot_ez"):
+            # rho_s = eps0 (n_hat . E): +-Ez on the z faces, Er on the side.
+            geom = (-1.0 if face.startswith("bot") else 1.0) * (z_obs - z_s) / r_g
+        elif face in ("top_er", "bot_er", "side_ez"):
+            # M_s = -n_hat x E, with (R_hat x theta_hat)_z = -r_s/R.
+            geom = (-1.0 if face.startswith("top") else 1.0) * (-r_s / r_g)
+        elif face == "side_bt":
+            # J_s = r_hat x H = H_theta z_hat: the -mu0 d_t J_s / R term only.
+            c_ddt[index] = -ring / r_g
+            continue
         else:
-            k = max(bisect_right(sample_times, t_r) - 1, 0)
-        f0 = value(kind_offset, k)
-        f1 = value(kind_offset, k + 1)
-        interval = sample_times[k + 1] - sample_times[k]
-        w = (t_r - sample_times[k]) / interval
-        val = f0 + w * (f1 - f0)
-        ddt = (f1 - f0) / interval
-        return val, ddt
+            continue
+        c_val[index] = ring * geom / (r_g * r_g)
+        c_ddt[index] = ring * geom / (C * r_g)
 
+    # Linear interpolation on each ring's own axis; zero before the record (the
+    # fields ARE zero before the run) and never extrapolated after it, which
+    # would invent a boundary source and an artificial pulse tail.
+    axis_t0 = np.where(on_b_axis, bt_times[0], times[0])
+    arrival_times = axis_t0 + r_geo / C
+    n_samples = len(times)
+
+    def bracket(t):
+        x = np.clip((t - r_geo / C - axis_t0) / dt, 0.0, n_samples - 1.0)
+        return x, np.minimum(x.astype(np.int64), n_samples - 2)
+
+    started = time.time()
     out_rows = []
-    for t in observer_times:
-        ez_total = 0.0
-        ez_derivative = 0.0
-        for (face, off, r_s, z_s, dl), r_geo in zip(rings, ring_distances):
-            t_r = t - r_geo / C
-            ring = 2.0 * math.pi * r_s * dl / (4.0 * math.pi)
-            sample_times = bt_times if face.endswith("_bt") else times
-            val, ddt = retarded(off, t_r, sample_times)
-            if face == "side_er" or (
-                face.endswith("_ez") and face.startswith(("top", "bot"))
-            ):
-                # rho_s = eps0 (n_hat . E): +-Ez on the z faces (n_hat =
-                # +-z_hat), Er on the side face (n_hat = +r_hat).
-                sign = -1.0 if face.startswith("bot") else 1.0
-                rho_s = sign * EPS0 * val
-                drho = sign * EPS0 * ddt
-                geom = (z_obs - z_s) / r_geo
-                undifferentiated = (
-                    ring / EPS0 * geom * rho_s / (r_geo * r_geo)
-                )
-                derivative = ring / EPS0 * geom * drho / (C * r_geo)
-                ez_total += undifferentiated + derivative
-                ez_derivative += derivative
-            elif face.endswith("_er"):
-                # M_theta on the z faces: M_s = -n_hat x E ->
-                # top: -Er theta_hat; bottom: +Er theta_hat.
-                sign = -1.0 if face.startswith("top") else 1.0
-                m_theta = sign * val
-                dm = sign * ddt
-                # E_M = -curl int(M/4piR) = R_hat x M terms; on axis
-                # (R_hat x theta_hat)_z = -r_s/R.
-                geom = -r_s / r_geo
-                undifferentiated = ring * geom * m_theta / (r_geo * r_geo)
-                derivative = ring * geom * dm / (C * r_geo)
-                ez_total += undifferentiated + derivative
-                ez_derivative += derivative
-            elif face == "side_ez":
-                # M_s = -r_hat x (Ez z_hat) = +Ez theta_hat on the side.
-                geom = -r_s / r_geo
-                undifferentiated = ring * geom * val / (r_geo * r_geo)
-                derivative = ring * geom * ddt / (C * r_geo)
-                ez_total += undifferentiated + derivative
-                ez_derivative += derivative
-            elif face == "side_bt":
-                # J_s = r_hat x H = H_theta z_hat -> -mu0 d_t J_s / R term.
-                h_dot = ddt / MU0
-                derivative = -MU0 * ring * h_dot / r_geo
-                ez_total += derivative
-                ez_derivative += derivative
-            elif face.endswith("_bt"):
-                # Radial J_s rings on the z faces cancel on axis.
-                continue
-        out_rows.append((t, ez_total, ez_total - ez_derivative, ez_derivative))
+    for start, stop, k0, window in _row_windows(data, rows, bracket, observer_times):
+        for index, t in enumerate(observer_times[start:stop], start):
+            _progress("on-axis", index, len(observer_times), started)
+            x, k = bracket(t)
+            f0 = window[k - k0, ring_offsets]
+            f1 = window[k - k0 + 1, ring_offsets]
+            live = t >= arrival_times
+            slope = np.where(live, (f1 - f0) / dt, 0.0)
+            value = np.where(live, f0 + (x - k) * (f1 - f0), 0.0)
+            ez_value, ez_derivative = float(c_val @ value), float(c_ddt @ slope)
+            out_rows.append((t, ez_value + ez_derivative, ez_value, ez_derivative))
 
     return observer_times, out_rows, {
         "surface_to_observer_delay_min_s": delay_min_s,
@@ -479,46 +553,34 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
-    z0_msl_km = args.z0_altitude_msl_km
-    if z0_msl_km is None:
-        for candidate in sorted(args.capture_dir.glob("*.json")):
-            try:
-                run_meta = json.loads(candidate.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            value = run_meta.get("profile_altitude_msl_at_z0_m")
-            if value is None and isinstance(run_meta.get("resolved"), dict):
-                value = run_meta["resolved"].get("profile_altitude_msl_at_z0_m")
-            if value is not None:
-                z0_msl_km = float(value) / 1000.0
-                break
-    if z0_msl_km is None:
-        raise SystemExit(
-            "z0 altitude not found in capture json; pass --z0-altitude-msl-km"
-        )
+    # One owner for what altitude z = 0 sits at: the capture metadata the
+    # figure and the optical chain already read. A second scan here read a
+    # differently named key from a different file and simply never found it.
+    z0_msl_km = capture_altitude_z0_m(
+        args.capture_dir,
+        None if args.z0_altitude_msl_km is None
+        else args.z0_altitude_msl_km * 1000.0,
+    ) / 1000.0
 
-    version, nr, nz, dr, dz, z_lo, frames, _ = read_boundary(
+    version, nr, nz, dr, dz, z_lo, frames, _, rows = read_boundary(
         args.capture_dir / "rrea_em_boundary.bin"
     )
-    times = [frame[0] for frame in frames]
-    if len(times) < 3:
+    times = np.asarray(frames[rows, 0], dtype=np.float64)
+    if times.size < 3:
         raise SystemExit("fewer than 3 boundary frames; nothing to integrate")
-    dt = times[1] - times[0]
+    dt = float(times[1] - times[0])
     if not (math.isfinite(dt) and dt > 0.0):
         raise SystemExit("boundary record times must be finite and increasing")
-    time_step_tolerance = 1.0e-9 * dt
-    if any(
-        not math.isfinite(t1)
-        or not math.isfinite(t0)
-        or abs((t1 - t0) - dt) > time_step_tolerance
-        for t0, t1 in zip(times, times[1:])
+    steps = np.diff(times)
+    if not np.all(np.isfinite(steps)) or np.any(
+        np.abs(steps - dt) > 1.0e-9 * dt
     ):
         raise SystemExit(
             "boundary record must have one uniform time step for retarded "
             "interpolation"
         )
 
-    bt_times = [time - 0.5 * dt for time in times]
+    bt_times = times - 0.5 * dt
     z_hi = z_lo + nz * dz
     z_obs = (args.observer_altitude_km - z0_msl_km) * 1000.0
     r_side = nr * dr
@@ -535,38 +597,36 @@ def main() -> int:
         f"domain-frame ({args.observer_altitude_km} km MSL, z0 at "
         f"{z0_msl_km} km); {len(times)} frames dt={dt:.3e}s"
     )
-    if version < 3:
-        print(
-            "warning: v1/v2 records were taken ON the absorbing boundary, "
-            "where Silver-Mueller slaves Btheta to the tangential E; the "
-            "waveform inherits the absorber error. v3 records an inset "
-            "Huygens surface.",
-            file=sys.stderr,
-        )
+    time_offset = -dt if version == 3 else 0.0
 
     if r_obs > 0.0:
         try:
             out_times, e_vec, b_vec, off_axis_meta = off_axis_fields(
-                frames=frames, nr=nr, nz=nz, dr=dr, dz=dz, z_lo=z_lo,
+                frames=frames, rows=rows,
+                nr=nr, nz=nz, dr=dr, dz=dz, z_lo=z_lo,
                 observer_r_m=r_obs, observer_z_m=z_obs,
                 azimuth_samples=args.azimuth_samples,
                 time_stride=args.time_stride,
             )
         except ValueError as exc:
             raise SystemExit(str(exc)) from exc
-        quadrature_error = None
+        quadrature_error = quadrature_b_error = None
         if args.convergence_check:
-            coarse_n = max(8, args.azimuth_samples // 2)
-            coarse_t, coarse_e, _coarse_b, _ = off_axis_fields(
-                frames=frames, nr=nr, nz=nz, dr=dr, dz=dz, z_lo=z_lo,
+            fine_t, fine_e, fine_b, _ = off_axis_fields(
+                frames=frames, rows=rows,
+                nr=nr, nz=nz, dr=dr, dz=dz, z_lo=z_lo,
                 observer_r_m=r_obs, observer_z_m=z_obs,
-                azimuth_samples=coarse_n, time_stride=args.time_stride,
+                azimuth_samples=2 * args.azimuth_samples, time_stride=args.time_stride,
             )
-            if coarse_t.shape != out_times.shape or not np.allclose(coarse_t, out_times):
+            tolerance = 32 * np.spacing(np.max(np.abs(out_times)))
+            if fine_t.shape != out_times.shape or not np.allclose(
+                    fine_t, out_times, rtol=0.0, atol=tolerance):
                 raise SystemExit("azimuth convergence timelines differ")
-            scale = max(float(np.max(np.linalg.norm(e_vec, axis=1))), 1.0e-300)
-            quadrature_error = float(
-                np.max(np.linalg.norm(e_vec - coarse_e, axis=1)) / scale)
+            quadrature_error, quadrature_b_error = (
+                float(np.max(np.linalg.norm(base - fine, axis=1)))
+                / max(float(np.max(np.linalg.norm(fine, axis=1))), 1.0e-300)
+                for base, fine in ((e_vec, fine_e), (b_vec, fine_b)))
+        out_times += time_offset
         poynting = np.cross(e_vec, b_vec) / MU0
         plate_angle = math.radians(args.plate_azimuth_deg)
         plate_field = (
@@ -600,6 +660,7 @@ def main() -> int:
         metadata_path = out_path.with_name(out_path.stem + "_metadata.json")
         metadata_path.write_text(json.dumps({
             "format": "rrea_em_off_axis_vector_v1",
+            "boundary_record_time_offset_s": time_offset,
             "observer_r_m": r_obs,
             "observer_z_domain_m": z_obs,
             "observer_altitude_msl_m": args.observer_altitude_km * 1000.0,
@@ -611,18 +672,20 @@ def main() -> int:
             "nominal_efcm_enabled": args.efcm_nominal,
             "plate_azimuth_deg": args.plate_azimuth_deg,
             "azimuth_convergence_relative_e_error": quadrature_error,
+            "azimuth_convergence_relative_b_error": quadrature_b_error,
             **off_axis_meta,
         }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"wrote {out_path} and {metadata_path} ({len(out_times)} samples)")
         return 0
 
     observer_times, out_rows, on_axis_meta = on_axis_longitudinal_fields(
-        frames=frames, times=times, bt_times=bt_times,
+        frames=frames, rows=rows, times=times, bt_times=bt_times,
         nr=nr, nz=nz, dr=dr, dz=dz, z_lo=z_lo,
-        observer_z_m=z_obs, dt=dt,
+        observer_z_m=z_obs, dt=dt, time_stride=args.time_stride,
     )
     delay_min_s = on_axis_meta["surface_to_observer_delay_min_s"]
     delay_max_s = on_axis_meta["surface_to_observer_delay_max_s"]
+    observer_times = np.asarray(observer_times) + time_offset
 
     print(
         "SCOPE: this is the on-axis LONGITUDINAL field (what an overhead "
@@ -648,7 +711,7 @@ def main() -> int:
         )
         for t, total, undifferentiated, derivative in out_rows:
             handle.write(
-                f"{t:.9e},{total:.9e},{undifferentiated:.9e},"
+                f"{t + time_offset:.9e},{total:.9e},{undifferentiated:.9e},"
                 f"{derivative:.9e}\n"
             )
 
@@ -657,16 +720,19 @@ def main() -> int:
         json.dumps(
             {
                 "format": "rrea_em_on_axis_longitudinal_v1",
+                "boundary_record_time_offset_s": time_offset,
                 "observer_geometry": "exact_axis",
+                "observer_r_m": 0.0,
+                "observer_altitude_msl_m": args.observer_altitude_km * 1000.0,
                 "field_split": "scattered_only_static_ambient_omitted",
                 "propagating_radio_observable": False,
                 "interpretation": (
                     "longitudinal Coulomb/induction and closed-surface "
                     "consistency diagnostic; exact-axis m=0 radiation is zero"
                 ),
-                "source_time_min_s": times[0],
-                "source_time_max_e_s": times[-1],
-                "source_time_max_b_s": bt_times[-1],
+                "source_time_min_s": times[0] + time_offset,
+                "source_time_max_e_s": times[-1] + time_offset,
+                "source_time_max_b_s": bt_times[-1] + time_offset,
                 "observer_time_min_s": observer_times[0],
                 "observer_time_supported_max_s": observer_times[-1],
                 "surface_to_observer_delay_min_s": delay_min_s,

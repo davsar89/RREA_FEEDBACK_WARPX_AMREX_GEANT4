@@ -2,6 +2,7 @@
 #define WARPX_RREA_PARTICLE_INTERACTION_H
 
 #include <AMReX_REAL.H>
+#include "rrea/RreaKineticSupport.H"
 
 #include "rrea/RreaConstants.H"
 #include "rrea/RreaSegmentDepositionRZ.H"
@@ -89,7 +90,7 @@ struct RreaRunningChargedChord {
 constexpr amrex::Real kRreaElectronRestEnergyEv = amrex::Real(rrea::me_c2_eV);
 constexpr amrex::Real kRreaSpeedOfLightMPerS = amrex::Real(rrea::c_m_per_s);
 
-[[nodiscard]] inline amrex::Real RreaChargedSpeedFromKineticEnergy(
+[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaChargedSpeedFromKineticEnergy(
     amrex::Real kinetic_energy_eV) noexcept
 {
     if (!std::isfinite(static_cast<double>(kinetic_energy_eV))
@@ -98,7 +99,7 @@ constexpr amrex::Real kRreaSpeedOfLightMPerS = amrex::Real(rrea::c_m_per_s);
     }
     amrex::Real const gamma =
         amrex::Real(1.0) + kinetic_energy_eV / kRreaElectronRestEnergyEv;
-    amrex::Real const beta_squared = std::max(
+    amrex::Real const beta_squared = rrea::kinetic::max(
         amrex::Real(0.0),
         amrex::Real(1.0) - amrex::Real(1.0) / (gamma * gamma));
     return kRreaSpeedOfLightMPerS * std::sqrt(beta_squared);
@@ -107,7 +108,7 @@ constexpr amrex::Real kRreaSpeedOfLightMPerS = amrex::Real(rrea::c_m_per_s);
 // Build one numerical charged chord from the current state.  The chord is a
 // proposal only: callers must resolve boundary/event/cutoff ordering before
 // committing any position, source, crossing, or ledger side effect.
-[[nodiscard]] inline RreaRunningChargedChord RreaBuildRunningChargedChord(
+[[nodiscard]] RREA_HOST_DEVICE inline RreaRunningChargedChord RreaBuildRunningChargedChord(
     RreaRunningChargedState const& state,
     amrex::Real requested_dt_s,
     amrex::Real outer_dt_s,
@@ -115,7 +116,7 @@ constexpr amrex::Real kRreaSpeedOfLightMPerS = amrex::Real(rrea::c_m_per_s);
     amrex::Real domain_r_hi_m,
     amrex::Real domain_z_lo_m,
     amrex::Real domain_z_hi_m,
-    bool periodic_z = false)
+    bool periodic_z = false, rrea::KineticResource allocation = {})
 {
     RreaRunningChargedChord result;
     result.requested_dt_s = requested_dt_s;
@@ -152,7 +153,7 @@ constexpr amrex::Real kRreaSpeedOfLightMPerS = amrex::Real(rrea::c_m_per_s);
         domain_r_hi_m,
         domain_z_lo_m,
         domain_z_hi_m,
-        periodic_z);
+        periodic_z, allocation);
     result.requested_outer_step_fraction = requested_dt_s / outer_dt_s;
     result.valid = std::isfinite(
             static_cast<double>(result.path.full_length_m))
@@ -168,30 +169,30 @@ constexpr amrex::Real kRreaSpeedOfLightMPerS = amrex::Real(rrea::c_m_per_s);
 // birth -- and its own elapsed clock advances linearly through that residual
 // as its substeps complete.  Both ends clamp: birth can never be negative
 // time, and the clock never passes the end of the step.
-[[nodiscard]] inline amrex::Real RreaNewbornResidualFraction(
+[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaNewbornResidualFraction(
     amrex::Real birth_elapsed_step_fraction) noexcept
 {
-    return std::min(
+    return rrea::kinetic::min(
         amrex::Real(1.0),
-        std::max(
+        rrea::kinetic::max(
             amrex::Real(0.0),
             amrex::Real(1.0) - birth_elapsed_step_fraction));
 }
 
-[[nodiscard]] inline amrex::Real RreaNewbornElapsedStepFraction(
+[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaNewbornElapsedStepFraction(
     amrex::Real birth_elapsed_step_fraction,
     amrex::Real residual_fraction,
     std::uint64_t completed_substeps,
     std::uint64_t substeps,
     amrex::Real within_substep_fraction) noexcept
 {
-    amrex::Real const within = std::min(
+    amrex::Real const within = rrea::kinetic::min(
         amrex::Real(1.0),
-        std::max(amrex::Real(0.0), within_substep_fraction));
+        rrea::kinetic::max(amrex::Real(0.0), within_substep_fraction));
     amrex::Real const consumed =
         (static_cast<amrex::Real>(completed_substeps) + within)
         / static_cast<amrex::Real>(substeps);
-    return std::min(
+    return rrea::kinetic::min(
         amrex::Real(1.0),
         birth_elapsed_step_fraction + residual_fraction * consumed);
 }
@@ -201,7 +202,7 @@ constexpr amrex::Real kRreaSpeedOfLightMPerS = amrex::Real(rrea::c_m_per_s);
 // cumulative loss from begin_fraction through f. Sharing this limiter keeps
 // live and residual transport from booking drag or crossings past the stop.
 template <typename IntegratedLossTo>
-[[nodiscard]] inline RreaContinuousSegmentLimit
+[[nodiscard]] RREA_HOST_DEVICE inline RreaContinuousSegmentLimit
 RreaLimitContinuousSegmentAtCutoff(
     amrex::Real begin_fraction,
     amrex::Real end_fraction,
@@ -264,7 +265,7 @@ RreaLimitContinuousSegmentAtCutoff(
     return result;
 }
 
-[[nodiscard]] inline RreaChargedTerminalDisposition
+[[nodiscard]] RREA_HOST_DEVICE inline RreaChargedTerminalDisposition
 RreaResolveChargedTerminalDisposition(
     bool positron,
     bool exits_domain,
@@ -289,7 +290,7 @@ RreaResolveChargedTerminalDisposition(
 // recorded mid-chord stop, which outranks the endpoint-state resolution.
 // Ordering these any other way books stop-time sources -- two 511 keV
 // photons, ion pairs -- for a particle that already left the domain.
-[[nodiscard]] inline RreaChargedTerminalDisposition
+[[nodiscard]] RREA_HOST_DEVICE inline RreaChargedTerminalDisposition
 RreaResolveChargedTransportTerminal(
     bool exited_domain,
     bool stopped_mid_chord,
@@ -315,7 +316,7 @@ RreaResolveChargedTransportTerminal(
 // convention as AMReX: lower faces belong to the domain and upper faces do
 // not.  Keeping this as a pure helper gives the transaction smoke test exact
 // endpoint coverage independent of a WarpX geometry instance.
-[[nodiscard]] inline bool RreaRzPositionInHalfOpenDomain(
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaRzPositionInHalfOpenDomain(
     amrex::Real r_m,
     amrex::Real z_m,
     amrex::Real r_lo_m,
@@ -335,7 +336,7 @@ RreaResolveChargedTransportTerminal(
         && z_m >= z_lo_m && z_m < z_hi_m;
 }
 
-[[nodiscard]] inline bool RreaCartesianPositionInHalfOpenRzDomain(
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaCartesianPositionInHalfOpenRzDomain(
     amrex::Real x_m,
     amrex::Real y_m,
     amrex::Real z_m,
@@ -365,7 +366,7 @@ RreaResolveChargedTransportTerminal(
 //
 // Periodic z is wrapped only after the point has been evaluated in its
 // unwrapped image, which keeps field and material integration additive.
-[[nodiscard]] inline bool RreaAdvanceRunningChargedPosition(
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaAdvanceRunningChargedPosition(
     rrea::RreaTransportPathSegment const& path,
     amrex::Real full_path_fraction,
     amrex::Real r_lo_m,
@@ -400,13 +401,13 @@ struct RreaEndpointEscapePolicy {
     // re-entered, so RREA owns those invalidations before cap preflight.
     bool invalidate_parent_in_rrea = false;
 
-    [[nodiscard]] bool ParentStillValidAtPreflight() const noexcept
+    [[nodiscard]] RREA_HOST_DEVICE bool ParentStillValidAtPreflight() const noexcept
     {
         return escapes && !invalidate_parent_in_rrea;
     }
 };
 
-[[nodiscard]] inline RreaEndpointEscapePolicy RreaEndpointEscapePolicyForPath(
+[[nodiscard]] RREA_HOST_DEVICE inline RreaEndpointEscapePolicy RreaEndpointEscapePolicyForPath(
     rrea::RreaTransportPathSegment const& path,
     amrex::Real endpoint_r_m,
     amrex::Real endpoint_z_m) noexcept
@@ -435,7 +436,7 @@ struct RreaEndpointEscapePolicy {
         escapes && !endpoint_strictly_outside_for_warpx};
 }
 
-[[nodiscard]] inline RreaEndpointEscapePolicy
+[[nodiscard]] RREA_HOST_DEVICE inline RreaEndpointEscapePolicy
 RreaClippedTransportEscapePolicyForPath(
     rrea::RreaTransportPathSegment const& path,
     amrex::Real endpoint_r_m,
@@ -465,7 +466,7 @@ struct RreaChargedBoundaryCrossing {
 // half-open upper face refuses a commit, so it is not an escape endpoint.
 // Face classification uses the chord's outward direction; this distinguishes
 // a radial exit grazing along z_lo from a true two-face corner crossing.
-[[nodiscard]] inline RreaChargedBoundaryCrossing
+[[nodiscard]] RREA_HOST_DEVICE inline RreaChargedBoundaryCrossing
 RreaChargedBoundaryCrossingForPath(
     rrea::RreaTransportPathSegment const& path) noexcept
 {
@@ -483,11 +484,11 @@ RreaChargedBoundaryCrossingForPath(
         path.start_x_m, path.start_y_m);
     result.final_microchord_start_z_m = path.WrapZ(path.start_z_m);
 
-    amrex::Real const scale = std::max(
+    amrex::Real const scale = rrea::kinetic::max(
         amrex::Real(1.0),
-        std::max(
+        rrea::kinetic::max(
             path.domain_r_hi_m,
-            std::max(
+            rrea::kinetic::max(
                 std::abs(path.domain_z_lo_m),
                 std::abs(path.domain_z_hi_m))));
     amrex::Real const tol = amrex::Real(512.0)
@@ -545,29 +546,46 @@ enum class RreaMaterialSourceKind : int {
     PositiveIon,
 };
 
+// Ion pairs made by energy that never leaves the interaction point -- a
+// sub-cutoff recoil, a shell binding energy, a thermalized residual kinetic
+// energy, a sub-cutoff annihilation photon:
+//
+//     N_pairs = w * E_local / W_air
+//
+// with W_air the mean energy expended per ion pair in air (ICRU Report 31;
+// the runtime value is the table bundle's WAirEvPerIonPair()).  Every created
+// pair is then booked with a diagnostic loss of exactly W_air, so the mesh
+// energy ledger and the interaction's conservation closure both see w*E_local
+// once.  The floor makes a corrupt or zero W_air fail as an under-count
+// instead of a division by zero; the loader rejects such a bundle first.
+[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaIonPairWeightFromLocalEnergy(
+    amrex::Real macro_weight,
+    amrex::Real local_energy_eV,
+    amrex::Real w_air_ev_per_pair) noexcept
+{
+    if (macro_weight <= amrex::Real(0.0)
+        || local_energy_eV <= amrex::Real(0.0)) {
+        return amrex::Real(0.0);
+    }
+    return macro_weight * local_energy_eV
+        / rrea::kinetic::max(w_air_ev_per_pair, amrex::Real(1.0));
+}
+
 // Deferred coupling calls are part of the same transaction as the correlated
 // particle payload.  Keeping the typed operation and its complete arguments in
 // the group prevents a population-ceiling abort from leaving fluid/event/ledger
 // state behind.
+// Only side effects whose target is a grid cell, a coupling counter, or the
+// transaction validator's expected-flow contract are replayed as ordered
+// operations.  Scalar ledger sums are accumulated in place instead (see the
+// per-chunk tally in RreaTransportLog.H).
 enum class RreaLedgerOpKind : int {
     AccumulateIonizationEvent,
     AccumulateLowEnergyElectron,
     AccumulatePositiveIonSourceOnly,
-    RecordTransportIonization,
-    RecordContinuousLossPartition,
-    RecordContinuousSoftBrems,
-    RecordHardMollerExpectation,
-    RecordHardMollerEvent,
-    RecordBremsPhoton,
-    RecordPhotonEscape,
-    RecordTransportGuardMetrics,
-    RecordPhotonInteraction,
     RecordComptonInteraction,
     RecordPhotoelectricInteraction,
     RecordPairProduction,
-    RecordPositronTransport,
-    RecordPositronBhabhaEvent,
-    RecordPositronBremsPhoton,
     RecordPositronAnnihilation,
     AccumulateChargedSegment,
     AccumulateChargedEscape,
@@ -582,10 +600,9 @@ inline constexpr std::uint64_t kRreaSegmentChannelAnnihilated = 4;
 inline constexpr std::uint64_t kRreaSegmentChannelCreated = 8;
 
 struct RreaLedgerEntry {
-    RreaLedgerOpKind kind = RreaLedgerOpKind::RecordTransportGuardMetrics;
+    RreaLedgerOpKind kind = RreaLedgerOpKind::AccumulateIonizationEvent;
     int lev = 0;
     std::array<amrex::Real, 7> a{};
-    amrex::Real guard_fraction = 0.0;
     amrex::Real electron_total_competing_tau = 0.0;
     std::uint64_t u0 = 0;
     std::uint64_t u1 = 0;
@@ -645,7 +662,7 @@ inline constexpr std::uint64_t kRreaLiveContinuationLineage = 1U;
 // so an electron continuation cannot alias another packed subcycle index on
 // the final-state channels. The newborn marker already
 // separates transient lineages from every live-parent index.
-[[nodiscard]] inline RreaTransientRngIndex RreaTryPackTransientRngIndex(
+[[nodiscard]] RREA_HOST_DEVICE inline RreaTransientRngIndex RreaTryPackTransientRngIndex(
     bool newborn,
     RreaSecondarySpecies root_species,
     std::uint64_t transient_lineage,
@@ -672,7 +689,7 @@ inline constexpr std::uint64_t kRreaLiveContinuationLineage = 1U;
 
 // The first event uses the segment index; later live-parent hazards use the
 // disjoint packed namespace.
-[[nodiscard]] inline RreaTransientRngIndex RreaTryLiveHazardRngIndex(
+[[nodiscard]] RREA_HOST_DEVICE inline RreaTransientRngIndex RreaTryLiveHazardRngIndex(
     RreaSecondarySpecies root_species,
     std::uint64_t segment,
     std::uint64_t event_ordinal) noexcept
@@ -730,7 +747,7 @@ struct RreaInteractionConservationClosure {
 // ledger operation preserves deterministic replay order.  Require an exact
 // one-to-one copy so neither representation can be silently omitted or
 // redirected before commit.
-[[nodiscard]] inline bool RreaMaterialSourceMatchesLedgerEntry(
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaMaterialSourceMatchesLedgerEntry(
     RreaMaterialSource const& source,
     RreaLedgerEntry const& op) noexcept
 {
@@ -758,7 +775,8 @@ struct RreaInteractionConservationClosure {
 // One physical interaction is committed as a unit.  Population-control code
 // preflights all particles in this group before applying any material source,
 // parent removal, diagnostic, or particle insertion.
-struct RreaSecondaryGroup {
+template<template<class> class Sequence>
+struct BasicSecondaryGroup {
     std::uint64_t parent_key = 0;
     RreaSecondaryProcess process = RreaSecondaryProcess::Seed;
     bool remove_parent = false;
@@ -773,15 +791,15 @@ struct RreaSecondaryGroup {
     // valid-particle count used by preflight.
     bool parent_still_valid_at_preflight = false;
     RreaSecondarySpecies parent_species = RreaSecondarySpecies::Electron;
-    std::vector<RreaSecondaryParticle> particles;
-    std::vector<RreaMaterialSource> material_sources;
-    std::vector<RreaLedgerEntry> ledger_entries;
+    Sequence<RreaSecondaryParticle> particles;
+    Sequence<RreaMaterialSource> material_sources;
+    Sequence<RreaLedgerEntry> ledger_entries;
     RreaInteractionConservationClosure conservation;
 
-    [[nodiscard]] std::uint64_t ParticleCount(
+    [[nodiscard]] RREA_HOST_DEVICE std::uint64_t ParticleCount(
         RreaSecondarySpecies species) const noexcept
     {
-        return static_cast<std::uint64_t>(std::count_if(
+        return static_cast<std::uint64_t>(rrea::kinetic::count_if(
             particles.begin(), particles.end(),
             [species](RreaSecondaryParticle const& particle) {
                 return particle.species == species;
@@ -789,8 +807,16 @@ struct RreaSecondaryGroup {
     }
 };
 
-[[nodiscard]] inline bool RreaSecondaryGroupRemovesNativeParent(
-    RreaSecondaryGroup const& group) noexcept
+// Numeric transactions use the same owning container on both execution
+// spaces. This also avoids instantiating __host__ __device__ templates with
+// std::vector in a CUDA host-reference build. Ownership stays on the space in
+// which each object was constructed; device logs are explicitly packed.
+using RreaSecondaryGroup = BasicSecondaryGroup<rrea::KineticVector>;
+using RreaDeviceSecondaryGroup = RreaSecondaryGroup;
+
+template<class Group>
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaSecondaryGroupRemovesNativeParent(
+    Group const& group) noexcept
 {
     return group.remove_parent && !group.parent_is_transient;
 }
@@ -806,7 +832,7 @@ enum class RreaTrackedChargedSecondaryDisposition : int {
 // committed: exact charged endpoints are trackable, a finite nonnegative value
 // below the floor belongs to the low-energy fluid, and an invalid/above-range
 // value makes the complete collective transaction fail closed.
-[[nodiscard]] inline RreaTrackedChargedSecondaryDisposition
+[[nodiscard]] RREA_HOST_DEVICE inline RreaTrackedChargedSecondaryDisposition
 RreaClassifyTrackedChargedSecondaryEnergy(
     amrex::Real kinetic_energy_eV,
     amrex::Real certified_min_eV,
@@ -827,7 +853,7 @@ RreaClassifyTrackedChargedSecondaryEnergy(
         : RreaTrackedChargedSecondaryDisposition::Track;
 }
 
-[[nodiscard]] inline bool RreaProcessHasPhotonParent(
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaProcessHasPhotonParent(
     RreaSecondaryProcess process) noexcept
 {
     return process == RreaSecondaryProcess::Compton
@@ -836,9 +862,10 @@ RreaClassifyTrackedChargedSecondaryEnergy(
         || process == RreaSecondaryProcess::PairTriplet;
 }
 
-[[nodiscard]] inline std::uint64_t
+template<class Group>
+[[nodiscard]] RREA_HOST_DEVICE inline std::uint64_t
 RreaCountInvalidTrackedPhotonChargedSecondaries(
-    RreaSecondaryGroup const& group,
+    Group const& group,
     amrex::Real electron_min_eV,
     amrex::Real electron_max_eV,
     amrex::Real positron_min_eV,
@@ -877,7 +904,7 @@ struct RreaInteractionConservationResult {
     amrex::Real energy_tolerance_eV = 0.0;
 };
 
-[[nodiscard]] inline bool RreaProcessRequiresConservationClosure(
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaProcessRequiresConservationClosure(
     RreaSecondaryProcess process) noexcept
 {
     switch (process) {
@@ -900,7 +927,7 @@ struct RreaInteractionConservationResult {
     return true;
 }
 
-[[nodiscard]] inline amrex::Real RreaSpeciesChargeE(
+[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaSpeciesChargeE(
     RreaSecondarySpecies species) noexcept
 {
     switch (species) {
@@ -911,7 +938,7 @@ struct RreaInteractionConservationResult {
     return std::numeric_limits<amrex::Real>::quiet_NaN();
 }
 
-[[nodiscard]] inline amrex::Real RreaSpeciesRestEnergyEv(
+[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaSpeciesRestEnergyEv(
     RreaSecondarySpecies species) noexcept
 {
     static constexpr amrex::Real electron_rest_energy_eV = kRreaElectronRestEnergyEv;
@@ -919,6 +946,18 @@ struct RreaInteractionConservationResult {
         ? amrex::Real(0.0)
         : electron_rest_energy_eV;
 }
+
+// Where and when one discrete interaction happened, in the form every final
+// state needs it: the Cartesian point a secondary is born at, the cylindrical
+// (r, z) a material source is deposited at, and the elapsed fraction of the
+// outer step at which the event occurred -- the residual a newborn is owed.
+struct RreaInteractionSite {
+    amrex::Real x_m = amrex::Real(0.0);
+    amrex::Real y_m = amrex::Real(0.0);
+    amrex::Real z_m = amrex::Real(0.0);
+    amrex::Real r_m = amrex::Real(0.0);
+    amrex::Real elapsed_step_fraction = amrex::Real(1.0);
+};
 
 // Photon-energy bookkeeping is a flow ledger, not an interaction-energy
 // proxy.  Energy that remains in an explicitly transported charged particle
@@ -931,13 +970,13 @@ struct RreaPhotonEnergyFlowSplit {
     amrex::Real charged_kinetic_rest_mass_eV = amrex::Real(0.0);
     amrex::Real local_recoil_binding_subcutoff_eV = amrex::Real(0.0);
 
-    [[nodiscard]] amrex::Real TotalEv() const noexcept
+    [[nodiscard]] RREA_HOST_DEVICE amrex::Real TotalEv() const noexcept
     {
         return charged_kinetic_rest_mass_eV
             + local_recoil_binding_subcutoff_eV;
     }
 
-    [[nodiscard]] bool Valid() const noexcept
+    [[nodiscard]] RREA_HOST_DEVICE bool Valid() const noexcept
     {
         return std::isfinite(static_cast<double>(
                    charged_kinetic_rest_mass_eV))
@@ -958,32 +997,32 @@ struct RreaPhotonLedgerFlows {
     amrex::Real charged_transfer_eV = amrex::Real(0.0);
     amrex::Real local_deposit_eV = amrex::Real(0.0);
 
-    [[nodiscard]] amrex::Real SourceEv() const noexcept
+    [[nodiscard]] RREA_HOST_DEVICE amrex::Real SourceEv() const noexcept
     {
         return initial_alive_eV + external_injected_eV
             + brems_created_eV + annihilation_created_eV;
     }
 
-    [[nodiscard]] amrex::Real SinkEv() const noexcept
+    [[nodiscard]] RREA_HOST_DEVICE amrex::Real SinkEv() const noexcept
     {
         return alive_eV + escaped_eV
             + charged_transfer_eV + local_deposit_eV;
     }
 
-    [[nodiscard]] amrex::Real ResidualEv() const noexcept
+    [[nodiscard]] RREA_HOST_DEVICE amrex::Real ResidualEv() const noexcept
     {
         return SourceEv() - SinkEv();
     }
 
-    [[nodiscard]] amrex::Real RelativeResidual() const noexcept
+    [[nodiscard]] RREA_HOST_DEVICE amrex::Real RelativeResidual() const noexcept
     {
         return std::abs(ResidualEv())
-            / std::max({amrex::Real(1.0), std::abs(SourceEv()),
+            / rrea::kinetic::max({amrex::Real(1.0), std::abs(SourceEv()),
                         std::abs(SinkEv())});
     }
 };
 
-[[nodiscard]] inline RreaPhotonEnergyFlowSplit
+[[nodiscard]] RREA_HOST_DEVICE inline RreaPhotonEnergyFlowSplit
 RreaComptonPhotonEnergyFlow(
     amrex::Real recoil_electron_energy_eV,
     amrex::Real scattered_photon_energy_eV,
@@ -992,9 +1031,9 @@ RreaComptonPhotonEnergyFlow(
 {
     RreaPhotonEnergyFlowSplit split;
     amrex::Real const recoil_eV =
-        std::max(recoil_electron_energy_eV, amrex::Real(0.0));
+        rrea::kinetic::max(recoil_electron_energy_eV, amrex::Real(0.0));
     amrex::Real const scattered_eV =
-        std::max(scattered_photon_energy_eV, amrex::Real(0.0));
+        rrea::kinetic::max(scattered_photon_energy_eV, amrex::Real(0.0));
     if (recoil_eV >= low_energy_cutoff_eV) {
         split.charged_kinetic_rest_mass_eV = recoil_eV;
     } else {
@@ -1006,7 +1045,7 @@ RreaComptonPhotonEnergyFlow(
     return split;
 }
 
-[[nodiscard]] inline RreaPhotonEnergyFlowSplit
+[[nodiscard]] RREA_HOST_DEVICE inline RreaPhotonEnergyFlowSplit
 RreaPhotoelectricPhotonEnergyFlow(
     amrex::Real photoelectron_energy_eV,
     amrex::Real binding_energy_eV,
@@ -1014,9 +1053,9 @@ RreaPhotoelectricPhotonEnergyFlow(
 {
     RreaPhotonEnergyFlowSplit split;
     amrex::Real const electron_eV =
-        std::max(photoelectron_energy_eV, amrex::Real(0.0));
+        rrea::kinetic::max(photoelectron_energy_eV, amrex::Real(0.0));
     amrex::Real const binding_eV =
-        std::max(binding_energy_eV, amrex::Real(0.0));
+        rrea::kinetic::max(binding_energy_eV, amrex::Real(0.0));
     split.local_recoil_binding_subcutoff_eV = binding_eV;
     if (electron_eV >= low_energy_cutoff_eV) {
         split.charged_kinetic_rest_mass_eV = electron_eV;
@@ -1026,7 +1065,7 @@ RreaPhotoelectricPhotonEnergyFlow(
     return split;
 }
 
-[[nodiscard]] inline RreaPhotonEnergyFlowSplit
+[[nodiscard]] RREA_HOST_DEVICE inline RreaPhotonEnergyFlowSplit
 RreaPairPhotonEnergyFlow(
     amrex::Real electron_energy_eV,
     amrex::Real positron_energy_eV,
@@ -1043,11 +1082,11 @@ RreaPairPhotonEnergyFlow(
     split.charged_kinetic_rest_mass_eV = amrex::Real(2.0)
         * RreaSpeciesRestEnergyEv(RreaSecondarySpecies::Electron);
     split.local_recoil_binding_subcutoff_eV =
-        std::max(final_state_local_deposit_energy_eV, amrex::Real(0.0));
+        rrea::kinetic::max(final_state_local_deposit_energy_eV, amrex::Real(0.0));
 
     auto partition_kinetic = [&](amrex::Real kinetic_energy_eV) {
         amrex::Real const energy_eV =
-            std::max(kinetic_energy_eV, amrex::Real(0.0));
+            rrea::kinetic::max(kinetic_energy_eV, amrex::Real(0.0));
         if (energy_eV >= low_energy_cutoff_eV) {
             split.charged_kinetic_rest_mass_eV += energy_eV;
         } else {
@@ -1068,9 +1107,10 @@ RreaPairPhotonEnergyFlow(
 // neutral matter; a sub-cutoff IonizationEvent also emits that electron into
 // the low-energy fluid.  This makes both target-electron rest mass and the
 // low-electron/positive-ion charge pair explicit in the same atomic check.
-[[nodiscard]] inline RreaInteractionConservationResult
+template<class Group>
+[[nodiscard]] RREA_HOST_DEVICE inline RreaInteractionConservationResult
 RreaValidateSecondaryGroupConservation(
-    RreaSecondaryGroup const& group,
+    Group const& group,
     amrex::Real low_energy_cutoff_eV) noexcept
 {
     RreaInteractionConservationResult result;
@@ -1211,9 +1251,9 @@ RreaValidateSecondaryGroupConservation(
     result.energy_residual_eV = output_energy_eV - input_energy_eV;
     amrex::Real constexpr eps64 = std::numeric_limits<double>::epsilon();
     result.charge_tolerance_e = amrex::Real(64.0) * eps64
-        * std::max(amrex::Real(1.0), charge_throughput_e);
+        * rrea::kinetic::max(amrex::Real(1.0), charge_throughput_e);
     result.energy_tolerance_eV = amrex::Real(64.0) * eps64
-        * std::max({amrex::Real(1.0), std::abs(input_energy_eV),
+        * rrea::kinetic::max({amrex::Real(1.0), std::abs(input_energy_eV),
                     std::abs(output_energy_eV)});
     result.valid = std::abs(result.charge_residual_e)
             <= result.charge_tolerance_e
@@ -1226,7 +1266,7 @@ RreaValidateSecondaryGroupConservation(
 // test.  A zero ceiling is handled by the caller as "disabled".  General
 // production ceilings are inclusive; C&D certification sets reject_equality
 // because its statistical contract invalidates any ceiling hit.
-[[nodiscard]] inline bool RreaStrictPopulationProjection(
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaStrictPopulationProjection(
     std::uint64_t current,
     std::uint64_t removals,
     std::uint64_t insertions,
@@ -1248,7 +1288,7 @@ RreaValidateSecondaryGroupConservation(
 
 // State-based low-energy demotion is independent of the stochastic particle
 // direction, so reevaluation is idempotent and timestep robust.
-[[nodiscard]] inline bool RreaLowEnergyNonrunawayFieldMagnitudeGate(
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaLowEnergyNonrunawayFieldMagnitudeGate(
     amrex::Real kinetic_energy_eV,
     amrex::Real hard_moller_threshold_eV,
     amrex::Real field_magnitude_v_per_m,
@@ -1263,7 +1303,7 @@ struct RreaElectronStatePolicyDecision {
     bool below_transport_cutoff = false;
     bool low_energy_nonrunaway = false;
 
-    [[nodiscard]] bool Demote() const noexcept
+    [[nodiscard]] RREA_HOST_DEVICE bool Demote() const noexcept
     {
         return below_transport_cutoff || low_energy_nonrunaway;
     }
@@ -1271,7 +1311,7 @@ struct RreaElectronStatePolicyDecision {
 
 // One state-policy kernel for live and newborn electrons.  Identical local
 // state must produce the same kinetic/fluid disposition regardless of origin.
-[[nodiscard]] inline RreaElectronStatePolicyDecision
+[[nodiscard]] RREA_HOST_DEVICE inline RreaElectronStatePolicyDecision
 RreaEvaluateElectronStatePolicy(
     amrex::Real kinetic_energy_eV,
     amrex::Real transport_cutoff_eV,
@@ -1293,7 +1333,7 @@ RreaEvaluateElectronStatePolicy(
 // locally capable of runaway acceleration from |E| versus the same continuous
 // drag used by transport; projecting E onto the instantaneous chord would
 // count the upward crossing but discard the corresponding downward recrossing.
-[[nodiscard]] inline bool RreaLocalRunawayFieldMagnitudeGate(
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaLocalRunawayFieldMagnitudeGate(
     amrex::Real er_v_per_m,
     amrex::Real ez_v_per_m,
     amrex::Real continuous_drag_eV_per_m) noexcept
@@ -1309,7 +1349,7 @@ RreaEvaluateElectronStatePolicy(
 // Exact hard-secondary phase-space gates.  The rate tables carry an explicit
 // zero at the threshold and become authoritative immediately above it; do not
 // add numerical guard bands or a surviving-parent cutoff here.
-[[nodiscard]] inline bool RreaHardMollerChannelOpen(
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaHardMollerChannelOpen(
     amrex::Real primary_energy_eV,
     amrex::Real hard_secondary_threshold_eV) noexcept
 {
@@ -1318,7 +1358,7 @@ RreaEvaluateElectronStatePolicy(
             > amrex::Real(2.0) * hard_secondary_threshold_eV;
 }
 
-[[nodiscard]] inline bool RreaHardBhabhaChannelOpen(
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaHardBhabhaChannelOpen(
     amrex::Real primary_energy_eV,
     amrex::Real hard_secondary_threshold_eV) noexcept
 {
@@ -1344,7 +1384,7 @@ struct RreaChargedEventDepthSegments {
 
 // Exact geometric operator split around one sampled charged event.  Both
 // pieces share the event fraction, leaving neither a gap nor an overlap.
-[[nodiscard]] inline RreaChargedEventDepthSegments
+[[nodiscard]] RREA_HOST_DEVICE inline RreaChargedEventDepthSegments
 RreaSplitChargedSegmentAtEvent(
     amrex::Real begin_fraction,
     amrex::Real event_fraction,
@@ -1371,7 +1411,7 @@ RreaSplitChargedSegmentAtEvent(
 // hazards.  The first draw is a true exponential optical depth against the
 // total rate; the second selects the winning channel by its hazard share.  A
 // caller may then invert sampled_optical_depth against the summed path rate.
-[[nodiscard]] inline RreaCompetingHazardSelection RreaSelectCompetingHazard(
+[[nodiscard]] RREA_HOST_DEVICE inline RreaCompetingHazardSelection RreaSelectCompetingHazard(
     std::array<amrex::Real, 3> const& channel_optical_depths,
     int channel_count,
     amrex::Real optical_depth_draw,
@@ -1394,16 +1434,16 @@ RreaSplitChargedSegmentAtEvent(
     if (!result.valid) {
         return result;
     }
-    optical_depth_draw = std::max(
-        amrex::Real(0.0), std::min(amrex::Real(1.0), optical_depth_draw));
-    result.sampled_optical_depth = -std::log(std::max(
+    optical_depth_draw = rrea::kinetic::max(
+        amrex::Real(0.0), rrea::kinetic::min(amrex::Real(1.0), optical_depth_draw));
+    result.sampled_optical_depth = -std::log(rrea::kinetic::max(
         amrex::Real(1.0e-30), amrex::Real(1.0) - optical_depth_draw));
     if (!(result.sampled_optical_depth < result.total_optical_depth)) {
         return result;
     }
     result.event = true;
-    channel_draw = std::max(
-        amrex::Real(0.0), std::min(amrex::Real(1.0), channel_draw));
+    channel_draw = rrea::kinetic::max(
+        amrex::Real(0.0), rrea::kinetic::min(amrex::Real(1.0), channel_draw));
     amrex::Real const target = channel_draw * result.total_optical_depth;
     amrex::Real cumulative = amrex::Real(0.0);
     int last_open_channel = -1;
@@ -1437,7 +1477,7 @@ struct RreaRemainingSegmentHazard {
 // This helper only selects one exponential competing hazard and resolves its
 // optical depth to the exact geometric event split.
 template <typename OpticalDepthToFraction>
-[[nodiscard]] inline RreaRemainingSegmentHazard
+[[nodiscard]] RREA_HOST_DEVICE inline RreaRemainingSegmentHazard
 RreaResolveRemainingSegmentHazard(
     std::array<amrex::Real, 3> const& channel_optical_depths,
     int channel_count,
@@ -1463,7 +1503,7 @@ RreaResolveRemainingSegmentHazard(
     return result;
 }
 
-[[nodiscard]] inline amrex::Real RreaKineticEnergyEvFromProperVelocity(
+[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaKineticEnergyEvFromProperVelocity(
     amrex::Real ux,
     amrex::Real uy,
     amrex::Real uz) noexcept
@@ -1479,7 +1519,7 @@ RreaResolveRemainingSegmentHazard(
 
 // Work in eV for one piece of an RZ chord.  charge_sign is -1 for electrons
 // and +1 for positrons; volts times elementary-charge units map directly to eV.
-[[nodiscard]] inline amrex::Real RreaFieldWorkIncrementEv(
+[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaFieldWorkIncrementEv(
     amrex::Real charge_sign,
     amrex::Real er_v_per_m,
     amrex::Real ez_v_per_m,
@@ -1496,16 +1536,16 @@ RreaResolveRemainingSegmentHazard(
 // A tracked brems final-state CDF is authoritative through its physical hard
 // tip.  Clamp only roundoff beyond the parent's kinetic energy; a sub-cutoff
 // charged survivor is handled by the normal demotion/annihilation path.
-[[nodiscard]] inline amrex::Real RreaClampTrackedBremsPhotonEnergy(
+[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaClampTrackedBremsPhotonEnergy(
     amrex::Real sampled_photon_energy_eV,
     amrex::Real parent_kinetic_energy_eV) noexcept
 {
-    return std::min(
-        std::max(sampled_photon_energy_eV, amrex::Real(0.0)),
-        std::max(parent_kinetic_energy_eV, amrex::Real(0.0)));
+    return rrea::kinetic::min(
+        rrea::kinetic::max(sampled_photon_energy_eV, amrex::Real(0.0)),
+        rrea::kinetic::max(parent_kinetic_energy_eV, amrex::Real(0.0)));
 }
 
-[[nodiscard]] inline bool RreaElectronHardBremsChannelOpen(
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaElectronHardBremsChannelOpen(
     amrex::Real parent_kinetic_energy_eV,
     amrex::Real photon_cutoff_eV) noexcept
 {
@@ -1521,7 +1561,7 @@ struct RreaBremsEnergyDisposition {
     bool commit_photon = false;
 };
 
-[[nodiscard]] inline RreaBremsEnergyDisposition
+[[nodiscard]] RREA_HOST_DEVICE inline RreaBremsEnergyDisposition
 RreaClassifyBremsEnergyDisposition(
     amrex::Real parent_kinetic_energy_eV,
     amrex::Real sampled_photon_energy_eV,
@@ -1530,9 +1570,9 @@ RreaClassifyBremsEnergyDisposition(
     RreaBremsEnergyDisposition result;
     result.photon_energy_eV = RreaClampTrackedBremsPhotonEnergy(
         sampled_photon_energy_eV, parent_kinetic_energy_eV);
-    result.parent_energy_after_eV = std::max(
+    result.parent_energy_after_eV = rrea::kinetic::max(
         amrex::Real(0.0),
-        std::max(parent_kinetic_energy_eV, amrex::Real(0.0))
+        rrea::kinetic::max(parent_kinetic_energy_eV, amrex::Real(0.0))
             - result.photon_energy_eV);
     bool const tracked_photon =
         std::isfinite(static_cast<double>(photon_cutoff_eV))
@@ -1567,7 +1607,7 @@ struct RreaParticleInteractionConfig {
     std::uint64_t rng_seed = 0;
 };
 
-[[nodiscard]] inline bool RreaTransportSubcycleControlsValid(
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaTransportSubcycleControlsValid(
     RreaParticleInteractionConfig const& config,
     bool require_strict_guards = true) noexcept
 {

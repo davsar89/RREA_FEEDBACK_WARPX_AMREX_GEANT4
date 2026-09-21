@@ -227,14 +227,12 @@ void exercise_ion_pair_partition()
         {0.4, 1.0, 0.5},   // clamped to [0.4, 0.85]
         {0.9, 0.95, 2.0},  // outside the segment once clamped: must be skipped
     };
-    auto stopping = [](amrex::Real density_ratio) {
-        return amrex::Real(1.0e5) * density_ratio;
-    };
+    amrex::Real const stopping_stp = amrex::Real(1.0e5);
     double emitted_fraction[2] = {0.0, 0.0};
     double emitted_weight[2] = {0.0, 0.0};
     int emits = 0;
     RreaPartitionContinuousIonPairs(
-        intervals, 2.0, 0.25, 0.85, 6.0e4, 7.5e4, 100.0, 34.0, stopping,
+        intervals, 2.0, 0.25, 0.85, 6.0e4, 7.5e4, 100.0, 34.0, stopping_stp,
         [&](amrex::Real midpoint_fraction, amrex::Real pair_weight) {
             require(emits < 2, "partition emitted more intervals than overlap");
             emitted_fraction[emits] = midpoint_fraction;
@@ -258,13 +256,13 @@ void exercise_ion_pair_partition()
     // A closed segment emits nothing; a sub-unity W_air divides by the 1.0
     // floor rather than amplifying the pair weight.
     RreaPartitionContinuousIonPairs(
-        intervals, 2.0, 0.25, 0.85, 0.0, 7.5e4, 100.0, 34.0, stopping,
+        intervals, 2.0, 0.25, 0.85, 0.0, 7.5e4, 100.0, 34.0, stopping_stp,
         [&](amrex::Real, amrex::Real) {
             require(false, "zero segment loss must not emit ion pairs");
         });
     double floored_weight = 0.0;
     RreaPartitionContinuousIonPairs(
-        intervals, 2.0, 0.25, 0.4, 3.0e4, 3.0e4, 100.0, 0.5, stopping,
+        intervals, 2.0, 0.25, 0.4, 3.0e4, 3.0e4, 100.0, 0.5, stopping_stp,
         [&](amrex::Real, amrex::Real pair_weight) {
             floored_weight = pair_weight;
         });
@@ -416,7 +414,7 @@ void exercise_charged_field_half_kick()
     RreaPathFieldSubRange drain;
     drain.work_eV = -1.0e7;
     double e3 = 1.0e5, bx = 0.0, by = 0.0, bz = 1.0;
-    RreaApplyChargedFieldHalfKick(drain, 1.0e-12, -1.0, e3, bx, by, bz);
+    (void)RreaApplyChargedFieldHalfKick(drain, 1.0e-12, -1.0, e3, bx, by, bz);
     require(e3 == 0.0, "kinetic energy is floored at zero, never negative");
 
     // Charge sign reverses the impulse: a positron turns the other way.
@@ -424,8 +422,8 @@ void exercise_charged_field_half_kick()
     turn.avg_ey_v_per_m = 5.0e6;
     double ee = 3.0e6, ex_ = 0.0, ey_ = 0.0, ez_ = 1.0;
     double pe = 3.0e6, px = 0.0, py = 0.0, pz = 1.0;
-    RreaApplyChargedFieldHalfKick(turn, 1.0e-9, -1.0, ee, ex_, ey_, ez_);
-    RreaApplyChargedFieldHalfKick(turn, 1.0e-9, +1.0, pe, px, py, pz);
+    (void)RreaApplyChargedFieldHalfKick(turn, 1.0e-9, -1.0, ee, ex_, ey_, ez_);
+    (void)RreaApplyChargedFieldHalfKick(turn, 1.0e-9, +1.0, pe, px, py, pz);
     rrea::smoke::require_close_rel(ey_, -py, 1.0e-14,
         "opposite charge sign turns the opposite way");
 }

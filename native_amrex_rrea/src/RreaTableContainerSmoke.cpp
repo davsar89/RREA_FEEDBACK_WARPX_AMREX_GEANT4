@@ -1,3 +1,4 @@
+#include "rrea/RreaGpuSmoke.H"
 // RREATBL container reader: build a container in the build tree, read it back.
 //
 // The packer (scripts/rrea_table_pack.py) is the writer; this pins the reader
@@ -6,6 +7,7 @@
 // name-based column lookup, the un-shuffle, and every header refusal.
 
 #include "rrea/RreaTableContainer.H"
+#include "RreaCheckpointJson.H"
 
 #include <AMReX.H>
 #include <AMReX_Print.H>
@@ -93,6 +95,27 @@ std::string build(std::string const& header_json, std::string const& payload_pla
 
 void run_smoke()
 {
+    std::string const json = R"({"value":"a\"b\\c","empty":""})";
+    require(
+        rrea::warpx::json_string_value(json, "value") == "a\"b\\c",
+        "shared JSON reader decoded escapes incorrectly");
+    require(
+        rrea::warpx::json_has_key(json, "empty")
+            && rrea::warpx::json_string_value(json, "empty").empty(),
+        "shared JSON reader rejected an empty checkpoint string");
+    require(
+        rrea::warpx::json_string_value(json, "missing").empty(),
+        "checkpoint JSON adapter accepted a missing string");
+    require(
+        rrea::warpx::json_string_value(R"({"value":42})", "value").empty(),
+        "checkpoint JSON adapter accepted a non-string value");
+    require(
+        rrea::warpx::json_string_value(R"({"value":"unterminated})", "value").empty(),
+        "checkpoint JSON adapter accepted an unterminated string");
+    require_throws(
+        [&]() { (void)rrea::json_text::value(json, "missing", "smoke"); },
+        "shared JSON reader did not report a missing string");
+
     namespace fs = std::filesystem;
     fs::path const dir = fs::temp_directory_path() / "rrea_table_container_smoke";
     fs::create_directories(dir);
@@ -209,7 +232,7 @@ void run_smoke()
 
 int main(int argc, char** argv)
 {
-    amrex::Initialize(argc, argv);
+    rrea::smoke::InitializeAmrexSmoke(argc, argv);
     int result = 0;
     try {
         run_smoke();

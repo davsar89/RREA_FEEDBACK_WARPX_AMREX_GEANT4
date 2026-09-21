@@ -77,6 +77,10 @@ software engineer:
   subset are not substitutes for compiling the production overlay locally.
   This catches ordinary errors cheaply, keeps diagnosis local and simple, and
   avoids wasting the shared compute allocation.
+- At every performance-round close, refresh Table 1 and the round table in
+  the architecture TeX guide, rebuild and visually check the PDF. Table 1 must
+  show the latest retained measurements; label unremeasured configurations as
+  historical and never present mixed code versions as current-code scaling.
 - Local compilation may use at most 12 concurrent CPU jobs/threads. Do not
   derive build parallelism from the logical-CPU count; simultaneous
   multithreading does not justify making the laptop unresponsive. Prefer fewer

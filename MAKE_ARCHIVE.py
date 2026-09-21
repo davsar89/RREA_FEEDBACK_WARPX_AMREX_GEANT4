@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Archive this project, skipping generated simulation output.
 
-Everything git tracks, minus files above a size cut, minus the derived trees
-(build output, captures, renders, bundles).  The point is an archive you can
-mail or drop in a backup: source, decks, docs, configs, and the small data
-bundles that make a run reproducible -- not gigabytes of frames.
+Every tracked regular file, minus files above a size cut and generated-output
+trees. External submodule source is not
+copied; ``.gitmodules`` records its fork URLs, and a Git clone also
+checks out the exact gitlinks. The result contains source, decks, docs,
+configs, and the small data bundles that make a run reproducible -- not
+gigabytes of frames.
 
     python MAKE_ARCHIVE.py --review              # complete review archive
     python MAKE_ARCHIVE.py                       # compact tracked-source archive

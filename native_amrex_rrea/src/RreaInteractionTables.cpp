@@ -30,110 +30,22 @@ namespace rrea {
 
 
 namespace {
+using namespace kinetic_tables;
 
-constexpr amrex::Real kElectronRestEnergyEv = amrex::Real(rrea::me_c2_eV);
-constexpr amrex::Real kPairNuclearThresholdEv = amrex::Real(2.0) * kElectronRestEnergyEv;
-constexpr amrex::Real kPairTripletThresholdEv = amrex::Real(4.0) * kElectronRestEnergyEv;
-constexpr amrex::Real kTwoPi = amrex::Real(6.283185307179586476925286766559);
 constexpr char kOption4GsBranch[] = "goudsmit_saunderson_option4";
 constexpr char kOption4GsModel[] = "G4GoudsmitSaundersonMscModel";
 constexpr char kOption4WentzelBranch[] = "wentzel_vi_option4";
 constexpr char kOption4WentzelModel[] = "G4WentzelVIModel";
 
-amrex::Real clamp_unit(amrex::Real value)
-{
-    if (!std::isfinite(static_cast<double>(value))) {
-        return amrex::Real(0.5);
-    }
-    return std::max(amrex::Real(0.0), std::min(amrex::Real(1.0), value));
-}
 
-amrex::Real wrap_unit_interval(amrex::Real value)
-{
-    if (!std::isfinite(static_cast<double>(value))) {
-        return amrex::Real(0.0);
-    }
-    value = value - std::floor(value);
-    if (value < amrex::Real(0.0)) {
-        value += amrex::Real(1.0);
-    }
-    return value;
-}
 
-amrex::Real sample_annihilation_photon_energy_fraction(
-    amrex::Real gamma,
-    amrex::Real draw_energy,
-    amrex::Real draw_accept)
-{
-    // Exact Heitler spectrum. The support uses the CM beta; using the lab beta
-    // admits kinematically impossible draws. The nonconstant rejection kernel
-    // is required in addition to the 1/eps proposal:
-    //   f(eps) ~ (1/eps) * g(eps),  g(eps) = 1 + 2g/(g+1)^2 - eps
-    //                                        - 1/((g+1)^2 eps)
-    // over the physical support eps in [.5(1-b_cm), .5(1+b_cm)],
-    // b_cm = sqrt((g-1)/(g+1)), by deterministic bisection on the analytic
-    // antiderivative F(eps) = a ln eps - eps + 1/((g+1)^2 eps),
-    // a = 1 + 2g/(g+1)^2.  Only draw_energy is consumed; draw_accept is
-    // retained for RNG-stream layout compatibility.
-    amrex::ignore_unused(draw_accept);
-    if (gamma <= amrex::Real(1.0 + 1.0e-12)) {
-        return amrex::Real(0.5);
-    }
-    amrex::Real const beta_cm = std::sqrt(std::max(
-        amrex::Real(0.0),
-        (gamma - amrex::Real(1.0)) / (gamma + amrex::Real(1.0))));
-    amrex::Real const eps_min = amrex::Real(0.5) * (amrex::Real(1.0) - beta_cm);
-    amrex::Real const eps_max = amrex::Real(0.5) * (amrex::Real(1.0) + beta_cm);
-    amrex::Real const u = clamp_unit(draw_energy);
-    amrex::Real const gp1 = gamma + amrex::Real(1.0);
-    amrex::Real const a = amrex::Real(1.0) + amrex::Real(2.0) * gamma / (gp1 * gp1);
-    auto antiderivative = [a, gp1](amrex::Real e) {
-        return a * std::log(e) - e + amrex::Real(1.0) / (gp1 * gp1 * e);
-    };
-    amrex::Real const f_lo = antiderivative(eps_min);
-    amrex::Real const f_hi = antiderivative(eps_max);
-    amrex::Real const span = f_hi - f_lo;
-    if (!(span > amrex::Real(0.0))) {
-        return amrex::Real(0.5);
-    }
-    amrex::Real const target = f_lo + u * span;
-    amrex::Real lo = eps_min;
-    amrex::Real hi = eps_max;
-    for (int iter = 0; iter < 64; ++iter) {
-        amrex::Real const mid = amrex::Real(0.5) * (lo + hi);
-        if (antiderivative(mid) < target) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    return std::max(eps_min, std::min(eps_max, amrex::Real(0.5) * (lo + hi)));
-}
 
-amrex::Real mean_free_path_from_inverse_length(amrex::Real inverse_length_per_m)
-{
-    if (!std::isfinite(static_cast<double>(inverse_length_per_m))
-        || inverse_length_per_m < amrex::Real(0.0)) {
-        amrex::Abort("RREA process inverse length must be finite and nonnegative");
-    }
-    return inverse_length_per_m > amrex::Real(0.0)
-        ? amrex::Real(1.0) / inverse_length_per_m
-        : amrex::Real(1.0e99);
-}
 
-void normalize_local_direction(amrex::Real& x, amrex::Real& y, amrex::Real& z)
-{
-    amrex::Real const norm = std::sqrt(x * x + y * y + z * z);
-    if (norm <= amrex::Real(0.0) || !std::isfinite(static_cast<double>(norm))) {
-        x = amrex::Real(0.0);
-        y = amrex::Real(0.0);
-        z = amrex::Real(1.0);
-        return;
-    }
-    x /= norm;
-    y /= norm;
-    z /= norm;
-}
+
+
+
+
+
 
 using rrea::csv_text::split_csv_line;
 using rrea::csv_text::trim;
@@ -513,14 +425,6 @@ RreaInteractionTable load_table(
         throw std::runtime_error(
             "Interaction table extrapolation must be 'forbidden': " + table.name);
     }
-    if (table.interpolation != "loglog_linear"
-        && table.interpolation != "loglog_positive_with_zero_threshold"
-        && table.interpolation != "logx_linear"
-        && table.interpolation != "linear") {
-        throw std::runtime_error(
-            "Unsupported interaction-table interpolation '" + table.interpolation
-            + "' for " + table.name);
-    }
     bool const allow_duplicate_energy =
         table.name == "photon_interaction_mfp_air"
         || json_bool_or_default(object, "allow_duplicate_x", false);
@@ -563,6 +467,7 @@ RreaInteractionTable load_table(
             }
         }
     }
+    table.Finalize();
     return table;
 }
 
@@ -631,31 +536,7 @@ amrex::Vector<RreaConditionalCdfGroup> load_conditional_cdf(
 // --- GS / Wentzel elastic table loaders and samplers -------------------------
 
 // Strict semi-log-x interpolation for the elastic MFP tables.
-amrex::Real interp_semilogx_strict(
-    amrex::Vector<amrex::Real> const& x,
-    amrex::Vector<amrex::Real> const& y,
-    amrex::Real q)
-{
-    if (x.size() < 2) {
-        return y.empty() ? amrex::Real(0.0) : y.front();
-    }
-    if (!std::isfinite(static_cast<double>(q)) || q < x.front() || q > x.back()) {
-        amrex::Abort("RREA elastic-table query is outside its inclusive energy range");
-    }
-    if (q == x.front()) return y.front();
-    if (q == x.back()) return y.back();
-    auto const upper = std::lower_bound(x.begin(), x.end(), q);
-    std::size_t const hi = static_cast<std::size_t>(std::distance(x.begin(), upper));
-    std::size_t const lo = hi - 1U;
-    // Node-exact fast path (every other interpolator here has one).  Without
-    // it a query at the nextafter side of a sub-ulp anchor pair (the exact
-    // 1e8 GS/Wentzel transition rows in the elastic tables) divides by a
-    // zero log-segment width because log(1e8) and log(nextafter(1e8)) are the
-    // same double.
-    if (x[hi] == q) return y[hi];
-    amrex::Real const t = (std::log(q) - std::log(x[lo])) / (std::log(x[hi]) - std::log(x[lo]));
-    return y[lo] + t * (y[hi] - y[lo]);
-}
+
 
 RreaElasticMfpTable load_elastic_mfp_table(
     std::filesystem::path const& config_dir, std::string const& object)
@@ -813,102 +694,6 @@ void require_scattering_table_contract(
     }
 }
 
-// Bracket q in a sorted grid; returns lower index and log-fraction to next node.
-void log_bracket(amrex::Vector<amrex::Real> const& g, amrex::Real q, int& i, amrex::Real& frac)
-{
-    int const last = static_cast<int>(g.size()) - 1;
-    if (!std::isfinite(static_cast<double>(q)) || q < g[0] || q > g[last]) {
-        amrex::Abort("RREA elastic-angle query is outside its inclusive tabulated range");
-    }
-    if (q == g[0]) { i = 0; frac = amrex::Real(0.0); return; }
-    if (q == g[last]) { i = last - 1; frac = amrex::Real(1.0); return; }
-    int lo = 0, hi = last;
-    while (hi - lo > 1) { int const m = (lo + hi) / 2; if (g[m] <= q) lo = m; else hi = m; }
-    i = lo;
-    amrex::Real const log_lo = std::log(g[lo]);
-    amrex::Real const log_hi = std::log(g[hi]);
-    if (log_hi == log_lo) {
-        // Sub-ulp bracket (duplicated-edge/nextafter anchor rows): the only
-        // representable queries inside it are its endpoints.
-        frac = (q == g[lo]) ? amrex::Real(0.0) : amrex::Real(1.0);
-        return;
-    }
-    frac = (std::log(q) - log_lo) / (log_hi - log_lo);
-}
-
-// Sample cos(theta) from the 2D GS inverse CDF: bilinear in (log E, log n) of
-// log(one_minus_cos) at fixed u-nodes, then linear in cos(theta) across u.
-amrex::Real sample_gs_angle_cos(
-    RreaGsAngleTable const& t, amrex::Real energy_eV, amrex::Real path_n, amrex::Real u)
-{
-    int const np = static_cast<int>(t.path_n.size());
-    int const nu = static_cast<int>(t.cdf_u.size());
-    int ie = 0, ip = 0;
-    amrex::Real te = 0.0, tn = 0.0;
-    log_bracket(t.energy_eV, energy_eV, ie, te);
-    log_bracket(t.path_n, path_n, ip, tn);
-    auto cos_at_node = [&](int iu) -> amrex::Real {
-        auto val = [&](int e_i, int p_i) -> amrex::Real {
-            return t.one_minus_cos[(static_cast<std::size_t>(e_i) * np + p_i) * nu + iu];
-        };
-        amrex::Real const la = std::log(val(ie, ip));
-        amrex::Real const lb = std::log(val(ie + 1, ip));
-        amrex::Real const lc = std::log(val(ie, ip + 1));
-        amrex::Real const ld = std::log(val(ie + 1, ip + 1));
-        amrex::Real const lx = (1 - te) * (1 - tn) * la + te * (1 - tn) * lb
-                             + (1 - te) * tn * lc + te * tn * ld;
-        return amrex::Real(1.0) - std::exp(lx);
-    };
-    // u nodes 0 and nu-1 are hard bounds, not
-    // samples -- every one of the table's (E, n) groups stores exactly
-    // one_minus_cos = 2.0 at u = 0 and 1e-15 at u = 1.  Interpolating linearly
-    // in cos(theta) from the u = 0 bound smeared a full backward hemisphere
-    // across the whole first bin (width 1/256), and because that bound is 2.0
-    // at every path length the resulting deflection did not scale with n: it
-    // was ~99 percent of the mean deflection at 7.5 MeV and identical for a
-    // long chord and a short one.  Splitting one interval into k pieces then
-    // multiplied the scattering by ~k, so halving the timestep roughly doubled
-    // the elastic deflection and collapsed the avalanche multiplication.
-    //
-    // The interior nodes are well behaved (mean deflection scales as n^1.05 to
-    // n^1.14, i.e. diffusive) and the resolved tail follows one_minus_cos ~ 1/u,
-    // so interpolate log(one_minus_cos) against log(u) over interior nodes only
-    // -- matching the log treatment this function already uses on the E and n
-    // axes -- and continue that power law below the first interior node instead
-    // of reaching for the 2.0 bound.  The bound is still enforced as a clamp.
-    auto one_minus_cos_at = [&](int iu) -> amrex::Real {
-        return std::max(amrex::Real(1.0) - cos_at_node(iu),
-                        std::numeric_limits<amrex::Real>::min());
-    };
-    int const first = 1;          // first interior node
-    int const last = nu - 2;      // last interior node
-    amrex::Real one_minus_cos;
-    if (last <= first) {
-        one_minus_cos = one_minus_cos_at(first);
-    } else if (u <= t.cdf_u[first]) {
-        // Extreme tail: continue the resolved power law rather than the bound.
-        amrex::Real const d1 = one_minus_cos_at(first);
-        amrex::Real const d2 = one_minus_cos_at(first + 1);
-        amrex::Real const u1 = t.cdf_u[first];
-        amrex::Real const u2 = t.cdf_u[first + 1];
-        amrex::Real const slope = std::log(d2 / d1) / std::log(u2 / u1);
-        amrex::Real const u_eff = std::max(u, u1 * amrex::Real(1.0e-6));
-        one_minus_cos = d1 * std::exp(slope * std::log(u_eff / u1));
-    } else if (u >= t.cdf_u[last]) {
-        one_minus_cos = one_minus_cos_at(last);
-    } else {
-        int lo = first, hi = last;
-        while (hi - lo > 1) { int const m = (lo + hi) / 2; if (t.cdf_u[m] <= u) lo = m; else hi = m; }
-        amrex::Real const d0 = one_minus_cos_at(lo);
-        amrex::Real const d1 = one_minus_cos_at(hi);
-        amrex::Real const fu =
-            std::log(u / t.cdf_u[lo]) / std::log(t.cdf_u[hi] / t.cdf_u[lo]);
-        one_minus_cos = d0 * std::exp(fu * std::log(d1 / d0));
-    }
-    amrex::Real const cos_val = amrex::Real(1.0)
-        - std::min(amrex::Real(2.0), one_minus_cos);
-    return std::min(amrex::Real(1.0), std::max(amrex::Real(-1.0), cos_val));
-}
 
 amrex::Vector<RreaPhotoelectricSubshellCdfGroup> load_photoelectric_subshell_cdf(
     std::filesystem::path const& config_dir,
@@ -1008,127 +793,13 @@ amrex::Vector<RreaPhotoelectricSubshellCdfGroup> load_photoelectric_subshell_cdf
 
 // Shared inverse-CDF primitive under the brems-quantile, Moller and Bhabha
 // samplers.  CONVENTION THAT MUST NOT BE CONFUSED WITH GS: here the u = 0 and
-// u = 1 nodes ARE data -- the exact kinematic endpoints of each conditional
-// spectrum (brems: k_cut/E and ~1; Moller: T_cut and E/2; Bhabha: T_cut and
-// E) -- and are interpolated like any interior node.  The GS angle table is
+// u = 1 nodes ARE data: empirical brems extrema, or the analytic Moller/Bhabha
+// kinematic limits. They are interpolated like any interior node. The GS angle table is
 // the opposite (its endpoints are BOUNDS, clamped, never interpolated;
 // see sample_gs_angle_cos).
-amrex::Real sample_conditional_cdf(
-    amrex::Vector<RreaConditionalCdfGroup> const& groups,
-    amrex::Real primary_energy_eV,
-    amrex::Real cdf_u,
-    bool log_interp)
-{
-    if (groups.empty()) {
-        amrex::Abort("RREA conditional CDF table is not loaded");
-    }
-    cdf_u = std::max(amrex::Real(0.0), std::min(amrex::Real(1.0), cdf_u));
 
-    auto const sample_group = [cdf_u](RreaConditionalCdfGroup const& group) {
-        auto const upper = std::lower_bound(group.cdf_u.begin(), group.cdf_u.end(), cdf_u);
-        if (upper == group.cdf_u.begin()) {
-            return group.values.front();
-        }
-        if (upper == group.cdf_u.end()) {
-            return group.values.back();
-        }
-        std::size_t const hi =
-            static_cast<std::size_t>(std::distance(group.cdf_u.begin(), upper));
-        std::size_t const lo = hi - 1U;
-        amrex::Real const denom = group.cdf_u[hi] - group.cdf_u[lo];
-        amrex::Real const t = denom > amrex::Real(0.0)
-            ? (cdf_u - group.cdf_u[lo]) / denom
-            : amrex::Real(0.0);
-        return group.values[lo] + t * (group.values[hi] - group.values[lo]);
-    };
 
-    if (!std::isfinite(static_cast<double>(primary_energy_eV))
-        || primary_energy_eV < groups.front().primary_energy_eV
-        || primary_energy_eV > groups.back().primary_energy_eV) {
-        std::ostringstream message;
-        message << "RREA conditional-CDF primary energy " << std::setprecision(17)
-                << primary_energy_eV << " eV is outside the inclusive range ["
-                << groups.front().primary_energy_eV << ", "
-                << groups.back().primary_energy_eV
-                << "] eV; endpoint clamping is forbidden";
-        amrex::Abort(message.str());
-    }
-    if (primary_energy_eV == groups.front().primary_energy_eV) {
-        return sample_group(groups.front());
-    }
-    if (primary_energy_eV == groups.back().primary_energy_eV) {
-        return sample_group(groups.back());
-    }
 
-    auto const upper = std::lower_bound(
-        groups.begin(),
-        groups.end(),
-        primary_energy_eV,
-        [](RreaConditionalCdfGroup const& group, amrex::Real energy) {
-            return group.primary_energy_eV < energy;
-        });
-    if (upper == groups.begin()) {
-        return sample_group(*upper);
-    }
-    if (upper == groups.end()) {
-        return sample_group(groups.back());
-    }
-    std::size_t const hi = static_cast<std::size_t>(std::distance(groups.begin(), upper));
-    std::size_t const lo = hi - 1U;
-    if (groups[hi].primary_energy_eV == primary_energy_eV) {
-        return sample_group(groups[hi]);
-    }
-    amrex::Real const y0 = sample_group(groups[lo]);
-    amrex::Real const y1 = sample_group(groups[hi]);
-    amrex::Real const t =
-        (std::log(primary_energy_eV) - std::log(groups[lo].primary_energy_eV))
-        / (std::log(groups[hi].primary_energy_eV) - std::log(groups[lo].primary_energy_eV));
-    if (log_interp && y0 > amrex::Real(0.0) && y1 > amrex::Real(0.0)) {
-        return std::exp(std::log(y0) + t * (std::log(y1) - std::log(y0)));
-    }
-    return y0 + t * (y1 - y0);
-}
-
-amrex::Real mean_conditional_cdf(
-    amrex::Vector<RreaConditionalCdfGroup> const& groups,
-    amrex::Real primary_energy_eV)
-{
-    auto group_mean = [](RreaConditionalCdfGroup const& group) {
-        amrex::Real mean = group.cdf_u.front() * group.values.front();
-        for (std::size_t i = 1; i < group.cdf_u.size(); ++i) {
-            mean += amrex::Real(0.5)
-                * (group.values[i - 1] + group.values[i])
-                * (group.cdf_u[i] - group.cdf_u[i - 1]);
-        }
-        mean += (amrex::Real(1.0) - group.cdf_u.back())
-            * group.values.back();
-        return mean;
-    };
-    if (groups.empty()
-        || primary_energy_eV < groups.front().primary_energy_eV
-        || primary_energy_eV > groups.back().primary_energy_eV) {
-        amrex::Abort("RREA conditional-CDF mean query is outside its range");
-    }
-    auto const upper = std::lower_bound(
-        groups.begin(), groups.end(), primary_energy_eV,
-        [](RreaConditionalCdfGroup const& group, amrex::Real energy) {
-            return group.primary_energy_eV < energy;
-        });
-    if (upper == groups.begin()) return group_mean(*upper);
-    if (upper == groups.end()) return group_mean(groups.back());
-    if (upper->primary_energy_eV == primary_energy_eV) return group_mean(*upper);
-    std::size_t const hi = static_cast<std::size_t>(std::distance(groups.begin(), upper));
-    std::size_t const lo = hi - 1U;
-    amrex::Real const y0 = group_mean(groups[lo]);
-    amrex::Real const y1 = group_mean(groups[hi]);
-    amrex::Real const t =
-        (std::log(primary_energy_eV) - std::log(groups[lo].primary_energy_eV))
-        / (std::log(groups[hi].primary_energy_eV)
-           - std::log(groups[lo].primary_energy_eV));
-    return y0 > amrex::Real(0.0) && y1 > amrex::Real(0.0)
-        ? std::exp(std::log(y0) + t * (std::log(y1) - std::log(y0)))
-        : y0 + t * (y1 - y0);
-}
 
 RreaPhotonChannel parse_pair_channel(std::string const& value)
 {
@@ -1346,7 +1017,7 @@ amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
     }
     // Index vs binary, two separate files: the index's blocks must tile the
     // payload the binary header declares -- contiguous, no overlap, no gap, and
-    // ending exactly on record_count.  A short or double-counted campaign fails
+    // ending exactly on record_count.  A short or duplicate payload fails
     // here, which the per-block offset arithmetic above cannot see.
     std::sort(occupied_record_ranges.begin(), occupied_record_ranges.end());
     std::uint64_t next_record = 0U;
@@ -1392,158 +1063,9 @@ amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
 
 }  // namespace
 
-bool RreaPairChannelHasPhaseSpace(
-    amrex::Real photon_energy_eV,
-    RreaPhotonChannel channel) noexcept
-{
-    amrex::Real const threshold = channel == RreaPhotonChannel::PairTriplet
-        ? kPairTripletThresholdEv : kPairNuclearThresholdEv;
-    return std::isfinite(static_cast<double>(photon_energy_eV))
-        && photon_energy_eV > threshold;
-}
 
-RreaPairFinalState BuildRreaPairEmpiricalFinalState(
-    RreaPairEmpiricalRecord const& record,
-    amrex::Real photon_energy_eV,
-    RreaPhotonChannel channel,
-    amrex::Real draw_pair_azimuth)
-{
-    RreaPairFinalState state;
-    state.channel = channel;
-    bool const triplet = channel == RreaPhotonChannel::PairTriplet;
-    bool const nuclear = channel == RreaPhotonChannel::PairNuclear;
-    if ((!triplet && !nuclear) || record.channel != channel
-        || !RreaPairChannelHasPhaseSpace(photon_energy_eV, channel)) {
-        return state;
-    }
 
-    int electron_slot = -1;
-    int positron_slot = -1;
-    int recoil_slot = -1;
-    for (int slot = 0; slot < record.lepton_count; ++slot) {
-        if (record.particles[slot].pdg == -11) {
-            positron_slot = slot;
-        } else if (record.particles[slot].pdg == 11) {
-            if (electron_slot < 0) {
-                electron_slot = slot;
-            } else {
-                recoil_slot = slot;
-            }
-        }
-    }
-    if (electron_slot < 0 || positron_slot < 0 || (triplet && recoil_slot < 0)) {
-        amrex::Abort("schema-6 selected pair record has invalid lepton topology");
-    }
 
-    amrex::Real const available_kinetic_eV =
-        photon_energy_eV - amrex::Real(2.0) * kElectronRestEnergyEv;
-    amrex::Real const rotation = kTwoPi * clamp_unit(draw_pair_azimuth);
-    amrex::Real const cos_rotation = std::cos(rotation);
-    amrex::Real const sin_rotation = std::sin(rotation);
-    auto rotated_direction = [&] (
-        RreaPairEmpiricalParticle const& particle,
-        amrex::Real& x,
-        amrex::Real& y,
-        amrex::Real& z) {
-        x = cos_rotation * particle.dir_x - sin_rotation * particle.dir_y;
-        y = sin_rotation * particle.dir_x + cos_rotation * particle.dir_y;
-        z = particle.dir_z;
-        normalize_local_direction(x, y, z);
-    };
-
-    state.valid = true;
-    state.electron_energy_eV = available_kinetic_eV
-        * record.particles[electron_slot].kinetic_fraction;
-    state.positron_energy_eV = available_kinetic_eV
-        * record.particles[positron_slot].kinetic_fraction;
-    rotated_direction(
-        record.particles[electron_slot], state.electron_dir_x,
-        state.electron_dir_y, state.electron_dir_z);
-    rotated_direction(
-        record.particles[positron_slot], state.positron_dir_x,
-        state.positron_dir_y, state.positron_dir_z);
-    if (triplet) {
-        state.creates_target_ion = true;
-        state.has_recoil_electron = true;
-        state.recoil_electron_energy_eV = available_kinetic_eV
-            * record.particles[recoil_slot].kinetic_fraction;
-        rotated_direction(
-            record.particles[recoil_slot], state.recoil_dir_x,
-            state.recoil_dir_y, state.recoil_dir_z);
-    }
-
-    amrex::Real const tolerance = amrex::Real(64.0)
-        * std::numeric_limits<amrex::Real>::epsilon()
-        * std::max(amrex::Real(1.0), available_kinetic_eV);
-    auto explicit_sum = [&]() {
-        return state.electron_energy_eV + state.positron_energy_eV
-            + state.recoil_electron_energy_eV;
-    };
-    amrex::Real explicit_kinetic_eV = explicit_sum();
-    if (!std::isfinite(static_cast<double>(explicit_kinetic_eV))
-        || state.electron_energy_eV < amrex::Real(0.0)
-        || state.positron_energy_eV < amrex::Real(0.0)
-        || state.recoil_electron_energy_eV < amrex::Real(0.0)) {
-        amrex::Abort("schema-6 pair final-state record produced a negative/nonfinite energy");
-    }
-    if (explicit_kinetic_eV > available_kinetic_eV) {
-        if (explicit_kinetic_eV - available_kinetic_eV > tolerance) {
-            amrex::Abort("schema-6 pair final-state record failed energy closure");
-        }
-        amrex::Real const scale = available_kinetic_eV / explicit_kinetic_eV;
-        state.electron_energy_eV *= scale;
-        state.positron_energy_eV *= scale;
-        state.recoil_electron_energy_eV *= scale;
-        explicit_kinetic_eV = explicit_sum();
-    }
-    state.local_deposit_energy_eV = available_kinetic_eV - explicit_kinetic_eV;
-    auto reduce_largest = [&] (amrex::Real correction) {
-        std::array<amrex::Real*, 3> energies{{
-            &state.electron_energy_eV,
-            &state.positron_energy_eV,
-            &state.recoil_electron_energy_eV,
-        }};
-        auto largest = std::max_element(
-            energies.begin(), energies.end(),
-            [](amrex::Real const* lhs, amrex::Real const* rhs) {
-                return *lhs < *rhs;
-            });
-        if (largest == energies.end() || **largest < correction) {
-            amrex::Abort("schema-6 pair final-state cannot close nonnegative remainder");
-        }
-        **largest -= correction;
-    };
-    if (state.local_deposit_energy_eV < amrex::Real(0.0)) {
-        amrex::Real const correction = -state.local_deposit_energy_eV;
-        if (correction > tolerance) {
-            amrex::Abort("schema-6 pair final-state exact remainder is negative");
-        }
-        reduce_largest(correction);
-        state.local_deposit_energy_eV = amrex::Real(0.0);
-    }
-    amrex::Real accounted = explicit_sum() + state.local_deposit_energy_eV;
-    state.energy_residual_eV = available_kinetic_eV - accounted;
-    if (std::abs(state.energy_residual_eV) > tolerance) {
-        amrex::Abort("schema-6 pair final-state record failed energy closure");
-    }
-    if (state.energy_residual_eV >= amrex::Real(0.0)) {
-        state.local_deposit_energy_eV += state.energy_residual_eV;
-    } else if (state.local_deposit_energy_eV >= -state.energy_residual_eV) {
-        state.local_deposit_energy_eV += state.energy_residual_eV;
-    } else {
-        reduce_largest(-state.energy_residual_eV);
-    }
-    accounted = explicit_sum() + state.local_deposit_energy_eV;
-    if (state.electron_energy_eV < amrex::Real(0.0)
-        || state.positron_energy_eV < amrex::Real(0.0)
-        || state.recoil_electron_energy_eV < amrex::Real(0.0)
-        || state.local_deposit_energy_eV < amrex::Real(0.0)
-        || std::abs(available_kinetic_eV - accounted) > tolerance) {
-        amrex::Abort("schema-6 pair final-state nonnegative closure correction failed");
-    }
-    state.energy_residual_eV = amrex::Real(0.0);
-    return state;
-}
 
 void ValidateRreaConditionalCdfGroups(
     amrex::Vector<RreaConditionalCdfGroup> const& groups,
@@ -1600,58 +1122,40 @@ void ValidateRreaConditionalCdfGroups(
 
 amrex::Real RreaInteractionTable::Interpolate(amrex::Real energy_eV_query) const
 {
-    if (energy_eV.empty() || values.empty() || energy_eV.size() != values.size()) {
-        amrex::Abort("RREA interaction table is empty or malformed: " + name);
-    }
-    if (!std::isfinite(static_cast<double>(energy_eV_query))
-        || energy_eV_query < energy_eV.front() || energy_eV_query > energy_eV.back()) {
-        std::ostringstream message;
-        message << "RREA interaction table '" << name << "' query "
-                << std::setprecision(17) << energy_eV_query
-                << " eV is outside the certified inclusive range ["
-                << energy_eV.front() << ", " << energy_eV.back()
-                << "] eV; extrapolation/clamping is forbidden";
-        amrex::Abort(message.str());
-    }
-    auto const upper = std::lower_bound(energy_eV.begin(), energy_eV.end(), energy_eV_query);
-    if (upper == energy_eV.begin()) {
-        return values.front();
-    }
-    if (upper == energy_eV.end()) {
-        return values.back();
-    }
-    std::size_t const hi = static_cast<std::size_t>(std::distance(energy_eV.begin(), upper));
-    std::size_t const lo = hi - 1U;
-    if (energy_eV[hi] == energy_eV_query) {
-        return values[hi];
-    }
-    amrex::Real t = amrex::Real(0.0);
-    if (interpolation == "loglog_linear"
-        || interpolation == "loglog_positive_with_zero_threshold"
-        || interpolation == "logx_linear") {
-        t = (std::log(energy_eV_query) - std::log(energy_eV[lo]))
-            / (std::log(energy_eV[hi]) - std::log(energy_eV[lo]));
+    // amrex::Vector::size() is a signed amrex::Long; KineticSpan stores a
+    // std::size_t. Narrowing inside aggregate init is a hard error for nvcc.
+    auto const n = [](auto const& v) { return static_cast<std::size_t>(v.size()); };
+    return RreaInteractionTableView{mode,
+        {energy_eV.data(),n(energy_eV)}, {values.data(),n(values)},
+        {log_energy.data(),n(log_energy)}, {log_values.data(),n(log_values)}}
+        .Interpolate(energy_eV_query);
+}
+
+void RreaInteractionTable::Finalize()
+{
+    if (interpolation == "loglog_linear") {
+        mode = RreaInterpolationMode::LogLogLinear;
+    } else if (interpolation == "loglog_positive_with_zero_threshold") {
+        mode = RreaInterpolationMode::LogLogPositiveWithZeroThreshold;
+    } else if (interpolation == "logx_linear") {
+        mode = RreaInterpolationMode::LogXLinear;
     } else if (interpolation == "linear") {
-        t = (energy_eV_query - energy_eV[lo])
-            / (energy_eV[hi] - energy_eV[lo]);
+        mode = RreaInterpolationMode::Linear;
     } else {
-        amrex::Abort(
+        throw std::runtime_error(
             "Unsupported RREA interaction interpolation '" + interpolation
             + "' for table '" + name + "'");
     }
-    if (interpolation == "loglog_linear"
-        || (interpolation == "loglog_positive_with_zero_threshold"
-            && values[lo] > amrex::Real(0.0)
-            && values[hi] > amrex::Real(0.0))) {
-        if (!(values[lo] > amrex::Real(0.0)) || !(values[hi] > amrex::Real(0.0))) {
-            amrex::Abort(
-                "loglog_linear requires positive bracketing values in table '"
-                + name + "'");
-        }
-        return std::exp(std::log(values[lo])
-            + t * (std::log(values[hi]) - std::log(values[lo])));
+    if (mode == RreaInterpolationMode::Linear) {
+        return;
     }
-    return values[lo] + t * (values[hi] - values[lo]);
+    log_energy.resize(energy_eV.size());
+    log_values.resize(values.size());
+    for (std::size_t i = 0; i < energy_eV.size(); ++i) {
+        log_energy[i] = std::log(energy_eV[i]);
+        log_values[i] = values[i] > amrex::Real(0.0)
+            ? std::log(values[i]) : amrex::Real(0.0);
+    }
 }
 
 void RreaInteractionTables::Load(std::string const& config_path)
@@ -1786,7 +1290,7 @@ void RreaInteractionTables::Load(std::string const& config_path)
                 conditional_active_rate_tables.emplace(table_name, active_rate_table);
             }
             if (table_name == "electron_moller_secondary_cdf_air") {
-                // Keep the v2 sampler contract alive for shared electron-side code.
+                // Populate the electron-specific view consumed by the Moller sampler.
                 auto const& generic = conditional_cdfs.at(table_name);
                 for (auto const& group : generic) {
                     RreaMollerCdfGroup converted;
@@ -1917,10 +1421,6 @@ void RreaInteractionTables::Load(std::string const& config_path)
         throw std::runtime_error(
             "schema-6 transport configuration must explicitly enable photon feedback and positron transport");
     }
-    m_photon_feedback_enabled =
-        json_bool_or_default(text, "photon_feedback_enabled", false);
-    m_positron_transport_enabled =
-        json_bool_or_default(text, "positron_transport_enabled", false);
     m_hard_moller_secondary_threshold_eV =
         json_number_or_default(text, "hard_moller_secondary_threshold_eV", amrex::Real(0.0));
     m_brems_absolute_cutoff_eV =
@@ -2141,6 +1641,7 @@ void RreaInteractionTables::Load(std::string const& config_path)
         throw std::runtime_error(
             "schema-6 photoelectric subshell CDF must cover 1 keV through 100 GeV");
     }
+    BuildKineticStorage();
     // Mean energy carried off per discrete hard-Moller event, tabulated once on
     // the hard-Moller rate grid.  ElectronHardMollerEnergyLoss turns it into a
     // drag; doing the quadrature here keeps that accessor allocation-free in
@@ -2179,7 +1680,61 @@ void RreaInteractionTables::Load(std::string const& config_path)
                 amrex::Real(mean / static_cast<double>(samples));
         }
     }
+    // Explicit validation sensitivities warp the loaded tables ONCE, here, after
+    // every certification check has run on the pristine data, so the
+    // per-particle accessors carry no debug branch.  Production leaves the study
+    // disabled and this block is a no-op.  A mean-free-path scale enters as its
+    // reciprocal on the stored inverse length: the accessor forms 1/(sigma*rho),
+    // so dividing sigma by the factor is the same product.  Scaling the column
+    // rather than one accessor means every consumer of that rate -- the
+    // transport coefficients and the discrete-channel drag included -- sees the
+    // same scaled process.
+    auto const& sensitivity = DebugTransportSensitivityOptions();
+    if (sensitivity.enable) {
+        // Spell the element type once: a braced-init-list range needs a
+        // deducible type, and EDG will not take it from a leading explicit
+        // entry the way GCC does.
+        using ScaledColumn = std::pair<char const*, amrex::Real>;
+        ScaledColumn const scaled_columns[] = {
+            {"electron_collision_stopping_air",
+             sensitivity.electron_collision_loss},
+            {"electron_hard_moller_inverse_length_air",
+             amrex::Real(1.0) / sensitivity.hard_moller_mfp},
+            {"electron_soft_radiative_stopping_air",
+             sensitivity.soft_radiative_drag},
+            {"positron_soft_radiative_stopping_air",
+             sensitivity.soft_radiative_drag}};
+        for (auto const& [name, factor] : scaled_columns) {
+            auto& table = m_tables.at(name);
+            for (auto& value : table.values) {
+                value *= factor;
+            }
+            table.Finalize();
+        }
+        for (auto& mfp : m_electron_elastic_mfp.elastic_mfp_m_stp) {
+            mfp *= sensitivity.electron_wentzel_mfp;
+        }
+    }
+    // Bind the per-particle accessors to their tables once.  This is the only
+    // "table not loaded" check the hot path needs: after it, Require(RreaTable)
+    // is an array index.
+    static constexpr std::array<
+        char const*, static_cast<std::size_t>(RreaTable::Count)> hot_table_names{
+#define RREA_TABLE_NAME(id, table_name) table_name,
+        RREA_HOT_TABLES(RREA_TABLE_NAME)
+#undef RREA_TABLE_NAME
+    };
+    for (std::size_t i = 0; i < hot_table_names.size(); ++i) {
+        auto const it = m_tables.find(hot_table_names[i]);
+        if (it == m_tables.end()) {
+            throw std::runtime_error(
+                std::string("schema-6 bundle is missing the required transport table: ")
+                + hot_table_names[i]);
+        }
+        m_hot[i] = &it->second;
+    }
     m_loaded = true;
+    BuildKineticStorage();
 }
 
 RreaInteractionTable const& RreaInteractionTables::Require(std::string const& name) const
@@ -2198,22 +1753,7 @@ void RreaInteractionTables::RequireSchema6SamplerEnergy(
     amrex::Real energy_eV,
     bool allow_exact_zero) const
 {
-    if (allow_exact_zero && energy_eV == amrex::Real(0.0)) {
-        return;
-    }
-    if (!std::isfinite(static_cast<double>(energy_eV))
-        || !certified_range.Contains(energy_eV)) {
-        std::ostringstream message;
-        message << sampler << ": schema-6 " << species << " energy "
-                << std::setprecision(17) << energy_eV
-                << " eV is outside the certified inclusive range ["
-                << certified_range.min_eV << ", " << certified_range.max_eV
-                << "] eV; endpoint clamping and extrapolation are forbidden";
-        if (allow_exact_zero) {
-            message << " (exact zero is the only permitted physical exception)";
-        }
-        amrex::Abort(message.str());
-    }
+    return View().RequireSchema6SamplerEnergy(sampler, species, certified_range, energy_eV, allow_exact_zero);
 }
 
 amrex::Real RreaInteractionTables::ProbeTableValue(
@@ -2225,85 +1765,19 @@ amrex::Real RreaInteractionTables::ProbeTableValue(
 RreaPhotonProcessInverseLengths RreaInteractionTables::PhotonProcessInverseLengths(
     amrex::Real energy_eV, amrex::Real density_ratio) const
 {
-    if (!std::isfinite(static_cast<double>(density_ratio))
-        || density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("PhotonProcessInverseLengths density_ratio must be finite and positive");
-    }
-    if (!m_photon_certified_range.Contains(energy_eV)) {
-        std::ostringstream message;
-        message << "schema-6 photon energy " << std::setprecision(17)
-                << energy_eV << " eV is outside the certified inclusive range ["
-                << m_photon_certified_range.min_eV << ", "
-                << m_photon_certified_range.max_eV << "] eV";
-        amrex::Abort(message.str());
-    }
-    return RreaPhotonProcessInverseLengths{
-        Require("photon_compton_inverse_length_air").Interpolate(energy_eV)
-            * density_ratio,
-        Require("photon_photoelectric_inverse_length_air").Interpolate(energy_eV)
-            * density_ratio,
-        Require("photon_pair_nuclear_inverse_length_air").Interpolate(energy_eV)
-            * density_ratio,
-        Require("photon_pair_triplet_inverse_length_air").Interpolate(energy_eV)
-            * density_ratio};
+    return View().PhotonProcessInverseLengths(energy_eV, density_ratio);
 }
 
 RreaElectronTransportCoefficients RreaInteractionTables::ElectronTransportCoefficients(
     amrex::Real energy_eV, amrex::Real density_ratio) const
 {
-    if (!std::isfinite(static_cast<double>(density_ratio))
-        || density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("ElectronTransportCoefficients density_ratio must be finite and positive");
-    }
-    if (!m_charged_certified_range.Contains(energy_eV)) {
-        std::ostringstream message;
-        message << "schema-6 electron energy " << std::setprecision(17)
-                << energy_eV << " eV is outside the certified inclusive range ["
-                << m_charged_certified_range.min_eV << ", "
-                << m_charged_certified_range.max_eV << "] eV";
-        amrex::Abort(message.str());
-    }
-    return RreaElectronTransportCoefficients{
-        Require("electron_collision_stopping_air").Interpolate(energy_eV)
-            * density_ratio,
-        Require("electron_soft_radiative_stopping_air").Interpolate(energy_eV)
-            * density_ratio,
-        Require("electron_hard_moller_inverse_length_air").Interpolate(energy_eV)
-            * density_ratio,
-        Require("electron_tracked_brems_inverse_length_air").Interpolate(energy_eV)
-            * density_ratio,
-        Require("electron_elastic_transport_inverse_length_air").Interpolate(energy_eV)
-            * density_ratio};
+    return View().ElectronTransportCoefficients(energy_eV, density_ratio);
 }
 
 RreaPositronTransportCoefficients RreaInteractionTables::PositronTransportCoefficients(
     amrex::Real energy_eV, amrex::Real density_ratio) const
 {
-    if (!std::isfinite(static_cast<double>(density_ratio))
-        || density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("PositronTransportCoefficients density_ratio must be finite and positive");
-    }
-    if (!m_charged_certified_range.Contains(energy_eV)) {
-        std::ostringstream message;
-        message << "schema-6 positron energy " << std::setprecision(17)
-                << energy_eV << " eV is outside the certified inclusive range ["
-                << m_charged_certified_range.min_eV << ", "
-                << m_charged_certified_range.max_eV << "] eV";
-        amrex::Abort(message.str());
-    }
-    return RreaPositronTransportCoefficients{
-        Require("positron_collision_stopping_air").Interpolate(energy_eV)
-            * density_ratio,
-        Require("positron_soft_radiative_stopping_air").Interpolate(energy_eV)
-            * density_ratio,
-        Require("positron_hard_bhabha_inverse_length_air").Interpolate(energy_eV)
-            * density_ratio,
-        Require("positron_tracked_brems_inverse_length_air").Interpolate(energy_eV)
-            * density_ratio,
-        Require("positron_elastic_transport_inverse_length_air").Interpolate(energy_eV)
-            * density_ratio,
-        Require("positron_annihilation_inverse_length_air").Interpolate(energy_eV)
-            * density_ratio};
+    return View().PositronTransportCoefficients(energy_eV, density_ratio);
 }
 
 bool RreaInteractionTables::MinTableValueInRange(
@@ -2336,435 +1810,115 @@ amrex::Real RreaInteractionTables::ElectronCollisionLoss(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    amrex::Real const loss_stp_eV_per_m =
-        Require("electron_collision_stopping_air").Interpolate(energy_eV);
-    return loss_stp_eV_per_m
-        * density_ratio
-        * DebugSensitivityScale(
-            DebugTransportSensitivityOptions().electron_collision_loss);
+    return View().ElectronCollisionLoss(energy_eV, density_ratio);
 }
 
 amrex::Real RreaInteractionTables::ElectronHardMollerMeanFreePath(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    // Validate the certified energy before the zero-phase-space guard; an
-    // out-of-range query must never be disguised as an infinite MFP.
-    amrex::Real const inverse_m_stp =
-        Require("electron_hard_moller_inverse_length_air").Interpolate(energy_eV);
-    // The rate table is exactly zero at 2*Tcut and authoritative immediately
-    // above it.  Do not widen that zero-rate point into an unmodelled band.
-    if (m_hard_moller_secondary_threshold_eV > amrex::Real(0.0)
-        && energy_eV <= amrex::Real(2.0) * m_hard_moller_secondary_threshold_eV) {
-        return amrex::Real(1.0e99);
-    }
-    return mean_free_path_from_inverse_length(
-        inverse_m_stp * density_ratio)
-        * DebugSensitivityScale(DebugTransportSensitivityOptions().hard_moller_mfp);
+    return View().ElectronHardMollerMeanFreePath(energy_eV, density_ratio);
 }
 
 amrex::Real RreaInteractionTables::ElectronHardMollerEnergyLoss(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    // Mean drag from the DISCRETE delta-ray channel: <T> / lambda_hardMoller.
-    // The parent's actual loss is realized stochastically by sampled Moller
-    // events, so this must never be added to the continuous drag that transport
-    // applies -- that would double-count.  It exists because restricted
-    // stopping power alone is not the break-even criterion: at the 1.2 MeV
-    // minimum it is 180.5 kV/m against a true total of 199.4, and a runaway
-    // gate built on the restricted value fires about 10 percent too easily.
-    auto const& rate = Require("electron_hard_moller_inverse_length_air");
-    amrex::Real const inverse_m_stp = rate.Interpolate(energy_eV);
-    if (!(inverse_m_stp > amrex::Real(0.0))
-        || m_hard_moller_mean_secondary_eV.size() != rate.energy_eV.size()) {
-        return amrex::Real(0.0);
-    }
-    amrex::Real const mean_secondary_eV = interp_semilogx_strict(
-        rate.energy_eV, m_hard_moller_mean_secondary_eV, energy_eV);
-    if (!(mean_secondary_eV > amrex::Real(0.0))) {
-        return amrex::Real(0.0);
-    }
-    return mean_secondary_eV * inverse_m_stp * density_ratio;
+    return View().ElectronHardMollerEnergyLoss(energy_eV, density_ratio);
 }
 
 amrex::Real RreaInteractionTables::ElectronElasticTransportMeanFreePath(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    return mean_free_path_from_inverse_length(
-        ElectronTransportCoefficients(energy_eV, density_ratio)
-            .elastic_transport_inverse_m);
+    return View().ElectronElasticTransportMeanFreePath(energy_eV, density_ratio);
 }
 
 // --- GS / Wentzel elastic runtime accessors ----------------------------------
 
-namespace {
-
-// Apply the explicit scattering sensitivity scale to every elastic branch.
-amrex::Real apply_electron_theta_debug_scale(bool is_positron, amrex::Real cos_theta)
-{
-    if (is_positron) {
-        return cos_theta;
-    }
-    amrex::Real const scale = DebugSensitivityScale(
-        DebugTransportSensitivityOptions().electron_scattering_theta);
-    if (scale == amrex::Real(1.0)) {
-        return cos_theta;
-    }
-    double const clamped =
-        std::min(std::max(static_cast<double>(cos_theta), -1.0), 1.0);
-    return static_cast<amrex::Real>(
-        std::cos(static_cast<double>(scale) * std::acos(clamped)));
-}
-
-}  // namespace
-
 amrex::Real RreaInteractionTables::ElasticMeanFreePath(
     bool is_positron, amrex::Real energy_eV, amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    auto const& tab = is_positron ? m_positron_elastic_mfp : m_electron_elastic_mfp;
-    if (tab.energy_eV.empty()) {
-        amrex::Abort("ElasticMeanFreePath: elastic collision-MFP table not loaded");
-    }
-    // The production scale is exactly 1.0; explicit validation sensitivities
-    // can still isolate the electron elastic-MFP contribution.
-    amrex::Real const mfp_scale = is_positron
-        ? amrex::Real(1.0)
-        : DebugSensitivityScale(
-              DebugTransportSensitivityOptions().electron_wentzel_mfp);
-    // This is the collision MFP used in n=s/lambda_el by the few-collision and
-    // conditional-angle samplers. It is deliberately distinct from the
-    // unified coefficient table's elastic *transport* inverse length (1/lambda1).
-    // STP collision MFP shortens with density (lambda = lambda_stp/rho_ratio).
-    return interp_semilogx_strict(tab.energy_eV, tab.elastic_mfp_m_stp, energy_eV)
-        * mfp_scale / density_ratio;
+    return View().ElasticMeanFreePath(is_positron, energy_eV, density_ratio);
 }
 
 amrex::Real RreaInteractionTables::ScreeningEta(bool is_positron, amrex::Real energy_eV) const
 {
-    auto const& tab = is_positron ? m_positron_elastic_mfp : m_electron_elastic_mfp;
-    if (tab.energy_eV.empty()) {
-        amrex::Abort("ScreeningEta: elastic parameter table not loaded");
-    }
-    return interp_semilogx_strict(tab.energy_eV, tab.screening_eta, energy_eV);
+    return View().ScreeningEta(is_positron, energy_eV);
 }
 
 amrex::Real RreaInteractionTables::SampleGsCosTheta(
     bool is_positron, amrex::Real energy_eV, amrex::Real path_n, amrex::Real cdf_u) const
 {
-    RequireSchema6SamplerEnergy(
-        "SampleGsCosTheta",
-        is_positron ? "positron" : "electron",
-        m_charged_certified_range,
-        energy_eV);
-    if (!std::isfinite(static_cast<double>(cdf_u))
-        || cdf_u < amrex::Real(0.0)
-        || cdf_u > amrex::Real(1.0)) {
-        amrex::Abort("SampleGsCosTheta: schema-6 CDF query must be in [0,1]");
-    }
-    bool const use_gs = energy_eV <= m_gs_wentzel_transition_energy_eV;
-    RreaGsAngleTable const* tab = nullptr;
-    if (is_positron) {
-        tab = use_gs ? &m_positron_gs_angle : &m_positron_wentzel_angle;
-    } else {
-        tab = use_gs ? &m_electron_gs_angle : &m_electron_wentzel_angle;
-    }
-    if (tab == nullptr || tab->energy_eV.empty()) {
-        amrex::Abort("SampleGsCosTheta: selected elastic angle table is not loaded");
-    }
-    if (!std::isfinite(static_cast<double>(energy_eV))
-        || energy_eV < tab->energy_eV.front()
-        || energy_eV > tab->energy_eV.back()) {
-        amrex::Abort("SampleGsCosTheta: energy is outside the selected model branch");
-    }
-    amrex::Real const u = cdf_u;
-    if (!std::isfinite(static_cast<double>(path_n))
-        || path_n < m_gs_few_collision_threshold) {
-        amrex::Abort(
-            "SampleGsCosTheta: path n is below the multiple-scattering branch "
-            "or is non-finite");
-    }
-    if (path_n >= m_gs_isotropic_above_n) {
-        return amrex::Real(2.0) * u - amrex::Real(1.0);  // isotropic
-    }
-    amrex::Real const cos_theta = sample_gs_angle_cos(*tab, energy_eV, path_n, u);
-    return apply_electron_theta_debug_scale(is_positron, cos_theta);
+    return View().SampleGsCosTheta(is_positron, energy_eV, path_n, cdf_u);
 }
 
 amrex::Real RreaInteractionTables::SampleSingleElasticCosTheta(
     bool is_positron, amrex::Real energy_eV, amrex::Real cdf_u) const
 {
-    RequireSchema6SamplerEnergy(
-        "SampleSingleElasticCosTheta",
-        is_positron ? "positron" : "electron",
-        m_charged_certified_range,
-        energy_eV);
-    // Analytic screened-Rutherford inverse-CDF draw.
-    amrex::Real const eta = ScreeningEta(is_positron, energy_eV);
-    amrex::Real const u = std::min(std::max(cdf_u, amrex::Real(0.0)), amrex::Real(1.0) - amrex::Real(1.0e-15));
-    amrex::Real const cos_theta =
-        amrex::Real(1.0) - amrex::Real(2.0) * eta * u / (amrex::Real(1.0) + eta - u);
-    return apply_electron_theta_debug_scale(is_positron, cos_theta);
+    return View().SampleSingleElasticCosTheta(is_positron, energy_eV, cdf_u);
 }
 
 amrex::Real RreaInteractionTables::SamplePositronBremsstrahlungPhotonEnergy(
     amrex::Real primary_energy_eV, amrex::Real cdf_u) const
 {
-    RequireSchema6SamplerEnergy(
-        "SamplePositronBremsstrahlungPhotonEnergy",
-        "positron",
-        m_charged_certified_range,
-        primary_energy_eV);
-    auto const it = m_conditional_cdfs.find("positron_brems_photon_energy_cdf_air");
-    if (it == m_conditional_cdfs.end()) {
-        amrex::Abort("SamplePositronBremsstrahlungPhotonEnergy: positron brems CDF not loaded");
-    }
-    return sample_conditional_cdf(it->second, primary_energy_eV, cdf_u, /*log_interp=*/true);
+    return View().SamplePositronBremsstrahlungPhotonEnergy(primary_energy_eV, cdf_u);
 }
 
-// ===== Hard Moller / Bhabha secondary-energy samplers =====
-// Conditional CDFs from the Geant4-generated bundle.  Endpoint kinematics
-// (data, not bounds): Moller spans [T_cut, E/2] -- identical particles, the
-// faster lepton is primary by convention, so the channel opens only at
-// E > 2 T_cut; Bhabha spans [T_cut, E] (distinguishable) and opens at
-// E > T_cut.  The zero-phase-space band below each opening carries an
-// infinite MFP in the rate tables, not a clamp.
 amrex::Real RreaInteractionTables::SampleMollerSecondaryEnergy(
     amrex::Real primary_energy_eV,
     amrex::Real cdf_u) const
 {
-    RequireSchema6SamplerEnergy(
-        "SampleMollerSecondaryEnergy",
-        "electron",
-        m_charged_certified_range,
-        primary_energy_eV);
-    if (m_moller_cdf.empty()) {
-        amrex::Abort("Moller CDF table is not loaded");
-    }
-    if (!std::isfinite(static_cast<double>(primary_energy_eV))
-        || primary_energy_eV < m_moller_cdf.front().primary_energy_eV
-        || primary_energy_eV > m_moller_cdf.back().primary_energy_eV) {
-        std::ostringstream message;
-        message << "Moller CDF primary energy " << std::setprecision(17)
-                << primary_energy_eV << " eV is outside the inclusive range ["
-                << m_moller_cdf.front().primary_energy_eV << ", "
-                << m_moller_cdf.back().primary_energy_eV
-                << "] eV; endpoint clamping is forbidden";
-        amrex::Abort(message.str());
-    }
-    cdf_u = std::max(amrex::Real(0.0), std::min(amrex::Real(1.0), cdf_u));
-
-    auto const sample_group = [cdf_u](RreaMollerCdfGroup const& group) {
-        auto const upper = std::lower_bound(group.cdf_u.begin(), group.cdf_u.end(), cdf_u);
-        if (upper == group.cdf_u.begin()) {
-            return group.secondary_energy_eV.front();
-        }
-        if (upper == group.cdf_u.end()) {
-            return group.secondary_energy_eV.back();
-        }
-        std::size_t const hi =
-            static_cast<std::size_t>(std::distance(group.cdf_u.begin(), upper));
-        std::size_t const lo = hi - 1U;
-        amrex::Real const denom = group.cdf_u[hi] - group.cdf_u[lo];
-        amrex::Real const t = denom > amrex::Real(0.0)
-            ? (cdf_u - group.cdf_u[lo]) / denom
-            : amrex::Real(0.0);
-        return group.secondary_energy_eV[lo]
-            + t * (group.secondary_energy_eV[hi] - group.secondary_energy_eV[lo]);
-    };
-
-    auto const upper = std::lower_bound(
-        m_moller_cdf.begin(),
-        m_moller_cdf.end(),
-        primary_energy_eV,
-        [](RreaMollerCdfGroup const& group, amrex::Real energy) {
-            return group.primary_energy_eV < energy;
-        });
-    if (upper == m_moller_cdf.begin()) {
-        return sample_group(*upper);
-    }
-    if (upper == m_moller_cdf.end()) {
-        return sample_group(m_moller_cdf.back());
-    }
-    std::size_t const hi =
-        static_cast<std::size_t>(std::distance(m_moller_cdf.begin(), upper));
-    std::size_t const lo = hi - 1U;
-    if (m_moller_cdf[hi].primary_energy_eV == primary_energy_eV) {
-        return sample_group(m_moller_cdf[hi]);
-    }
-    amrex::Real const y0 = sample_group(m_moller_cdf[lo]);
-    amrex::Real const y1 = sample_group(m_moller_cdf[hi]);
-    amrex::Real const x0 = std::log(m_moller_cdf[lo].primary_energy_eV);
-    amrex::Real const x1 = std::log(m_moller_cdf[hi].primary_energy_eV);
-    amrex::Real const t = (std::log(primary_energy_eV) - x0) / (x1 - x0);
-    return std::exp(std::log(y0) + t * (std::log(y1) - std::log(y0)));
+    return View().SampleMollerSecondaryEnergy(primary_energy_eV, cdf_u);
 }
 
 amrex::Real RreaInteractionTables::ElectronSoftRadiativeDrag(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    return Require("electron_soft_radiative_stopping_air").Interpolate(energy_eV)
-        * density_ratio
-        * DebugSensitivityScale(
-            DebugTransportSensitivityOptions().soft_radiative_drag);
+    return View().ElectronSoftRadiativeDrag(energy_eV, density_ratio);
 }
 
 amrex::Real RreaInteractionTables::ElectronBremsstrahlungMeanFreePath(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    return mean_free_path_from_inverse_length(
-        Require("electron_tracked_brems_inverse_length_air").Interpolate(energy_eV)
-            * density_ratio);
+    return View().ElectronBremsstrahlungMeanFreePath(energy_eV, density_ratio);
 }
 
 amrex::Real RreaInteractionTables::ElectronTrackedBremsEnergyLoss(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    auto const it = m_conditional_cdfs.find("brems_photon_energy_cdf_air");
-    if (it == m_conditional_cdfs.end()) {
-        amrex::Abort("brems_photon_energy_cdf_air is not loaded");
-    }
-    amrex::Real const inverse_length =
-        Require("electron_tracked_brems_inverse_length_air").Interpolate(energy_eV)
-        * density_ratio;
-    if (!(inverse_length > amrex::Real(0.0))) {
-        return amrex::Real(0.0);
-    }
-    return inverse_length * mean_conditional_cdf(it->second, energy_eV);
+    return View().ElectronTrackedBremsEnergyLoss(energy_eV, density_ratio);
 }
 
 amrex::Real RreaInteractionTables::SampleBremsstrahlungPhotonEnergy(
     amrex::Real primary_energy_eV,
     amrex::Real cdf_u) const
 {
-    RequireSchema6SamplerEnergy(
-        "SampleBremsstrahlungPhotonEnergy",
-        "electron",
-        m_charged_certified_range,
-        primary_energy_eV);
-    auto const it = m_conditional_cdfs.find("brems_photon_energy_cdf_air");
-    if (it == m_conditional_cdfs.end()) {
-        amrex::Abort("brems_photon_energy_cdf_air is not loaded");
-    }
-    return sample_conditional_cdf(it->second, primary_energy_eV, cdf_u, true);
+    return View().SampleBremsstrahlungPhotonEnergy(primary_energy_eV, cdf_u);
 }
 
 amrex::Real RreaInteractionTables::SampleBremsstrahlungCosTheta(
     amrex::Real primary_energy_eV,
     amrex::Real cdf_u) const
 {
-    RequireSchema6SamplerEnergy(
-        "SampleBremsstrahlungCosTheta",
-        "charged-lepton",
-        m_charged_certified_range,
-        primary_energy_eV);
-    // Geant4/Tsai two-component model:
-    //   f(u) = C [ u exp(-a u) + d u exp(-3 a u) ],  a = 0.625, d = 27,
-    //   theta = u * m_e c^2 / E_total,
-    // i.e. a 0.25/0.75 mixture of Gamma(2, a) and Gamma(2, 3a) in u
-    // (component weights 1/a^2 : d/(9 a^2) = 9 : d). Sampled by deterministic
-    // bisection of the closed-form mixture CDF
-    //   CDF(u) = w1 G(u; a) + w2 G(u; 3a),
-    //   G(u; L) = 1 - (1 + L u) exp(-L u).
-    cdf_u = std::max(amrex::Real(0.0), std::min(amrex::Real(1.0), cdf_u));
-    amrex::Real constexpr tsai_a = amrex::Real(0.625);
-    amrex::Real constexpr tsai_d = amrex::Real(27.0);
-    amrex::Real constexpr w1 = amrex::Real(9.0) / (amrex::Real(9.0) + tsai_d);
-    amrex::Real constexpr w2 = amrex::Real(1.0) - w1;
-    auto gamma2_cdf = [](amrex::Real u, amrex::Real rate) {
-        amrex::Real const x = rate * u;
-        return amrex::Real(1.0) - (amrex::Real(1.0) + x) * std::exp(-x);
-    };
-    auto mixture_cdf = [&](amrex::Real u) {
-        return w1 * gamma2_cdf(u, tsai_a) + w2 * gamma2_cdf(u, amrex::Real(3.0) * tsai_a);
-    };
-    amrex::Real lo = amrex::Real(0.0);
-    amrex::Real hi = amrex::Real(60.0);  // CDF(60) == 1 to double precision
-    for (int iter = 0; iter < 60; ++iter) {
-        amrex::Real const mid = amrex::Real(0.5) * (lo + hi);
-        if (mixture_cdf(mid) < cdf_u) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    amrex::Real const u_tsai = amrex::Real(0.5) * (lo + hi);
-    amrex::Real const gamma_tot = amrex::Real(1.0)
-        + std::max(primary_energy_eV, amrex::Real(0.0)) / kElectronRestEnergyEv;
-    amrex::Real const theta = u_tsai / std::max(gamma_tot, amrex::Real(1.0));
-    return std::cos(std::min(theta, amrex::Real(rrea::pi)));
+    return View().SampleBremsstrahlungCosTheta(primary_energy_eV, cdf_u);
 }
 
 amrex::Real RreaInteractionTables::PhotonFeedbackMeanFreePath(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    return mean_free_path_from_inverse_length(
-        PhotonProcessInverseLengths(energy_eV, density_ratio).TotalPerM());
+    return View().PhotonFeedbackMeanFreePath(energy_eV, density_ratio);
 }
 
-// ===== Photon channel selection =====
-// Partitions ONE uniform draw by the same per-channel inverse lengths that
-// form the total photon MFP (photoelectric / Compton / pair nuclear / pair
-// triplet), so selection and hazard rate cannot disagree; the density ratio
-// cancels in the branching fractions, which is why none is passed here.
 RreaPhotonChannel RreaInteractionTables::SamplePhotonChannel(
     amrex::Real energy_eV,
     amrex::Real cdf_u) const
 {
-    RequireSchema6SamplerEnergy(
-        "SamplePhotonChannel", "photon", m_photon_certified_range, energy_eV);
-    cdf_u = std::max(amrex::Real(0.0), std::min(amrex::Real(1.0), cdf_u));
-    auto const rates = PhotonProcessInverseLengths(
-        energy_eV, amrex::Real(1.0));
-    amrex::Real const total = rates.TotalPerM();
-    if (!(total > amrex::Real(0.0))
-        || !std::isfinite(static_cast<double>(total))) {
-        amrex::Abort("schema-6 photon process inverse lengths sum to zero/non-finite");
-    }
-    amrex::Real const target = cdf_u * total;
-    if (target < rates.compton_per_m) {
-        return RreaPhotonChannel::Compton;
-    }
-    if (target < rates.compton_per_m + rates.photoelectric_per_m) {
-        return RreaPhotonChannel::Photoelectric;
-    }
-    if (target < rates.compton_per_m + rates.photoelectric_per_m
-            + rates.pair_nuclear_per_m) {
-        return RreaPhotonChannel::PairNuclear;
-    }
-    return RreaPhotonChannel::PairTriplet;
+    return View().SamplePhotonChannel(energy_eV, cdf_u);
 }
 
 RreaComptonFinalState RreaInteractionTables::SampleComptonKleinNishinaFinalState(
@@ -2772,252 +1926,32 @@ RreaComptonFinalState RreaInteractionTables::SampleComptonKleinNishinaFinalState
     amrex::Real draw_mu,
     amrex::Real draw_accept) const
 {
-    RequireSchema6SamplerEnergy(
-        "SampleComptonKleinNishinaFinalState",
-        "photon",
-        m_photon_certified_range,
-        primary_energy_eV);
-    if (primary_energy_eV <= amrex::Real(0.0)) {
-        amrex::Abort("Compton sampler requires positive photon energy");
-    }
-    // Exact free-electron Klein-Nishina final state via Khan's rejection method
-    // (the algorithm used by G4KleinNishinaCompton). Khan is O(1) per event and
-    // resolves the narrow high-energy forward peak.
-    //
-    // The runtime hands this sampler two coupled uniforms (channels
-    // ComptonRecoil=53, ComptonScatter=54).  Khan's accept/reject loop needs
-    // more: round 0 consumes the two pre-drawn uniforms directly, while the
-    // accept draw and later rounds use a deterministic stream seeded from them.
-    //
-    // Deliberate rate/final-state mismatch: photon_compton_inverse_length_air
-    // carries Geant4's incoherent scattering function (-4.4% vs free KN at
-    // 50 keV) while this final state does not, so MFP, channel split, photon
-    // count and per-event energy stay binding-correct and only the
-    // differential is free-electron (+0.030 in <cos theta> at the 50 keV
-    // floor, +0.0003 at 1 MeV).  Bind it to the rate model only if the photon
-    // cutoff ever drops below ~50 keV.
-    draw_mu = std::max(amrex::Real(0.0), std::min(amrex::Real(1.0), draw_mu));
-    draw_accept = std::max(amrex::Real(0.0), std::min(amrex::Real(1.0), draw_accept));
-    RreaUniformStream stream(static_cast<double>(draw_mu), static_cast<double>(draw_accept));
-
-    amrex::Real const alpha = primary_energy_eV / kElectronRestEnergyEv;  // E0 / mc^2
-    amrex::Real const eps0 = amrex::Real(1.0) / (amrex::Real(1.0) + amrex::Real(2.0) * alpha);
-    amrex::Real const eps0sq = eps0 * eps0;
-    amrex::Real const a1 = -std::log(eps0);                       // ln(1 + 2 alpha)
-    amrex::Real const a2 = amrex::Real(0.5) * (amrex::Real(1.0) - eps0sq);
-    amrex::Real epsilon = eps0;   // scattered / incident photon energy ratio
-    amrex::Real onecost = amrex::Real(0.0);
-    int constexpr max_iter = 128;
-    for (int iter = 0; iter < max_iter; ++iter) {
-        amrex::Real const u1 = (iter == 0) ? draw_mu : static_cast<amrex::Real>(stream.Next());
-        amrex::Real const u2 = (iter == 0) ? draw_accept : static_cast<amrex::Real>(stream.Next());
-        amrex::Real epsilonsq;
-        if (a1 > (a1 + a2) * u1) {
-            epsilon = std::exp(-a1 * u2);          // 1/eps sampled ~ 1/eps  (eps in [eps0,1])
-            epsilonsq = epsilon * epsilon;
-        } else {
-            epsilonsq = eps0sq + (amrex::Real(1.0) - eps0sq) * u2;  // eps sampled ~ eps
-            epsilon = std::sqrt(epsilonsq);
-        }
-        onecost = (amrex::Real(1.0) - epsilon) / (epsilon * alpha);  // 1 - cos(theta)
-        amrex::Real const sint2 = onecost * (amrex::Real(2.0) - onecost);
-        amrex::Real const greject =
-            amrex::Real(1.0) - epsilon * sint2 / (amrex::Real(1.0) + epsilonsq);
-        if (greject >= static_cast<amrex::Real>(stream.Next())) {
-            break;
-        }
-    }
-    amrex::Real mu = amrex::Real(1.0) - onecost;
-    mu = std::max(amrex::Real(-1.0), std::min(amrex::Real(1.0), mu));
-    amrex::Real const scattered = epsilon * primary_energy_eV;
-    RreaComptonFinalState state;
-    state.scattered_photon_energy_eV = std::max(amrex::Real(0.0), scattered);
-    state.recoil_electron_energy_eV = std::max(amrex::Real(0.0), primary_energy_eV - state.scattered_photon_energy_eV);
-    state.cos_theta = mu;
-    return state;
+    return View().SampleComptonKleinNishinaFinalState(primary_energy_eV, draw_mu, draw_accept);
 }
 
-// ===== Photoelectric final state =====
-// Subshell selection by tabulated per-shell probabilities (summing to one at
-// load), photoelectron energy = E_gamma - E_binding of the selected shell,
-// with the residual binding booked through atomic relaxation; the emission
-// angle is Sauter-Gavrila (its own documented sampler below).
 RreaPhotoelectricFinalState RreaInteractionTables::SamplePhotoelectricFinalState(
     amrex::Real photon_energy_eV,
     amrex::Real cdf_u) const
 {
-    RequireSchema6SamplerEnergy(
-        "SamplePhotoelectricFinalState",
-        "photon",
-        m_photon_certified_range,
-        photon_energy_eV);
-    if (photon_energy_eV <= amrex::Real(0.0)) {
-        amrex::Abort("Photoelectric sampler requires positive photon energy");
-    }
-    if (m_photoelectric_subshell_cdf.empty()) {
-        amrex::Abort("Schema-6 photoelectric subshell CDF table is not loaded");
-    }
-    if (photon_energy_eV < m_photoelectric_subshell_cdf.front().primary_energy_eV
-        || photon_energy_eV > m_photoelectric_subshell_cdf.back().primary_energy_eV) {
-        amrex::Abort("Photoelectric subshell CDF primary energy out of range");
-    }
-    cdf_u = std::max(amrex::Real(0.0), std::min(amrex::Real(1.0), cdf_u));
-    auto const upper = std::lower_bound(
-        m_photoelectric_subshell_cdf.begin(),
-        m_photoelectric_subshell_cdf.end(),
-        photon_energy_eV,
-        [](RreaPhotoelectricSubshellCdfGroup const& group, amrex::Real energy) {
-            return group.primary_energy_eV < energy;
-        });
-    RreaPhotoelectricSubshellCdfGroup const* group = nullptr;
-    if (upper == m_photoelectric_subshell_cdf.begin()) {
-        group = &(*upper);
-    } else if (upper == m_photoelectric_subshell_cdf.end()) {
-        group = &m_photoelectric_subshell_cdf.back();
-    } else if (upper->primary_energy_eV == photon_energy_eV) {
-        // At duplicated XCOM edge energies this intentionally picks the low-side
-        // branch. Queries just above the edge use the high-side duplicate through
-        // the previous-group rule below.
-        group = &(*upper);
-    } else {
-        group = &(*(upper - 1));
-    }
-    if (group == nullptr || group->rows.empty()) {
-        amrex::Abort("Photoelectric subshell CDF group is malformed");
-    }
-    auto const row_it = std::lower_bound(
-        group->rows.begin(),
-        group->rows.end(),
-        cdf_u,
-        [](RreaPhotoelectricSubshellCdfRow const& row, amrex::Real u) {
-            return row.cdf_u < u;
-        });
-    RreaPhotoelectricSubshellCdfRow const& row =
-        row_it == group->rows.end() ? group->rows.back() : *row_it;
-    if (row.binding_energy_eV > photon_energy_eV) {
-        amrex::Abort("Photoelectric shell binding energy exceeds photon energy");
-    }
-    RreaPhotoelectricFinalState state;
-    state.binding_energy_eV = row.binding_energy_eV;
-    state.relaxation_energy_eV = row.relaxation_energy_eV;
-    state.photoelectron_energy_eV = std::max(amrex::Real(0.0), photon_energy_eV - row.binding_energy_eV);
-    state.element_Z = row.element_Z;
-    state.element_symbol = row.element_symbol;
-    state.shell_id = row.shell_id;
-    return state;
+    auto const value=View().SamplePhotoelectricFinalState(photon_energy_eV, cdf_u);
+    auto const& row=m_photoelectric_subshell_cdf[value.group_index].rows[value.row_index];
+    return {value.photoelectron_energy_eV,value.binding_energy_eV,value.relaxation_energy_eV,
+            value.element_Z,row.element_symbol,row.shell_id};
 }
 
 amrex::Real RreaInteractionTables::PhotoelectricElectronEnergy(
     amrex::Real photon_energy_eV) const
 {
-    return SamplePhotoelectricFinalState(photon_energy_eV, amrex::Real(0.5)).photoelectron_energy_eV;
+    return View().PhotoelectricElectronEnergy(photon_energy_eV);
 }
 
 amrex::Real RreaInteractionTables::SamplePhotoelectronCosTheta(
     amrex::Real photoelectron_energy_eV,
     amrex::Real draw_polar) const
 {
-    RequireSchema6SamplerEnergy(
-        "SamplePhotoelectronCosTheta",
-        "electron",
-        m_charged_certified_range,
-        photoelectron_energy_eV,
-        /*allow_exact_zero=*/true);
-    // Sample the polar cos(theta) of the photoelectron relative to the incident
-    // photon momentum from the relativistic Sauter-Gavrila K-shell distribution
-    // (the model G4LivermorePhotoElectricModel / SauterGavrila uses in option4),
-    // replacing the previous isotropic cos = 2u-1:
-    //   dsigma/dmu ~ (1 - mu^2) / (1 - beta mu)^4 * [1 + b (1 - beta mu)]
-    // with mu = cos(theta) and b = 0.5 gamma (gamma-1)(gamma-2).  In
-    // t = 1-beta*mu, the target density (apart from a positive constant) is
-    //
-    //   C t^-4 + (2+bC) t^-3 + (2b-1) t^-2 - b t^-1,
-    //   C = beta^2-1.
-    //
-    // Its analytic primitive is monotone on [1-beta,1+beta], so a bracketed
-    // inversion consumes exactly one PhotoelectricAngle uniform and avoids
-    // bounded-rejection bias at high energy.
-    long double const u = static_cast<long double>(clamp_unit(draw_polar));
-    if (u <= 0.0L) {
-        return amrex::Real(-1.0);
-    }
-    if (u >= 1.0L) {
-        return amrex::Real(1.0);
-    }
-
-    long double const gamma = 1.0L
-        + static_cast<long double>(photoelectron_energy_eV)
-            / static_cast<long double>(kElectronRestEnergyEv);
-    long double const inv_gamma_sq = 1.0L / (gamma * gamma);
-    long double const beta = std::sqrt(std::max(0.0L, 1.0L - inv_gamma_sq));
-
-    if (beta < 1.0e-4L) {
-        // The exact beta->0 limit is f(mu) = 3/4 (1-mu^2), with
-        // F(mu) = (2+3mu-mu^3)/4. Invert it monotonically to preserve that
-        // limiting distribution.
-        long double lo = -1.0L;
-        long double hi = 1.0L;
-        for (int iter = 0; iter < 96; ++iter) {
-            long double const mid = 0.5L * (lo + hi);
-            if (mid == lo || mid == hi) {
-                break;
-            }
-            long double const cdf = (2.0L + mid * (3.0L - mid * mid)) / 4.0L;
-            if (cdf < u) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        return static_cast<amrex::Real>(0.5L * (lo + hi));
-    }
-
-    long double const b = 0.5L * gamma * (gamma - 1.0L) * (gamma - 2.0L);
-    long double const c = -inv_gamma_sq;
-    // Compute 1-beta without subtractive cancellation; this remains accurate
-    // at the certified 10 GeV endpoint even when long double aliases double.
-    long double const t_lo = inv_gamma_sq / (1.0L + beta);  // mu = +1
-    long double const t_hi = 1.0L + beta;                   // mu = -1
-    auto const primitive = [c, b](long double t) {
-        return -c / (3.0L * t * t * t)
-            - (2.0L + b * c) / (2.0L * t * t)
-            - (2.0L * b - 1.0L) / t
-            - b * std::log(t);
-    };
-
-    long double const f_lo = primitive(t_lo);
-    long double const f_hi = primitive(t_hi);
-    long double const total = f_hi - f_lo;
-    if (!(total > 0.0L) || !std::isfinite(total)) {
-        amrex::Abort(
-            "Sauter-Gavrila photoelectron inverse CDF has a non-positive/non-finite normalization");
-    }
-    long double const target = (1.0L - u) * f_hi + u * f_lo;
-    long double lo = t_lo;
-    long double hi = t_hi;
-    for (int iter = 0; iter < 128; ++iter) {
-        long double const mid = 0.5L * (lo + hi);
-        if (mid == lo || mid == hi) {
-            break;
-        }
-        if (primitive(mid) < target) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    long double const t = 0.5L * (lo + hi);
-    long double const mu = std::max(-1.0L, std::min(1.0L, (1.0L - t) / beta));
-    return static_cast<amrex::Real>(mu);
+    return View().SamplePhotoelectronCosTheta(photoelectron_energy_eV, draw_polar);
 }
 
-// ===== Pair-production final state =====
-// This is a BANK REPLAY, not a distribution sampler: draw_invariant indexes
-// the stored Geant4 final-state records and draw_pair_polar picks between
-// adjacent energy blocks, so comparing its output to the bank validates the
-// LOADER, not a sampled distribution.  The lepton polar/azimuth draws are
-// deliberately unused (counter-based RNG: discarding them perturbs nothing);
-// energy closure against the record is a hard abort at build time.
 RreaPairFinalState RreaInteractionTables::SamplePairFinalState(
     amrex::Real photon_energy_eV,
     RreaPhotonChannel channel,
@@ -3027,222 +1961,64 @@ RreaPairFinalState RreaInteractionTables::SamplePairFinalState(
     amrex::Real draw_lepton_polar,
     amrex::Real draw_lepton_azimuth) const
 {
-    RequireSchema6SamplerEnergy(
-        "SamplePairFinalState", "photon", m_photon_certified_range, photon_energy_eV);
-    RreaPairFinalState state;
-    state.channel = channel;
-
-    bool const triplet = channel == RreaPhotonChannel::PairTriplet;
-    bool const nuclear = channel == RreaPhotonChannel::PairNuclear;
-    if (!triplet && !nuclear) {
-        amrex::Abort("SamplePairFinalState called for a non-pair photon channel");
-    }
-
-    if (!RreaPairChannelHasPhaseSpace(photon_energy_eV, channel)) {
-        return state;
-    }
-
-    if (m_pair_empirical_blocks.empty()) {
-        amrex::Abort("schema-6 correlated pair final-state samples are not loaded");
-    }
-    // Blocks are stored under the split PairNuclear/PairTriplet channels.
-    RreaPhotonChannel const block_channel = triplet
-        ? RreaPhotonChannel::PairTriplet
-        : RreaPhotonChannel::PairNuclear;
-    amrex::Vector<RreaPairEmpiricalBlock const*> channel_blocks;
-    for (auto const& block : m_pair_empirical_blocks) {
-        if (block.channel == block_channel) {
-            channel_blocks.push_back(&block);
-        }
-    }
-    if (channel_blocks.empty()) {
-        amrex::Abort("schema-6 correlated pair channel has no training blocks");
-    }
-    RreaPairEmpiricalBlock const* selected = channel_blocks.front();
-    if (photon_energy_eV >= channel_blocks.back()->primary_energy_eV) {
-        selected = channel_blocks.back();
-    } else if (photon_energy_eV > channel_blocks.front()->primary_energy_eV) {
-        auto const upper = std::lower_bound(
-            channel_blocks.begin(), channel_blocks.end(), photon_energy_eV,
-            [](RreaPairEmpiricalBlock const* block, amrex::Real energy) {
-                return block->primary_energy_eV < energy;
-            });
-        if ((*upper)->primary_energy_eV == photon_energy_eV) {
-            selected = *upper;
-        } else {
-            auto const lower = *(upper - 1);
-            amrex::Real const t =
-                (std::log(photon_energy_eV) - std::log(lower->primary_energy_eV))
-                / (std::log((*upper)->primary_energy_eV)
-                    - std::log(lower->primary_energy_eV));
-            selected = clamp_unit(draw_pair_polar) < t ? *upper : lower;
-        }
-    }
-    if (selected->training_records.empty()) {
-        amrex::Abort("schema-6 selected pair final-state block is empty");
-    }
-    std::size_t const training_size =
-        static_cast<std::size_t>(selected->training_records.size());
-    std::size_t const record_index = std::min(
-        training_size - 1U,
-        static_cast<std::size_t>(
-            clamp_unit(draw_invariant)
-            * static_cast<amrex::Real>(training_size)));
-    auto const& record = selected->training_records[record_index];
-    amrex::ignore_unused(draw_lepton_polar, draw_lepton_azimuth);
-    return BuildRreaPairEmpiricalFinalState(
-        record, photon_energy_eV, channel, draw_pair_azimuth);
+    return View().SamplePairFinalState(photon_energy_eV, channel, draw_invariant, draw_pair_polar, draw_pair_azimuth, draw_lepton_polar, draw_lepton_azimuth);
 }
 
 amrex::Real RreaInteractionTables::PositronCollisionLoss(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    return Require("positron_collision_stopping_air").Interpolate(energy_eV)
-        * density_ratio;
+    return View().PositronCollisionLoss(energy_eV, density_ratio);
 }
 
 amrex::Real RreaInteractionTables::PositronSoftRadiativeDrag(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    return Require("positron_soft_radiative_stopping_air").Interpolate(energy_eV)
-        * density_ratio
-        * DebugSensitivityScale(
-            DebugTransportSensitivityOptions().soft_radiative_drag);
+    return View().PositronSoftRadiativeDrag(energy_eV, density_ratio);
 }
 
 amrex::Real RreaInteractionTables::PositronBremsstrahlungMeanFreePath(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    return mean_free_path_from_inverse_length(
-        Require("positron_tracked_brems_inverse_length_air").Interpolate(energy_eV)
-            * density_ratio);
+    return View().PositronBremsstrahlungMeanFreePath(energy_eV, density_ratio);
 }
 
 amrex::Real RreaInteractionTables::PositronHardBhabhaMeanFreePath(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    amrex::Real const inverse_m_stp =
-        Require("positron_hard_bhabha_inverse_length_air").Interpolate(energy_eV);
-    if (m_hard_moller_secondary_threshold_eV > amrex::Real(0.0)
-        && energy_eV <= m_hard_moller_secondary_threshold_eV) {
-        return amrex::Real(1.0e99);
-    }
-    return mean_free_path_from_inverse_length(
-        inverse_m_stp * density_ratio);
+    return View().PositronHardBhabhaMeanFreePath(energy_eV, density_ratio);
 }
 
 amrex::Real RreaInteractionTables::SamplePositronBhabhaSecondaryEnergy(
     amrex::Real primary_energy_eV,
     amrex::Real cdf_u) const
 {
-    RequireSchema6SamplerEnergy(
-        "SamplePositronBhabhaSecondaryEnergy",
-        "positron",
-        m_charged_certified_range,
-        primary_energy_eV);
-    auto const it = m_conditional_cdfs.find("positron_hard_bhabha_secondary_cdf_air");
-    if (it == m_conditional_cdfs.end()) {
-        amrex::Abort("positron_hard_bhabha_secondary_cdf_air is not loaded");
-    }
-    return sample_conditional_cdf(it->second, primary_energy_eV, cdf_u, true);
+    return View().SamplePositronBhabhaSecondaryEnergy(primary_energy_eV, cdf_u);
 }
 
 amrex::Real RreaInteractionTables::PositronAnnihilationMeanFreePath(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    return mean_free_path_from_inverse_length(
-        Require("positron_annihilation_inverse_length_air").Interpolate(energy_eV)
-            * density_ratio);
+    return View().PositronAnnihilationMeanFreePath(energy_eV, density_ratio);
 }
 
 RreaPositronAnnihilationFinalState RreaInteractionTables::SamplePositronAnnihilationFinalState(
     amrex::Real positron_kinetic_energy_eV,
     amrex::Real draw_energy,
-    amrex::Real draw_accept,
     amrex::Real draw_azimuth) const
 {
-    RequireSchema6SamplerEnergy(
-        "SamplePositronAnnihilationFinalState",
-        "positron",
-        m_charged_certified_range,
-        positron_kinetic_energy_eV,
-        /*allow_exact_zero=*/true);
-    RreaPositronAnnihilationFinalState state;
-    positron_kinetic_energy_eV = std::max(amrex::Real(0.0), positron_kinetic_energy_eV);
-    amrex::Real const gamma = amrex::Real(1.0) + positron_kinetic_energy_eV / kElectronRestEnergyEv;
-    amrex::Real const total_photon_energy_eV =
-        amrex::Real(2.0) * kElectronRestEnergyEv + positron_kinetic_energy_eV;
-    if (gamma <= amrex::Real(1.0 + 1.0e-10)) {
-        state.photon1_energy_eV = kElectronRestEnergyEv;
-        state.photon2_energy_eV = kElectronRestEnergyEv;
-        state.photon1_cos_theta = amrex::Real(2.0) * clamp_unit(draw_energy) - amrex::Real(1.0);
-        state.photon1_azimuth_u = wrap_unit_interval(draw_azimuth);
-        state.valid = true;
-        state.at_rest = true;
-        return state;
-    }
-    amrex::Real const beta = std::sqrt(std::max(
-        amrex::Real(0.0),
-        amrex::Real(1.0) - amrex::Real(1.0) / (gamma * gamma)));
-    amrex::Real const epsilon = sample_annihilation_photon_energy_fraction(gamma, draw_energy, draw_accept);
-    state.photon1_energy_eV = epsilon * total_photon_energy_eV;
-    state.photon2_energy_eV = std::max(amrex::Real(0.0), total_photon_energy_eV - state.photon1_energy_eV);
-    if (state.photon1_energy_eV <= amrex::Real(0.0) || state.photon2_energy_eV <= amrex::Real(0.0)) {
-        return state;
-    }
-    amrex::Real const denom = epsilon * gamma * beta;
-    if (denom <= amrex::Real(0.0)) {
-        return state;
-    }
-    state.photon1_cos_theta = std::max(
-        amrex::Real(-1.0),
-        std::min(amrex::Real(1.0), (epsilon * (gamma + amrex::Real(1.0)) - amrex::Real(1.0)) / denom));
-    state.photon1_azimuth_u = wrap_unit_interval(draw_azimuth);
-    state.valid = true;
-    state.at_rest = false;
-    return state;
-}
-
-amrex::Real RreaInteractionTables::PositronTransportMeanFreePath(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    return mean_free_path_from_inverse_length(
-        PositronTransportCoefficients(energy_eV, density_ratio)
-            .elastic_transport_inverse_m);
+    return View().SamplePositronAnnihilationFinalState(positron_kinetic_energy_eV, draw_energy, draw_azimuth);
 }
 
 amrex::Real RreaInteractionTables::PositronElasticTransportMeanFreePath(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const
 {
-    if (density_ratio <= amrex::Real(0.0)) {
-        amrex::Abort("density_ratio must be positive");
-    }
-    return PositronTransportMeanFreePath(energy_eV, density_ratio);
+    return View().PositronElasticTransportMeanFreePath(energy_eV, density_ratio);
 }
 
 LowEnergyElectronClosure LowEnergyElectronClosure::Load(
@@ -3387,75 +2163,7 @@ LowEnergyElectronClosure LowEnergyElectronClosure::Load(
 RreaElectronClosureCoefficients LowEnergyElectronClosure::Evaluate(
     double en_td, RreaClosureRangeStatus& status) const noexcept
 {
-    RreaElectronClosureCoefficients out;
-    if (m_en_td.empty() || !std::isfinite(en_td) || en_td < 0.0) {
-        status = RreaClosureRangeStatus::Invalid;
-        return out;
-    }
-    std::size_t node = m_en_td.size();
-    if (en_td <= m_en_td.front()) {
-        status = en_td < m_en_td.front()
-            ? RreaClosureRangeStatus::HeldBelow
-            : RreaClosureRangeStatus::InRange;
-        node = 0;
-    } else if (en_td >= m_en_td.back()) {
-        status = en_td > m_en_td.back()
-            ? RreaClosureRangeStatus::AboveRange
-            : RreaClosureRangeStatus::InRange;
-        node = m_en_td.size() - 1U;
-    }
-    if (node < m_en_td.size()) {
-        out.k0_flux_ref_m2_per_vs =
-            static_cast<amrex::Real>(m_k0_flux_ref[node]);
-        out.nu2_ref_per_s = static_cast<amrex::Real>(m_nu2_ref[node]);
-        out.nu3_ref_per_s = static_cast<amrex::Real>(m_nu3_ref[node]);
-        out.longitudinal_diffusion_ref_m2_per_s = static_cast<amrex::Real>(
-            m_longitudinal_diffusion_ref[node]);
-        out.transverse_diffusion_ref_m2_per_s = static_cast<amrex::Real>(
-            m_transverse_diffusion_ref[node]);
-        return out;
-    }
-    status = RreaClosureRangeStatus::InRange;
-    std::size_t const hi = static_cast<std::size_t>(
-        std::upper_bound(m_en_td.begin(), m_en_td.end(), en_td)
-        - m_en_td.begin());
-    std::size_t const lo = hi - 1U;
-    if (en_td == m_en_td[lo]) {
-        // Exact interior node: return the stored value, not exp(log(value)).
-        out.k0_flux_ref_m2_per_vs =
-            static_cast<amrex::Real>(m_k0_flux_ref[lo]);
-        out.nu2_ref_per_s = static_cast<amrex::Real>(m_nu2_ref[lo]);
-        out.nu3_ref_per_s = static_cast<amrex::Real>(m_nu3_ref[lo]);
-        out.longitudinal_diffusion_ref_m2_per_s = static_cast<amrex::Real>(
-            m_longitudinal_diffusion_ref[lo]);
-        out.transverse_diffusion_ref_m2_per_s = static_cast<amrex::Real>(
-            m_transverse_diffusion_ref[lo]);
-        return out;
-    }
-    double const f = (std::log(en_td) - m_log_en_td[lo])
-        / (m_log_en_td[hi] - m_log_en_td[lo]);
-    out.k0_flux_ref_m2_per_vs = static_cast<amrex::Real>(std::exp(
-        m_log_k0_flux_ref[lo]
-        + f * (m_log_k0_flux_ref[hi] - m_log_k0_flux_ref[lo])));
-    double const nu2_lo = m_nu2_ref[lo];
-    double const nu2_hi = m_nu2_ref[hi];
-    out.nu2_ref_per_s = static_cast<amrex::Real>(
-        nu2_lo > 0.0 && nu2_hi > 0.0
-            ? std::exp(std::log(nu2_lo) + f * std::log(nu2_hi / nu2_lo))
-            : nu2_lo + f * (nu2_hi - nu2_lo));
-    out.nu3_ref_per_s = static_cast<amrex::Real>(std::exp(
-        m_log_nu3_ref[lo] + f * (m_log_nu3_ref[hi] - m_log_nu3_ref[lo])));
-    out.longitudinal_diffusion_ref_m2_per_s = static_cast<amrex::Real>(
-        std::exp(
-            m_log_longitudinal_diffusion_ref[lo]
-            + f * (m_log_longitudinal_diffusion_ref[hi]
-                   - m_log_longitudinal_diffusion_ref[lo])));
-    out.transverse_diffusion_ref_m2_per_s = static_cast<amrex::Real>(
-        std::exp(
-            m_log_transverse_diffusion_ref[lo]
-            + f * (m_log_transverse_diffusion_ref[hi]
-                   - m_log_transverse_diffusion_ref[lo])));
-    return out;
+    return View().Evaluate(en_td, status);
 }
 
 RreaElectronClosureCoefficients LowEnergyElectronClosure::EvaluateHost(
@@ -3475,6 +2183,73 @@ RreaElectronClosureCoefficients LowEnergyElectronClosure::EvaluateHost(
             "electron closure evaluated on an invalid E/N input");
     }
     return out;
+}
+
+
+void RreaInteractionTables::BuildKineticStorage()
+{
+    m_kinetic_storage=RreaInteractionTableStorage{};
+    auto& s=m_kinetic_storage; auto& v=s.view;
+    v.m_loaded=m_loaded;
+    v.m_hard_moller_secondary_threshold_eV=m_hard_moller_secondary_threshold_eV;
+    v.m_brems_absolute_cutoff_eV=m_brems_absolute_cutoff_eV;
+    v.m_reference_density_kg_m3=m_reference_density_kg_m3;
+    v.m_charged_certified_range=m_charged_certified_range;
+    v.m_photon_certified_range=m_photon_certified_range;
+    v.m_gs_few_collision_threshold=m_gs_few_collision_threshold;
+    v.m_gs_isotropic_above_n=m_gs_isotropic_above_n;
+    v.m_gs_wentzel_transition_energy_eV=m_gs_wentzel_transition_energy_eV;
+    v.m_debug=DebugTransportSensitivityOptions();
+    v.m_hard_moller_mean_secondary_eV=s.Keep(m_hard_moller_mean_secondary_eV);
+    std::size_t hot_index=0;
+#define RREA_BUILD_VIEW(id,name) v.m_hot[hot_index++] = s.KeepTable(Require(name));
+    RREA_HOT_TABLES(RREA_BUILD_VIEW)
+#undef RREA_BUILD_VIEW
+    s.moller.reserve(m_moller_cdf.size());
+    for(auto const& g:m_moller_cdf) s.moller.push_back({g.primary_energy_eV,s.Keep(g.cdf_u),s.Keep(g.secondary_energy_eV)});
+    v.m_moller_cdf={s.moller.data(),s.moller.size()};
+    if(auto it=m_conditional_cdfs.find("brems_photon_energy_cdf_air");it!=m_conditional_cdfs.end()) {
+        for(auto const& g:it->second) s.conditional[0].push_back({g.primary_energy_eV,s.Keep(g.cdf_u),s.Keep(g.values)});
+    }
+    v.m_conditional_cdfs[0]={s.conditional[0].data(),s.conditional[0].size()};
+    if(auto it=m_conditional_cdfs.find("positron_brems_photon_energy_cdf_air");it!=m_conditional_cdfs.end()) {
+        for(auto const& g:it->second) s.conditional[1].push_back({g.primary_energy_eV,s.Keep(g.cdf_u),s.Keep(g.values)});
+    }
+    v.m_conditional_cdfs[1]={s.conditional[1].data(),s.conditional[1].size()};
+    if(auto it=m_conditional_cdfs.find("positron_hard_bhabha_secondary_cdf_air");it!=m_conditional_cdfs.end()) {
+        for(auto const& g:it->second) s.conditional[2].push_back({g.primary_energy_eV,s.Keep(g.cdf_u),s.Keep(g.values)});
+    }
+    v.m_conditional_cdfs[2]={s.conditional[2].data(),s.conditional[2].size()};
+    v.m_electron_elastic_mfp={s.Keep(m_electron_elastic_mfp.energy_eV),s.Keep(m_electron_elastic_mfp.elastic_mfp_m_stp),s.Keep(m_electron_elastic_mfp.screening_eta),s.Keep(m_electron_elastic_mfp.transport_mfp_m_stp)};
+    v.m_positron_elastic_mfp={s.Keep(m_positron_elastic_mfp.energy_eV),s.Keep(m_positron_elastic_mfp.elastic_mfp_m_stp),s.Keep(m_positron_elastic_mfp.screening_eta),s.Keep(m_positron_elastic_mfp.transport_mfp_m_stp)};
+    auto keep_logs = [&](amrex::Vector<amrex::Real> values) {
+        for (auto& value : values) value = std::log(value);
+        return s.Keep(values);
+    };
+    auto angle_view = [&](RreaGsAngleTable const& table) {
+        amrex::Vector<amrex::Real> log_ratios(table.cdf_u.size(), 0.0);
+        for (std::size_t i = 1; i + 1 < log_ratios.size(); ++i)
+            log_ratios[i] = std::log(table.cdf_u[i+1] / table.cdf_u[i]);
+        return RreaGsAngleTableView{s.Keep(table.energy_eV), s.Keep(table.path_n),
+            s.Keep(table.cdf_u), keep_logs(table.one_minus_cos),
+            keep_logs(table.energy_eV), keep_logs(table.path_n), s.Keep(log_ratios)};
+    };
+    v.m_electron_gs_angle = angle_view(m_electron_gs_angle);
+    v.m_positron_gs_angle = angle_view(m_positron_gs_angle);
+    v.m_electron_wentzel_angle = angle_view(m_electron_wentzel_angle);
+    v.m_positron_wentzel_angle = angle_view(m_positron_wentzel_angle);
+    for(auto const& g:m_photoelectric_subshell_cdf) {
+        s.photo_rows.emplace_back(); auto& rows=s.photo_rows.back();
+        for(auto const& r:g.rows) rows.push_back({r.cdf_u,r.subshell_probability,r.element_Z,r.binding_energy_eV,r.relaxation_energy_eV});
+        s.photo.push_back({g.primary_energy_eV,{rows.data(),rows.size()}});
+    }
+    v.m_photoelectric_subshell_cdf={s.photo.data(),s.photo.size()};
+    for(auto const& g:m_pair_empirical_blocks) {
+        s.pair_rows.emplace_back(g.training_records.begin(),g.training_records.end());
+        auto const& rows=s.pair_rows.back();
+        s.pair.push_back({g.channel,g.primary_energy_eV,{rows.data(),rows.size()}});
+    }
+    v.m_pair_empirical_blocks={s.pair.data(),s.pair.size()};
 }
 
 }  // namespace rrea

@@ -1,3 +1,4 @@
+#include "rrea/RreaGpuSmoke.H"
 #include "rrea/RreaInteractionTables.H"
 
 #include <cstdlib>
@@ -106,7 +107,7 @@ void probe_final_state(
                   << " local_deposit_eV=" << state.local_deposit_energy_eV;
     } else if (name == "annihilation") {
         auto const state = tables.SamplePositronAnnihilationFinalState(
-            energy_eV, 0.37, 0.61, 0.73);
+            energy_eV, 0.37, 0.73);
         std::cout << " valid=" << (state.valid ? 1 : 0)
                   << " at_rest=" << (state.at_rest ? 1 : 0)
                   << " photon1_eV=" << state.photon1_energy_eV
@@ -121,6 +122,7 @@ void probe_final_state(
 
 int main(int argc, char** argv)
 {
+    rrea::smoke::GpuSession gpu_runtime;
     try {
         int arg = 1;
         if (argc - arg < 4) {

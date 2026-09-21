@@ -14,6 +14,8 @@ import argparse
 import shutil
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
+
 
 BEGIN_MARKER = "# BEGIN RREA AMREX OVERLAY"
 END_MARKER = "# END RREA AMREX OVERLAY"
@@ -23,9 +25,19 @@ CPP_END_MARKER = "// END RREA HOOK"
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--warpx-source", required=True, type=Path)
+    parser.add_argument(
+        "--warpx-source",
+        type=Path,
+        default=ROOT / "upstream/WarpX-26.06",
+        help="pristine WarpX source (default: pinned davsar89 fork submodule)",
+    )
     parser.add_argument("--output-dir", required=True, type=Path)
-    parser.add_argument("--overlay-dir", required=True, type=Path)
+    parser.add_argument(
+        "--overlay-dir",
+        type=Path,
+        default=ROOT / "native_amrex_rrea",
+        help="RREA overlay (default: this repository's native_amrex_rrea)",
+    )
     parser.add_argument(
         "--force",
         action="store_true",
@@ -136,6 +148,14 @@ if(RREA_AMREX_OVERLAY AND RREA_AMREX_BUILD_TESTS)
         RREA_PRODUCTION_TRANSPORT_CONFIG
         "${{RREA_PROJECT_ROOT}}/rrea_transport_tables/schema6/production/transport_physics.json"
         CACHE FILEPATH "Transport configuration for the production Apply test")
+    # AMReX_CUDA is a plain variable in AMReX's own add_subdirectory scope and
+    # is empty here; WarpX_COMPUTE is the cache option that is actually in
+    # scope. Without this the CUDA fixtures lose amrex.the_arena_is_managed=1
+    # and abort on the hybrid startup guard.
+    set(RREA_TEST_CUDA 0)
+    if(WarpX_COMPUTE STREQUAL "CUDA")
+        set(RREA_TEST_CUDA 1)
+    endif()
     set(RREA_WARPX_TEST_DIR "${{CMAKE_BINARY_DIR}}/rrea_warpx_test")
     file(MAKE_DIRECTORY
         "${{RREA_WARPX_TEST_DIR}}/actual_continuity"
@@ -144,6 +164,7 @@ if(RREA_AMREX_OVERLAY AND RREA_AMREX_BUILD_TESTS)
         NAME rrea_warpx_actual_continuity
         COMMAND ${{CMAKE_COMMAND}}
             "-DWARPX_EXE=$<TARGET_FILE:app_rz>"
+            "-DRREA_CUDA=${{RREA_TEST_CUDA}}"
             "-DINPUT=${{RREA_PROJECT_ROOT}}/cases/rrea/amrex_smoke/actual_continuity/inputs"
             "-DOUTPUT_DIR=${{RREA_WARPX_TEST_DIR}}/actual_continuity"
             "-DWORKING_DIR=${{RREA_PROJECT_ROOT}}"
@@ -162,6 +183,7 @@ if(RREA_AMREX_OVERLAY AND RREA_AMREX_BUILD_TESTS)
             NAME rrea_warpx_actual_continuity_mpi4
             COMMAND ${{CMAKE_COMMAND}}
                 "-DWARPX_EXE=$<TARGET_FILE:app_rz>"
+                "-DRREA_CUDA=${{RREA_TEST_CUDA}}"
                 "-DINPUT=${{RREA_PROJECT_ROOT}}/cases/rrea/amrex_smoke/actual_continuity/inputs"
                 "-DOUTPUT_DIR=${{RREA_WARPX_TEST_DIR}}/actual_continuity_mpi4"
                 "-DWORKING_DIR=${{RREA_PROJECT_ROOT}}"
@@ -184,6 +206,7 @@ if(RREA_AMREX_OVERLAY AND RREA_AMREX_BUILD_TESTS)
         NAME rrea_warpx_transport_apply
         COMMAND ${{CMAKE_COMMAND}}
             "-DWARPX_EXE=$<TARGET_FILE:app_rz>"
+            "-DRREA_CUDA=${{RREA_TEST_CUDA}}"
             "-DINPUT=${{RREA_PROJECT_ROOT}}/cases/rrea/amrex_smoke/transport_apply/inputs"
             "-DOUTPUT_DIR=${{RREA_WARPX_TEST_DIR}}/transport_apply"
             "-DWORKING_DIR=${{RREA_PROJECT_ROOT}}"

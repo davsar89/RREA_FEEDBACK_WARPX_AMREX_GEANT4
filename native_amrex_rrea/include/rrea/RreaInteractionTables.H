@@ -1,220 +1,50 @@
 #ifndef RREA_INTERACTION_TABLES_H
 #define RREA_INTERACTION_TABLES_H
-
-#include "rrea/RreaConstants.H"
-
-#include <AMReX_REAL.H>
-#include <AMReX_Vector.H>
-
-#include <array>
-#include <cstdint>
+#include "rrea/RreaInteractionPhysics.H"
+#include "rrea/RreaElectronClosure.H"
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
-
 namespace rrea {
-
-struct RreaCertifiedEnergyRange {
-    amrex::Real min_eV = 0.0;
-    amrex::Real max_eV = 0.0;
-
-    [[nodiscard]] bool Contains(amrex::Real energy_eV) const noexcept
-    {
-        return energy_eV >= min_eV && energy_eV <= max_eV;
+struct RreaInteractionTableStorage {
+    RreaInteractionTablesView view;
+    std::vector<GpuVector<amrex::Real>> reals;
+    GpuVector<RreaMollerCdfGroupView> moller;
+    std::array<GpuVector<RreaConditionalCdfGroupView>,3> conditional;
+    GpuVector<RreaPhotoelectricSubshellCdfGroupView> photo;
+    std::vector<GpuVector<RreaPhotoelectricSubshellCdfRowView>> photo_rows;
+    GpuVector<RreaPairEmpiricalBlockView> pair;
+    std::vector<GpuVector<RreaPairEmpiricalRecord>> pair_rows;
+    // Canonicalize identical grids once; differing valid grids keep their own bracket.
+    RreaInteractionTableView KeepTable(RreaInteractionTable const& table) {
+        KineticSpan<amrex::Real const> grid;
+        for (auto const& other : view.m_hot) {
+            if (table.energy_eV.size() == other.energy_eV.size()
+                && std::equal(table.energy_eV.begin(), table.energy_eV.end(), other.energy_eV.begin())) {
+                grid = other.energy_eV;
+                break;
+            }
+        }
+        if (grid.empty()) grid = Keep(table.energy_eV);
+        return RreaInteractionTableView{table.mode, grid, Keep(table.values),
+            Keep(table.log_energy), Keep(table.log_values)};
+    }
+    template<class Sequence> KineticSpan<amrex::Real const> Keep(Sequence const& a) {
+        reals.emplace_back(a.begin(),a.end());
+        return {reals.back().data(),reals.back().size()};
     }
 };
-
-// Schema-6 process authority.  Inverse lengths are returned at the requested
-// density (not at STP), in inverse metres.  Keeping the individual rates
-// avoids the interpolation inconsistency caused by separately tabulating a
-// total MFP and channel probabilities.
-struct RreaPhotonProcessInverseLengths {
-    amrex::Real compton_per_m = 0.0;
-    amrex::Real photoelectric_per_m = 0.0;
-    amrex::Real pair_nuclear_per_m = 0.0;
-    amrex::Real pair_triplet_per_m = 0.0;
-
-    [[nodiscard]] amrex::Real TotalPerM() const noexcept
-    {
-        return compton_per_m + photoelectric_per_m
-            + pair_nuclear_per_m + pair_triplet_per_m;
-    }
-};
-
-struct RreaElectronTransportCoefficients {
-    amrex::Real collision_stopping_eV_per_m = 0.0;
-    amrex::Real soft_radiative_stopping_eV_per_m = 0.0;
-    amrex::Real hard_moller_inverse_m = 0.0;
-    amrex::Real tracked_brems_inverse_m = 0.0;
-    amrex::Real elastic_transport_inverse_m = 0.0;
-};
-
-struct RreaPositronTransportCoefficients {
-    amrex::Real collision_stopping_eV_per_m = 0.0;
-    amrex::Real soft_radiative_stopping_eV_per_m = 0.0;
-    amrex::Real hard_bhabha_inverse_m = 0.0;
-    amrex::Real tracked_brems_inverse_m = 0.0;
-    amrex::Real elastic_transport_inverse_m = 0.0;
-    amrex::Real annihilation_inverse_m = 0.0;
-};
-
-struct RreaInteractionTable {
-    std::string name;
-    std::string path;
-    std::string value_column;
-    std::string units;
-    std::string interpolation = "loglog_linear";
-    std::string extrapolation = "forbidden";
-    amrex::Vector<amrex::Real> energy_eV;
-    amrex::Vector<amrex::Real> values;
-
-    [[nodiscard]] amrex::Real Interpolate(amrex::Real energy_eV_query) const;
-};
-
-struct RreaMollerCdfGroup {
-    amrex::Real primary_energy_eV = 0.0;
-    amrex::Vector<amrex::Real> cdf_u;
-    amrex::Vector<amrex::Real> secondary_energy_eV;
-};
-
-struct RreaConditionalCdfGroup {
-    amrex::Real primary_energy_eV = 0.0;
-    amrex::Vector<amrex::Real> cdf_u;
-    amrex::Vector<amrex::Real> values;
-};
-
-// Fail-closed validation shared by the CSV loader and the focused native
-// contract smoke.  Conditional inverse-CDF rows are runtime physics authority,
-// so malformed endpoints or sampled values must never be repaired/clamped.
-void ValidateRreaConditionalCdfGroups(
-    amrex::Vector<RreaConditionalCdfGroup> const& groups,
-    std::string const& source_label);
-
-// Goudsmit-Saunderson / Wentzel elastic-scattering tables.
-// Per-energy elastic mean free path, effective screening eta (few-collision
-// analytic single-scatter branch), and 1/G_1 transport MFP audit anchor.
-struct RreaElasticMfpTable {
-    amrex::Vector<amrex::Real> energy_eV;
-    amrex::Vector<amrex::Real> elastic_mfp_m_stp;
-    amrex::Vector<amrex::Real> screening_eta;
-    amrex::Vector<amrex::Real> transport_mfp_m_stp;
-};
-
-// 2D conditional inverse-CDF cos(theta)(u) over (energy, path n = s/lambda_el).
-// Schema 6 uses this common representation for separate option4 GS (low-E)
-// and WentzelVI (high-E) branches; they are never blended across the declared
-// model transition.
-// Stored value is one_minus_cos = 1 - cos, interpolated in log space over
-// (log E, log n); index = (ie*n_path + ip)*n_u + iu.
-struct RreaGsAngleTable {
-    amrex::Vector<amrex::Real> energy_eV;   // sorted grid
-    amrex::Vector<amrex::Real> path_n;      // sorted grid (s/lambda_el)
-    amrex::Vector<amrex::Real> cdf_u;       // shared CDF nodes (strictly increasing)
-    amrex::Vector<amrex::Real> one_minus_cos;  // flattened (energy, path, u)
-};
-
-struct RreaComptonFinalState {
-    amrex::Real recoil_electron_energy_eV = 0.0;
-    amrex::Real scattered_photon_energy_eV = 0.0;
-    amrex::Real cos_theta = 1.0;
-};
-
-struct RreaPhotoelectricSubshellCdfRow {
-    amrex::Real cdf_u = 0.0;
-    amrex::Real subshell_probability = 0.0;
-    int element_Z = 0;
-    std::string element_symbol;
-    std::string shell_id;
-    amrex::Real binding_energy_eV = 0.0;
-    amrex::Real relaxation_energy_eV = 0.0;
-};
-
-struct RreaPhotoelectricSubshellCdfGroup {
-    amrex::Real primary_energy_eV = 0.0;
-    amrex::Vector<RreaPhotoelectricSubshellCdfRow> rows;
-};
-
-struct RreaPhotoelectricFinalState {
-    amrex::Real photoelectron_energy_eV = 0.0;
-    amrex::Real binding_energy_eV = 0.0;
-    amrex::Real relaxation_energy_eV = 0.0;
-    int element_Z = 0;
-    std::string element_symbol;
-    std::string shell_id;
-};
-
-enum class RreaPhotonChannel {
-    Compton,
-    Photoelectric,
-    PairNuclear,
-    PairTriplet,
-};
-
-struct RreaPositronAnnihilationFinalState {
-    amrex::Real photon1_energy_eV = 0.0;
-    amrex::Real photon2_energy_eV = 0.0;
-    amrex::Real photon1_cos_theta = 1.0;
-    amrex::Real photon1_azimuth_u = 0.0;
-    bool valid = false;
-    bool at_rest = false;
-};
-
-struct RreaPairFinalState {
-    bool valid = false;
-    RreaPhotonChannel channel = RreaPhotonChannel::PairNuclear;
-    amrex::Real electron_energy_eV = 0.0;
-    amrex::Real positron_energy_eV = 0.0;
-    amrex::Real recoil_electron_energy_eV = 0.0;
-    amrex::Real local_deposit_energy_eV = 0.0;
-    amrex::Real energy_residual_eV = 0.0;
-    amrex::Real electron_dir_x = 0.0;
-    amrex::Real electron_dir_y = 0.0;
-    amrex::Real electron_dir_z = 1.0;
-    amrex::Real positron_dir_x = 0.0;
-    amrex::Real positron_dir_y = 0.0;
-    amrex::Real positron_dir_z = 1.0;
-    amrex::Real recoil_dir_x = 0.0;
-    amrex::Real recoil_dir_y = 0.0;
-    amrex::Real recoil_dir_z = 1.0;
-    bool creates_target_ion = false;
-    bool has_recoil_electron = false;
-};
-
-struct RreaPairEmpiricalParticle {
-    int pdg = 0;
-    amrex::Real kinetic_fraction = 0.0;
-    amrex::Real dir_x = 0.0;
-    amrex::Real dir_y = 0.0;
-    amrex::Real dir_z = 1.0;
-};
-
-struct RreaPairEmpiricalRecord {
-    int target_Z = 0;
-    RreaPhotonChannel channel = RreaPhotonChannel::PairNuclear;
-    amrex::Real primary_energy_eV = 0.0;
-    amrex::Real local_recoil_fraction = 0.0;
-    int lepton_count = 0;
-    RreaPairEmpiricalParticle particles[3];
-};
-
-struct RreaPairEmpiricalBlock {
-    RreaPhotonChannel channel = RreaPhotonChannel::PairNuclear;
-    amrex::Real primary_energy_eV = 0.0;
-    amrex::Vector<RreaPairEmpiricalRecord> training_records;
-};
-
-[[nodiscard]] bool RreaPairChannelHasPhaseSpace(
-    amrex::Real photon_energy_eV,
-    RreaPhotonChannel channel) noexcept;
-
-[[nodiscard]] RreaPairFinalState BuildRreaPairEmpiricalFinalState(
-    RreaPairEmpiricalRecord const& record,
-    amrex::Real photon_energy_eV,
-    RreaPhotonChannel channel,
-    amrex::Real draw_pair_azimuth);
-
 class RreaInteractionTables {
 public:
+    RreaInteractionTables()=default;
+    RreaInteractionTables(RreaInteractionTables const&)=delete;
+    RreaInteractionTables& operator=(RreaInteractionTables const&)=delete;
+    RreaInteractionTables(RreaInteractionTables&&)=default;
+    RreaInteractionTables& operator=(RreaInteractionTables&&)=default;
+    operator RreaInteractionTablesView const&() const noexcept { return View(); }
+
+    [[nodiscard]] RreaInteractionTablesView const& View() const noexcept { return m_kinetic_storage.view; }
     // Only the production schema-6 contract is accepted.
     void Load(std::string const& config_path);
 
@@ -235,17 +65,6 @@ public:
     [[nodiscard]] std::string const& TableClass() const noexcept { return m_table_class; }
     [[nodiscard]] std::string const& TransportModel() const noexcept { return m_transport_model; }
     [[nodiscard]] amrex::Real GsFewCollisionThreshold() const noexcept { return m_gs_few_collision_threshold; }
-    [[nodiscard]] bool PhotonFeedbackEnabled() const noexcept
-    {
-        return m_photon_feedback_enabled;
-    }
-    // The configuration loader throws unless BOTH are declared true, so on any
-    // table-driven run these are 1; a configuration-less validation deck leaves
-    // them 0.  They are what the diagnostics report -- there is no deck knob.
-    [[nodiscard]] bool PositronTransportEnabled() const noexcept
-    {
-        return m_positron_transport_enabled;
-    }
     // Minimum tabulated value over the energy window [lo_eV, hi_eV]: grid points
     // inside the window plus the interpolated values at both window edges.
     // Returns false when the table is absent/empty, the window is degenerate,
@@ -401,17 +220,21 @@ public:
     [[nodiscard]] RreaPositronAnnihilationFinalState SamplePositronAnnihilationFinalState(
         amrex::Real positron_kinetic_energy_eV,
         amrex::Real draw_energy,
-        amrex::Real draw_accept,
         amrex::Real draw_azimuth) const;
-    [[nodiscard]] amrex::Real PositronTransportMeanFreePath(
-        amrex::Real energy_eV,
-        amrex::Real density_ratio) const;
     [[nodiscard]] amrex::Real PositronElasticTransportMeanFreePath(
         amrex::Real energy_eV,
         amrex::Real density_ratio) const;
 
 private:
+    void BuildKineticStorage();
+    RreaInteractionTableStorage m_kinetic_storage;
+    // Loader/validation/probe path only: it takes a name and may fail.
     [[nodiscard]] RreaInteractionTable const& Require(std::string const& name) const;
+    // Hot path: Load already proved every id resolves.
+    [[nodiscard]] RreaInteractionTable const& Require(RreaTable id) const noexcept
+    {
+        return *m_hot[static_cast<std::size_t>(id)];
+    }
     void RequireSchema6SamplerEnergy(
         char const* sampler,
         char const* species,
@@ -420,8 +243,6 @@ private:
         bool allow_exact_zero = false) const;
 
     bool m_loaded = false;
-    bool m_photon_feedback_enabled = false;
-    bool m_positron_transport_enabled = false;
     std::string m_table_class;
     std::string m_transport_model;
     amrex::Real m_hard_moller_secondary_threshold_eV = 0.0;
@@ -435,6 +256,8 @@ private:
     RreaCertifiedEnergyRange m_charged_certified_range;
     RreaCertifiedEnergyRange m_photon_certified_range;
     std::map<std::string, RreaInteractionTable> m_tables;
+    // Points into m_tables (std::map nodes are address-stable); rebuilt by Load.
+    std::array<RreaInteractionTable const*, static_cast<std::size_t>(RreaTable::Count)> m_hot{};
     amrex::Vector<RreaMollerCdfGroup> m_moller_cdf;
     std::map<std::string, amrex::Vector<RreaConditionalCdfGroup>> m_conditional_cdfs;
     amrex::Vector<RreaPhotoelectricSubshellCdfGroup> m_photoelectric_subshell_cdf;
@@ -468,18 +291,11 @@ private:
 // must abort before committing any state. The two-body onset is nonnegative
 // linear-in-log(E/N) across a zero bracket and log-linear once positive.
 //
-// Host-side only by design: every production fluid loop runs on CPU, and
-// coefficients are written into cell MultiFabs before any kernel reads them.
+// The owner validates tables on the host; View() exposes only immutable
+// numerical arrays to the GPU. The interpolation equation is shared.
 
-enum class RreaClosureRangeStatus { InRange, HeldBelow, AboveRange, Invalid };
-
-struct RreaElectronClosureCoefficients {
-    amrex::Real k0_flux_ref_m2_per_vs = amrex::Real(0.0);
-    amrex::Real nu2_ref_per_s = amrex::Real(0.0);
-    amrex::Real nu3_ref_per_s = amrex::Real(0.0);
-    amrex::Real longitudinal_diffusion_ref_m2_per_s = amrex::Real(0.0);
-    amrex::Real transverse_diffusion_ref_m2_per_s = amrex::Real(0.0);
-};
+using RreaElectronClosureCoefficients = ElectronClosureCoefficientsT<amrex::Real>;
+using RreaElectronClosureView = ElectronClosureViewT<amrex::Real>;
 
 class LowEnergyElectronClosure {
 public:
@@ -494,6 +310,21 @@ public:
     static LowEnergyElectronClosure Load(std::string const& table_path);
 
     [[nodiscard]] bool Loaded() const noexcept { return !m_en_td.empty(); }
+    [[nodiscard]] RreaElectronClosureView View() const noexcept
+    {
+        return {m_en_td.size(),
+                m_en_td.data(),
+                m_log_en_td.data(),
+                m_k0_flux_ref.data(),
+                m_log_k0_flux_ref.data(),
+                m_nu2_ref.data(),
+                m_nu3_ref.data(),
+                m_log_nu3_ref.data(),
+                m_longitudinal_diffusion_ref.data(),
+                m_log_longitudinal_diffusion_ref.data(),
+                m_transverse_diffusion_ref.data(),
+                m_log_transverse_diffusion_ref.data()};
+    }
     [[nodiscard]] RreaElectronClosureCoefficients Evaluate(
         double en_td, RreaClosureRangeStatus& status) const noexcept;
     // Strict variant for startup validation and tests: throws on
@@ -512,17 +343,17 @@ public:
     }
 
 private:
-    std::vector<double> m_en_td;
-    std::vector<double> m_log_en_td;
-    std::vector<double> m_k0_flux_ref;
-    std::vector<double> m_log_k0_flux_ref;
-    std::vector<double> m_nu2_ref;
-    std::vector<double> m_nu3_ref;
-    std::vector<double> m_log_nu3_ref;
-    std::vector<double> m_longitudinal_diffusion_ref;
-    std::vector<double> m_log_longitudinal_diffusion_ref;
-    std::vector<double> m_transverse_diffusion_ref;
-    std::vector<double> m_log_transverse_diffusion_ref;
+    GpuVector<double> m_en_td;
+    GpuVector<double> m_log_en_td;
+    GpuVector<double> m_k0_flux_ref;
+    GpuVector<double> m_log_k0_flux_ref;
+    GpuVector<double> m_nu2_ref;
+    GpuVector<double> m_nu3_ref;
+    GpuVector<double> m_log_nu3_ref;
+    GpuVector<double> m_longitudinal_diffusion_ref;
+    GpuVector<double> m_log_longitudinal_diffusion_ref;
+    GpuVector<double> m_transverse_diffusion_ref;
+    GpuVector<double> m_log_transverse_diffusion_ref;
     std::string m_model_id;
     std::string m_interpolation_id;
 };

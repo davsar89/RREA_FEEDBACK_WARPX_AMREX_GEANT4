@@ -22,6 +22,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
@@ -29,6 +30,7 @@
 #include <vector>
 
 #include "RreaCouplingDetail.H"
+#include "rrea/RreaSmokeRequire.H"
 
 namespace rrea::warpx {
 
@@ -101,6 +103,31 @@ void RreaWarpXCoupling::InjectActualContinuityFixtureParticles(
         amrex::Abort(
             "actual-continuity fixture did not create exactly two electrons and positrons");
     }
+    // Pin the production particle census with these known 100-keV +z beams.
+    auto const census = detail::species_weight_statistics(
+        {m_seed_species_name, m_photon_species_name, m_positron_species_name}, geom);
+    double const gamma = 1.0 + 1.0e5 / rrea::me_c2_eV;
+    double const speed = rrea::c_m_per_s * std::sqrt(1.0 - 1.0/(gamma*gamma));
+    for (int species : {0, 2}) {
+        auto const& sample = census[species];
+        double const weight = species == 0 ? 8.0 : 6.0;
+        double const current = (species == 0 ? -1.0 : 1.0) * rrea::qe * weight * speed;
+        rrea::smoke::require(sample.macro_count == 2 && sample.total_weight == weight
+            && sample.EffectiveSampleSize() == 2.0 && sample.max_weight == weight/2.0
+            && sample.above_1mev == 0.0, "fixture particle census or energy band");
+        rrea::smoke::require(std::abs(sample.current_z-current) < 1e-12*std::abs(current),
+            "fixture signed current moment");
+        amrex::Real profile_total = 0.0;
+        for (auto value : sample.current_profile) profile_total += value;
+        amrex::ParallelDescriptor::ReduceRealSum(profile_total);
+        rrea::smoke::require(std::abs(profile_total-current) < 1e-12*std::abs(current),
+            "fixture current profile integral");
+    }
+    rrea::smoke::require(census[1].macro_count == 0 && census[1].total_weight == 0.0
+        && std::isnan(census[1].max_weight), "empty-photon census convention");
+    rrea::smoke::require(detail::maximum_represented_charge_e(
+        {m_seed_species_name, m_photon_species_name, m_positron_species_name}) == 4.0,
+        "fresh represented-charge maximum after injection");
     m_actual_continuity_fixture_injected = true;
     m_maxwell_continuity_reprime_required = true;
     amrex::Print()
@@ -414,10 +441,23 @@ void RreaWarpXCoupling::VerifyActualContinuityFixtureAfterAdvance(
     WarpX& warpx,
     int step)
 {
-    amrex::ignore_unused(step);
+    if (amrex::ParallelDescriptor::IOProcessor()) {
+        std::ifstream record(m_output_dir + "/rrea_em_boundary.bin", std::ios::binary);
+        std::int64_t shape[2] = {};
+        record.seekg(16);
+        record.read(reinterpret_cast<char*>(shape), sizeof(shape));
+        auto const frame_bytes = (6 * shape[0] + 3 * shape[1] + 7) * sizeof(double);
+        record.seekg(-static_cast<std::streamoff>(frame_bytes), std::ios::end);
+        double recorded_time = 0.0;
+        record.read(reinterpret_cast<char*>(&recorded_time), sizeof(recorded_time));
+        double const expected_time = step * warpx.getdt(0);
+        if (!record || std::abs(recorded_time - expected_time)
+                > 32 * std::numeric_limits<double>::epsilon() * std::abs(expected_time)) {
+            amrex::Abort("actual-continuity fixture EM record is not at the completed step time");
+        }
+    }
     auto const& diagnostics = m_advance->LastDiagnostics();
-    if (!diagnostics.maxwell_active
-        || !std::isfinite(diagnostics.maxwell_charge_continuity_max_relative)
+    if (!std::isfinite(diagnostics.maxwell_charge_continuity_max_relative)
         || diagnostics.maxwell_charge_continuity_max_relative
             > kMaterialContinuityRelativeTolerance) {
         amrex::Abort(

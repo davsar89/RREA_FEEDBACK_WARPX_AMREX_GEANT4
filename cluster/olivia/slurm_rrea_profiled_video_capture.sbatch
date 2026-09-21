@@ -183,7 +183,7 @@ if [[ -n "${PROFILED_VIDEO_RESTART_FROM:-}" ]]; then
             # A final diagnostic row is not completion: the driver summary
             # proves only a clean engine
             # exit, and run_finalized.json is written at the very end of
-            # the sbatch after the stream checks + archive + checksum all
+            # the sbatch after the stream checks and archive creation
             # succeeded. Require BOTH before declaring no-op; otherwise
             # fall through and restart from the last COMPLETE checkpoint
             # -- a near-complete restart re-runs approximately zero steps and re-executes the
@@ -286,7 +286,6 @@ append_if_set --video-nz "${PROFILED_VIDEO_NZ:-}"
 # crop at render time only.
 append_if_set --dt-s "${PROFILED_VIDEO_DT_S:-}"
 append_if_set --stop-time-s "${PROFILED_VIDEO_STOP_TIME_S:-}"
-append_if_set --early-stop-s "${PROFILED_VIDEO_EARLY_STOP_S:-}"
 append_if_set --diag-interval "${PROFILED_VIDEO_DIAG_INTERVAL:-}"
 append_if_set --seed-time-window-s "${PROFILED_VIDEO_SEED_TIME_WINDOW_S:-}"
 append_if_set --channel-radius-m "${PROFILED_VIDEO_CHANNEL_RADIUS_M:-}"
@@ -308,8 +307,7 @@ append_if_set --population-controller-rng-salt "${PROFILED_VIDEO_POPULATION_CONT
 # cutoff A/B on one executable and one bundle: the tables are general across
 # cutoffs, so the flag is the sole difference between the two runs.
 append_if_set --low-energy-cutoff-eV "${PROFILED_VIDEO_LOW_ENERGY_CUTOFF_EV:-}"
-append_if_set --early-frames "${PROFILED_VIDEO_EARLY_FRAMES:-}"
-append_if_set --late-frames "${PROFILED_VIDEO_LATE_FRAMES:-}"
+append_if_set --video-frame-interval-s "${PROFILED_VIDEO_FRAME_INTERVAL_S:-}"
 if [[ -n "${PROFILED_VIDEO_CAPTURE_FINAL_TIME_S:-}" ]]; then
     CAPTURE_ARGS+=(
         --video-capture-final-time-s "${PROFILED_VIDEO_CAPTURE_FINAL_TIME_S}"
@@ -427,7 +425,7 @@ if [[ -n "${PROFILED_VIDEO_POPULATION_SPLIT_MIN_WEIGHT:-}" ]]; then
     CAPTURE_ARGS+=(--population-split-min-weight "${PROFILED_VIDEO_POPULATION_SPLIT_MIN_WEIGHT}")
 fi
 # A Coleman-Dwyer realization refuses resampling unless it is opted into with a
-# reason, because the certified campaign pools realizations and resampling adds
+# reason, because the analysis pools realizations and resampling adds
 # variance. Both variables are required together; the driver rejects either
 # alone, so a half-set job fails at argument parsing rather than mid-run.
 if [[ -n "${PROFILED_VIDEO_CD_ALLOW_RESAMPLING:-}" ]]; then
@@ -437,8 +435,8 @@ if [[ -n "${PROFILED_VIDEO_CD_RESAMPLING_REASON:-}" ]]; then
     CAPTURE_ARGS+=(
         --cd-population-resampling-reason "${PROFILED_VIDEO_CD_RESAMPLING_REASON}")
 fi
-# Reduced-statistics engine diagnostic (timestep ladders). Never a campaign
-# realization; the C&D campaign contract rejects it outright.
+# Reduced-statistics engine diagnostic (timestep ladders), never a
+# full-statistics realization; the C&D planner keeps it out of pooled results.
 if [[ -n "${PROFILED_VIDEO_CD_DIAGNOSTIC_SEEDS:-}" ]]; then
     CAPTURE_ARGS+=(--cd-diagnostic-seed-count "${PROFILED_VIDEO_CD_DIAGNOSTIC_SEEDS}")
 fi

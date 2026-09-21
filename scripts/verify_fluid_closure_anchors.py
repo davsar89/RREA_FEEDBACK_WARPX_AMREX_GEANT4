@@ -8,7 +8,7 @@ rows using unit-explicit conversions.
 REFERENCE values are cited measurements; DERIVED values are recomputed here.
 The primary source is J. de Urquijo, O. Gonzalez-Magana, E. Basurto and
 A. M. Juarez, J. Phys. D 57, 125205 (2024), DOI 10.1088/1361-6463/ad164a.
-Its dry-air flux data reach 3 Td.  The low-field extension uses Hegerberg &
+Its dry-air flux data extend down to 3 Td.  The low-field extension uses Hegerberg &
 Reid's measured dry-air drift velocities, Milloy et al.'s zero-field mobility,
 Shimamori--Hatano's thermal attachment, Morrow--Lowke's attachment fit, and
 Dutton's diffusion data.

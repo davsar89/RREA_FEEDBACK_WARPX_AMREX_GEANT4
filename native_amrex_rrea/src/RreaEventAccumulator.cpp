@@ -3,7 +3,6 @@
 #include "rrea/RreaConstants.H"
 
 #include <AMReX_Array4.H>
-#include <AMReX_GpuAtomic.H>
 #include <AMReX_GpuLaunch.H>
 #include <AMReX_IntVect.H>
 #include <AMReX_MFIter.H>
@@ -18,6 +17,11 @@ namespace rrea {
 
 namespace {
 
+// Field ids, in the order FieldById resolves them: low-electron source,
+// positive-ion source, direct-negative-ion source, ionization event count,
+// energy-loss density.  Also the component count of the deposit scratch.
+constexpr int kEventFieldCount = 5;
+
 std::unique_ptr<amrex::MultiFab> make_scalar_field(
     amrex::BoxArray const& ba,
     amrex::DistributionMapping const& dm,
@@ -27,6 +31,14 @@ std::unique_ptr<amrex::MultiFab> make_scalar_field(
 }
 
 
+struct FoldEventComponent {
+    amrex::Array4<amrex::Real const> source;
+    amrex::Array4<amrex::Real> target;
+    int field_id;
+    RREA_HOST_DEVICE void operator()(int i, int j, int k) const noexcept
+    { target(i,j,k) += source(i,j,k,field_id); }
+};
+
 }  // namespace
 
 RreaEventAccumulator::RreaEventAccumulator(
@@ -34,6 +46,7 @@ RreaEventAccumulator::RreaEventAccumulator(
     int n_grow)
     : m_levels(std::move(level_bindings))
 {
+    RequireHybridManagedMemory();
     if (m_levels.empty()) {
         throw std::runtime_error("RreaEventAccumulator requires at least one level");
     }
@@ -43,6 +56,8 @@ RreaEventAccumulator::RreaEventAccumulator(
     m_ionization_event_count.reserve(m_levels.size());
     m_energy_loss_density_ev_m3.reserve(m_levels.size());
     m_local_fab_routes.resize(static_cast<int>(m_levels.size()));
+    m_last_valid_route.resize(m_levels.size(), {0, 0});
+    m_scratch.resize(static_cast<int>(m_levels.size()));
     m_deferred_offbox.resize(static_cast<int>(m_levels.size()));
     for (std::size_t lev = 0; lev < m_levels.size(); ++lev) {
         auto const& level = m_levels[lev];
@@ -83,13 +98,14 @@ RreaEventAccumulator::RreaEventAccumulator(
                 "RreaEventAccumulator event fields must share one layout");
         }
         auto& routes = m_local_fab_routes[lev];
+        auto& scratch = m_scratch[lev];
         routes.reserve(static_cast<std::size_t>(reference.local_size()));
+        scratch.reserve(static_cast<std::size_t>(reference.local_size()));
         for (amrex::MFIter mfi(reference); mfi.isValid(); ++mfi) {
             amrex::Box const valid_box = mfi.validbox();
-            routes.push_back(LocalFabRoute{
-                mfi.index(),
-                valid_box,
-                amrex::grow(valid_box, n_grow)});
+            amrex::Box const grown_box = amrex::grow(valid_box, n_grow);
+            routes.push_back(LocalFabRoute{mfi.index(), valid_box, grown_box});
+            scratch.emplace_back(grown_box, kEventFieldCount);
         }
     }
     ResetAll();
@@ -102,11 +118,15 @@ int RreaEventAccumulator::FinestLevel() const noexcept
 
 void RreaEventAccumulator::Reset(int lev)
 {
+    GpuSynchronize();
     m_s_low_electron.at(lev)->setVal(0.0);
     m_s_positive_ion.at(lev)->setVal(0.0);
     m_s_direct_negative_ion.at(lev)->setVal(0.0);
     m_ionization_event_count.at(lev)->setVal(0.0);
     m_energy_loss_density_ev_m3.at(lev)->setVal(0.0);
+    for (auto& fab : m_scratch.at(lev)) {
+        fab.setVal<amrex::RunOn::Host>(amrex::Real(0.0));
+    }
     m_deferred_offbox.at(lev).clear();
 }
 
@@ -118,47 +138,27 @@ void RreaEventAccumulator::ResetAll()
 }
 
 void RreaEventAccumulator::AddLowElectronSource(
-    int lev,
-    double r_m,
-    double z_m,
-    double weight)
+    int lev, double r_m, double z_m, double weight)
 {
-    AddToField(lev, 0, *m_s_low_electron.at(lev), r_m, z_m, weight);
+    AddEvent(lev, r_m, z_m, {weight, 0.0, 0.0}, 0.0, 0.0);
 }
 
 void RreaEventAccumulator::AddPositiveIonSource(
-    int lev,
-    double r_m,
-    double z_m,
-    double weight)
+    int lev, double r_m, double z_m, double weight)
 {
-    AddToField(lev, 1, *m_s_positive_ion.at(lev), r_m, z_m, weight);
+    AddEvent(lev, r_m, z_m, {0.0, weight, 0.0}, 0.0, 0.0);
 }
 
 void RreaEventAccumulator::AddDirectNegativeIonSource(
-    int lev,
-    double r_m,
-    double z_m,
-    double weight)
+    int lev, double r_m, double z_m, double weight)
 {
-    AddToField(lev, 2, *m_s_direct_negative_ion.at(lev), r_m, z_m, weight);
+    AddEvent(lev, r_m, z_m, {0.0, 0.0, weight}, 0.0, 0.0);
 }
 
 void RreaEventAccumulator::AddIonizationDiagnostic(
-    int lev,
-    double r_m,
-    double z_m,
-    double weight,
-    double energy_loss_eV)
+    int lev, double r_m, double z_m, double weight, double energy_loss_eV)
 {
-    AddToField(lev, 3, *m_ionization_event_count.at(lev), r_m, z_m, weight);
-    AddToField(
-        lev,
-        4,
-        *m_energy_loss_density_ev_m3.at(lev),
-        r_m,
-        z_m,
-        std::max(weight, 0.0) * std::max(energy_loss_eV, 0.0));
+    AddEvent(lev, r_m, z_m, {}, weight, energy_loss_eV);
 }
 
 amrex::MultiFab& RreaEventAccumulator::FieldById(int lev, int field_id)
@@ -172,6 +172,25 @@ amrex::MultiFab& RreaEventAccumulator::FieldById(int lev, int field_id)
         default: break;
     }
     throw std::runtime_error("RreaEventAccumulator: unknown deferred field id");
+}
+
+void RreaEventAccumulator::FoldScratchIntoFields(int lev)
+{
+    auto const& routes = m_local_fab_routes.at(lev);
+    auto& scratch = m_scratch.at(lev);
+    for (int field_id = 0; field_id < kEventFieldCount; ++field_id) {
+        amrex::MultiFab& field = FieldById(lev, field_id);
+        for (std::size_t box = 0; box < routes.size(); ++box) {
+            auto const source = scratch[box].const_array();
+            auto const target = field.array(routes[box].global_index);
+            amrex::ParallelFor(routes[box].grown_box,
+                FoldEventComponent{source, target, field_id});
+        }
+    }
+    GpuSynchronize();
+    for (auto& fab : scratch) {
+        fab.setVal<amrex::RunOn::Host>(amrex::Real(0.0));
+    }
 }
 
 void RreaEventAccumulator::FlushDeferredOffboxDeposits(int lev)
@@ -261,8 +280,10 @@ void RreaEventAccumulator::NormalizeAndSync(
     if (dt_s <= 0.0) {
         throw std::runtime_error("RreaEventAccumulator requires positive dt");
     }
-    // Route beyond-ghost deposits to their exact owning cells before any
-    // normalization; this is collective and must run on every rank.
+    // Deposits live in the scratch until here; fold them into the fields,
+    // then route beyond-ghost deposits to their exact owning cells.  The
+    // flush is collective and must run on every rank.
+    FoldScratchIntoFields(lev);
     FlushDeferredOffboxDeposits(lev);
     auto const& geom = m_levels.at(lev).geom;
     auto const dx = geom.CellSizeArray();
@@ -356,15 +377,16 @@ amrex::MultiFab const& RreaEventAccumulator::EnergyLossDensityEvPerM3(int lev) c
     return *m_energy_loss_density_ev_m3.at(lev);
 }
 
-void RreaEventAccumulator::AddToField(
-    int lev,
-    int field_id,
-    amrex::MultiFab& field,
-    double r_m,
-    double z_m,
-    double value)
+void RreaEventAccumulator::AddEvent(
+    int lev, double r_m, double z_m, std::array<double, 3> source_weights,
+    double event_weight, double energy_loss_eV)
 {
-    if (lev < 0 || lev > FinestLevel() || !std::isfinite(value) || value == 0.0) {
+    std::array<double, kEventFieldCount> values{source_weights[0], source_weights[1],
+        source_weights[2], event_weight,
+        std::max(event_weight, 0.0) * std::max(energy_loss_eV, 0.0)};
+    for (auto& value : values) if (!std::isfinite(value)) value = 0.0;
+    if (lev < 0 || lev > FinestLevel()
+        || std::all_of(values.begin(), values.end(), [](double v) { return v == 0.0; })) {
         return;
     }
     auto const& geom = m_levels.at(lev).geom;
@@ -461,8 +483,8 @@ void RreaEventAccumulator::AddToField(
 #endif
         for (int rr = 0; rr < 2; ++rr) {
             double const wr = rr == 0 ? wr0 : wr1;
-            double const recipient_value = value * wr * wz;
-            if (recipient_value == 0.0) {
+            double const recipient_weight = wr * wz;
+            if (recipient_weight == 0.0) {
                 continue;
             }
             int recipient_i = i0 + rr;
@@ -479,62 +501,61 @@ void RreaEventAccumulator::AddToField(
                     continue;
                 }
             }
-            AddToRecipientCell(
-                lev,
-                field_id,
-                field,
-                recipient_i,
-                recipient_j,
-                recipient_value);
+            auto recipient_values = values;
+            for (auto& value : recipient_values) value *= recipient_weight;
+            AddToRecipientCell(lev, recipient_i, recipient_j, recipient_values);
         }
     }
 }
 
 void RreaEventAccumulator::AddToRecipientCell(
-    int lev,
-    int field_id,
-    amrex::MultiFab& field,
-    int i,
-    int j,
-    double value)
+    int lev, int i, int j, std::array<double, 5> const& values)
 {
-    if (!std::isfinite(value) || value == 0.0) {
-        return;
-    }
     amrex::IntVect const cell(AMREX_D_DECL(i, j, 0));
     auto const& routes = m_local_fab_routes.at(lev);
-
-    for (auto const& route : routes) {
-        if (!route.valid_box.contains(cell)) {
-            continue;
+    auto& scratch = m_scratch.at(lev);
+    auto& [last, previous] = m_last_valid_route.at(lev);
+    // Valid boxes are disjoint; grown-box precedence must keep its original order.
+    std::size_t box = routes.size();
+    if (last < routes.size() && routes[last].valid_box.contains(cell)) {
+        box = last;
+    } else if (previous < routes.size() && routes[previous].valid_box.contains(cell)) {
+        std::swap(last, previous);
+        box = last;
+    } else {
+        for (std::size_t candidate = 0; candidate < routes.size(); ++candidate) {
+            if (routes[candidate].valid_box.contains(cell)) {
+                previous = last;
+                last = box = candidate;
+                break;
+            }
         }
-        auto const arr = field.array(route.global_index);
-        amrex::HostDevice::Atomic::Add(&arr(cell[0], cell[1], 0), value);
-        return;
     }
-
+    bool const valid = box < routes.size();
     // Backtracked interaction points can land on another rank.  Deposit each
     // order-1 recipient into a reachable grow cell so SumBoundary routes it to
     // the owner; otherwise defer the exact recipient index collectively.
-    for (auto const& route : routes) {
-        if (!route.grown_box.contains(cell)) {
-            continue;
+    if (!valid) {
+        for (std::size_t candidate = 0; candidate < routes.size(); ++candidate) {
+            if (routes[candidate].grown_box.contains(cell)) {
+                box = candidate;
+                break;
+            }
         }
-        auto const arr = field.array(route.global_index);
-        amrex::HostDevice::Atomic::Add(&arr(cell[0], cell[1], 0), value);
-        ++m_offrank_ghost_deposit_count;
-        return;
     }
-
-    // Beyond even the grown boxes (single-step chords in certification beams,
-    // or a deck whose c*dt exceeds n_grow cells): NEVER clamp the deposit
-    // into a wrong local cell -- that moves charge/energy and makes results
-    // decomposition-dependent.
-    // Defer instead; FlushDeferredOffboxDeposits routes it exactly to the
-    // owning cell during NormalizeAndSync via one deterministic global order.
-    m_deferred_offbox.at(lev).push_back(DeferredOffboxDeposit{
-        field_id, cell[0], cell[1], value});
-    ++m_offrank_clamp_count;
+    auto const arr = box < routes.size() ? scratch[box].array() : amrex::Array4<amrex::Real>{};
+    for (int field_id = 0; field_id < kEventFieldCount; ++field_id) {
+        double const value = values[field_id];
+        if (value == 0.0 || !std::isfinite(value)) continue;
+        if (box < routes.size()) {
+            arr(i, j, 0, field_id) += value;
+            if (!valid) ++m_offrank_ghost_deposit_count;
+        } else {
+            // Beyond all local grown boxes: defer to the true owner, never clamp.
+            m_deferred_offbox.at(lev).push_back({field_id, i, j, value});
+            ++m_offrank_clamp_count;
+        }
+    }
 }
 
 }  // namespace rrea

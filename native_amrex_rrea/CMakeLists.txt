@@ -8,6 +8,32 @@ if(NOT TARGET AMReX::amrex)
     find_package(AMReX REQUIRED)
 endif()
 
+# CUDA is an execution backend, not just a link dependency. Every translation
+# unit that instantiates the shared kernel headers must use the CUDA compiler,
+# and every consumer must see the same managed-vector ABI.
+if(AMReX_GPU_BACKEND STREQUAL "HIP" OR AMReX_GPU_BACKEND STREQUAL "SYCL")
+    message(FATAL_ERROR "The RREA hybrid GPU path currently supports CUDA only")
+endif()
+if(AMReX_GPU_BACKEND STREQUAL "CUDA" OR AMReX_CUDA)
+    enable_language(CUDA)
+    if(NOT COMMAND setup_target_for_cuda_compilation)
+        include(AMReXTargetHelpers)
+    endif()
+endif()
+
+function(rrea_configure_gpu_target target_name)
+    if(AMReX_GPU_BACKEND STREQUAL "CUDA" OR AMReX_CUDA)
+        setup_target_for_cuda_compilation(${target_name})
+        target_compile_features(${target_name} PUBLIC cuda_std_20)
+        target_compile_definitions(${target_name} PUBLIC RREA_USE_CUDA=1)
+        # Keep scientific checks meaningful; the CPU IPO switch does not
+        # configure CUDA device link-time optimization.
+        set_target_properties(${target_name} PROPERTIES
+            CUDA_STANDARD_REQUIRED ON
+            INTERPROCEDURAL_OPTIMIZATION OFF)
+    endif()
+endfunction()
+
 # The production transport tables ship as RREATBL containers (see
 # include/rrea/RreaTableContainer.H); inflating them is the only use.  The
 # WarpX overlay already links zlib for the video-v4 frame codec.
@@ -19,6 +45,9 @@ option(
     OFF
 )
 if(RREA_AMREX_ENABLE_IPO)
+    if(AMReX_GPU_BACKEND STREQUAL "CUDA" OR AMReX_CUDA)
+        message(FATAL_ERROR "Set RREA_AMREX_ENABLE_IPO=OFF for the CUDA build")
+    endif()
     # CMP0138 makes CheckIPOSupported exercise the caller's actual compiler
     # flags (notably the OLIVIA -pthread contract) when the running CMake knows
     # that policy.  CMake 3.23 remains supported for non-IPO/local builds.
@@ -83,6 +112,7 @@ target_link_libraries(rrea_amrex_field_solver
 target_compile_features(rrea_amrex_field_solver PUBLIC cxx_std_17)
 set_target_properties(rrea_amrex_field_solver PROPERTIES POSITION_INDEPENDENT_CODE ON)
 rrea_require_target_ipo(rrea_amrex_field_solver)
+rrea_configure_gpu_target(rrea_amrex_field_solver)
 
 target_compile_definitions(rrea_amrex_field_solver
     PUBLIC
@@ -103,11 +133,12 @@ if(RREA_AMREX_BUILD_TESTS)
         CACHE FILEPATH
         "Schema-6 transport configuration handed to table-loading smokes")
 
-    # These two read transport_physics.json from argv[1]; every other smoke takes no
+    # These tests read transport_physics.json from argv[1]; every other smoke takes no
     # arguments and treats an unexpected one as a usage error.
     set(RREA_CONFIG_SMOKES
         rrea_interaction_tables_smoke
         rrea_scattering_sampler_smoke
+        rrea_kinetic_engine_smoke
     )
 
     # Every smoke has the same shape: one translation unit, the overlay include
@@ -123,6 +154,7 @@ if(RREA_AMREX_BUILD_TESTS)
                 rrea_amrex_field_solver
         )
         target_compile_features(${name} PRIVATE cxx_std_17)
+        rrea_configure_gpu_target(${name})
         if(${name} IN_LIST RREA_CONFIG_SMOKES)
             add_test(NAME ${name} COMMAND ${name} "${RREA_SMOKE_CONFIG}")
         else()
@@ -144,9 +176,14 @@ if(RREA_AMREX_BUILD_TESTS)
     rrea_add_smoke(rrea_low_energy_face_transport_smoke
         src/LowEnergyFluidFaceTransportSmoke.cpp)
     rrea_add_smoke(rrea_segment_deposition_smoke src/RreaSegmentDepositionSmoke.cpp)
+    rrea_add_smoke(rrea_gpu_primitives_smoke src/RreaGpuPrimitivesSmoke.cpp)
+    rrea_add_smoke(rrea_kinetic_storage_smoke src/RreaKineticStorageSmoke.cpp)
+    rrea_add_smoke(rrea_kinetic_engine_smoke src/RreaKineticEngineSmoke.cpp)
+    rrea_add_smoke(rrea_population_gpu_smoke src/RreaPopulationGpuSmoke.cpp)
     rrea_add_smoke(rrea_maxwell_tm_rz_smoke src/RreaMaxwellTMRZSmoke.cpp)
     rrea_add_smoke(rrea_amrex_advance_smoke src/RreaAmrexAdvanceSmoke.cpp)
-    rrea_add_smoke(rrea_scattering_sampler_smoke src/RreaScatteringSamplerSmoke.cpp)
+    rrea_add_smoke(rrea_scattering_sampler_smoke src/RreaScatteringSamplerSmoke.cpp
+        warpx_overlay/Source/Rrea/RreaRng.cpp)
     rrea_add_smoke(rrea_event_accumulator_smoke src/RreaEventAccumulatorSmoke.cpp)
     rrea_add_smoke(rrea_reduced_observables_smoke src/RreaReducedObservablesSmoke.cpp)
 
@@ -194,6 +231,7 @@ if(RREA_AMREX_BUILD_TESTS)
     )
     target_compile_features(rrea_interaction_table_probe PRIVATE cxx_std_17)
     rrea_require_target_ipo(rrea_interaction_table_probe)
+    rrea_configure_gpu_target(rrea_interaction_table_probe)
 
     # Compiles the WarpX-overlay counter RNG directly; deliberately standalone
     # (no AMReX dependency) so the stream pins run anywhere.

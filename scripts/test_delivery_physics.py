@@ -49,6 +49,7 @@ DELIVERY_CALLERS = (
     "render_rrea_profiled_video.py",
 )
 DELIVERY_API_MODULES = {
+    "compute_rrea_em_radio",
     "compute_rrea_optical_emissions",
     "compute_rrea_radio_waveform",
     "extract_rrea_band_series",
@@ -112,19 +113,22 @@ def write_capture(
     tmp_path: Path,
     mutate,
     *,
-    version: int = 2,
+    version: int = 4,
     frame_count: int = 80,
 ) -> Path:
     capture = tmp_path / "capture"
-    capture.mkdir()
-    (capture / "run.json").write_text(
-        json.dumps({"profile_altitude_msl_at_z0_m": 0.0}), encoding="utf-8")
+    (capture / "rrea_video").mkdir(parents=True)
+    # The real capture layout: z0 lives in the video metadata, which is the
+    # single owner every delivery path reads. A fixture carrying a key no
+    # production capture writes is how the reduction came to fail on one.
+    (capture / "rrea_video" / "video_capture_metadata.json").write_text(
+        json.dumps({"altitude_msl_at_z0_m": 0.0}), encoding="utf-8")
     with (capture / "rrea_em_boundary.bin").open("wb") as out:
         out.write(struct.pack("<4q", 0x52454D42, version, NR, NZ))
         out.write(struct.pack("<3d", DR, DZ, Z_LO))
         for k in range(frame_count):
             frame = [0.0] * FRAME_LEN
-            frame[0] = k * DT
+            frame[0] = (k + (version == 3)) * DT
             mutate(k, frame)
             out.write(struct.pack(f"<{FRAME_LEN}d", *frame))
     return capture
@@ -192,7 +196,43 @@ def test_delivery_call_sites_match_imported_function_signatures(caller_name):
 
 
 @pytest.mark.parametrize("version", [1, 2])
-def test_static_ring_charge_matches_coulomb(tmp_path, version):
+def test_legacy_em_boundary_versions_are_rejected(tmp_path, version):
+    capture = write_capture(tmp_path, lambda _k, _frame: None, version=version)
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), str(capture)],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode != 0
+    assert (
+        f"unsupported EM boundary record version {version}; expected 3 or 4"
+        in result.stderr
+    )
+    assert not (capture / "rrea_em_on_axis_longitudinal.csv").exists()
+
+
+@pytest.mark.parametrize("azimuths", [8, 18])
+@pytest.mark.parametrize("version", [3, 4])
+def test_azimuth_check_refines_both_fields(tmp_path, azimuths, version):
+    def current(index, frame):
+        frame[O_SIDE_BT] = index * 1e-12
+    capture = write_capture(tmp_path, current, frame_count=20, version=version)
+    output = capture / "observer.csv"
+    subprocess.run([
+        sys.executable, str(SCRIPT), str(capture), "--observer-offset-km", "1",
+        "--observer-altitude-km", "0.3", "--azimuth-samples", str(azimuths),
+        "--convergence-check", "--out", str(output)], check=True, capture_output=True)
+    metadata = json.loads(output.with_name("observer_metadata.json").read_text())
+    first_time = np.loadtxt(output, delimiter=",", skiprows=1, max_rows=1)[0]
+    assert first_time == pytest.approx((1000 - NR * DR) / C - DT / 2, abs=1e-20)
+    assert metadata["azimuth_samples"] == azimuths
+    for field in ("e", "b"):
+        error = metadata[f"azimuth_convergence_relative_{field}_error"]
+        assert math.isfinite(error) and error > 0.0
+
+
+def test_static_ring_charge_matches_coulomb(tmp_path):
     ez_surface = 3.0e4
     ring_index = 1  # r_s = 150 m on the top face
     r_s = (ring_index + 0.5) * DR
@@ -202,7 +242,7 @@ def test_static_ring_charge_matches_coulomb(tmp_path, version):
     def mutate(_k, frame):
         frame[O_TOP_EZ + ring_index] = ez_surface
 
-    rows = run_script(write_capture(tmp_path, mutate, version=version))
+    rows = run_script(write_capture(tmp_path, mutate))
     charge = EPS0 * ez_surface * 2.0 * math.pi * r_s * DR
     r_geo = math.hypot(r_s, z_obs - z_s)
     expected = charge * (z_obs - z_s) / (
@@ -272,7 +312,8 @@ def test_static_top_er_has_love_magnetic_current_sign(tmp_path):
     ) < abs(expected) * 1e-9
 
 
-def test_side_btheta_pulse_is_causal_on_half_step_time_axis(tmp_path):
+@pytest.mark.parametrize("version", [3, 4])
+def test_side_btheta_pulse_is_causal_on_half_step_time_axis(tmp_path, version):
     ring_j = 3  # r = 400 m, z = 300 m side ring
     first_nonzero_frame = 20
 
@@ -280,7 +321,7 @@ def test_side_btheta_pulse_is_causal_on_half_step_time_axis(tmp_path):
         if first_nonzero_frame <= k <= first_nonzero_frame + 2:
             frame[O_SIDE_BT + ring_j] = 1.0e-9
 
-    rows = run_script(write_capture(tmp_path, mutate))
+    rows = run_script(write_capture(tmp_path, mutate, version=version))
     r_geo = math.hypot(NR * DR, 5000.0 - (Z_LO + ring_j * DZ))
     # Piecewise-linear B begins changing one interval before its first nonzero
     # sample.  Sample k is at (k-1/2)dt, hence the front is (k-3/2)dt.
@@ -298,6 +339,9 @@ def test_side_btheta_pulse_is_causal_on_half_step_time_axis(tmp_path):
     ]
     assert max(early, default=0.0) == 0.0
     assert max(late, default=0.0) > 0.0
+    first_response = min(float(row["time_s"]) for row in rows
+                         if abs(float(row["ez_on_axis_total_v_per_m"])) > 0.0)
+    assert t_arrival <= first_response <= t_arrival + DT
 
 
 def test_btheta_derivative_uses_leapfrog_half_step_timestamp(tmp_path):
@@ -394,3 +438,45 @@ def test_observer_series_extends_beyond_source_record_without_extrapolation(
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
+
+
+@pytest.mark.parametrize("cloud_result", [False, None, True])
+def test_optical_strip_units_values_and_time_axis(monkeypatch, tmp_path, cloud_result):
+    import compute_rrea_optical_emissions as optical
+    from render_rrea_profiled_video import optical_strip_series
+
+    (tmp_path / "rrea_reduced.csv").touch()
+    source = {"t_s": np.array([0.0, 1e-6]), "r337_lo": [2.0, 4.0],
+              "r777_mid": [3.0, 6.0]}
+    transported = {"t_s": np.array([20e-6, 23e-6]),
+                   "irr337_lo": [2000.0, 4000.0], "irr777": [3000.0, 6000.0]}
+    monkeypatch.setattr(optical, "optical_series", lambda *a, **kw: source)
+    monkeypatch.setattr(optical, "scattered_irradiance",
+                        lambda *a, **kw: transported if cloud_result else None)
+    times, blue, red, title, unit = optical_strip_series(
+        tmp_path, cloud_scattering=cloud_result is not False)
+    np.testing.assert_allclose(times, [20.0, 23.0] if cloud_result else [0.0, 1.0])
+    np.testing.assert_allclose(blue, [2.0, 4.0])
+    np.testing.assert_allclose(red, [3.0, 6.0])
+    assert unit == ("mW/m$^2$" if cloud_result else "ph/s")
+    assert ("irradiance" if cloud_result else "source rate") in title
+
+
+@pytest.mark.parametrize("species,density", [("electron", 2.0), ("photon", 5.0)])
+def test_band_population_uses_annular_volume_and_reports_selected_edges(species, density):
+    from extract_rrea_band_series import band_series
+    from rrea_video_contract import VIDEO_ARRAYS_PER_FRAME, VIDEO_V4_FORMAT
+
+    meta = dict(format=VIDEO_V4_FORMAT, arrays_per_frame=list(VIDEO_ARRAYS_PER_FRAME),
+                nr=3, nz=4, r_min_m=0, r_max_m=6, z_min_m=0, z_max_m=40,
+                altitude_msl_at_z0_m=12000)
+    frames = np.zeros((1, 5, 4, 3))
+    frames[:, 0] = 2.0
+    frames[:, 3] = 5.0
+    result = band_series(frames, [{"time_s": 1e-6, "step": 400}], meta,
+                         species=species, z_lo_m_msl=12010, z_hi_m_msl=12030,
+                         r_max_m=5)
+    # Two 10-m rows and two full radial cells: radius 4 m, not requested 5 m.
+    assert result["n_ge1MeV_real"][0] == pytest.approx(density * math.pi * 4**2 * 20)
+    assert (result["band_z_lo_m_msl"], result["band_z_hi_m_msl"],
+            result["band_r_max_m"]) == (12010, 12030, 4)

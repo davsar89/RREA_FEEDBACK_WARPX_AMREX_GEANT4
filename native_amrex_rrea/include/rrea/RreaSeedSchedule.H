@@ -4,6 +4,7 @@
 #include <AMReX_REAL.H>
 
 #include "rrea/RreaConstants.H"
+#include "rrea/RreaKineticSupport.H"
 #include <AMReX_Vector.H>
 
 #include <algorithm>
@@ -27,7 +28,7 @@ namespace rrea {
 constexpr amrex::Real RreaSeedDirectionHintMaxMPerS = amrex::Real(1.0e6);
 
 // Pinned by u(rest/4) == 3c/4 and the validator's inverse algebra.
-[[nodiscard]] inline amrex::Real RreaElectronProperVelocityFromKineticEv(
+[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaElectronProperVelocityFromKineticEv(
     amrex::Real kinetic_energy_eV) noexcept
 {
     constexpr amrex::Real electron_rest_energy_eV = amrex::Real(rrea::me_c2_eV);
@@ -38,7 +39,7 @@ constexpr amrex::Real RreaSeedDirectionHintMaxMPerS = amrex::Real(1.0e6);
     amrex::Real const gamma =
         amrex::Real(1.0) + kinetic_energy_eV / electron_rest_energy_eV;
     return c_m_per_s
-        * std::sqrt(std::max(
+        * std::sqrt(rrea::kinetic::max(
             gamma * gamma - amrex::Real(1.0), amrex::Real(0.0)));
 }
 
@@ -52,7 +53,7 @@ struct RreaSeedMomentum {
 // velocity implied by kinetic_energy_eV, pass a proper-velocity triple
 // (or a degenerate hint: zero direction, nonpositive energy) through
 // unchanged.
-[[nodiscard]] inline RreaSeedMomentum RreaNormalizeSeedMomentum(
+[[nodiscard]] RREA_HOST_DEVICE inline RreaSeedMomentum RreaNormalizeSeedMomentum(
     amrex::Real ux,
     amrex::Real uy,
     amrex::Real uz,
@@ -76,7 +77,7 @@ struct RreaSeedMomentum {
 // otherwise it injects this step.
 enum class RreaSeedWindowClass { SkipStale, Inject, BeyondWindow };
 
-[[nodiscard]] inline RreaSeedWindowClass RreaSeedEventWindowClass(
+[[nodiscard]] RREA_HOST_DEVICE inline RreaSeedWindowClass RreaSeedEventWindowClass(
     amrex::Real event_time_s,
     amrex::Real window_begin_s,
     amrex::Real window_end_s) noexcept

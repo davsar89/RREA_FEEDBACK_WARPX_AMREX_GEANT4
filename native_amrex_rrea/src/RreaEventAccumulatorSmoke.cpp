@@ -1,3 +1,4 @@
+#include "rrea/RreaGpuSmoke.H"
 // Deposit-routing smoke for RreaEventAccumulator. Beyond-ghost deposits are
 // deferred and routed to the owning cell in one deterministic global order;
 // they are never clamped into a local cell.
@@ -8,9 +9,8 @@
 //  * at 2+ ranks the same fixed event list (recorded entirely by rank 0)
 //    exercises the direct, grow-cell/SumBoundary, and deferred/Allgatherv
 //    routing paths, and a dedicated case forces a deep off-rank deposit.
-// All deposit values are powers of two so per-cell sums are exact in any
-// summation order; the layout independence check is therefore exact equality,
-// not a tolerance.
+// Cases 1-6 use small powers of two so sums are exact in any order.
+// Case 7 tests an order-sensitive sum on one owning rank.
 //
 // Local serial AMReX builds compile the non-MPI branch of the flush; run this
 // smoke against an MPI AMReX build with mpiexec -n 2 / -n 4 to exercise the
@@ -179,7 +179,8 @@ void require_exact_fields(
         for (amrex::MFIter mfi(field); mfi.isValid(); ++mfi) {
             auto const bx = mfi.validbox();
             auto const arr = field.const_array(mfi);
-            amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
+            rrea::GpuSynchronize();
+        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
                 double expected = 0.0;
                 auto const found = sums.find({field_id, i, j});
                 if (found != sums.end()) {
@@ -276,15 +277,7 @@ void run_forced_offrank_case()
         {2, target_i, target_j, 4.0},
     };
     if (my_rank == 0) {
-        for (auto const& deposit : deposits) {
-            apply_deposit(events, deposit);
-        }
-        events.AddIonizationDiagnostic(
-            0,
-            static_cast<double>(target_i) + 0.5,
-            static_cast<double>(target_j) + 0.5,
-            1.0,
-            2.0);
+        events.AddEvent(0, target_i + 0.5, target_j + 0.5, {2.0, 0.5, 4.0}, 1.0, 2.0);
     }
     std::vector<Deposit> expected = deposits;
     expected.push_back({3, target_i, target_j, 1.0});
@@ -333,16 +326,19 @@ void run_order1_stencil_case()
 {
     auto const domain = make_domain(4, 4, 4);
     auto events = make_accumulator(domain);
+    auto deposit = [&](double r, double z, double w) {
+        events.AddEvent(0, r, z, {w, 2*w, 4*w}, 8*w, 2.0);
+    };
     if (amrex::ParallelDescriptor::IOProcessor()) {
-        apply_position_deposit(events, 0, 1.5, 1.5, 1.0);  // cell center
-        apply_position_deposit(events, 0, 2.0, 1.5, 2.0);  // radial face
-        apply_position_deposit(events, 0, 1.5, 2.0, 4.0);  // axial face
-        apply_position_deposit(events, 0, 2.0, 2.0, 8.0);  // corner
-        apply_position_deposit(events, 0, 0.0, 1.5, 16.0); // RZ axis
-        apply_position_deposit(events, 0, 2.5, 0.25, 32.0); // absorbing low-z
-        apply_position_deposit(events, 0, 2.5, 3.75, 64.0); // absorbing high-z
+        deposit(1.5, 1.5, 1.0);  // cell center
+        deposit(2.0, 1.5, 2.0);  // radial face
+        deposit(1.5, 2.0, 4.0);  // axial face
+        deposit(2.0, 2.0, 8.0);  // corner
+        deposit(0.0, 1.5, 16.0); // RZ axis
+        deposit(2.5, 0.25, 32.0); // absorbing low-z
+        deposit(2.5, 3.75, 64.0); // absorbing high-z
     }
-    std::vector<Deposit> const expected = {
+    std::vector<Deposit> expected = {
         {0, 1, 1, 1.0},
         {0, 1, 1, 1.0}, {0, 2, 1, 1.0},
         {0, 1, 1, 2.0}, {0, 1, 2, 2.0},
@@ -352,6 +348,10 @@ void run_order1_stencil_case()
         {0, 2, 0, 24.0},
         {0, 2, 3, 48.0},
     };
+    auto const electron_expected = expected;
+    for (int field = 1; field < 5; ++field)
+        for (auto const& cell : electron_expected)
+            expected.push_back({field, cell.i, cell.j, cell.value * (1 << field)});
     events.NormalizeAndSync(0, kDt);
     require_exact_fields(events, domain.geom, expected, "order-1 stencil");
 }
@@ -383,9 +383,7 @@ void run_colocated_charge_cancellation_case()
     auto const domain = make_domain(4, 4, 4);
     auto events = make_accumulator(domain);
     if (amrex::ParallelDescriptor::IOProcessor()) {
-        apply_position_deposit(events, 0, 2.0, 2.0, 8.0);
-        apply_position_deposit(events, 1, 2.0, 2.0, 8.0);
-        apply_position_deposit(events, 2, 2.0, 2.0, 8.0);
+        events.AddEvent(0, 2.0, 2.0, {8.0, 8.0, 8.0}, 0.0, 0.0);
     }
     events.NormalizeAndSync(0, kDt);
     amrex::Long mismatches = 0;
@@ -397,6 +395,7 @@ void run_colocated_charge_cancellation_case()
         auto const pos = positive_ion.const_array(mfi);
         auto const electron = negative_electron.const_array(mfi);
         auto const ion = negative_ion.const_array(mfi);
+        rrea::GpuSynchronize();
         amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
             if (pos(i, j, k) != electron(i, j, k)
                 || pos(i, j, k) != ion(i, j, k)) {
@@ -408,11 +407,58 @@ void run_colocated_charge_cancellation_case()
     require(mismatches == 0, "colocated charges do not cancel cell-by-cell");
 }
 
+// Exercise a warm valid-route hint across reset, overlapping grow cells,
+// order-sensitive additions and an emitting rank with no local FABs.
+void run_warm_route_and_reset_case()
+{
+    auto domain = make_domain(8, 32, 32);
+    require(domain.ba.size() == 4, "warm-route fixture needs four boxes");
+    domain.dm = amrex::DistributionMapping(amrex::Vector<int>(4, 0));
+    auto events = make_accumulator(domain);
+    std::vector<Deposit> const deposits = {
+        {2, 2, 10, 4.0}, {1, 2, 3, 2.0},
+        // Alternate cached boxes, then evict both with two more valid boxes.
+        {1, 2, 10, 2.0}, {1, 2, 3, 2.0},
+        {2, 2, 18, 4.0}, {2, 2, 26, 4.0}, {1, 2, 3, 2.0},
+        {0, 2, 7, 0x1p53}, {1, 2, 10, 2.0},
+        {0, 2, 7, 1.0}, {0, 2, 7, 1.0},
+    };
+    std::vector<Deposit> expected = deposits;
+    expected.insert(expected.end(), {
+        {0, 3, 7, 2.0}, {0, 4, 7, 2.0},
+        {0, 3, 8, 2.0}, {0, 4, 8, 2.0},
+    });
+    for (int repeat = 0; repeat < 2; ++repeat) {
+        events.Reset(0);
+        if (amrex::ParallelDescriptor::MyProc() == 0) {
+            for (auto const& deposit : deposits) apply_deposit(events, deposit);
+            // Four CIC recipients straddle the boxes; finish in box 1.
+            apply_position_deposit(events, 0, 4.0, 8.0, 8.0);
+        }
+        require(global_count(events.OffrankGhostDepositCount()) == 0,
+            "local valid recipient incorrectly took a ghost route");
+        require(global_count(events.OffrankClampCount()) == 0,
+            "local valid recipient incorrectly deferred");
+        events.NormalizeAndSync(0, kDt);
+        require_exact_fields(events, domain.geom, expected, "warm route/reset");
+    }
+    if (amrex::ParallelDescriptor::NProcs() > 1) {
+        events.Reset(0);
+        if (amrex::ParallelDescriptor::MyProc() == 1)
+            events.AddEvent(0, 2.5, 10.5, {0.5, 1.0, 2.0}, 4.0, 2.0);
+        require(global_count(events.OffrankClampCount()) == 5,
+            "empty-rank deposit was not deferred");
+        events.NormalizeAndSync(0, kDt);
+        require_exact_fields(events, domain.geom, {{0, 2, 10, 0.5}, {1, 2, 10, 1.0},
+            {2, 2, 10, 2.0}, {3, 2, 10, 4.0}, {4, 2, 10, 8.0}}, "empty-rank emitter");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char* argv[])
 {
-    amrex::Initialize(argc, argv);
+    rrea::smoke::InitializeAmrexSmoke(argc, argv);
     int status = 0;
     {
         try {
@@ -422,6 +468,7 @@ int main(int argc, char* argv[])
             run_order1_stencil_case();
             run_periodic_stencil_case();
             run_colocated_charge_cancellation_case();
+            run_warm_route_and_reset_case();
             if (amrex::ParallelDescriptor::IOProcessor()) {
                 std::cout
                     << "RREA event accumulator smoke passed on "

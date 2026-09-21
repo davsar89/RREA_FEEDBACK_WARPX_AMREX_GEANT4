@@ -2,6 +2,7 @@
 #define RREA_PLANE_FLUX_H
 
 #include <AMReX_REAL.H>
+#include "rrea/RreaKineticSupport.H"
 
 #include <array>
 #include <algorithm>
@@ -60,8 +61,9 @@ struct RreaPlaneFluxCrossing {
 inline constexpr std::size_t RreaPlaneFluxValuesPerPlane =
     static_cast<std::size_t>(RreaPlaneFluxSelection::Count) * 2U + 4U;
 
-[[nodiscard]] inline bool RreaPlaneLocationsAreStrictlyIncreasingFinite(
-    std::vector<amrex::Real> const& plane_z_m) noexcept
+template<class Planes>
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaPlaneLocationsAreStrictlyIncreasingFinite(
+    Planes const& plane_z_m) noexcept
 {
     for (std::size_t i = 0; i < plane_z_m.size(); ++i) {
         if (!std::isfinite(static_cast<double>(plane_z_m[i]))) {
@@ -87,11 +89,11 @@ inline constexpr std::size_t RreaPlaneFluxValuesPerPlane =
 // the same directional crossing twice.
 // The callback receives (plane index, plane z, segment fraction, direction),
 // where direction is +1 for upward and -1 for downward.
-template <typename Callback>
-[[nodiscard]] inline bool RreaForEachNonperiodicPlaneCrossing(
+template <class Planes, typename Callback>
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaForEachNonperiodicPlaneCrossing(
     amrex::Real z0_m,
     amrex::Real z1_m,
-    std::vector<amrex::Real> const& plane_z_m,
+    Planes const& plane_z_m,
     Callback&& callback)
 {
     if (!std::isfinite(static_cast<double>(z0_m))
@@ -104,20 +106,22 @@ template <typename Callback>
     }
 
     amrex::Real const inverse_span = amrex::Real(1.0) / (z1_m - z0_m);
+    // The plane list is strictly increasing (checked above), so the half-open
+    // rule (lo, hi] is exactly the index range [upper_bound(lo), upper_bound(hi)):
+    // bracket it with two binary searches instead of scanning every plane.
+    auto const begin = plane_z_m.begin();
+    std::size_t const first = static_cast<std::size_t>(
+        rrea::kinetic::upper_bound(begin, plane_z_m.end(), rrea::kinetic::min(z0_m, z1_m)) - begin);
+    std::size_t const last = static_cast<std::size_t>(
+        rrea::kinetic::upper_bound(begin, plane_z_m.end(), rrea::kinetic::max(z0_m, z1_m)) - begin);
     if (z1_m > z0_m) {
-        for (std::size_t i = 0; i < plane_z_m.size(); ++i) {
-            amrex::Real const plane = plane_z_m[i];
-            if (z0_m < plane && plane <= z1_m) {
-                callback(i, plane, (plane - z0_m) * inverse_span, 1);
-            }
+        for (std::size_t i = first; i < last; ++i) {
+            callback(i, plane_z_m[i], (plane_z_m[i] - z0_m) * inverse_span, 1);
         }
     } else {
-        for (std::size_t reverse = plane_z_m.size(); reverse > 0; --reverse) {
+        for (std::size_t reverse = last; reverse > first; --reverse) {
             std::size_t const i = reverse - 1;
-            amrex::Real const plane = plane_z_m[i];
-            if (z1_m < plane && plane <= z0_m) {
-                callback(i, plane, (plane - z0_m) * inverse_span, -1);
-            }
+            callback(i, plane_z_m[i], (plane_z_m[i] - z0_m) * inverse_span, -1);
         }
     }
     return true;

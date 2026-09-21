@@ -55,8 +55,10 @@ PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
 
 : "${SLURM_JOB_ID:?This launcher must run through Slurm}"
 : "${RREA_SOURCE_ARCHIVE:?Set RREA_SOURCE_ARCHIVE to the project source archive}"
-: "${WARPX_SRC:?Set WARPX_SRC to the clean official WarpX 26.06 checkout}"
-: "${AMREX_SRC:?Set AMREX_SRC to the clean official AMReX 26.06 checkout}"
+: "${WARPX_SRC:?Set WARPX_SRC to the clean pinned WarpX checkout}"
+: "${AMREX_SRC:?Set AMREX_SRC to the clean pinned AMReX checkout}"
+: "${EXPECTED_WARPX_COMMIT:?Set EXPECTED_WARPX_COMMIT from the project gitlink}"
+: "${EXPECTED_AMREX_COMMIT:?Set EXPECTED_AMREX_COMMIT from the project gitlink}"
 : "${RREA_INSTALL_PARENT:?Set RREA_INSTALL_PARENT to an absolute project-filesystem directory}"
 : "${RREA_SMOKE_TABLE_CONFIG:?Set RREA_SMOKE_TABLE_CONFIG to transport_physics.json}"
 
@@ -85,12 +87,14 @@ SOURCE_COMMIT="${source_commit_lines[0]%$'\r'}"
     || die "archive CODEX_SOURCE_COMMIT must be exactly 40 lowercase hexadecimal characters"
 
 
-EXPECTED_WARPX_COMMIT="8f3ee117692d653904fdb096dcbb3647554d143e"
-EXPECTED_AMREX_COMMIT="bf15fdce52093c715a1dd9a9da64ba66f0233be1"
+[[ "${EXPECTED_WARPX_COMMIT}" =~ ^[0-9a-f]{40}$ ]] \
+    || die "EXPECTED_WARPX_COMMIT must be a full lowercase Git commit"
+[[ "${EXPECTED_AMREX_COMMIT}" =~ ^[0-9a-f]{40}$ ]] \
+    || die "EXPECTED_AMREX_COMMIT must be a full lowercase Git commit"
 [[ "$(git -C "${WARPX_SRC}" rev-parse HEAD)" == "${EXPECTED_WARPX_COMMIT}" ]] \
-    || die "WARPX_SRC is not the pinned official WarpX 26.06 commit"
+    || die "WARPX_SRC is not the project-pinned WarpX commit"
 [[ "$(git -C "${AMREX_SRC}" rev-parse HEAD)" == "${EXPECTED_AMREX_COMMIT}" ]] \
-    || die "AMREX_SRC is not the pinned official AMReX 26.06 commit"
+    || die "AMREX_SRC is not the project-pinned AMReX commit"
 [[ -z "$(git -C "${WARPX_SRC}" status --porcelain --untracked-files=all)" ]] \
     || die "WARPX_SRC must be a clean checkout"
 [[ -z "$(git -C "${AMREX_SRC}" status --porcelain --untracked-files=all)" ]] \

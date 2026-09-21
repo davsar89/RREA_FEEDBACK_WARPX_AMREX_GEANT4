@@ -4,11 +4,15 @@
 #include "rrea/RreaFieldInitializer.H"
 #include "rrea/LowEnergyFluidState.H"
 #include "rrea/RreaMaxwellTMRZ.H"
+#include "rrea/RreaKineticFieldView.H"
+#include "rrea/RreaMaxwellTMRZRecord.H"
+#include "rrea/RreaMaterialContinuity.H"
 
 #include <AMReX_BoxArray.H>
 #include <AMReX_DistributionMapping.H>
 #include <AMReX_Geometry.H>
 #include <AMReX_MultiFab.H>
+#include <AMReX_ParallelDescriptor.H>
 #include <AMReX_Vector.H>
 
 #include <cmath>
@@ -17,28 +21,14 @@
 
 namespace rrea {
 
-inline constexpr double kMaterialContinuityRelativeTolerance = 1.0e-10;
-// Eightfold binary64 cancellation floor for the six-term material identity;
-// the runtime, not a copied run parameter, supplies its charge scale.
-inline const double kMaterialContinuityAbsoluteMacroFraction =
-    8.0 * std::sqrt(std::numeric_limits<double>::epsilon());
-
-enum class BackgroundFieldInitializationMode {
-    // Construct the analytic background and make it the initial bound
-    // phi/Er/Ez state for a fresh run.
-    InitializeAnalyticField,
-    // Reconstruct only immutable background boundary/external-charge data.
-    // The bound phi/Er/Ez fields are preserved exactly (checkpoint restart).
-    PreserveBoundField
-};
-
+// The AMReX-side field bindings of the ONE level the coupling runs on: the
+// particle charge deposit (read) and the cell-centred total field the
+// particle gather and closure read (written by CommitMaxwellTotalField).
 struct RreaAmrexLevelBinding {
     amrex::Geometry geom;
     amrex::BoxArray box_array;
     amrex::DistributionMapping distribution_map;
-    amrex::MultiFab* phi = nullptr;
     amrex::MultiFab const* rho_c_per_m3 = nullptr;
-    amrex::MultiFab const* div_j_pic_c_per_m3_s = nullptr;
     amrex::MultiFab* efield_x = nullptr;
     amrex::MultiFab* efield_z = nullptr;
     amrex::MultiFab const* density_ratio = nullptr;
@@ -61,11 +51,12 @@ struct RreaAmrexAdvanceConfig {
     // Non-owning binding for the en_table_* fluid models; must outlive the
     // advance and be Loaded() whenever either table model is selected.
     LowEnergyElectronClosure const* electron_closure = nullptr;
-    // Smallest represented charged macro weight in physical electrons.
-    // The continuity gate permits at most
+    // Largest live represented macro weight in physical electrons, over the
+    // charged AND photon populations: a mid-step pair conversion moves charge
+    // at photon weight.  The continuity gate permits at most
     // kMaterialContinuityAbsoluteMacroFraction of this charge per cell as an
     // absolute binary64 accumulation residual.
-    double minimum_represented_charge_e =
+    double maximum_represented_charge_e =
         std::numeric_limits<double>::quiet_NaN();
     // The ion-drift center-of-mass sweep is pure
     // diagnostics; the coupling sets this true only on reduced-CSV diag steps.
@@ -91,12 +82,10 @@ struct RreaAmrexAdvanceDiagnostics {
     double closure_max_held_below_electron_fraction = 0.0;
     double closure_max_held_below_source_fraction = 0.0;
     double closure_max_held_below_conductivity_fraction = 0.0;
-    // Maxwell TM branch: eps0-Gauss residual is MONITORED, never gated.
-    // The fail-closed material-continuity check below preserves the initial
-    // residual because discrete div(curl) vanishes.  The accepted seed
-    // injection is a fixed baseline defect, so this normalized number remains
-    // a monitor rather than a direct bound on longitudinal field error.
-    bool maxwell_active = false;
+    // eps0-Gauss residual is MONITORED, never gated: the fail-closed
+    // material-continuity check below keeps its initial value invariant
+    // because discrete div(curl) vanishes, and the current-free seed
+    // injection adds to that baseline.
     double maxwell_gauss_residual_normalized = 0.0;
     // Before the outer step is published, persisted particle + fluid charge
     // at both time levels is checked against the time-averaged face currents
@@ -104,6 +93,10 @@ struct RreaAmrexAdvanceDiagnostics {
     // is a fail-closed material-continuity invariant.
     double maxwell_charge_continuity_max_relative = 0.0;
     double maxwell_charge_continuity_max_abs_e_per_cell = 0.0;
+    // Signed sum of the same residual over the domain, accumulated over the
+    // steps since start/restart (electrons): a max norm cannot see a
+    // one-signed drift.
+    double maxwell_charge_continuity_signed_accum_e = 0.0;
     double maxwell_btheta_max_t = 0.0;
     double maxwell_scattered_energy_j = 0.0;
     // Maximum actual-substep material-centering parameter, formed from the
@@ -117,8 +110,12 @@ struct RreaAmrexAdvanceDiagnostics {
     int material_substeps = 0;
     double fluid_max_reaction_number = 0.0;
     // Total-field energy change relative to the immutable ambient, including
-    // eps0 integral(Eambient.Escattered) dV.  Unlike scattered-only energy,
-    // this is the quantity that can close a Joule/Poynting energy balance.
+    // eps0 integral(Eambient.Escattered) dV -- the quantity that closes a
+    // Joule/Poynting balance.  Joule and the exact discrete Poynting term
+    // are bilinear means over each Ampere substep, so the residual below is
+    // only the O(dt^2) difference between B^2 at the outer half-time and
+    // the leapfrog's mixed-time magnetic energy (the smoke pins the exact
+    // identity in the mixed form).
     double maxwell_energy_change_from_ambient_j = 0.0;
     double maxwell_joule_work_j = 0.0;
     double maxwell_poynting_out_j = 0.0;
@@ -126,6 +123,19 @@ struct RreaAmrexAdvanceDiagnostics {
     double maxwell_jz_moment_a_m = 0.0;
 };
 
+// The AMReX glue of the coupled low-energy fluid + Maxwell TM RZ advance:
+// binds the mesh, reduces face fields to the replicated solver vectors,
+// runs the adaptive material substeps and owns the material-continuity
+// gate.  The field equations themselves live in RreaMaxwellTMRZ.H.
+//
+// Physics: d(scattered E)/dt = c^2 curl B - J_total/eps0 with the static
+// ambient profile carried separately; conduction enters through the
+// fluid's own committed face currents (which respond to E_total), so there
+// is no sigma term to double count and fluid continuity and the field share
+// one current exactly.  State is replicated on every rank; each substep
+// Allreduces the shared J vectors.  Persistent B keeps the outer
+// E(t),B(t-dt/2) checkpoint/radio staggering; the advance re-staggers it
+// temporarily into the substep spacing.
 class RreaAmrexAdvance {
 public:
     RreaAmrexAdvance(
@@ -137,18 +147,20 @@ public:
     LowEnergyFluidState& Fluid(int lev);
     LowEnergyFluidState const& Fluid(int lev) const;
 
-    void InitializeBackgroundState(
-        FieldInitializerConfig const& config,
-        BackgroundFieldInitializationMode mode);
+    // Realise the analytic thundercloud ambient on the Yee faces (verified
+    // curl-free) and commit ambient + current scattered field as the total
+    // field every consumer reads.  Fresh runs enter with a zero scattered
+    // field; restarts after ReadMaxwellState.
+    void InitializeBackgroundState(FieldInitializerConfig const& config);
 
     void AdvanceOneStep(
         double dt_s,
         RreaAmrexAdvanceConfig const& config);
 
-    // Maxwell TM branch: rank-local kinetic net-chord face currents for THIS
-    // step, in the padded index-space layout of the coupling's segment
-    // deposit (converted to physical A/m^2 and Allreduced inside).  Must be
-    // bound before AdvanceOneStep on every Maxwell step; cleared after use.
+    // Rank-local kinetic net-chord face currents for THIS step, in the padded
+    // index-space layout of the coupling's segment deposit (converted to
+    // physical A/m^2 and Allreduced inside).  Must be bound before
+    // AdvanceOneStep on every step; cleared after use.
     void BindKineticCurrent(
         std::vector<double> const* jr_index,
         std::vector<double> const* jz_index,
@@ -156,27 +168,47 @@ public:
         double charge_per_index_flux_c);
 
     // Capture the actual bound particle + fluid charge as rho^n for the next
-    // Maxwell continuity check.  The coupling calls this after initialization
-    // and again after any explicit scheduled injection, before particles move.
+    // continuity check.  The coupling calls this after initialization and
+    // again after any explicit scheduled injection, before particles move.
     void PrimeMaxwellContinuityReference();
 
-    // Maxwell TM state persistence (replicated scattered field + Btheta).
-    // Rank 0 writes; every rank reads the identical state.
-    void WriteMaxwellState(std::string const& checkpoint_dir) const;
-    void ReadMaxwellState(std::string const& checkpoint_dir);
-    bool MaxwellActive() const noexcept { return m_maxwell_initialized; }
-    [[nodiscard]] double MaxwellBthetaAt(double r_m, double z_m) const noexcept;
-
-    // EM near-to-far data: per-step scattered tangential/normal fields on an
-    // inset closed surface, appended by rank 0 to <dir>/rrea_em_boundary.bin.
-    // An off-axis vector surface integral is required for a radio observable;
-    // exact-axis m=0 output is longitudinal only.  Empty path disables
-    // recording.
+    // Scattered-state persistence and the Huygens record (RreaMaxwellTMRZRecord.H).
+    void WriteMaxwellState(std::string const& checkpoint_dir) const
+    {
+        if (amrex::ParallelDescriptor::IOProcessor()) {
+            rrea::WriteMaxwellState(m_maxwell, checkpoint_dir);
+        }
+    }
+    void ReadMaxwellState(std::string const& checkpoint_dir)
+    {
+        rrea::ReadMaxwellState(m_maxwell, checkpoint_dir);
+        m_maxwell_boundary_record_ready = false;
+    }
+    // Empty path disables recording.  An off-axis vector surface integral is
+    // required for a radio observable; exact-axis m=0 output is longitudinal.
     void SetMaxwellBoundaryRecordDir(std::string dir)
     {
+        if (dir != m_maxwell_boundary_dir) { m_maxwell_boundary_record_ready = false; }
         m_maxwell_boundary_dir = std::move(dir);
     }
-    void AppendMaxwellBoundaryRecord(double time_s) const;
+    void AppendMaxwellBoundaryRecord(double time_s, double dt_s)
+    {
+        if (!m_maxwell_boundary_dir.empty()
+            && amrex::ParallelDescriptor::IOProcessor()) {
+            rrea::AppendMaxwellBoundaryRecord(
+                m_maxwell, m_maxwell_boundary_dir, time_s, dt_s, !m_maxwell_boundary_record_ready);
+            m_maxwell_boundary_record_ready = true;
+        }
+    }
+    [[nodiscard]] RreaKineticFieldView KineticFieldView() const noexcept;
+    [[nodiscard]] double MaxwellBthetaAt(double r_m, double z_m) const noexcept;
+    // Total field for the particle gather: the same cell-centred face average
+    // CommitMaxwellTotalField publishes, interpolated bilinearly between cell
+    // centres on the shared stencil rule, with Er continued oddly to the axis.
+    // Replicated state, hence valid on every rank for any in-domain point.
+    void GatherTotalFieldRZ(
+        double r_m, double z_m,
+        double& er, double& ez, double& btheta) const noexcept;
 
     RreaAmrexAdvanceDiagnostics const& LastDiagnostics() const noexcept
     {
@@ -186,53 +218,42 @@ public:
 private:
     void ValidateLevelBindings() const;
     void ValidateEvolutionConfig(RreaAmrexAdvanceConfig const& config) const;
-    void AssembleTotalCharge(bool collect_diagnostics);
-    // en_table closure support: evaluate the closure cell fields for every
-    // level from the CURRENT bound cell fields, then collectively reduce the
-    // range diagnostics and abort on any above-range/invalid state before it
-    // can be committed.  Called from the current field at each explicit
+    void AssembleTotalCharge();
+    // en_table closure support: evaluate the closure cell fields from the
+    // CURRENT bound cell fields, then collectively reduce the range
+    // diagnostics and abort on any above-range/invalid state before it can
+    // be committed.  Called from the current field at each explicit
     // fluid/Maxwell substep; there is no Picard loop.
     void EvaluateClosureFields(
         RreaAmrexAdvanceConfig const& config,
         bool build_mobility,
         bool build_attachment,
         char const* stage);
-    // J_total on the physical faces: the fluid's committed species currents
-    // (qe * [Gamma+ - Gamma- - Gamma_e], components 0/1/2) plus the kinetic
-    // net-chord deposit converted from index space -- the ONE current that
-    // enters Ampere's law, the continuity gate, and the Joule ledger.
-    void AssembleTotalFaceCurrent(
-        std::vector<double>& jr_total, std::vector<double>& jz_total);
+    // J_total on the physical faces (into m_jr_total/m_jz_total): the fluid's
+    // committed species currents (qe * [Gamma+ - Gamma- - Gamma_e], components
+    // 0/1/2) plus the kinetic net-chord deposit converted from index space --
+    // the ONE current that enters Ampere's law, the continuity gate, and the
+    // Joule ledger, assembled in ONE Allreduce of a concatenated buffer.
+    void AssembleTotalFaceCurrent();
     // Fail-closed MATERIAL continuity before the outer step is committed:
     // rho^{n+1} - rho^n + dt div J = 0 per cell in the physical RZ metric,
-    // at 1e-10 relative with an absolute binary64 cancellation floor times
-    // one minimum-represented macro charge per cell (denormal/empty-cell
-    // tails; a one-macro bookkeeping leak stays millions of times larger).
-    // rho^n is the primed previous total; rho^{n+1} is reassembled from the same bound
-    // objects, so the identity covers survival, birth, kinetic/fluid
-    // transfer, annihilation, resampling and absorbing escape.  Throws
-    // collectively on violation.
+    // relative to the net state, face-current and gross source operands, with
+    // an absolute binary64 floor tied to the largest live macro charge.
+    // rho^n is the primed previous total; rho^{n+1} is reassembled from the
+    // same bound objects, so the identity covers survival, birth,
+    // kinetic/fluid transfer, annihilation, resampling and absorbing escape.
+    // Throws collectively on violation.
     void VerifyMaterialContinuity(
         RreaAmrexAdvanceConfig const& config,
         double dt_s,
-        std::vector<double> const& jr_total,
-        std::vector<double> const& jz_total);
-    // Boundary Poynting power of the TOTAL field, (E x B)/mu0 . dA over the
-    // open faces (outer radial ring + top/bottom annuli), trapezoid-centred
-    // on the staggered samples.
-    [[nodiscard]] double MaxwellBoundaryPoyntingPower() const;
-    // Joule power Sum J . E_total dV over both face families (dual volumes;
-    // z-face endpoints carry half cells).  Calls bracketing MaxwellStep form
-    // J.(E^m+E^{m+1})/2; only the first accumulates the shared Jz moment.
-    [[nodiscard]] double MaxwellJoulePowerAndJzMoment(
-        std::vector<double> const& jr_total,
-        std::vector<double> const& jz_total,
-        bool accumulate_jz_moment = true);
+        GpuVector<double> const& jr_total,
+        GpuVector<double> const& jz_total);
     // eps0-Gauss MONITOR (never a gate): eps0 div E_scattered tracks the free
-    // charge; the fail-closed continuity identity keeps the initial seed
-    // defect invariant, so the residual is that accepted baseline plus
-    // round-off.  Records the normalized maximum.
+    // charge up to the current-free injection baseline plus round-off.
     void RecordGaussMonitor();
+    // Publish ambient + scattered as the total Yee faces every consumer reads
+    // and rebuild the cell averages the gather and closure use.
+    void CommitMaxwellTotalField();
 
     amrex::Vector<RreaAmrexLevelBinding> m_levels;
     amrex::Vector<std::unique_ptr<LowEnergyFluidState>> m_fluids;
@@ -252,32 +273,31 @@ private:
     bool m_background_field_initialized = false;
     RreaAmrexAdvanceDiagnostics m_last_diagnostics;
 
-    // ---- Maxwell TM branch (field_model = maxwell_rz_yee_material_coupled)
-    // Physics: d(scattered E)/dt = c^2 curl B - J_total/eps0 with the static
-    // ambient profile carried separately; conduction enters through the
-    // fluid's own committed face currents (which respond to E_total), so
-    // there is no sigma term to double count and fluid continuity and the
-    // field share one current exactly. State is replicated on every rank;
-    // each fluid/Maxwell substep Allreduces the shared J vectors.
-    // Persistent B keeps the outer E(t),B(t-dt/2) checkpoint/radio staggering;
-    // the advance re-staggers it temporarily when the internal count changes.
-    void InitializeMaxwellState();
-    void InitializeMaxwellAmbient(RreaAmrexAdvanceConfig const& config);
-    void CommitMaxwellTotalField();
-    void AdvanceOneStepMaxwell(
-        double dt_s, RreaAmrexAdvanceConfig const& config);
     std::string m_maxwell_boundary_dir;
-    MaxwellTMRZ m_maxwell;                     // scattered Er/Ez/Btheta
-    std::vector<double> m_maxwell_er_ambient;  // static ambient, Er faces
-    std::vector<double> m_maxwell_ez_ambient;  // static ambient, Ez faces
-    bool m_maxwell_initialized = false;
+    bool m_maxwell_boundary_record_ready = false;
+    MaxwellTMRZ m_maxwell;   // scattered Er/Ez/Btheta, replicated
+    MaxwellTMRZ m_ambient;   // static curl-free ambient Er/Ez (no Btheta)
+    // Faces shared by adjacent boxes are counted once per owner in the
+    // replicated reduction; the multiplicities are mesh geometry, fixed once.
+    GpuVector<double> m_er_face_count;
+    GpuVector<double> m_ez_face_count;
+    // Full-domain face scratch, sized once and reused every substep: the
+    // committed total field, the concatenated current Allreduce buffer, its
+    // kinetic arm, and the per-substep / time-averaged total current.
+    GpuVector<double> m_total_er;
+    GpuVector<double> m_total_ez;
+    GpuVector<double> m_current_buffer;
+    GpuVector<double> m_jr_kinetic;
+    GpuVector<double> m_jz_kinetic;
+    GpuVector<double> m_jr_total;
+    GpuVector<double> m_jz_total;
+    GpuVector<double> m_jr_average;
+    GpuVector<double> m_jz_average;
     std::unique_ptr<amrex::MultiFab> m_maxwell_rho_previous;
     bool m_maxwell_continuity_primed = false;
-    // Ambient is analytic/reconstructible and therefore not checkpointed.
-    // Track it separately so a restored scattered state rebuilds the ambient
-    // before the first restarted current evaluation.
-    bool m_maxwell_ambient_initialized = false;
-    int m_maxwell_coupling_substeps = 0;  // log count changes, no physics state
+    // Previous step's realized substep count: logs changes, and rescales the
+    // lagged drift Courant number the next selector reads.
+    int m_maxwell_coupling_substeps = 0;
     std::vector<double> const* m_kinetic_jr_index = nullptr;
     std::vector<double> const* m_kinetic_jz_index = nullptr;
     int m_kinetic_pad_cells = 0;

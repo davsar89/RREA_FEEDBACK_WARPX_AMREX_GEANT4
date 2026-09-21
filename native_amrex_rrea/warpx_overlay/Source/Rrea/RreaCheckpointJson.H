@@ -7,8 +7,11 @@
 // empty result that the checkpoint reader rejects. The native smoke pins the
 // accepted flat syntax.
 
+#include "rrea/RreaJsonTextUtil.H"
+
 #include <cctype>
 #include <cstddef>
+#include <stdexcept>
 #include <string>
 
 namespace rrea::warpx {
@@ -46,36 +49,11 @@ inline bool json_has_key(std::string const& text, std::string const& key)
 inline std::string json_string_value(
     std::string const& text, std::string const& key)
 {
-    std::string const quoted_key = "\"" + key + "\"";
-    std::size_t pos = text.find(quoted_key);
-    if (pos == std::string::npos) {
+    try {
+        return rrea::json_text::value(text, key, "RREA checkpoint metadata");
+    } catch (std::runtime_error const&) {
         return {};
     }
-    pos = text.find(':', pos + quoted_key.size());
-    if (pos == std::string::npos) {
-        return {};
-    }
-    pos = text.find('"', pos);
-    if (pos == std::string::npos) {
-        return {};
-    }
-    ++pos;
-    std::string value;
-    bool escaped = false;
-    for (; pos < text.size(); ++pos) {
-        char const c = text[pos];
-        if (escaped) {
-            value.push_back(c);
-            escaped = false;
-        } else if (c == '\\') {
-            escaped = true;
-        } else if (c == '"') {
-            break;
-        } else {
-            value.push_back(c);
-        }
-    }
-    return value;
 }
 
 }  // namespace rrea::warpx

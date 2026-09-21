@@ -2,6 +2,7 @@
 
 Connection and 2FA are documented only in `OLIVIA_CONNECTION_AND_2FA.md`.
 Use `python scripts/olivia.py --help` for the current command surface.
+One-to-four-GH200 builds, runs and transfers are in `OLIVIA_GPU.md`.
 
 ## Before submitting
 
@@ -55,7 +56,10 @@ closure-table, population-cap and RNG flags are described once in
 
 ## Restart
 
-Use `PROFILED_VIDEO_RESTART_FROM=auto` for an interrupted capture. Paths and
+Use `PROFILED_VIDEO_RESTART_FROM=auto` for an interrupted capture; the
+submitter reuses an existing scratch directory only for that literal value,
+and refuses an explicit `chkNNNNNN` path there even though the driver itself
+accepts one. Paths and
 machine change freely. A **rank-count, engine or physics-model change** requires
 `PROFILED_VIDEO_RESTART_EPOCH_REASON=<short_token>`; the submitter translates
 that to the driver's epoch-break arguments.
@@ -72,7 +76,10 @@ Product definitions and interpretation limits live in `RREA_RERUN_GUIDE.md`.
 
 To move a run here, use `olivia.py pull-restart <run>` rather than fetching the
 checkpoint alone: the driver also requires the append-only streams it trims
-back to the checkpoint's write counts, and the frame stream can be large.
+back to the checkpoint's write counts. A long frame stream can be large and its
+compressed size is data-dependent, so budget from the uncompressed estimate
+printed at launch and the realized frame metadata. Stage onto a Linux
+filesystem, not `/mnt/c`, because the run steps and checkpoints there.
 The reverse direction is `olivia.py push-restart <local_run> scratch_<tag>
 auto` (run it inside WSL); both carry `parma_source_table.txt` when present.
 Pass the epoch-break reason for an engine or rank-count change. Keep the same

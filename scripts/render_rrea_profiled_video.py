@@ -533,12 +533,7 @@ def output_name(
     symmetric_radius_display: bool,
     grid_panel_count: int = 0,
 ) -> str:
-    """Output filename. The grid tag COUNTS the panels rather than asserting.
-
-    It was the literal "4panel" from before 2060626 added the photon and
-    positron density panels, so every grid video since has been named for a
-    layout it does not have. Deriving it means the name cannot go stale again.
-    """
+    """Output filename, deriving the grid tag from the panel count."""
     r_tag = "fullr" if r_max_display_m is None else f"r{int(round(r_max_display_m))}"
     if symmetric_radius_display:
         r_tag = f"sym{r_tag}"
@@ -548,10 +543,7 @@ def output_name(
         "delta": "EdeltaPct",
         "grid": f"{grid_panel_count}panel",
     }[panel]
-    if segment_name == "combined":
-        prefix = "profiled_rrea_combined_18s"
-    else:
-        prefix = f"profiled_rrea_{segment_name}"
+    prefix = f"profiled_rrea_{segment_name}"
     return f"{prefix}_{r_tag}_{panel_tag}_{fps}fps.mp4"
 
 
@@ -733,7 +725,7 @@ def field_for_panel(field: np.ndarray, initial_field: np.ndarray, panel: str) ->
     return 100.0 * relative
 
 
-def build_segment_plan(segment: dict[str, Any], frame_meta: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def build_frame_plan(frames: list[dict[str, Any]], frame_meta: list[dict[str, Any]]) -> list[dict[str, Any]]:
     # The frames array and frame_meta are in WRITE order; the render map speaks
     # capture_index. The two differ whenever a scheduled capture was skipped
     # (band-boundary steps that coalesce) or the capture is still in flight
@@ -744,7 +736,7 @@ def build_segment_plan(segment: dict[str, Any], frame_meta: list[dict[str, Any]]
     }
     plan: list[dict[str, Any]] = []
     skipped = 0
-    for mapping in segment["frames"]:
+    for mapping in frames:
         capture_index = int(mapping["capture_index"])
         position = row_by_capture_index.get(capture_index)
         if position is None:
@@ -763,7 +755,7 @@ def build_segment_plan(segment: dict[str, Any], frame_meta: list[dict[str, Any]]
         )
     if skipped:
         print(
-            f"segment plan: skipped {skipped} scheduled frames without captured data "
+            f"frame plan: skipped {skipped} scheduled frames without captured data "
             f"({len(plan)} rendered)",
             file=sys.stderr,
         )
@@ -776,11 +768,7 @@ def capture_is_complete(
     """True when the LAST scheduled capture was actually written, i.e. the
     simulation reached the end of its frame schedule (a final render), as
     opposed to a mid-run preview snapshot of a still-running capture."""
-    last_scheduled = max(
-        int(mapping["capture_index"])
-        for segment in render_map["segments"].values()
-        for mapping in segment["frames"]
-    )
+    last_scheduled = max(int(mapping["capture_index"]) for mapping in render_map["frames"])
     captured = {int(row["capture_index"]) for row in frame_meta}
     return last_scheduled in captured
 
@@ -879,10 +867,10 @@ def start_ffmpeg_rawvideo(
     return subprocess.Popen(cmd, stdin=subprocess.PIPE)
 
 
-# The video's top strip uses the same thin-slab CSVs as the multiband figure, so
-# the two deliverables cannot disagree.  The slab altitudes are per species and
-# live in extract_rrea_band_series.BAND_SPECIES, not here, so there is one
-# owner and no transcribed altitude to drift.
+# The video's lightcurve strip uses the same band CSVs as the multiband figure,
+# so the two deliverables cannot disagree.  The bands are per species and live
+# in extract_rrea_band_series.BAND_SPECIES, not here, so there is one owner
+# and no transcribed altitude to drift.
 LIGHTCURVE_SPECIES = ("photon", "electron")
 DEFAULT_LIGHTCURVE_SPECIES = "photon"
 
@@ -899,10 +887,10 @@ def lightcurve_strip_series(
     species: str = DEFAULT_LIGHTCURVE_SPECIES,
     frames_end_s: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray, str, str] | None:
-    """Thin-slab population lightcurve for the top strip panel.
+    """Band population lightcurve for the strip panel.
 
     Returns (times_us, population, title, y_label), or None when the capture
-    has no slab series; a missing strip is not replaced with another quantity.
+    has no band series; a missing strip is not replaced with another quantity.
 
     ``frames_end_s`` is the last frame time this render will draw; pass it and
     a series that does not reach it is dropped too, for the same reason.
@@ -912,14 +900,14 @@ def lightcurve_strip_series(
     from extract_rrea_band_series import (
         BAND_SPECIES,
         load_band_series,
-        slab_label,
+        band_label,
     )
 
     band = load_band_series(input_dir, species)
     if band is None:
         print(
             f"lightcurve strip disabled: this capture has no "
-            f"{BAND_SPECIES[species][1]} -- run "
+            f"{BAND_SPECIES[species][3]} -- run "
             f"scripts/extract_rrea_band_series.py on the capture host",
             file=sys.stderr)
         return None
@@ -930,13 +918,13 @@ def lightcurve_strip_series(
             frames_end_s - band_end_s > LIGHTCURVE_STALE_FRACTION * span_s
         ):
             print(
-                f"lightcurve strip disabled: {BAND_SPECIES[species][1]} stops "
+                f"lightcurve strip disabled: {BAND_SPECIES[species][3]} stops "
                 f"at t={band_end_s * 1.0e6:.3f} us but the render draws frames "
                 f"to t={frames_end_s * 1.0e6:.3f} us -- re-run "
                 f"scripts/extract_rrea_band_series.py on the capture host",
                 file=sys.stderr)
             return None
-    title, y_label = slab_label(band, species)
+    title, y_label = band_label(band, species)
     return (
         band["time_s"] * 1.0e6,
         band["n_ge1MeV_real"],
@@ -950,19 +938,19 @@ def optical_strip_series(
     cloud_scattering: bool = False,
     observer_alt_m: float = OBSERVER_ALTITUDE_M_MSL,
     cloud_photons: int = 1_000_000,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, str] | None:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, str] | None:
     """337.1 / 777.4 nm optical series for the video's strip panel.
 
     Reuses compute_rrea_optical_emissions.optical_series on the capture
-    directory's own CSV. Returns (times_us, blue_337, red_777, label) or None
-    when the capture has no reduced CSV (synthetic smokes).
+    directory's own CSV. Returns (times_us, blue_337, red_777, title, y_unit)
+    or None when the capture has no reduced CSV (synthetic smokes).
     Presentation: 337 = degradation term (the solid curve of the figures),
     777 = x/3-band center; the strip is drawn on a LINEAR y scale.
 
     With cloud_scattering the panel switches from source rate (ph/s) to the
-    irradiance an observer at observer_alt_m actually records (uW/m^2) after
+    irradiance an observer at observer_alt_m actually records (mW/m^2) after
     cloudscat transport, which is a different quantity on a different scale --
-    the label says which one is being drawn. The transported curve uses its
+    the title and y unit travel with the series so they cannot disagree. The transported curve uses its
     absolute observer-arrival time axis.
     """
     try:
@@ -984,24 +972,23 @@ def optical_strip_series(
             series, observer_alt_m=observer_alt_m, n_photons=cloud_photons,
             verbose=False)
         if scattered is not None:
-            return (
+            return (  # scattered_irradiance is uW/m^2; the strip reads mW/m^2
                 np.asarray(scattered["t_s"]) * 1.0e6,
-                np.asarray(scattered["irr337_lo"]),
-                np.asarray(scattered["irr777"]),
+                np.asarray(scattered["irr337_lo"]) * 1e-3,
+                np.asarray(scattered["irr777"]) * 1e-3,
                 f"optical irradiance at {observer_alt_m/1e3:.0f} km MSL "
-                "(uW/m2, linear, cloudscat cloud transport): 337.1 nm blue "
+                "(linear, cloudscat cloud transport): 337.1 nm blue "
                 "+ 777.4 nm red",
+                "mW/m$^2$",
             )
         print("optical strip: falling back to source rates", file=sys.stderr)
-    label = (
-        "optical source rate (ph/s, linear): 337.1 nm N2 2P(0,0) blue "
-        "(degradation term) + 777.4 nm OI red (x/3-band center)"
-    )
     return (
         times_us,
         np.asarray(series["r337_lo"]),
         np.asarray(series["r777_mid"]),
-        label,
+        "optical source rate (linear): 337.1 nm N2 2P(0,0) blue "
+        "(degradation term) + 777.4 nm OI red (x/3-band center)",
+        "ph/s",
     )
 
 
@@ -1033,7 +1020,7 @@ def render_plan_to_mp4(
     style: str,
     lightcurve_inset: bool,
     repair_field_spikes: bool,
-    optical_strip: tuple[np.ndarray, np.ndarray, np.ndarray, str] | None = None,
+    optical_strip: tuple[np.ndarray, np.ndarray, np.ndarray, str, str] | None = None,
     lightcurve_strip: tuple[np.ndarray, np.ndarray, str] | None = None,
 ) -> None:
     plt = apply_style(style)
@@ -1151,7 +1138,7 @@ def render_plan_to_mp4(
     optical_axis = None
     if n_strips:
         # Extra full-width strips along the bottom, time-synced: the selected
-        # thin-slab population and optical (337.1/777.4 nm) source rates.
+        # band population and optical (337.1/777.4 nm) source rates.
         figsize = (figsize[0], figsize[1] + 1.9 * n_strips)
         fig = plt.figure(figsize=figsize, dpi=dpi, constrained_layout=True)
         gs = fig.add_gridspec(
@@ -1364,7 +1351,7 @@ def render_plan_to_mp4(
         )
 
     if optical_axis is not None and optical_strip is not None:
-        opt_t_us, opt_337, opt_777, opt_label = optical_strip
+        opt_t_us, opt_337, opt_777, opt_label, opt_unit = optical_strip
         dark = style == "dark"
         optical_axis.plot(
             opt_t_us, opt_337, lw=0.8,
@@ -1378,7 +1365,7 @@ def render_plan_to_mp4(
         optical_axis.set_xlim(*strip_time_xlim_us)
         optical_axis.set_ylim(bottom=0.0)
         optical_axis.set_xlabel("t (us)", fontsize=8)
-        optical_axis.set_ylabel("ph/s", fontsize=8)
+        optical_axis.set_ylabel(opt_unit, fontsize=8)
         optical_axis.tick_params(labelsize=7)
         optical_axis.set_title(opt_label, fontsize=8)
         optical_axis.grid(alpha=0.2)
@@ -1480,8 +1467,8 @@ def _render_output_job(
     )
     indices = frame_array_indices(capture_meta, frames)
     ion_limits = spec["ion_log_limits"]
-    # Older specs carry only the ion window; fall back to it so a re-render of
-    # an existing plan still works.
+    # A plan without per-species density windows uses its ion window for the
+    # available density panels.
     density_limits = {
         kind: (tuple(value) if value is not None else None)
         for kind, value in (spec.get("density_log_limits")
@@ -1819,21 +1806,9 @@ def render(
     if not preview_only:
         for panel_name, panels_grid_for_job in panel_jobs:
             if not warp_only:
-                # A video is ONE file (deliverable-outputs rule): the
-                # segments concatenate in map order into a single output whose
-                # playback rate follows the capture schedule.  Rendering each
-                # segment to its own file as well drew every frame twice to
-                # ship the same deliverable, and the extra outputs each cost a
-                # pool worker with its own copy of the frame arrays.
-                combined_plan: list[dict[str, Any]] = []
-                for segment_name, segment_value in render_map["segments"].items():
-                    segment_plan = build_segment_plan(segment_value, frame_meta)
-                    if not segment_plan:
-                        print(
-                            f"segment {segment_name}: no captured frames yet; skipping",
-                            file=sys.stderr,
-                        )
-                    combined_plan.extend(segment_plan)
+                # A video is ONE file (deliverable-outputs rule): every
+                # captured frame in schedule order, at the fixed capture spacing.
+                combined_plan = build_frame_plan(render_map["frames"], frame_meta)
                 if combined_plan:
                     combined_path = output_dir / output_name(
                         "combined",
@@ -1847,7 +1822,7 @@ def render(
                         job_spec(
                             combined_plan,
                             panels_grid_for_job,
-                            f"Profiled RREA{tgf_tag}, nonlinear playback time",
+                            f"Profiled RREA{tgf_tag}",
                             combined_path,
                         )
                     )
@@ -1973,12 +1948,12 @@ def render(
     return summary
 
 
-def _slab_altitude_help() -> str:
-    """Slab altitudes for --help, read from their owner so they cannot drift."""
+def _band_help() -> str:
+    """Bands for --help, read from their owner so they cannot drift."""
     from extract_rrea_band_series import BAND_SPECIES
 
-    return ", ".join(f"{name} {alt / 1e3:g} km MSL"
-                     for name, (alt, _csv) in sorted(BAND_SPECIES.items()))
+    return ", ".join(f"{name} {lo / 1e3:g}-{hi / 1e3:g} km MSL r<={r:g} m"
+                     for name, (lo, hi, r, _csv) in sorted(BAND_SPECIES.items()))
 
 
 def parse_args() -> argparse.Namespace:
@@ -2017,15 +1992,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--lightcurve-species", choices=sorted(LIGHTCURVE_SPECIES),
         default=DEFAULT_LIGHTCURVE_SPECIES,
-        help="species whose THIN-SLAB lightcurve the top strip draws "
-             "(default %(default)s; slabs at " + _slab_altitude_help() + "). "
+        help="species whose band lightcurve the strip draws "
+             "(default %(default)s; bands " + _band_help() + "). "
              "The strip is dropped, never refilled from another quantity, if "
-             "that species has no slab CSV")
+             "that species has no band CSV")
     parser.add_argument("--preview-only", action="store_true")
     parser.add_argument(
         "--cloud-scattering", dest="cloud_scattering", action="store_true",
         help="force the optical strip to the irradiance an ER-2 observer "
-             "records after cloudscat cloud transport (uW/m2)")
+             "records after cloudscat cloud transport (mW/m2)")
     parser.add_argument(
         "--no-cloud-scattering", dest="cloud_scattering", action="store_false",
         help="force the optical strip to the raw source photon rate (ph/s)")

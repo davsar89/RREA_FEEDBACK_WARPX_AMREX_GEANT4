@@ -1,3 +1,4 @@
+#include "rrea/RreaGpuSmoke.H"
 #include "rrea/LowEnergyFluidState.H"
 #include "rrea/RreaConstants.H"
 #include "rrea/RreaSmokeRequire.H"
@@ -142,6 +143,7 @@ double total_number(
     for (amrex::MFIter mfi(density); mfi.isValid(); ++mfi) {
         auto const bx = mfi.validbox();
         auto const n = density.const_array(mfi);
+        rrea::GpuSynchronize();
         amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
             amrex::ignore_unused(j, k);
             result += static_cast<double>(n(i, j, k)) * cell_volume(geom, i);
@@ -217,6 +219,7 @@ double max_species_charge_error(rrea::LowEnergyFluidState const& fluid)
         auto const positive = fluid.PositiveIonDensity().const_array(mfi);
         auto const negative = fluid.NegativeIonDensity().const_array(mfi);
         auto const electron = fluid.LowElectronDensity().const_array(mfi);
+        rrea::GpuSynchronize();
         amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
             double const expected = rrea::qe * (
                 static_cast<double>(positive(i, j, k))
@@ -514,6 +517,7 @@ void fill_linear_density(
     for (amrex::MFIter mfi(density); mfi.isValid(); ++mfi) {
         auto const bx = mfi.validbox();
         auto const values = density.array(mfi);
+        rrea::GpuSynchronize();
         amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
             double const r = geom.ProbLo(0)
                 + (static_cast<double>(i) + 0.5) * dx[0];
@@ -636,7 +640,7 @@ void run_anisotropic_diffusion_test()
 
 int main(int argc, char** argv)
 {
-    amrex::Initialize(argc, argv);
+    rrea::smoke::InitializeAmrexSmoke(argc, argv);
     int result = 0;
     try {
         run_transport_vacuum_and_seam_test();

@@ -1,3 +1,4 @@
+#include "rrea/RreaGpuSmoke.H"
 #include "rrea/RreaAmrexAdvance.H"
 #include "rrea/RreaSmokeRequire.H"
 #include "rrea/RreaConstants.H"
@@ -50,27 +51,20 @@ using rrea::smoke::require_throws;
 void run_maxwell_material_continuity_smoke()
 {
     auto domain = make_domain();
-    amrex::MultiFab phi(domain.ba, domain.dm, 1, 1);
     amrex::MultiFab rho(domain.ba, domain.dm, 1, 0);
     amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
     amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
-    phi.setVal(0.0);
     rho.setVal(0.0);
-    er.setVal(0.0);
-    ez.setVal(0.0);
     rrea::RreaAmrexLevelBinding binding{
-        domain.geom, domain.ba, domain.dm,
-        &phi, &rho, nullptr, &er, &ez, nullptr};
+        domain.geom, domain.ba, domain.dm, &rho, &er, &ez, nullptr};
     rrea::RreaAmrexAdvance advance({binding}, 1);
     rrea::RreaAmrexAdvanceConfig config;
-    config.minimum_represented_charge_e = 1.0;
+    config.maximum_represented_charge_e = 1.0;
     config.fluid.electron_drift_enable = true;
     config.fluid.ion_drift_enable = true;
     config.fluid.attachment_frequency_s = 0.0;
     config.fluid.ion_ion_recombination_coefficient_m3_per_s = 0.0;
-    advance.InitializeBackgroundState(
-        config.field_initializer,
-        rrea::BackgroundFieldInitializationMode::InitializeAnalyticField);
+    advance.InitializeBackgroundState(config.field_initializer);
     advance.PrimeMaxwellContinuityReference();
 
     int constexpr pad = 2;
@@ -99,8 +93,8 @@ void run_maxwell_material_continuity_smoke()
             <= 1.0e-14,
         "subnormal Maxwell charge tail produced a false continuity defect");
 
-    // Reproduce the two distinct subnormal magnitudes seen in the failed
-    // production tail, not only a one-ULP creation from zero.
+    // Exercise two distinct subnormal magnitudes, not only a one-ULP creation
+    // from zero.
     rho.setVal(-3.55e-320);
     advance.PrimeMaxwellContinuityReference();
     rho.setVal(-8.32e-320);
@@ -179,35 +173,96 @@ void run_maxwell_material_continuity_smoke()
         "Maxwell accepted a material target above its guard");
 }
 
-void run_conditioned_continuity_case(
-    double minimum_charge_e,
-    double particle_charge_e,
-    double fluid_charge_e,
-    double residual_charge_e,
-    bool should_pass)
+// The particle gather must reproduce the committed cell field exactly: the
+// same bilinear of the cell-centred averages, with Er continued oddly to zero
+// on the axis.
+void run_gather_total_field_smoke()
 {
     auto domain = make_domain();
-    amrex::MultiFab phi(domain.ba, domain.dm, 1, 1);
     amrex::MultiFab rho(domain.ba, domain.dm, 1, 0);
     amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
     amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
-    phi.setVal(0.0);
     rho.setVal(0.0);
-    er.setVal(0.0);
-    ez.setVal(0.0);
     rrea::RreaAmrexLevelBinding binding{
-        domain.geom, domain.ba, domain.dm,
-        &phi, &rho, nullptr, &er, &ez, nullptr};
+        domain.geom, domain.ba, domain.dm, &rho, &er, &ez, nullptr};
     rrea::RreaAmrexAdvance advance({binding}, 1);
     rrea::RreaAmrexAdvanceConfig config;
-    config.minimum_represented_charge_e = minimum_charge_e;
+    advance.InitializeBackgroundState(config.field_initializer);
+    auto const dx = domain.geom.CellSizeArray();
+    auto const cell = [&](amrex::MultiFab const& field, int i, int j) {
+        double value = 0.0;
+        for (amrex::MFIter mfi(field); mfi.isValid(); ++mfi) {
+            if (mfi.validbox().contains(amrex::IntVect(AMREX_D_DECL(i, j, 0)))) {
+                value = field[mfi](amrex::IntVect(AMREX_D_DECL(i, j, 0)), 0);
+            }
+        }
+        amrex::ParallelDescriptor::ReduceRealSum(value);
+        return value;
+    };
+    // Binary-exact offsets, so the gathered value must reproduce the cell
+    // bilinear to the last bit rather than to an interpolation tolerance.
+    int constexpr i = 4;
+    int constexpr j = 7;
+    for (double const frac : {0.25, 0.5, 0.75}) {
+        double gathered[3] = {0.0, 0.0, 0.0};
+        advance.GatherTotalFieldRZ(
+            (i + 0.5 + frac) * dx[0], (j + 0.5 + frac) * dx[1],
+            gathered[0], gathered[1], gathered[2]);
+        char const* const names[2] = {
+            "gathered Er does not match the committed cell field",
+            "gathered Ez does not match the committed cell field"};
+        amrex::MultiFab const* const fields[2] = {&er, &ez};
+        for (int component = 0; component < 2; ++component) {
+            auto const& f = *fields[component];
+            double const f00 = cell(f, i, j);
+            double const f01 = cell(f, i, j + 1);
+            double const f10 = cell(f, i + 1, j);
+            double const f11 = cell(f, i + 1, j + 1);
+            double const expect =
+                (1.0 - frac) * ((1.0 - frac) * f00 + frac * f01)
+                + frac * ((1.0 - frac) * f10 + frac * f11);
+            require(std::abs(gathered[component] - expect)
+                        <= 1.0e-15 * std::max(std::abs(expect), 1.0),
+                    names[component]);
+        }
+    }
+    // Inside the first half cell Er is the odd continuation of the first cell
+    // centre, so it must vanish exactly on the axis.
+    double axis[3] = {1.0, 0.0, 0.0};
+    advance.GatherTotalFieldRZ(0.0, 8.5 * dx[1], axis[0], axis[1], axis[2]);
+    require(axis[0] == 0.0, "gathered Er is not odd-continued to zero on the axis");
+    advance.GatherTotalFieldRZ(
+        0.25 * dx[0], 8.5 * dx[1], axis[0], axis[1], axis[2]);
+    double const first_cell_er = cell(er, 0, 8);
+    require(std::abs(axis[0] - 0.5 * first_cell_er)
+                <= 1.0e-15 * std::max(std::abs(first_cell_er), 1.0),
+            "the odd radial axis scale is not applied inside r=dr/2");
+}
+
+void run_conditioned_continuity_case(
+    double maximum_charge_e,
+    double particle_charge_e,
+    double fluid_charge_e,
+    double residual_charge_e,
+    bool should_pass,
+    double source_pair_e = 0.0,
+    double source_imbalance_e = 0.0)
+{
+    auto domain = make_domain();
+    amrex::MultiFab rho(domain.ba, domain.dm, 1, 0);
+    amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
+    amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
+    rho.setVal(0.0);
+    rrea::RreaAmrexLevelBinding binding{
+        domain.geom, domain.ba, domain.dm, &rho, &er, &ez, nullptr};
+    rrea::RreaAmrexAdvance advance({binding}, 1);
+    rrea::RreaAmrexAdvanceConfig config;
+    config.maximum_represented_charge_e = maximum_charge_e;
     config.fluid.electron_drift_enable = true;
     config.fluid.ion_drift_enable = true;
     config.fluid.attachment_frequency_s = 0.0;
     config.fluid.ion_ion_recombination_coefficient_m3_per_s = 0.0;
-    advance.InitializeBackgroundState(
-        config.field_initializer,
-        rrea::BackgroundFieldInitializationMode::InitializeAnalyticField);
+    advance.InitializeBackgroundState(config.field_initializer);
     advance.PrimeMaxwellContinuityReference();
 
     int constexpr target_i = 4;
@@ -242,6 +297,12 @@ void run_conditioned_continuity_case(
     std::vector<double> jz(
         static_cast<std::size_t>(nr_pad) * (nz + 2 * pad + 1), 0.0);
     double constexpr dt_s = 1.0e-9;
+    set_cell(
+        advance.Fluid(0).LowElectronSourceRate(), target_i, target_j,
+        source_pair_e / (volume * dt_s));
+    set_cell(
+        advance.Fluid(0).PositiveIonSourceRate(), target_i, target_j,
+        (source_pair_e + source_imbalance_e) / (volume * dt_s));
     double const net_charge_e = particle_charge_e + fluid_charge_e;
     std::size_t const upper_face = static_cast<std::size_t>(target_i)
         + static_cast<std::size_t>(nr_pad) * (target_j + pad + 1);
@@ -262,12 +323,24 @@ void run_conditioned_continuity_case(
             diagnostics.maxwell_charge_continuity_max_relative
                 <= rrea::kMaterialContinuityRelativeTolerance,
             "conditioned continuity fixture rejected a representational residual");
-        require(
-            std::abs(
+        if (source_pair_e == 0.0) {
+            require(
+                std::abs(
+                    diagnostics.maxwell_charge_continuity_max_abs_e_per_cell
+                    - std::abs(residual_charge_e))
+                    <= 1.0e-8 * std::max(std::abs(residual_charge_e), 1.0),
+                "conditioned continuity fixture reported the wrong absolute residual");
+        } else {
+            require(
                 diagnostics.maxwell_charge_continuity_max_abs_e_per_cell
-                - std::abs(residual_charge_e))
-                <= 1.0e-8 * std::max(std::abs(residual_charge_e), 1.0),
-            "conditioned continuity fixture reported the wrong absolute residual");
+                    > rrea::kMaterialContinuityAbsoluteMacroFraction
+                        * maximum_charge_e,
+                "source-conditioned fixture did not exceed the absolute floor");
+            require(
+                advance.Fluid(0).LowElectronSourceRate().max(0, 0, false) == 0.0
+                    && advance.Fluid(0).PositiveIonSourceRate().max(0, 0, false) == 0.0,
+                "source rates were not cleared after the continuity gate");
+        }
     } else {
         require_throws(
             [&]() { advance.AdvanceOneStep(dt_s, config); },
@@ -277,33 +350,56 @@ void run_conditioned_continuity_case(
 
 void run_conditioned_continuity_smoke()
 {
-    // Express the recorded cancellation case in units of the minimum
-    // represented macro charge.  The fixture therefore has no production
-    // seed-count or represented-electron setting to go stale.
-    double constexpr minimum_charge_e = 1.0;
+    // Express a cancellation-limited case in units of represented macro charge
+    // so the fixture is independent of any run's seed count.
+    double constexpr maximum_charge_e = 1.0;
     double const allowance =
-        rrea::kMaterialContinuityAbsoluteMacroFraction * minimum_charge_e;
+        rrea::kMaterialContinuityAbsoluteMacroFraction * maximum_charge_e;
     double constexpr particle_e = -0.020957538863424576;
     double constexpr fluid_e = 0.02191829374705534;
     double constexpr observed_residual_e = 2.8093064505064065e-13;
     run_conditioned_continuity_case(
-        minimum_charge_e, particle_e, fluid_e, observed_residual_e, true);
+        maximum_charge_e, particle_e, fluid_e, observed_residual_e, true);
     run_conditioned_continuity_case(
-        minimum_charge_e, particle_e, fluid_e, 0.99 * allowance, true);
+        maximum_charge_e, particle_e, fluid_e, 0.99 * allowance, true);
     run_conditioned_continuity_case(
-        minimum_charge_e, particle_e, fluid_e, 1.01 * allowance, false);
+        maximum_charge_e, particle_e, fluid_e, 1.01 * allowance, false);
     run_conditioned_continuity_case(
-        minimum_charge_e, particle_e, fluid_e, minimum_charge_e, false);
+        maximum_charge_e, particle_e, fluid_e, maximum_charge_e, false);
+
+    // An eps-scale residue from a heavy macro can land in a quiet cell. The
+    // absolute floor must scale with that macro, not with the initial seed.
+    double constexpr heavy_macro_charge_e = 3.470060620638e12;
+    double constexpr seed_macro_charge_e = 364.898070162699887;
+    double constexpr quiet_cell_residual_e = 7.77174759244298044e-05;
+    double constexpr quiet_cell_particle_e = -2.468e5;
+    run_conditioned_continuity_case(
+        heavy_macro_charge_e, quiet_cell_particle_e, 0.0, quiet_cell_residual_e, true);
+    run_conditioned_continuity_case(
+        seed_macro_charge_e, quiet_cell_particle_e, 0.0, quiet_cell_residual_e, false);
+    run_conditioned_continuity_case(
+        heavy_macro_charge_e, quiet_cell_particle_e, 0.0,
+        1.01 * rrea::kMaterialContinuityAbsoluteMacroFraction
+            * heavy_macro_charge_e,
+        false);
+
+    // Large, separately accumulated charge-neutral source channels carry a
+    // binary64 cancellation scale even when their net charge is nearly zero.
+    run_conditioned_continuity_case(
+        seed_macro_charge_e, 0.0, 0.0, 0.0, true, 3.0e11, 1.0e-3);
+    run_conditioned_continuity_case(
+        seed_macro_charge_e, 0.0, 0.0, 0.0, false, 3.0e11, seed_macro_charge_e);
 }
 
 }  // namespace
 
 int main(int argc, char** argv)
 {
-    amrex::Initialize(argc, argv);
+    rrea::smoke::InitializeAmrexSmoke(argc, argv);
     int result = 0;
     try {
         run_maxwell_material_continuity_smoke();
+        run_gather_total_field_smoke();
         run_conditioned_continuity_smoke();
         amrex::Print() << "rrea_amrex_advance_smoke passed\n";
     } catch (std::exception const& exc) {

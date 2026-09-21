@@ -1,8 +1,9 @@
+#include "rrea/RreaGpuSmoke.H"
 #include "RreaCheckpointRankState.H"
 #include "rrea/RreaSmokeRequire.H"
 #include "RreaParticleInteraction.H"
 #include "RreaRng.H"
-#include "RreaWarpXCoupling.H"
+#include "RreaManagedSpeciesContract.H"
 
 #include <cmath>
 #include <cstdint>
@@ -21,6 +22,7 @@ using rrea::warpx::RreaSecondarySpecies;
 
 int main(int argc, char** argv)
 {
+    rrea::smoke::GpuSession gpu_runtime;
     using namespace rrea::warpx;
     try {
         {
@@ -121,14 +123,31 @@ int main(int argc, char** argv)
         require(pair.material_sources.size() == 1 && pair.ledger_entries.size() == 1,
             "group did not retain material and ledger payloads");
 
+        // Locally deposited energy makes N = w E / W_air ion pairs, and
+        // booking W_air per created pair returns exactly the deposited energy.
+        constexpr amrex::Real w_air_eV = amrex::Real(33.97);
+        amrex::Real const pairs = RreaIonPairWeightFromLocalEnergy(
+            amrex::Real(2.0), amrex::Real(3397.0), w_air_eV);
+        require(std::abs(pairs - amrex::Real(200.0)) <= amrex::Real(1.0e-12),
+            "local energy deposit is not w*E/W_air ion pairs");
+        require(
+            std::abs(pairs * w_air_eV - amrex::Real(6794.0))
+                <= amrex::Real(1.0e-9),
+            "ion-pair booking does not return the deposited energy");
+        require(
+            RreaIonPairWeightFromLocalEnergy(
+                amrex::Real(2.0), amrex::Real(0.0), w_air_eV)
+                == amrex::Real(0.0),
+            "a zero local deposit created ion pairs");
+
         // Every physical interaction carries enough independent data for the
         // production preflight to reconstruct charge and total energy,
         // including lepton rest mass and fluid/ion sources.
         constexpr amrex::Real me_eV = amrex::Real(510998.95000);
         constexpr amrex::Real low_cut_eV = amrex::Real(1000.0);
 
-        // Reduced-diagnostic schema 2 partitions photon energy at the exact
-        // runtime cutoffs.  In particular, a 1 keV Compton photon can scatter
+        // The photon ledger partitions energy at the exact runtime cutoffs.
+        // In particular, a 1 keV Compton photon can scatter
         // below the photon cutoff; both the sub-cutoff recoil and scattered
         // photon must then be local so the photon ledger closes at its lower
         // certified endpoint.
@@ -726,13 +745,6 @@ int main(int argc, char** argv)
                     && continuation.channel == 1,
                 "remaining-segment hazard loop cannot represent two events");
         }
-        require(static_cast<std::uint64_t>(RreaRngChannel::ElectronHardMollerEvent) == 21U
-                && static_cast<std::uint64_t>(RreaRngChannel::BremsEvent) == 41U
-                && static_cast<std::uint64_t>(RreaRngChannel::PositronBhabhaEvent) == 73U
-                && static_cast<std::uint64_t>(RreaRngChannel::PositronAnnihilationFraction) == 106U
-                && static_cast<std::uint64_t>(RreaRngChannel::ElectronCompetingOpticalDepth) == 107U
-                && static_cast<std::uint64_t>(RreaRngChannel::PositronCompetingChannel) == 110U,
-            "append-only competing-hazard RNG ids changed a reserved stream");
         // Newborn residual-advance streams are append-only
         // additions; pinning them keeps every earlier id stable.
         require(static_cast<std::uint64_t>(RreaRngChannel::AdaptiveResampleRoulette) == 111U

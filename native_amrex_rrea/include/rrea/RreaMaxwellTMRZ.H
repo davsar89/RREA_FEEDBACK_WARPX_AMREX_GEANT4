@@ -1,6 +1,8 @@
 #ifndef RREA_MAXWELL_TM_RZ_H
 #define RREA_MAXWELL_TM_RZ_H
 
+#include <array>
+
 // Axisymmetric (m = 0) Maxwell solver for the RREA discharge: the TM triplet
 // (Er, Ez, Btheta) is the complete RETAINED field content under the imposed
 // Jtheta = 0 symmetry.  The fluid drift and the RZ net-chord kinetic deposit
@@ -37,7 +39,18 @@
 // Boundaries: first-order Silver-Mueller on the outer r face and both z
 // faces, written as the outgoing-wave relation on the boundary corners
 // (Btheta = -+ E_tangential / c). The smoke measures the residual field energy.
+//
+// Metric: every volume, area and divergence below is the ONE discrete RZ
+// metric of the staggered mesh -- cell volumes for the continuity gate and
+// Gauss monitor, dual volumes for the energy ledger.  With these duals the
+// leapfrog conserves U = eps0/2 sum V_f E^2 + 1/(2 mu0) sum V_c B^- B^+
+// exactly in a closed domain, and the open-domain boundary remainder is the
+// exact discrete Poynting term MaxwellBoundaryPoyntingPower returns (the
+// smoke pins both identities to round-off).
 
+#include "rrea/RreaConstants.H"
+
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <vector>
@@ -48,54 +61,101 @@ inline constexpr double kMaxwellEps0 = 8.8541878128e-12;   // F/m
 inline constexpr double kMaxwellMu0 = 1.25663706212e-6;    // H/m
 inline constexpr double kMaxwellC = 299792458.0;           // m/s
 
-struct MaxwellTMRZ {
+struct MaxwellTMRZLayout {
     int nr = 0;
     int nz = 0;
     double dr = 0.0;
     double dz = 0.0;
-    double z_lo = 0.0;   // r_lo is the axis (0) by construction
-    std::vector<double> er;       // (nr+1) * nz,      f = i + (nr+1)*j
-    std::vector<double> ez;       // nr * (nz+1),      f = i + nr*j
-    std::vector<double> btheta;   // (nr+1) * (nz+1),  c = i + (nr+1)*j
+    double z_lo = 0.0;
+    [[nodiscard]] RREA_HOST_DEVICE std::size_t ErIndex(int i, int j) const noexcept
+    {
+        return static_cast<std::size_t>(i) + static_cast<std::size_t>(nr + 1) * j;
+    }
+    [[nodiscard]] RREA_HOST_DEVICE std::size_t EzIndex(int i, int j) const noexcept
+    {
+        return static_cast<std::size_t>(i) + static_cast<std::size_t>(nr) * j;
+    }
+    [[nodiscard]] RREA_HOST_DEVICE double CflNumber(double dt) const
+    {
+        return kMaxwellC * dt
+            * std::sqrt(1.0 / (dr * dr) + 1.0 / (dz * dz));
+    }
 
+    // ---- the one discrete RZ metric (rz_shell_volume owns the formula)
+    // Cell (i, j+1/2): the annulus between radial faces i and i+1.
+    [[nodiscard]] RREA_HOST_DEVICE double CellVolume(int i) const noexcept
+    {
+        return rz_shell_volume(i * dr, (i + 1) * dr, dz);
+    }
+    // Dual volume of radial face / corner column i: the annulus between the
+    // bracketing cell centres, clipped to the axis and the outer wall.
+    [[nodiscard]] RREA_HOST_DEVICE double RadialFaceDualVolume(int i) const noexcept
+    {
+        return rz_shell_volume(
+            (i - 0.5) * dr, (nr * dr < (i + 0.5) * dr ? nr * dr : (i + 0.5) * dr), dz);
+    }
+    [[nodiscard]] RREA_HOST_DEVICE double AxialFaceDualVolume(int i, int j) const noexcept
+    {
+        return CellVolume(i) * ((j == 0 || j == nz) ? 0.5 : 1.0);
+    }
+    [[nodiscard]] RREA_HOST_DEVICE double CornerDualVolume(int i, int j) const noexcept
+    {
+        return RadialFaceDualVolume(i) * ((j == 0 || j == nz) ? 0.5 : 1.0);
+    }
+    // r-weighted discrete divergence of a face pair (fr on Er faces, fz on
+    // Ez faces) at cell (i, j): (r_hi F_hi - r_lo F_lo)/(r_c dr) + dFz/dz.
+    // Applied to Btheta-free curls it vanishes identically (div curl = 0),
+    // which is what lets the scattered Gauss law track the free charge.
+    template<class Radial, class Axial>
+    [[nodiscard]] RREA_HOST_DEVICE double DivergenceRZ(
+        Radial const& fr, Axial const& fz,
+        int i, int j) const noexcept
+    {
+        return ((i + 1) * fr[ErIndex(i + 1, j)] - i * fr[ErIndex(i, j)])
+            / ((i + 0.5) * dr)
+            + (fz[EzIndex(i, j + 1)] - fz[EzIndex(i, j)]) / dz;
+    }
+};
+
+// A kernel captures this view, NEVER the vector-owning host object.
+template<class Real>
+struct MaxwellTMRZViewT : MaxwellTMRZLayout {
+    Real* er = nullptr;
+    Real* ez = nullptr;
+    Real* btheta = nullptr;
+    RREA_HOST_DEVICE Real& Er(int i, int j) const { return er[ErIndex(i, j)]; }
+    RREA_HOST_DEVICE Real& Ez(int i, int j) const { return ez[EzIndex(i, j)]; }
+    RREA_HOST_DEVICE Real& Bt(int i, int j) const { return btheta[ErIndex(i, j)]; }
+};
+using MaxwellTMRZView = MaxwellTMRZViewT<double>;
+using MaxwellTMRZConstView = MaxwellTMRZViewT<double const>;
+
+struct MaxwellTMRZ : MaxwellTMRZLayout {
+    GpuVector<double> er;
+    GpuVector<double> ez;
+    GpuVector<double> btheta;
     void resize()
     {
         er.assign(static_cast<std::size_t>(nr + 1) * nz, 0.0);
         ez.assign(static_cast<std::size_t>(nr) * (nz + 1), 0.0);
         btheta.assign(static_cast<std::size_t>(nr + 1) * (nz + 1), 0.0);
     }
-    double& Er(int i, int j)
+    [[nodiscard]] MaxwellTMRZView view() noexcept
     {
-        return er[static_cast<std::size_t>(i) + static_cast<std::size_t>(nr + 1) * j];
+        return {static_cast<MaxwellTMRZLayout const&>(*this),
+                er.data(), ez.data(), btheta.data()};
     }
-    double& Ez(int i, int j)
+    [[nodiscard]] MaxwellTMRZConstView view() const noexcept
     {
-        return ez[static_cast<std::size_t>(i) + static_cast<std::size_t>(nr) * j];
+        return {static_cast<MaxwellTMRZLayout const&>(*this),
+                er.data(), ez.data(), btheta.data()};
     }
-    double& Bt(int i, int j)
-    {
-        return btheta[static_cast<std::size_t>(i)
-                      + static_cast<std::size_t>(nr + 1) * j];
-    }
-    double Er(int i, int j) const
-    {
-        return er[static_cast<std::size_t>(i) + static_cast<std::size_t>(nr + 1) * j];
-    }
-    double Ez(int i, int j) const
-    {
-        return ez[static_cast<std::size_t>(i) + static_cast<std::size_t>(nr) * j];
-    }
-    double Bt(int i, int j) const
-    {
-        return btheta[static_cast<std::size_t>(i)
-                      + static_cast<std::size_t>(nr + 1) * j];
-    }
-
-    [[nodiscard]] double CflNumber(double dt) const
-    {
-        return kMaxwellC * dt
-            * std::sqrt(1.0 / (dr * dr) + 1.0 / (dz * dz));
-    }
+    double& Er(int i, int j) { return er[ErIndex(i, j)]; }
+    double& Ez(int i, int j) { return ez[EzIndex(i, j)]; }
+    double& Bt(int i, int j) { return btheta[ErIndex(i, j)]; }
+    double Er(int i, int j) const { return er[ErIndex(i, j)]; }
+    double Ez(int i, int j) const { return ez[EzIndex(i, j)]; }
+    double Bt(int i, int j) const { return btheta[ErIndex(i, j)]; }
 };
 
 // Cells between the open boundary and the EM near-to-far Huygens surface.  ON the
@@ -107,38 +167,58 @@ struct MaxwellTMRZ {
 // extrapolation off the end of the mesh.
 inline constexpr int kRreaEmSurfaceMarginCells = 8;
 
-// dBtheta/dt = dEz/dr - dEr/dz (-curl E) at interior corners; the axis
-// column stays 0 by symmetry and boundary corners are owned by the
-// Silver-Mueller pass.  Plane-wave sign check: outward +r propagation with
-// Ez has Btheta = -Ez/c.
-inline void MaxwellAdvanceB(MaxwellTMRZ& f, double dt)
+// Silver-Mueller B = n_hat x E / c on open boundaries. The axis is pinned;
+// the axial condition owns the two outer corners, as in the serial solver.
+RREA_HOST_DEVICE inline void MaxwellBoundaryB(MaxwellTMRZView v, int i, int j)
 {
-    for (int j = 1; j < f.nz; ++j) {
-        for (int i = 1; i < f.nr; ++i) {
-            f.Bt(i, j) += dt * ((f.Ez(i, j) - f.Ez(i - 1, j)) / f.dr
-                                - (f.Er(i, j) - f.Er(i, j - 1)) / f.dz);
-        }
-    }
+    if (i == 0) { v.Bt(i, j) = 0.0; }
+    else if (j == 0) { v.Bt(i, j) = -v.Er(i, 0) / kMaxwellC; }
+    else if (j == v.nz) { v.Bt(i, j) = v.Er(i, v.nz - 1) / kMaxwellC; }
+    else { v.Bt(i, j) = -v.Ez(v.nr - 1, j) / kMaxwellC; }
 }
 
-// First-order Silver-Mueller: on each open boundary the outgoing
-// characteristic fixes Btheta from the tangential E just inside
-// (B = n_hat x E / c for a wave leaving along n_hat):
-//   outer r (n = +r, tangential Ez):  Btheta = -Ez / c
-//   z_hi    (n = +z, tangential Er):  Btheta = +Er / c
-//   z_lo    (n = -z, tangential Er):  Btheta = -Er / c
+// Boundary-only callers do O(nr+nz) work, not a full mesh sweep.
 inline void MaxwellSilverMueller(MaxwellTMRZ& f)
 {
-    for (int j = 0; j <= f.nz; ++j) {
-        f.Bt(f.nr, j) = -f.Ez(f.nr - 1, j < f.nz ? j : f.nz - 1) / kMaxwellC;
+    auto const v = f.view();
+    GpuFor(GpuModule::Maxwell, std::max(f.nr, f.nz + 1),
+        [=] RREA_HOST_DEVICE(std::size_t k) noexcept {
+        int const j = static_cast<int>(k);
+        if (j <= v.nz) {
+            MaxwellBoundaryB(v, 0, j);
+            if (j > 0 && j < v.nz) { MaxwellBoundaryB(v, v.nr, j); }
+        }
+        int const i = j + 1;
+        if (i <= v.nr) {
+            MaxwellBoundaryB(v, i, 0);
+            MaxwellBoundaryB(v, i, v.nz);
+        }
+    });
+}
+
+// dBtheta/dt = dEz/dr - dEr/dz (-curl E). GPU interior and boundary
+// writes are disjoint and read OLD E, so open-boundary steps can fuse them.
+// Separate CPU sweeps avoid boundary branches in the vectorizable interior.
+inline void MaxwellAdvanceB(MaxwellTMRZ& f, double dt, bool open_boundaries = false)
+{
+    auto const v = f.view();
+    auto advance = [=] RREA_HOST_DEVICE(int i, int j) noexcept {
+        v.Bt(i, j) += dt * ((v.Ez(i, j) - v.Ez(i - 1, j)) / v.dr
+                            - (v.Er(i, j) - v.Er(i, j - 1)) / v.dz);
+    };
+#ifdef RREA_USE_CUDA
+    if (open_boundaries && GpuModuleOnDevice(GpuModule::Maxwell)) {
+        GpuFor2D(GpuModule::Maxwell, 0, f.nr + 1, 0, f.nz + 1,
+            [=] RREA_HOST_DEVICE(int i, int j) noexcept {
+            if (i == 0 || i == v.nr || j == 0 || j == v.nz) {
+                MaxwellBoundaryB(v, i, j);
+            } else if (dt != 0.0) { advance(i, j); }
+        });
+        return;
     }
-    for (int i = 1; i <= f.nr; ++i) {
-        f.Bt(i, 0) = -f.Er(i, 0) / kMaxwellC;
-        f.Bt(i, f.nz) = f.Er(i, f.nz - 1) / kMaxwellC;
-    }
-    for (int j = 0; j <= f.nz; ++j) {
-        f.Bt(0, j) = 0.0;   // axis regularity
-    }
+#endif
+    if (dt != 0.0) { GpuFor2D(GpuModule::Maxwell, 1, f.nr, 1, f.nz, advance); }
+    if (open_boundaries) { MaxwellSilverMueller(f); }
 }
 
 // Semi-implicit conductive E update.  sigma_r/jr live on Er faces,
@@ -146,45 +226,52 @@ inline void MaxwellSilverMueller(MaxwellTMRZ& f)
 // the static profile the scattered field rides on; pass nullptr when zero.
 inline void MaxwellAdvanceE(
     MaxwellTMRZ& f, double dt,
-    std::vector<double> const* sigma_r, std::vector<double> const* sigma_z,
-    std::vector<double> const* jr, std::vector<double> const* jz,
-    std::vector<double> const* er_ambient, std::vector<double> const* ez_ambient)
+    GpuVector<double> const* sigma_r, GpuVector<double> const* sigma_z,
+    GpuVector<double> const* jr, GpuVector<double> const* jz,
+    GpuVector<double> const* er_ambient, GpuVector<double> const* ez_ambient)
 {
+    auto const v = f.view();
+    auto const sr = sigma_r ? sigma_r->data() : nullptr;
+    auto const sz = sigma_z ? sigma_z->data() : nullptr;
+    auto const cr = jr ? jr->data() : nullptr;
+    auto const cz = jz ? jz->data() : nullptr;
+    auto const ar = er_ambient ? er_ambient->data() : nullptr;
+    auto const az = ez_ambient ? ez_ambient->data() : nullptr;
     double const c2dt = dt / (kMaxwellEps0 * kMaxwellMu0);
-    for (int j = 0; j < f.nz; ++j) {
-        for (int i = 1; i <= f.nr; ++i) {   // i = 0 is the axis, pinned to 0
-            std::size_t const face = static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(f.nr + 1) * j;
-            double const sigma = sigma_r ? (*sigma_r)[face] : 0.0;
-            double const a = sigma * dt / (2.0 * kMaxwellEps0);
-            double drive = -c2dt * (f.Bt(i, j + 1) - f.Bt(i, j)) / f.dz;
-            if (jr) { drive -= dt / kMaxwellEps0 * (*jr)[face]; }
-            if (er_ambient) {
-                drive -= dt / kMaxwellEps0 * sigma * (*er_ambient)[face];
-            }
-            f.er[face] = ((1.0 - a) * f.er[face] + drive) / (1.0 + a);
-        }
-        f.Er(0, j) = 0.0;
+    auto advance_er = [=] RREA_HOST_DEVICE(int i, int j) noexcept {
+        if (i == 0) { v.Er(0, j) = 0.0; return; }
+        std::size_t const face = v.ErIndex(i, j);
+        double const sigma = sr ? sr[face] : 0.0;
+        double const a = sigma * dt / (2.0 * kMaxwellEps0);
+        double drive = -c2dt * (v.Bt(i, j + 1) - v.Bt(i, j)) / v.dz;
+        if (cr) { drive -= dt / kMaxwellEps0 * cr[face]; }
+        if (ar) { drive -= dt / kMaxwellEps0 * sigma * ar[face]; }
+        v.er[face] = ((1.0 - a) * v.er[face] + drive) / (1.0 + a);
+    };
+    auto advance_ez = [=] RREA_HOST_DEVICE(int i, int j) noexcept {
+        std::size_t const face = v.EzIndex(i, j);
+        double const sigma = sz ? sz[face] : 0.0;
+        double const a = sigma * dt / (2.0 * kMaxwellEps0);
+        double drive = c2dt
+            * ((i + 1) * v.Bt(i + 1, j) - i * v.Bt(i, j)) / ((i + 0.5) * v.dr);
+        if (cz) { drive -= dt / kMaxwellEps0 * cz[face]; }
+        if (az) { drive -= dt / kMaxwellEps0 * sigma * az[face]; }
+        v.ez[face] = ((1.0 - a) * v.ez[face] + drive) / (1.0 + a);
+    };
+#ifdef RREA_USE_CUDA
+    // Independent E components share one GPU launch. Separate CPU sweeps
+    // keep their different face layouts in simple contiguous loops.
+    if (GpuModuleOnDevice(GpuModule::Maxwell)) {
+        GpuFor2D(GpuModule::Maxwell, 0, f.nr + 1, 0, f.nz + 1,
+            [=] RREA_HOST_DEVICE(int i, int j) noexcept {
+            if (j < v.nz) { advance_er(i, j); }
+            if (i < v.nr) { advance_ez(i, j); }
+        });
+        return;
     }
-    for (int j = 0; j <= f.nz; ++j) {
-        for (int i = 0; i < f.nr; ++i) {
-            std::size_t const face = static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(f.nr) * j;
-            double const sigma = sigma_z ? (*sigma_z)[face] : 0.0;
-            double const a = sigma * dt / (2.0 * kMaxwellEps0);
-            double const r_lo_face = i * f.dr;
-            double const r_hi_face = (i + 1) * f.dr;
-            double const r_c = (i + 0.5) * f.dr;
-            double drive = c2dt
-                * (r_hi_face * f.Bt(i + 1, j) - r_lo_face * f.Bt(i, j))
-                / (r_c * f.dr);
-            if (jz) { drive -= dt / kMaxwellEps0 * (*jz)[face]; }
-            if (ez_ambient) {
-                drive -= dt / kMaxwellEps0 * sigma * (*ez_ambient)[face];
-            }
-            f.ez[face] = ((1.0 - a) * f.ez[face] + drive) / (1.0 + a);
-        }
-    }
+#endif
+    GpuFor2D(GpuModule::Maxwell, 0, f.nr + 1, 0, f.nz, advance_er);
+    GpuFor2D(GpuModule::Maxwell, 0, f.nr, 0, f.nz + 1, advance_ez);
 }
 
 // One full leapfrog step: B half-owned ordering B -> SM -> E.  The caller
@@ -192,99 +279,182 @@ inline void MaxwellAdvanceE(
 // the total field each step; the kinetic J comes from the net-chord deposit).
 inline void MaxwellStep(
     MaxwellTMRZ& f, double dt,
-    std::vector<double> const* sigma_r, std::vector<double> const* sigma_z,
-    std::vector<double> const* jr, std::vector<double> const* jz,
-    std::vector<double> const* er_ambient, std::vector<double> const* ez_ambient)
+    GpuVector<double> const* sigma_r, GpuVector<double> const* sigma_z,
+    GpuVector<double> const* jr, GpuVector<double> const* jz,
+    GpuVector<double> const* er_ambient, GpuVector<double> const* ez_ambient)
 {
-    MaxwellAdvanceB(f, dt);
-    MaxwellSilverMueller(f);
+    MaxwellAdvanceB(f, dt, true);
     MaxwellAdvanceE(f, dt, sigma_r, sigma_z, jr, jz, er_ambient, ez_ambient);
 }
 
-// Field energy in the scattered field (J), for absorber/decay checks:
-// sum eps0/2 E^2 + 1/(2 mu0) B^2 over the cylindrical volume elements.
-inline double MaxwellFieldEnergy(MaxwellTMRZ const& f)
+// ---- Energy ledger on the dual volumes.  `ambient` (Er/Ez only; may be
+// null) is the immutable profile the scattered `f` rides on.
+
+// Field energy (J).  Without an ambient: the scattered field's own energy.
+// With one: the physical energy CHANGE relative to the ambient state,
+//   Delta U = integral [ eps0 (Esc.Eamb + |Esc|^2/2) + |B|^2/(2 mu0) ] dV,
+// whose cross term is load-bearing during screening: at E_total = 0.43 Eamb
+// the scattered-only electric energy is positive while the physical change
+// is negative and 2.5x larger in magnitude.
+RREA_HOST_DEVICE inline std::array<double, 3> MaxwellCellFieldMetrics(
+    MaxwellTMRZConstView const& v, MaxwellTMRZConstView const& a, int i, int j) noexcept
 {
-    double const two_pi = 2.0 * 3.14159265358979323846;
-    double energy = 0.0;
-    for (int j = 0; j < f.nz; ++j) {
-        for (int i = 0; i <= f.nr; ++i) {
-            double const r = i * f.dr;
-            double const vol = two_pi * (r > 0.0 ? r : 0.125 * f.dr)
-                * f.dr * f.dz;
-            energy += 0.5 * kMaxwellEps0 * f.Er(i, j) * f.Er(i, j) * vol;
-        }
+    double scattered = 0.0, relative = 0.0;
+    if (j < v.nz) {
+        double const esc = v.Er(i,j), amb = a.er ? a.Er(i,j) : 0.0;
+        double const volume = v.RadialFaceDualVolume(i);
+        scattered += kMaxwellEps0 * (0.5*esc*esc) * volume;
+        relative += kMaxwellEps0 * (0.5*esc*esc + esc*amb) * volume;
     }
-    for (int j = 0; j <= f.nz; ++j) {
-        for (int i = 0; i < f.nr; ++i) {
-            double const r = (i + 0.5) * f.dr;
-            energy += 0.5 * kMaxwellEps0 * f.Ez(i, j) * f.Ez(i, j)
-                * two_pi * r * f.dr * f.dz;
-        }
+    if (i < v.nr) {
+        double const esc = v.Ez(i,j), amb = a.ez ? a.Ez(i,j) : 0.0;
+        double const volume = v.AxialFaceDualVolume(i,j);
+        scattered += kMaxwellEps0 * (0.5*esc*esc) * volume;
+        relative += kMaxwellEps0 * (0.5*esc*esc + esc*amb) * volume;
     }
-    for (int j = 0; j <= f.nz; ++j) {
-        for (int i = 0; i <= f.nr; ++i) {
-            double const r = i * f.dr;
-            double const vol = two_pi * (r > 0.0 ? r : 0.125 * f.dr)
-                * f.dr * f.dz;
-            energy += 0.5 / kMaxwellMu0 * f.Bt(i, j) * f.Bt(i, j) * vol;
-        }
-    }
-    return energy;
+    double const magnetic = 0.5 / kMaxwellMu0 * v.Bt(i,j)*v.Bt(i,j) * v.CornerDualVolume(i,j);
+    double const b = std::abs(v.Bt(i,j));
+    return {scattered+magnetic, relative+magnetic,
+        std::isnan(b) ? std::numeric_limits<double>::infinity() : b};
 }
 
-// Physical field-energy CHANGE relative to the immutable ambient state:
-//
-//   Delta U = integral [ eps0/2 (|Eamb+Esc|^2 - |Eamb|^2)
-//                        + |B|^2/(2 mu0) ] dV
-//           = integral [ eps0 (Esc.Eamb + |Esc|^2/2)
-//                        + |B|^2/(2 mu0) ] dV.
-//
-// The cross term is load-bearing during screening.  For example, if the
-// total field falls to 0.43 Eamb, Esc=-0.57 Eamb: scattered-only electric
-// energy is positive, while the physical energy change is negative and 2.5x
-// larger in magnitude.  Use the same discrete face/corner volumes as
-// MaxwellFieldEnergy so the two diagnostics are directly comparable.
-inline double MaxwellFieldEnergyChangeFromAmbient(
-    MaxwellTMRZ const& f,
-    std::vector<double> const& er_ambient,
-    std::vector<double> const& ez_ambient)
+inline double MaxwellFieldEnergy(MaxwellTMRZ const& f, MaxwellTMRZ const* ambient = nullptr)
 {
-    double const two_pi = 2.0 * 3.14159265358979323846;
-    double energy_change = 0.0;
-    for (int j = 0; j < f.nz; ++j) {
-        for (int i = 0; i <= f.nr; ++i) {
-            std::size_t const face = static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(f.nr + 1) * j;
-            double const r = i * f.dr;
-            double const vol = two_pi * (r > 0.0 ? r : 0.125 * f.dr)
-                * f.dr * f.dz;
-            double const esc = f.er[face];
-            energy_change += kMaxwellEps0
-                * (0.5 * esc * esc + esc * er_ambient[face]) * vol;
+    auto const v = f.view(), a = ambient ? ambient->view() : MaxwellTMRZConstView{};
+    return GpuSum2D(GpuModule::Maxwell, 0, f.nr+1, 0, f.nz+1,
+        [=] RREA_HOST_DEVICE(int i, int j) noexcept { return MaxwellCellFieldMetrics(v,a,i,j)[1]; });
+}
+
+struct MaxwellFieldSummary {
+    double scattered_energy_j = 0.0, relative_energy_j = 0.0, max_btheta_t = 0.0;
+};
+
+inline MaxwellFieldSummary MaxwellFieldDiagnostics(MaxwellTMRZ const& f, MaxwellTMRZ const* ambient)
+{
+    auto const v = f.view(), a = ambient ? ambient->view() : MaxwellTMRZConstView{};
+#ifdef RREA_USE_CUDA
+    if (GpuModuleOnDevice(GpuModule::Maxwell)) {
+        amrex::ReduceOps<amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpMax> op;
+        amrex::ReduceData<double, double, double> data(op);
+        op.eval(static_cast<amrex::Long>(f.nr+1)*(f.nz+1), data,
+            [=] AMREX_GPU_DEVICE(amrex::Long q) noexcept -> amrex::GpuTuple<double,double,double> {
+                auto const cell = MaxwellCellFieldMetrics(v,a,q%(v.nr+1),q/(v.nr+1));
+                return {cell[0],cell[1],cell[2]};
+            });
+        auto const result = data.value();
+        return {amrex::get<0>(result),amrex::get<1>(result),amrex::get<2>(result)};
+    }
+#endif
+    MaxwellFieldSummary result;
+    for (int j = 0; j <= f.nz; ++j) for (int i = 0; i <= f.nr; ++i) {
+        auto const cell = MaxwellCellFieldMetrics(v,a,i,j);
+        result.scattered_energy_j += cell[0]; result.relative_energy_j += cell[1];
+        result.max_btheta_t = std::max(result.max_btheta_t, cell[2]);
+    }
+    return result;
+}
+
+// Magnetic energy in the leapfrog's exactly conserved mixed-time form,
+// 1/(2 mu0) sum V_c B^{n-1/2} B^{n+1/2} over the Faraday-owned interior
+// corners (boundary corners belong to the absorber, see the Poynting term).
+inline double MaxwellMixedMagneticEnergy(
+    MaxwellTMRZ const& f, GpuVector<double> const& btheta_previous)
+{
+    auto const v = f.view();
+    auto const previous = btheta_previous.data();
+    return GpuSum2D(GpuModule::Maxwell, 1, f.nr, 1, f.nz, [=] RREA_HOST_DEVICE(int i, int j) noexcept {
+        return 0.5 / kMaxwellMu0 * v.Bt(i, j)
+            * previous[v.ErIndex(i, j)] * v.CornerDualVolume(i, j);
+    });
+}
+
+// Joule power sum J . E_total dV over both face families on the dual
+// volumes.  Bilinear in E, so the mean of the values at E^n and E^{n+1} is
+// the exact work of the Ampere update.  Optionally accumulates the shared
+// Jz current moment sum Jz dV (A m).
+inline double MaxwellJoulePower(
+    MaxwellTMRZ const& f, MaxwellTMRZ const* ambient,
+    GpuVector<double> const& jr, GpuVector<double> const& jz,
+    double* jz_moment_a_m = nullptr)
+{
+    auto const v = f.view();
+    auto const a = ambient ? ambient->view() : MaxwellTMRZConstView{};
+    auto const cr = jr.data();
+    auto const cz = jz.data();
+    auto cell = [=] RREA_HOST_DEVICE(int i, int j) noexcept -> std::array<double,2> {
+        double power = 0.0, moment = 0.0;
+        if (j < v.nz) {
+            auto const k = v.ErIndex(i,j);
+            power += cr[k] * (v.er[k] + (a.er ? a.er[k] : 0.0)) * v.RadialFaceDualVolume(i);
+        }
+        if (i < v.nr) {
+            auto const k = v.EzIndex(i,j);
+            power += cz[k] * (v.ez[k] + (a.ez ? a.ez[k] : 0.0)) * v.AxialFaceDualVolume(i,j);
+            moment = cz[k] * v.AxialFaceDualVolume(i,j);
+        }
+        return {power,moment};
+    };
+    if (!jz_moment_a_m) return GpuSum2D(GpuModule::Maxwell, 0, f.nr+1, 0, f.nz+1,
+        [=] RREA_HOST_DEVICE(int i, int j) noexcept { return cell(i,j)[0]; });
+    double power = 0.0, moment = 0.0;
+#ifdef RREA_USE_CUDA
+    if (GpuModuleOnDevice(GpuModule::Maxwell)) {
+        amrex::ReduceOps<amrex::ReduceOpSum, amrex::ReduceOpSum> op;
+        amrex::ReduceData<double,double> data(op);
+        op.eval(static_cast<amrex::Long>(f.nr+1)*(f.nz+1), data,
+            [=] AMREX_GPU_DEVICE(amrex::Long q) noexcept -> amrex::GpuTuple<double,double> {
+                auto const value = cell(q%(v.nr+1),q/(v.nr+1));
+                return {value[0],value[1]};
+            });
+        auto const result = data.value();
+        power = amrex::get<0>(result); moment = amrex::get<1>(result);
+    } else
+#endif
+    {
+        for (int j = 0; j <= f.nz; ++j) for (int i = 0; i <= f.nr; ++i) {
+            auto const value = cell(i,j); power += value[0]; moment += value[1];
         }
     }
-    for (int j = 0; j <= f.nz; ++j) {
-        for (int i = 0; i < f.nr; ++i) {
-            std::size_t const face = static_cast<std::size_t>(i)
-                + static_cast<std::size_t>(f.nr) * j;
-            double const r = (i + 0.5) * f.dr;
-            double const vol = two_pi * r * f.dr * f.dz;
-            double const esc = f.ez[face];
-            energy_change += kMaxwellEps0
-                * (0.5 * esc * esc + esc * ez_ambient[face]) * vol;
-        }
-    }
-    for (int j = 0; j <= f.nz; ++j) {
-        for (int i = 0; i <= f.nr; ++i) {
-            double const r = i * f.dr;
-            double const vol = two_pi * (r > 0.0 ? r : 0.125 * f.dr)
-                * f.dr * f.dz;
-            energy_change += 0.5 / kMaxwellMu0
-                * f.Bt(i, j) * f.Bt(i, j) * vol;
-        }
-    }
-    return energy_change;
+    *jz_moment_a_m += moment;
+    return power;
+}
+
+// Exact discrete boundary power of the TOTAL field.  Summing E_mid . curl B
+// over the dual volumes by parts leaves, besides the interior Faraday term,
+// exactly this remainder: the face-aligned Poynting products E_tan x B on
+// the z annuli and the outer ring, plus the Faraday work the absorber-owned
+// boundary corners would have stored (they are slaved to E instead).
+// Bilinear in E, so the mean over E^n and E^{n+1} at fixed B^{n+1/2} closes
+//   Delta U_E + Delta U_B(mixed) + dt (Joule + Poynting) = 0
+// to round-off; the smoke pins that.
+inline double MaxwellBoundaryPoyntingPower(
+    MaxwellTMRZ const& f, MaxwellTMRZ const* ambient)
+{
+    auto const v = f.view();
+    auto const a = ambient ? ambient->view() : MaxwellTMRZConstView{};
+    double const boundary = GpuSum2D(GpuModule::Maxwell, 0, std::max(f.nr,f.nz)+1, 0, 1,
+        [=] RREA_HOST_DEVICE(int q, int) noexcept {
+            double value = 0.0;
+            auto er_total = [&](int i, int j) { return v.Er(i,j) + (a.er ? a.Er(i,j) : 0.0); };
+            auto ez_total = [&](int i, int j) { return v.Ez(i,j) + (a.ez ? a.Ez(i,j) : 0.0); };
+            if (q > 0 && q <= v.nr) {
+                double const area = v.RadialFaceDualVolume(q) / v.dz;
+                value -= area * (er_total(q,v.nz-1)*v.Bt(q,v.nz) - er_total(q,0)*v.Bt(q,0));
+            }
+            if (q > 0 && q < v.nz)
+                value += v.RadialFaceDualVolume(v.nr) / v.dz * v.Bt(v.nr,q)
+                    * (er_total(v.nr,q) - er_total(v.nr,q-1));
+            if (q <= v.nz) {
+                double const ring = 2.0*pi*v.dz * ((q == 0 || q == v.nz) ? 0.5 : 1.0);
+                value += ring*v.nr*v.dr*v.Bt(v.nr,q)*ez_total(v.nr-1,q);
+            }
+            if (q > 0 && q < v.nr) for (int end = 0; end < 2; ++end) {
+                int const j = end == 0 ? 0 : v.nz;
+                value -= pi*v.dz*q*v.dr*v.Bt(q,j)*(ez_total(q,j) - ez_total(q-1,j));
+            }
+            return value;
+        });
+    return -boundary / kMaxwellMu0;
 }
 
 }  // namespace rrea

@@ -3,7 +3,7 @@
 
 // Pure kinematics and geometry primitives of the charged-transport
 // interleave, shared by the production loops in RreaParticleInteraction.cpp
-// and by rrea_charged_interleave_smoke.  Header-inline on purpose: a separate
+// and by rrea_charged_interleave_smoke.  Header-RREA_HOST_DEVICE inline on purpose: a separate
 // translation unit would put the loops behind a call boundary and risk
 // inlining/FMA divergence between the tested and the shipped code.
 
@@ -11,8 +11,8 @@
 #include "rrea/RreaLorentzPush.H"
 #include "rrea/RreaSeedSchedule.H"
 
-#include <AMReX.H>
-#include <AMReX_Algorithm.H>
+
+
 #include <AMReX_REAL.H>
 
 #include <array>
@@ -31,7 +31,7 @@ namespace rrea::warpx {
 // itself used a closed channel and the caller must fail closed.
 enum class RreaChargedChannelRevalidation { Proceed, NullEvent, Invalid };
 
-[[nodiscard]] inline RreaChargedChannelRevalidation
+[[nodiscard]] RREA_HOST_DEVICE inline RreaChargedChannelRevalidation
 RreaClassifyChargedChannelRevalidation(
     bool open_at_event, bool open_at_frozen_energy) noexcept
 {
@@ -67,7 +67,7 @@ RreaClassifyChargedChannelRevalidation(
 // flags, and capturing those here by value would freeze them at their
 // pre-substep values.
 template <typename MeanFreePath>
-[[nodiscard]] inline amrex::Real RreaChannelInverseLength(
+[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaChannelInverseLength(
     bool channel_open, MeanFreePath&& mean_free_path_m)
 {
     if (!channel_open) {
@@ -97,7 +97,7 @@ struct RreaPathFieldSubRange {
 // renormalized to the running kinetic energy, so direction and energy can
 // never disagree.  Returns the half-step work in eV for the callers that keep
 // a field-work ledger.
-[[nodiscard]] inline amrex::Real RreaApplyChargedFieldHalfKick(
+[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaApplyChargedFieldHalfKick(
     RreaPathFieldSubRange const& field_range,
     amrex::Real half_dt_s,
     amrex::Real charge_sign,
@@ -133,11 +133,11 @@ struct RreaPathFieldSubRange {
     }
     amrex::Real const half_work_eV = amrex::Real(0.5) * field_range.work_eV;
     kinetic_energy_eV =
-        amrex::max(amrex::Real(0.0), kinetic_energy_eV + half_work_eV);
+        rrea::kinetic::max(amrex::Real(0.0), kinetic_energy_eV + half_work_eV);
     return half_work_eV;
 }
 
-[[nodiscard]] inline bool RreaChargedStopIsEscape(
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaChargedStopIsEscape(
     bool path_exits_domain,
     amrex::Real path_fraction,
     amrex::Real in_domain_end_fraction) noexcept
@@ -151,8 +151,11 @@ struct RreaPathFieldSubRange {
 // electron, positron, and newborn loops; only the position handling and the
 // booked secondary energy differ, and those stay with the caller via emit.
 // Intervals need begin_fraction / end_fraction / density_ratio members.
-template <typename Intervals, typename StoppingPower, typename EmitIonPairs>
-inline void RreaPartitionContinuousIonPairs(
+// collision_stp_eV_per_m is the restricted collision stopping power at the
+// segment's frozen energy per unit density ratio; it cancels out of the
+// prorating and is carried only so an interval's raw share stays a share.
+template <typename Intervals, typename EmitIonPairs>
+RREA_HOST_DEVICE inline void RreaPartitionContinuousIonPairs(
     Intervals const& material_intervals,
     amrex::Real full_length_m,
     amrex::Real begin_fraction,
@@ -161,7 +164,7 @@ inline void RreaPartitionContinuousIonPairs(
     amrex::Real raw_collision_loss_eV,
     amrex::Real particle_weight,
     amrex::Real w_air_eV_per_pair,
-    StoppingPower&& collision_stopping,
+    amrex::Real collision_stp_eV_per_m,
     EmitIonPairs&& emit)
 {
     if (!(segment_collision_loss_eV > amrex::Real(0.0))
@@ -169,22 +172,22 @@ inline void RreaPartitionContinuousIonPairs(
         return;
     }
     for (auto const& interval : material_intervals) {
-        amrex::Real const begin = amrex::max(
+        amrex::Real const begin = rrea::kinetic::max(
             begin_fraction, interval.begin_fraction);
-        amrex::Real const end = amrex::min(
+        amrex::Real const end = rrea::kinetic::min(
             end_fraction, interval.end_fraction);
         if (!(end > begin)) {
             continue;
         }
         amrex::Real const raw_interval_loss_eV =
             full_length_m * (end - begin)
-            * collision_stopping(interval.density_ratio);
+            * interval.density_ratio * collision_stp_eV_per_m;
         amrex::Real const interval_loss_eV =
             segment_collision_loss_eV
             * raw_interval_loss_eV / raw_collision_loss_eV;
         amrex::Real const pair_weight = particle_weight
             * interval_loss_eV
-            / amrex::max(w_air_eV_per_pair, amrex::Real(1.0));
+            / rrea::kinetic::max(w_air_eV_per_pair, amrex::Real(1.0));
         if (!(pair_weight > amrex::Real(0.0))) {
             continue;
         }
@@ -195,17 +198,29 @@ inline void RreaPartitionContinuousIonPairs(
 // Continuous drag over one event-free chord segment -- the one owner for the
 // electron, positron and newborn loops. Governing law:
 //
-//     dE = Int_segment (L_col,restricted + L_soft,rad) n(l) dl,
+//     dE = (L_col,restricted + L_soft,rad)|_E * Int_segment chi(l) dl,
 //
 // capped so the tracked energy never crosses the charged cutoff: the
 // limiter shortens the segment at the crossing and the plan promotes the
 // loss to exactly E - E_cut (terminal handoff owns the residual).  Ion
 // pairs are dE_col / W_air, prorated by RreaPartitionContinuousIonPairs.
-// Tracked hard-transfer and hard-brems losses stay DISCRETE: hard_stop
-// feeds only the ledger's mean-rate partition (pass a zero callable where
-// the policy is per-event, e.g. positron Bhabha).  Callers own the ledger
+// Rates are exactly linear in the density ratio, so the species policy hands
+// over three STP stopping powers frozen at stopping_energy_eV (eV per metre
+// per unit density ratio) and density_path(b, e) supplies Int chi dl: this
+// module reads no table, and one lookup per refreeze replaces one per material
+// interval per integral.  frozen_stopping() is nullary and called ONLY after
+// the guard passes, so a sub-cutoff stopping energy never reaches a table.
+// Tracked hard-transfer and hard-brems losses stay DISCRETE: hard_transfer
+// feeds only the ledger's mean-rate partition (leave it zero where the policy
+// is per-event, e.g. positron Bhabha).  Callers own the ledger
 // records, the ion-pair emit sink, and the energy update, all from the
 // returned plan; on !limit_valid the caller must fail closed.
+struct RreaFrozenStoppingPowers {
+    amrex::Real collision_eV_per_m = amrex::Real(0.0);
+    amrex::Real soft_radiative_eV_per_m = amrex::Real(0.0);
+    amrex::Real hard_transfer_eV_per_m = amrex::Real(0.0);
+};
+
 struct RreaContinuousDragSegmentPlan {
     amrex::Real effective_end_fraction = amrex::Real(0.0);
     bool applied = false;      // guard passed and a segment was planned
@@ -216,21 +231,21 @@ struct RreaContinuousDragSegmentPlan {
     amrex::Real soft_radiative_loss_eV = amrex::Real(0.0);
     amrex::Real hard_transfer_loss_eV = amrex::Real(0.0);
     amrex::Real raw_collision_loss_eV = amrex::Real(0.0);
+    // The frozen collision stopping power the plan used, for the ion-pair
+    // prorating the caller runs next.
+    amrex::Real collision_stp_eV_per_m = amrex::Real(0.0);
 };
 
-template <typename Integrate, typename CollisionStop, typename SoftStop,
-          typename HardStop>
-[[nodiscard]] inline RreaContinuousDragSegmentPlan
+template <typename DensityPath, typename FrozenStopping>
+[[nodiscard]] RREA_HOST_DEVICE inline RreaContinuousDragSegmentPlan
 RreaPlanContinuousDragSegment(
     amrex::Real begin_fraction,
     amrex::Real end_fraction,
     amrex::Real kinetic_energy_eV,
     amrex::Real stopping_energy_eV,
     amrex::Real low_energy_cutoff_eV,
-    Integrate&& integrate,
-    CollisionStop&& collision_stop,
-    SoftStop&& soft_stop,
-    HardStop&& hard_stop)
+    DensityPath&& density_path,
+    FrozenStopping&& frozen_stopping)
 {
     RreaContinuousDragSegmentPlan plan;
     plan.effective_end_fraction = begin_fraction;
@@ -239,15 +254,17 @@ RreaPlanContinuousDragSegment(
         || stopping_energy_eV < low_energy_cutoff_eV) {
         return plan;
     }
-    auto total_stop = [&](amrex::Real chi) {
-        return collision_stop(chi) + soft_stop(chi);
-    };
+    RreaFrozenStoppingPowers const stp = frozen_stopping();
+    amrex::Real const collision_stp_eV_per_m = stp.collision_eV_per_m;
+    plan.collision_stp_eV_per_m = collision_stp_eV_per_m;
+    amrex::Real const total_stp_eV_per_m =
+        collision_stp_eV_per_m + stp.soft_radiative_eV_per_m;
     auto const limit = RreaLimitContinuousSegmentAtCutoff(
         begin_fraction, end_fraction, kinetic_energy_eV,
         low_energy_cutoff_eV,
         [&](amrex::Real requested_end_fraction) {
-            return integrate(begin_fraction, requested_end_fraction,
-                             total_stop);
+            return total_stp_eV_per_m
+                * density_path(begin_fraction, requested_end_fraction);
         });
     if (!limit.valid) {
         plan.limit_valid = false;
@@ -256,26 +273,25 @@ RreaPlanContinuousDragSegment(
     plan.applied = true;
     plan.reaches_cutoff = limit.reaches_cutoff;
     plan.effective_end_fraction = limit.effective_end_fraction;
-    plan.raw_collision_loss_eV = integrate(
-        begin_fraction, plan.effective_end_fraction, collision_stop);
-    amrex::Real const raw_soft_eV = integrate(
-        begin_fraction, plan.effective_end_fraction, soft_stop);
-    amrex::Real const available_eV = amrex::max(
+    amrex::Real const path_m =
+        density_path(begin_fraction, plan.effective_end_fraction);
+    plan.raw_collision_loss_eV = collision_stp_eV_per_m * path_m;
+    amrex::Real const raw_soft_eV = stp.soft_radiative_eV_per_m * path_m;
+    amrex::Real const available_eV = rrea::kinetic::max(
         amrex::Real(0.0), kinetic_energy_eV - low_energy_cutoff_eV);
     plan.drag_loss_eV = limit.reaches_cutoff
         ? available_eV
-        : amrex::min(plan.raw_collision_loss_eV + raw_soft_eV, available_eV);
-    plan.collision_loss_eV = amrex::min(
+        : rrea::kinetic::min(plan.raw_collision_loss_eV + raw_soft_eV, available_eV);
+    plan.collision_loss_eV = rrea::kinetic::min(
         plan.raw_collision_loss_eV, plan.drag_loss_eV);
-    plan.soft_radiative_loss_eV = amrex::max(
+    plan.soft_radiative_loss_eV = rrea::kinetic::max(
         amrex::Real(0.0), plan.drag_loss_eV - plan.collision_loss_eV);
-    plan.hard_transfer_loss_eV = amrex::min(
-        integrate(begin_fraction, plan.effective_end_fraction, hard_stop),
-        available_eV);
+    plan.hard_transfer_loss_eV = rrea::kinetic::min(
+        stp.hard_transfer_eV_per_m * path_m, available_eV);
     return plan;
 }
 
-inline void RreaNormalizeDirection(
+RREA_HOST_DEVICE inline void RreaNormalizeDirection(
     amrex::Real& ux, amrex::Real& uy, amrex::Real& uz)
 {
     amrex::Real const norm = std::sqrt(ux * ux + uy * uy + uz * uz);
@@ -290,7 +306,7 @@ inline void RreaNormalizeDirection(
     uz /= norm;
 }
 
-inline void RreaTransverseBasis(
+RREA_HOST_DEVICE inline void RreaTransverseBasis(
     amrex::Real dir_x,
     amrex::Real dir_y,
     amrex::Real dir_z,
@@ -321,7 +337,7 @@ inline void RreaTransverseBasis(
     RreaNormalizeDirection(basis2_x, basis2_y, basis2_z);
 }
 
-inline void RreaSampleConeDirection(
+RREA_HOST_DEVICE inline void RreaSampleConeDirection(
     amrex::Real axis_x,
     amrex::Real axis_y,
     amrex::Real axis_z,
@@ -335,9 +351,9 @@ inline void RreaSampleConeDirection(
     RreaNormalizeDirection(axis_x, axis_y, axis_z);
     amrex::Real b1x, b1y, b1z, b2x, b2y, b2z;
     RreaTransverseBasis(axis_x, axis_y, axis_z, b1x, b1y, b1z, b2x, b2y, b2z);
-    cos_theta = amrex::min(amrex::Real(1.0), amrex::max(amrex::Real(-1.0), cos_theta));
+    cos_theta = rrea::kinetic::min(amrex::Real(1.0), rrea::kinetic::max(amrex::Real(-1.0), cos_theta));
     amrex::Real const sin_theta =
-        std::sqrt(amrex::max(amrex::Real(0.0), amrex::Real(1.0) - cos_theta * cos_theta));
+        std::sqrt(rrea::kinetic::max(amrex::Real(0.0), amrex::Real(1.0) - cos_theta * cos_theta));
     amrex::Real const phi = two_pi * azimuth_u;
     amrex::Real const cphi = std::cos(phi);
     amrex::Real const sphi = std::sin(phi);
@@ -352,7 +368,7 @@ inline void RreaSampleConeDirection(
 // exp(-mean) is safe).  Callers set k_max = ceil(3*threshold) so P(K > k_max) ~
 // 1e-6 no matter how the transport configuration configures the threshold -- no silent
 // truncation.  Consumes exactly one uniform regardless of k_max.
-inline int RreaPoissonSampleCapped(amrex::Real mean, amrex::Real u, int k_max)
+RREA_HOST_DEVICE inline int RreaPoissonSampleCapped(amrex::Real mean, amrex::Real u, int k_max)
 {
     if (mean <= amrex::Real(0.0)) return 0;
     amrex::Real p = std::exp(-mean);
@@ -366,19 +382,19 @@ inline int RreaPoissonSampleCapped(amrex::Real mean, amrex::Real u, int k_max)
     return k;
 }
 
-inline amrex::Real RreaUnitCycle(amrex::Real u)
+RREA_HOST_DEVICE inline amrex::Real RreaUnitCycle(amrex::Real u)
 {
     u -= std::floor(u);
     return u < amrex::Real(0.0) ? u + amrex::Real(1.0) : u;
 }
 
-inline amrex::Real RreaMollerSecondaryCosThetaLab(
+RREA_HOST_DEVICE inline amrex::Real RreaMollerSecondaryCosThetaLab(
     amrex::Real primary_kinetic_eV,
     amrex::Real secondary_kinetic_eV)
 {
     static constexpr amrex::Real me_c2_eV = kRreaElectronRestEnergyEv;
-    primary_kinetic_eV = amrex::max(primary_kinetic_eV, amrex::Real(0.0));
-    secondary_kinetic_eV = amrex::max(secondary_kinetic_eV, amrex::Real(0.0));
+    primary_kinetic_eV = rrea::kinetic::max(primary_kinetic_eV, amrex::Real(0.0));
+    secondary_kinetic_eV = rrea::kinetic::max(secondary_kinetic_eV, amrex::Real(0.0));
     if (primary_kinetic_eV <= amrex::Real(0.0) || secondary_kinetic_eV <= amrex::Real(0.0)) {
         return amrex::Real(1.0);
     }
@@ -387,30 +403,30 @@ inline amrex::Real RreaMollerSecondaryCosThetaLab(
     amrex::Real const value = secondary_kinetic_eV
         * (primary_kinetic_eV + amrex::Real(2.0) * me_c2_eV)
         / (primary_kinetic_eV * (secondary_kinetic_eV + amrex::Real(2.0) * me_c2_eV));
-    return std::sqrt(amrex::min(amrex::Real(1.0), amrex::max(amrex::Real(0.0), value)));
+    return std::sqrt(rrea::kinetic::min(amrex::Real(1.0), rrea::kinetic::max(amrex::Real(0.0), value)));
 }
 
-inline amrex::Real RreaMollerPrimaryCosThetaLab(
+RREA_HOST_DEVICE inline amrex::Real RreaMollerPrimaryCosThetaLab(
     amrex::Real primary_kinetic_eV,
     amrex::Real secondary_kinetic_eV)
 {
     static constexpr amrex::Real me_c2_eV = kRreaElectronRestEnergyEv;
     amrex::Real const scattered_kinetic_eV =
-        amrex::max(amrex::Real(0.0), primary_kinetic_eV - secondary_kinetic_eV);
+        rrea::kinetic::max(amrex::Real(0.0), primary_kinetic_eV - secondary_kinetic_eV);
     if (primary_kinetic_eV <= amrex::Real(0.0) || scattered_kinetic_eV <= amrex::Real(0.0)) {
         return amrex::Real(1.0);
     }
     amrex::Real const value = scattered_kinetic_eV
         * (primary_kinetic_eV + amrex::Real(2.0) * me_c2_eV)
         / (primary_kinetic_eV * (scattered_kinetic_eV + amrex::Real(2.0) * me_c2_eV));
-    return std::sqrt(amrex::min(amrex::Real(1.0), amrex::max(amrex::Real(0.0), value)));
+    return std::sqrt(rrea::kinetic::min(amrex::Real(1.0), rrea::kinetic::max(amrex::Real(0.0), value)));
 }
 
 // Shared Moller AND Bhabha outgoing-direction sampler: the two lab angles are
 // placed on opposite azimuths (the 0.5 cycle offset), each from its own
 // two-body cosine.  Transverse momentum balance between the pair is a
 // modelling choice deliberately NOT enforced here.
-inline void RreaSampleMollerLabDirections(
+RREA_HOST_DEVICE inline void RreaSampleMollerLabDirections(
     amrex::Real parent_dir_x,
     amrex::Real parent_dir_y,
     amrex::Real parent_dir_z,
@@ -446,7 +462,7 @@ inline void RreaSampleMollerLabDirections(
         scattered_parent_dir_z);
 }
 
-inline void RreaApplyPhotonRecoilToChargedDirection(
+RREA_HOST_DEVICE inline void RreaApplyPhotonRecoilToChargedDirection(
     amrex::Real initial_kinetic_eV,
     amrex::Real photon_energy_eV,
     amrex::Real photon_dir_x,
@@ -457,14 +473,14 @@ inline void RreaApplyPhotonRecoilToChargedDirection(
     amrex::Real& charged_dir_z)
 {
     static constexpr amrex::Real me_c2_eV = kRreaElectronRestEnergyEv;
-    photon_energy_eV = amrex::max(photon_energy_eV, amrex::Real(0.0));
+    photon_energy_eV = rrea::kinetic::max(photon_energy_eV, amrex::Real(0.0));
     if (initial_kinetic_eV <= amrex::Real(0.0) || photon_energy_eV <= amrex::Real(0.0)) {
         return;
     }
     RreaNormalizeDirection(charged_dir_x, charged_dir_y, charged_dir_z);
     RreaNormalizeDirection(photon_dir_x, photon_dir_y, photon_dir_z);
     amrex::Real const p_initial =
-        std::sqrt(amrex::max(
+        std::sqrt(rrea::kinetic::max(
             amrex::Real(0.0),
             initial_kinetic_eV * (initial_kinetic_eV + amrex::Real(2.0) * me_c2_eV)));
     amrex::Real const px = p_initial * charged_dir_x - photon_energy_eV * photon_dir_x;
@@ -479,7 +495,7 @@ inline void RreaApplyPhotonRecoilToChargedDirection(
     }
 }
 
-inline void RreaRotateLocalDirectionToAxis(
+RREA_HOST_DEVICE inline void RreaRotateLocalDirectionToAxis(
     amrex::Real axis_x,
     amrex::Real axis_y,
     amrex::Real axis_z,
@@ -536,14 +552,14 @@ template <
     typename EventPointAt,
     typename ChannelOpenAt,
     typename FinalState>
-inline void RreaRunChargedEventInterleave(
+RREA_HOST_DEVICE inline void RreaRunChargedEventInterleave(
     amrex::Real subcycle_begin,
     amrex::Real subcycle_end,
     amrex::Real const& kinetic_energy_eV,
     amrex::Real cutoff_energy_eV,
     int channel_count,
     std::uint64_t max_event_ordinal,
-    char const* species_label,
+    char const* /*species_label*/,
     ChannelTaus&& channel_taus,
     HazardDraws&& hazard_draws,
     DepthToFraction&& depth_to_fraction,
@@ -558,9 +574,7 @@ inline void RreaRunChargedEventInterleave(
     while (remaining_begin_fraction < subcycle_end
            && kinetic_energy_eV >= cutoff_energy_eV) {
         if (event_ordinal >= max_event_ordinal) {
-            amrex::Abort(
-                std::string("RREA ") + species_label
-                + " repeated-hazard event ordinal overflow; "
+            rrea::KineticFail("RREA kinetic " " repeated-hazard event ordinal overflow; "
                   "the uncommitted transaction is rejected");
         }
         // Refreeze: rates and the sampled exponential depth use the SURVIVOR
@@ -587,9 +601,7 @@ inline void RreaRunChargedEventInterleave(
                 });
         RreaCompetingHazardSelection const& selection = hazard.selection;
         if (!selection.valid) {
-            amrex::Abort(
-                std::string("RREA ") + species_label
-                + " competing-hazard selection is invalid");
+            rrea::KineticFail("RREA kinetic " " competing-hazard selection is invalid");
         }
         if (!selection.event) {
             auto const segment_limit = continuous_segment(
@@ -603,9 +615,7 @@ inline void RreaRunChargedEventInterleave(
         amrex::Real const event_fraction = hazard.event_fraction;
         auto const& event_segments = hazard.segments;
         if (!event_segments.valid) {
-            amrex::Abort(
-                std::string("RREA ") + species_label
-                + " sampled event depth is outside its subcycle");
+            rrea::KineticFail("RREA kinetic " " sampled event depth is outside its subcycle");
         }
         event_point_at(event_fraction);
         // Continuous loss to the EXACT sampled depth, at the frozen energy.
@@ -627,9 +637,7 @@ inline void RreaRunChargedEventInterleave(
             if (RreaClassifyChargedChannelRevalidation(
                     open_at_event, open_at_frozen)
                 == RreaChargedChannelRevalidation::Invalid) {
-                amrex::Abort(
-                    std::string("RREA ") + species_label
-                    + " selected channel closed before its sampled event depth");
+                rrea::KineticFail("RREA kinetic " " selected channel closed before its sampled event depth");
             }
             remaining_begin_fraction = event_fraction;
             ++event_ordinal;
@@ -674,7 +682,7 @@ template <
     typename FinishSubstep,
     typename AdvancePosition,
     typename PathExitsDomain>
-inline void RreaRunChargedSubstepInterleave(
+RREA_HOST_DEVICE inline void RreaRunChargedSubstepInterleave(
     std::uint64_t subcycles,
     amrex::Real const& kinetic_energy_eV,
     amrex::Real cutoff_energy_eV,

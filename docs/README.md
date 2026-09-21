@@ -4,7 +4,17 @@ This directory keeps only documentation needed to understand, reproduce, and
 operate the current implementation. Git history is the archive for completed
 reviews, migration plans, benchmark narratives, and superseded runbooks.
 
+The repository root carries `JOURNAL.md`, the chronological record of
+campaigns: what was tried, what it measured, and what was rejected. These
+documents say what the code is; the journal says how it got there.
+
 ## Canonical documents
+
+- `GPU_PORT.md`: experimental hybrid CUDA execution, build/runtime requirements,
+  measured validation scope and the remaining CPU transport work.
+- `CHATGPT_REVIEW_LOOP.md`: how to run an adversarial review round against
+  GPT 6 Astra Pro through browser automation -- the mechanics that break
+  silently, and the measurement discipline any proposal has to survive.
 
 - `RREA_WARPX_AMREX_ARCHITECTURE_GUIDE.tex`: current physics/software
   architecture, including its source-defined data-flow diagram.
@@ -20,8 +30,10 @@ reviews, migration plans, benchmark narratives, and superseded runbooks.
 - `OLIVIA_COMMAND_WORKFLOW_NOTES.md`: source transfer, Slurm build/run,
   monitoring, quota, retrieval, and the ordered capture-to-deliverable
   procedure (reduce on the host, render, pull, draw).
+- `OLIVIA_GPU.md`: GH200 builds and captures, configuration, GPU accounting,
+  monitoring, downloads and checkpoint transfer.
 
-Generated LaTeX files and rendered PDFs are local artifacts, not additional
+LaTeX build intermediates and rendered PDFs are local artifacts, not additional
 sources of truth.
 
 ## Literature
@@ -36,9 +48,11 @@ products, not sources. Cite a repo paper when present, otherwise its DOI.
 ## Source archive
 
 `python MAKE_ARCHIVE.py --review` writes one gitignored ZIP containing the
-tracked source, docs, tests, packed schema-6 tables and validation holdouts.
-Captures, renders, builds, credentials, and generated code bundles stay
-outside it.
+project's tracked regular files, including docs, tests, packed schema-6 tables
+and validation holdouts. WarpX/AMReX/Geant4 source trees remain external; the ZIP
+contains `.gitmodules` with their fork URLs, while a Git
+clone also checks out their exact gitlinks. Captures, renders, builds and
+credentials stay outside it.
 
 ## Vendored dependency: PARMA
 
@@ -56,7 +70,17 @@ guide owns the optical-transport assumptions and interpretation limits.
 
 ## Active physics and interpretation caveats
 
+[RREA_RADIO_LIMITATIONS.md](RREA_RADIO_LIMITATIONS.md) summarizes open physical
+consistency issues and interpretation limits for radio and screening results.
+
 C&D rules and statistics live in `scripts/rrea_cd_physics.py` and the report;
-transport-table semantics live in the Python validator and C++ loader. Model
-limitations, including Rayleigh exclusion, tracked-bremsstrahlung undercount,
+`RreaInteractionTables::Load` is the one owner of transport-table semantics.
+Model limitations, including Rayleigh exclusion, tracked-brems undercount,
 field-taper fringe and observable scope, live in the architecture guide.
+
+## Experimental GPU backend
+
+See [`GPU_PORT.md`](GPU_PORT.md) for the CUDA build and acceptance path and
+[`GPU_KINETICS.md`](GPU_KINETICS.md) for energetic transport, secondary/population
+execution, ownership and remaining host work. The architecture guide records completed CUDA validation and its limits;
+rerun relevant native checks when the implementation changes.

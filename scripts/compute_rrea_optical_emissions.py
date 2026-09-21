@@ -38,13 +38,13 @@ from compute_rrea_radio_waveform import (
 )
 from rrea_video_contract import dedup_reduced_rows_by_step
 from rrea_profiled_atmosphere import ALTITUDE_AT_Z0_M
+from rrea_run_support import C, K_BOLTZ
 
 # ---------------------------------------------------------------------------
 # Constants (provenance in the module docstring)
 # Keep numerically identical to rrea::mean_energy_per_ion_pair_air_eV; the
 # native constant owns the physics and this analysis copy only converts units.
 W_AIR_EV = 33.97  # eV per ion pair in dry air, ICRU Report 31 (1979)
-K_BOLTZ = 1.380649e-23  # J/K
 X_N2 = 0.7809
 X_O2 = 0.2095
 
@@ -54,10 +54,10 @@ FY337_REF_P_HPA = 800.0
 FY337_REF_T_K = 293.0
 P_PRIME_337_HPA = 15.9  # AIRFLY quenching reference pressure at 293 K
 E_PHOTON_337_J = 5.894e-19  # h*c / 337.1 nm
-# 337.1 nm share of the 2P+1N 300-430 nm band complex (Nagano et al. 2004,
-# 850 keV column of Xu et al. Table 1) -- used only for the Xu-anchor
-# enhancement factor below.
-FRACTION_337_OF_300_430 = 0.353
+# 337.1 nm PHOTON share of the 2P+1N 300-430 nm complex: 1.021 of 4.05 ph/m
+# at 1013 hPa, 20 C (Nagano et al., Astropart. Phys. 22 (2004) 235, Table 2).
+# Turns the 337 nm photon yield into the band total used by the Xu anchor.
+FRACTION_337_OF_300_430 = 0.252
 # Minimum-ionizing dynamic friction force in air at STP.
 DEDX_STP_MEV_PER_M = 0.220
 
@@ -167,7 +167,7 @@ def fy337_ph_per_mev(p_hpa: np.ndarray, temp_k: np.ndarray) -> np.ndarray:
     return y0 / (1.0 + p_hpa / p_prime)
 
 
-# Field-free degradation floor and the 0 Td anchor, derived from the yield
+# Field-free degradation baseline and the 0 Td anchor, derived from the yield
 # model above so a change there cannot silently desynchronize the enhancement.
 XU_FLOOR_PH_PER_M = float(
     DEDX_STP_MEV_PER_M
@@ -253,10 +253,8 @@ def optical_series(
     capture itself recorded (profile_e0_peak_v_per_m in rrea_reduced.csv);
     an explicit value overrides it (a WARN is printed if they disagree).
 
-    Returns a dict with t_s, pairs_rate, dep_mev_s, n_ge1MeV, alt_m, n_m3,
-    p_hpa, fy337, q777, en_td, f_enh, r337_lo/hi, r777_lo/mid/hi and the
-    field-fraction column name. The video renderer imports this function so
-    optical outputs share one implementation.
+    Returns the source, atmosphere, yield, and diagnostic series. The video
+    renderer imports this function so optical outputs share one implementation.
     """
     if profile_csv is None:
         profile_csv = (Path(__file__).resolve().parent.parent
@@ -288,8 +286,10 @@ def optical_series(
     ev_per_pair = energy_loss / max(pair_count, 1.0)
     if verbose:
         print(f"ledger check: transport energy loss / native ion-pair source = "
-              f"{ev_per_pair:.2f} eV/pair (physical W = {W_AIR_EV}; "
-              f"excess ~ bremsstrahlung share)")
+              f"{ev_per_pair:.2f} eV/pair (physical W = {W_AIR_EV}; the excess "
+              f"is tracked-secondary kinetic energy booked at its Moller "
+              f"event and again where it deposits, NOT bremsstrahlung, which "
+              f"never enters this tally)")
     # Absorbed photons are already folded into the pair count; brems below the
     # table-defined cut is continuous drag, never re-deposited, so it is the one channel
     # genuinely MISSING from the fluorescence driver.
@@ -551,13 +551,9 @@ def main() -> int:
         dist_label = f"ER-2 {label}"
     if np.any(direct_distance_m <= 0.0):
         raise SystemExit("free-space observer coincides with an optical source bin")
-    to_irradiance_337 = (
-        E_PHOTON_337_J / (4.0 * math.pi * direct_distance_m**2) * 1e6
-    )
-    to_irradiance_777 = (
-        E_PHOTON_777_J / (4.0 * math.pi * direct_distance_m**2) * 1e6
-    )
-    direct_arrival_us = (t + direct_distance_m / 299792458.0) * 1e6
+    to_irradiance_337 = E_PHOTON_337_J / (4.0 * math.pi * direct_distance_m**2) * 1e6
+    to_irradiance_777 = E_PHOTON_777_J / (4.0 * math.pi * direct_distance_m**2) * 1e6
+    direct_arrival_us = (t + direct_distance_m / C) * 1e6
 
     i_peak = int(np.argmax(r337_lo))
     total_337_lo = float(np.trapezoid(r337_lo, t))

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include "rrea/RreaGpu.H"
 #include <cstddef>
 #include <utility>
 
@@ -20,7 +21,36 @@ inline constexpr std::array<long double, 4> kRreaGl8Weights = {{
     0.313706645877887287337962201986601L,
     0.222381034453374470544355994426240L,
     0.101228536290376259152531354309962L}};
+// Two-point node 1/sqrt(3); both weights are 1.
+inline constexpr long double kRreaGl2Node =
+    0.577350269189625764509148780501957L;
 }  // namespace detail
+
+// Deterministic two-point Gauss-Legendre integration of an N-component
+// integrand, EXACT for any cubic.  The charged field impulse uses it per
+// in-domain chord piece, where the gathered field is bilinear in (r, z) and
+// the chord is affine, so the integrand is quadratic in the path fraction.
+// Same fixed (-, +) sample order as the eight-point rules above.
+template <typename Real, std::size_t N, typename Function>
+RREA_HOST_DEVICE std::array<Real, N> RreaGaussLegendre2IntegrateArray(
+    Real begin,
+    Real end,
+    Function&& function)
+{
+    std::array<Real, N> integral{};
+    if (!(end > begin)) {
+        return integral;
+    }
+    Real const midpoint = Real(0.5) * (begin + end);
+    Real const half_span = Real(0.5) * (end - begin);
+    Real const offset = half_span * static_cast<Real>(detail::kRreaGl2Node);
+    std::array<Real, N> const below = function(midpoint - offset);
+    std::array<Real, N> const above = function(midpoint + offset);
+    for (std::size_t c = 0; c < N; ++c) {
+        integral[c] = half_span * (below[c] + above[c]);
+    }
+    return integral;
+}
 
 // Deterministic eight-point Gauss-Legendre integration on [begin, end].
 // Samples are evaluated in the fixed order (-x0,+x0,...,-x3,+x3); do not

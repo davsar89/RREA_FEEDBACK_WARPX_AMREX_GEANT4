@@ -112,8 +112,8 @@ void RreaAltitudeProfile::LoadCsv(
     m_path = path;
     m_altitude_column = altitude_column;
     m_value_column = value_column;
-    m_altitude_m = std::move(altitudes);
-    m_value = std::move(values);
+    m_altitude_m.assign(altitudes.begin(), altitudes.end());
+    m_value.assign(values.begin(), values.end());
     m_max_abs_value = max_abs_value;
 }
 
@@ -134,20 +134,7 @@ amrex::Real RreaAltitudeProfile::Interpolate(amrex::Real altitude_m) const
                 << m_altitude_m.front() << ", " << m_altitude_m.back() << "] m";
         throw std::runtime_error(message.str());
     }
-    auto const upper = std::upper_bound(m_altitude_m.begin(), m_altitude_m.end(), altitude_m);
-    if (upper == m_altitude_m.begin()) {
-        return m_value.front();
-    }
-    if (upper == m_altitude_m.end()) {
-        return m_value.back();
-    }
-    std::size_t const hi = static_cast<std::size_t>(upper - m_altitude_m.begin());
-    std::size_t const lo = hi - 1U;
-    amrex::Real const span = m_altitude_m[hi] - m_altitude_m[lo];
-    amrex::Real const t = span > amrex::Real(0.0)
-        ? (altitude_m - m_altitude_m[lo]) / span
-        : amrex::Real(0.0);
-    return (amrex::Real(1.0) - t) * m_value[lo] + t * m_value[hi];
+    return View().Interpolate(altitude_m);
 }
 
 amrex::Real RreaAltitudeProfile::MaxAbsValue() const noexcept
