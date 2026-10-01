@@ -4,38 +4,129 @@ Chronological record of campaigns. What the code *is* lives in `docs/`; this
 file records what was tried, what it measured, and what was rejected, so a
 later session does not repeat a dead end. Newest first.
 
-## 2026-09-21 -- CPU/GPU reduction and measured GH200 defaults
+## 2026-09-28: Bloat, staleness and second-owner cleanup
 
-S1--S7 remove 381 production lines, or 196 including tests/launchers; no new
-tracked files or dependencies. Stage timings, intervals and retention reasons
-replace older performance text in the architecture guide. Measurements and
-CPU references use Olivia, retained chk042480 and its resolved physics;
-workstation timings are excluded. The new 48-core/48-thread GH200 hybrid
-default is 1.871x faster on the same code (95% CI 1.861--1.882), 1.823x with output.
+Removed dead code and restated facts across docs, launchers and engine (net
+about 4.1k lines, 2.4k of them unread generator contracts in
+`transport_physics.json`, plus 11 unread holdout files). Interface change: the OLIVIA capture sbatch,
+`submit_profiled_video.sh` and the C&D planner now pass driver flags verbatim
+instead of ~45 `PROFILED_*` variables; restart is `--restart-checkpoint auto`
+with the same `RUN_TAG`, and the credential helpers read only the private
+state directory. Engine: dead direct negative-ion source channel, one
+reduced-CSV column list, RZ-only build. Checked locally: all 28 RREA smokes and
+128 Python tests pass; a 40-step E120 capture has the same reduced-CSV header
+and bit-identical values as the pre-cleanup engine. A checkpoint written by the
+old engine restarts under the new one at 2 ranks (bit-identical endpoint) and
+at 3 ranks with an epoch break (new realization, same-scale energy residual,
+all conservation gates passed). Observed, not fixed:
+`em_charge_continuity_signed_accum_e` is a process-lifetime sum absent from the
+checkpoint, so after a restart it covers only the post-restart steps.
+Fixed the same day: it now travels in `maxwell_tm_state.bin` (a trailing
+double; older checkpoints load and restart it at 0). `global_jz_fluid_A_m` and
+the fluid bins of `current_profile.csv` switched from the diagnostic cell
+sigma*Ez to the step-averaged fluid face current Maxwell receives; fluid plus
+net-chord now equals `maxwell_jz_moment_A_m` to 1e-14, and the radio figure's
+bin gate no longer refuses short captures (residual 0.7%, kinetic sampling).
+Captures continued across this change mix the two fluid definitions at the
+restart. An empty species now renders as an empty panel.
 
-Full production builds/native checks pass: CPU 28/28, CUDA 25/25; launcher
-28/28; source/radio/delivery physics 71/71. All 18 stage/backend ensembles pass
-76 checks with eight paired seeds (1% bulk, 5% sampled bands/feedback).
-The 200-step mature replay reaches continuity 1.83e-16, Gauss 3.00e-8 and
-energy-balance residual 1.85e-11 J. CPU32 -> GPU1 -> CPU32 checkpoint continuation
-passes across x86/ARM. Fresh eight-seed timestep halving meets 75/86 bounds;
-11 remain inconclusive (density/magnetic peaks, two current samples, triplets).
-Triplets occur 118--165 times/run; their interval is still about +/-9.3%.
-Fresh Gauss reaches 0.205; the original-code replay reproduces the known
-current-free injection defect. These are limits, not relaxed acceptance bounds.
-Changed primitives and production fixtures pass memory checks; the standalone
-collision-history smoke has an unresolved instrumented illegal address on
-both baseline and current code. Newer tooling and separate species dispatch
-did not resolve it; temporary variants were removed. Small-tile charged
-continuity and the 100-MeV GS-anchor discrepancy remain explicit guide limits.
-Evidence: `tmp/cpu_gpu_20260921` and matching Olivia `runs/` directory.
-Additional GPU use: **8.08583 h** = 6.25556 candidates + 1.83028 confirmation,
-including failed diagnostics; below the 20-h candidate and 5-h confirmation caps.
+## 2026-09-28: Storage cleanup under PRDR
+
+User-authorized deletions in `warpx_rrea_smoke` (118 paths, about 190 GiB): 98
+`runs/profiled_video_schema6_*` archive copies from August to 3 September
+(superseded development engines), the August scratch development runs
+(`scratch_maxwell_e125_200us*`, `scratch_mgs*_probe`, `scratch_e125_*`,
+`scratch_cd_e90_r0`, `e125_v4_handoff_test`) and the pre-PARMA
+`scratch_e130_200us`; the second copy of the E130 PARMA run
+(`profiled_video_schema6_2129357` and its `_latest` link; the working copy
+`scratch_parma_e130_200us` stays); and the raw benchmark captures
+`runs/cpu_gpu_20260921`, `gpu_route_candidate`, `cpu_optimization_20260921`
+and `cpu_reference_20260919` (their timings live in the guide and this file).
+Kept: the E120 PARMA and pulse runs, the E130 PARMA run, both C&D ensembles,
+the referenced GPU benchmark runs, builds, sources, the products venv and logs.
+
+## 2026-09-26: Radio review against the E120 capture (main 8850c69)
+
+Kernel signs checked by hand; recorder samples lie exactly on the surface. E120
+at the 100 km ground receiver: E_y, B_x, B_z at round-off; E_theta against
+cB_phi correlation 0.9994; late static field -0.143 V/m against -0.148 V/m from
+the Ampere-sourced moment M(t); 3-12 kHz surface/dipole amplitude 0.97-0.99.
+98% of peak M (139 kA km) is fluid conduction with rms_r 1.88 km, so above the
+26 kHz radial corner the ratio falls (0.47 at 25-50 kHz, 0.28 at 100-200 kHz)
+and the LF dipole overlay (14.7 against 6.8 V/m) is now drawn only below it.
+LF content depends on unconverged source structure (macro count, dt).
+Negligible: escaped charge at most 0.5 mC against |p| = 1.3e4 C m; Gauss
+residual 2e-12 at the M peak; stride-4 aliasing at most 4e-6 of band energy.
+Aircraft azimuth check (N 256 vs 512, job 2364493, 11 billing h): E 0.63%,
+B 1.8%, each half the field's content above the 1.23 MHz trapezoid limit, where
+the field is numerical anyway; N = 256 stands. The delivered E120 figure
+predated 91ce0a8 on OLIVIA (Hann-doubled spectrum, zero-phase filters) and was
+redrawn: LF peak 5.8 V/m, VLF 2.7 against dipole 2.8 V/m, nadir record-end
+level -512 V/m still moving -38 V/m over the last 51 us.
+
+## 2026-09-25: Coleman-Dwyer check at bounded population (main 51c8c72)
+
+Production GH200 path (host kinetics, GPU fluid/Maxwell), 100k C&D seeds,
+10 us, dt 2.5 ns, engineering realizations 0-2. Unit weight costs scale with
+M: 90 kV/m took ~1 GPU-h per realization, 105 kV/m was cancelled at 3.5 h
+(extrapolated ~75 h), 119 kV/m cannot fit one GH200. With the production
+controller at 100k electron macros every case took 23-29 min (~4 GPU-h for
+nine). Bridge at 90 kV/m: M = 11.189 (unit, CI +/-0.31%) vs 11.166
+(resampled, +/-4.5%), -0.21%: no controller bias on M. Thinning noise is ~1.8%
+per realization, so three realizations miss the 3% CI gate; it changes no
+class. Results (ratio to the 276 curve, 95% CI; the 284 class):
+90 kV/m M = 11.17, 0.894 [0.855, 0.936] consistent (284 high);
+105 kV/m M = 280.5, 0.865 [0.831, 0.900] consistent (284 consistent);
+119 kV/m M = 9146, 0.857 [0.767, 0.959] consistent (284 consistent).
+In avalanche lengths the runs sit 4.4, 2.5 and 1.7% below the 276 curve,
+between 276 and 284. Core field perturbation <= 2.2e-4. Timestep convergence
+(dt 1.25/0.625 ns) not run.
+
+## 2026-09-23: Staleness and second-owner audit
+
+Docs, docstrings and code checked against the tree; about -1,500 lines. Bugs
+found: `olivia.py build` ran its smokes on the `sync` copy's tables, not the
+built commit's; three tiled diagnostic loops summed `validbox()` per tile (right
+only while the 2D tile size never splits a box). Second owners removed: the C&D
+planner's seed, ceiling and radius exports (the driver derives them), the
+engine's `rrea.transport_model` key (the table owns the model), sbatch re-checks
+of driver rules. Reduced CSV loses `ionization_event_count` (a sum of densities,
+unread), so a running capture continues only with `--restart-epoch-break`. A
+40-step 2-rank capture and its restart from step 20 ran clean (continuity 1e-16).
+
+## 2026-09-23 -- Engine bloat pass (commits after aaf5695)
+
+About -4,700 native lines in 30 commits; physics unchanged (a 20-step 2-rank
+run before and after matches in every physics column, EM monitors to
+round-off). Checkpoint break: rank-state v9 (38 unread ledger fields, retired
+counters and the stored Maxwell time dropped), so a pre-v9 capture continues
+only with the engine that wrote it. Output changes: reduced CSV loses its
+constant, derived and zero columns (rng_seed, table class, N_inst/N_cumulative,
+hook counts, min_tau_m, orphan weight); rrea_video loses
+field_direction_moments.csv and unread frame/moment columns. Deck keys that
+restated the tables (photon cutoff, hard-Moller threshold) or another key are
+gone. Found, not changed: at 100 MeV the median multiple-scattering 1-cos
+jumps 47% (1.01e-7 GS to 1.48e-7 WentzelVI at n=10) across the model switch;
+few runaway electrons reach it.
+
+## 2026-09-23 -- Review fixes (commits 3589364..a982ed0)
+
+A full review found result-changing defects; all are fixed on gpu-cuda, net
+about -2,900 lines. Physics changes that make E120/E130 non-comparable with new
+runs: PARMA stream is the CSDA birth rate phi*S*chi (4.6e13 /s over 6-16 km,
+was 1.7e11 /s from phi/H); thinning spread by capacity (was axis-first);
+three-body attachment below 1 Td from Kossyi(Te) (was 9x high at 0.1 Td);
+closure capped at 60 Td; drag frozen at the substep midpoint; one charged and
+one photon history (newborn exit/demotion order fixed). Rejected: moving the
+top boundary above 16 km. The curl-free taper's fringe field then exceeds the
+thin air's threshold (1.03-1.34x at 16.5-18 km, thousands of pockets), so only
+the bottom moved (9 -> 6 km). Not yet done: a CUDA build and an OLIVIA C&D
+engineering cohort at 90/105/119 kV/m to confirm the merge leaves M unchanged.
 
 ## 2026-09-21 -- E120 final products at 200 us
 
-Final video and multiband radio figure: `results/E120/`;
-remote `runs/scratch_e120_gh200/products`. Video: 1681 frames through
+Final video and multiband radio figure: `results/e120_gh200_final_200us_20260921/`;
+remote `runs/scratch_e120_gh200/products/final_200us`. Video: 1681 frames through
 199.92 us (the last scheduled frame), 70.042 s, 5868x2880, 24 fps; full decode
 and middle/final-frame visual checks passed. All three observer traces have
 finite physical fields and increasing times; optical normalization, arrival
@@ -91,6 +182,21 @@ Continuation cost: 19.9736 GPU h (71905 s), within the initial 18--20 h estimate
 Use `sacct -X -j 2295170,2295442,2295443,2295445,2295447 --format=JobID,State,ElapsedRaw,AllocTRES`;
 GPU h = allocated GPUs times ElapsedRaw / 3600. Storage probes cost 0.00083 GPU h.
 No further optimization round started.
+
+## 2026-09-20 -- E120 preview products complete
+
+Job 2293277 continued chk042480 (106.2 us) to clean stop chk042842 (107.105 us),
+one GH200/host48, preserving the 200 us capture schedule and original local run.
+Cost 0.1875 GPU h; native exit 0. Seven new diagnostic rows were finite:
+max continuity 2.06e-16, Gauss 3.00e-8, energy residual 4.63e-11 J.
+
+Standard video/radio products: `results/e120_gh200_preview_20260920/`;
+remote `runs/scratch_e120_gh200/products`. Video: 901 frames through 107.1 us,
+37.542 s, 5868x2880, fully decoded and visually checked. Radio fields were finite
+with increasing time; optical fluence (2.22e-16 relative error), arrival-time
+and scaling checks passed. Short-record VLF/optical-delay qualifications remain.
+ARM product setup is in `docs/OLIVIA_GPU.md`. Preview/setup/products cost
+1.371 GPU h including retries; commands/accounting in `tmp/olivia_gpu_rounds_20260919/`.
 
 ## 2026-09-19 -- GH200 optimization rounds (Round 7 complete)
 
@@ -162,7 +268,7 @@ diagnostics. No simulation or build is left running locally.
 checks; 2291763 used one AMD EPYC 9745 node, one thread/rank, order 16/32/32/16.
 16 cores: 3.545, 3.437 -> 3.491 s/step; 32: 1.918, 1.815 -> 1.866 s/step.
 Build and replays cost 4.29 billed CPU hours (including memory billing).
-The architecture TeX table compares these with 1/2/3 GPUs on
+The architecture TeX table compares these with local CPU and 1/2/3 GPUs on
 the same baseline code and timing window. Added 64-core job 2291948 used the same pre-cache executable on another
 EPYC 9745 node (c1-3): 2.19009, 2.17797 -> 2.18403 s/step, 17.0% slower
 than the earlier 32-core mean. No continued scaling is demonstrated. Both
@@ -374,8 +480,8 @@ replays, not resumable captures. Original local source/capture paths are
 `/home/david/rrea_olivia_gpu_check_20260919` and
 `/home/david/rrea_runs/e120_local_head/capture`.
 
-The earlier non-MPI GH200 experiment (`2291286`) averaged 10.056 s/step over
-steps 42486-42510. This is a different timing window
+The earlier non-MPI GH200 experiment (`2291286`) averaged 10.056 s/step versus
+6.968 on local CPU over steps 42486-42510. This is a different timing window
 and executable from the scaling table; its evidence is in
 `tmp/olivia_gpu_20260919/`. Transport occupied 93% of the first GPU profile;
 this identifies the expensive path, not a particular kernel or host phase.
@@ -390,11 +496,59 @@ CPU billing unchanged at 258952.75 hours.** Live quota must be rechecked before
 future submissions. Build/run/configuration/download instructions are in
 `docs/OLIVIA_GPU.md`; default executable is in `gpu_cuda_mpi/build/bin/`.
 
-## 2026-09-17 -- Initial GPU implementation
+## 2026-09-17 -- GPU performance campaign, rounds 1-8
 
-Workstation timings have been removed; Olivia measurements above govern
-performance decisions. This work introduced CPU kinetics in the production
-deck and per-history device arenas. Backend readback and forced-spill checks
-exercise the actual selected paths. Method lessons retained: verify realized
-particle populations rather than unused input constants, expose small profiler
-regions before interpreting absent call counts, and preserve argument boundaries.
+Adversarial review loop against GPT 6 Astra Pro (`docs/CHATGPT_REVIEW_LOOP.md`),
+branch `gpu-cuda`, RTX 4060 Ti / WSL2 / CUDA 12.6. Detail and current state in
+`docs/GPU_PORT.md`; this is the narrative.
+
+**Where it started.** Every benchmark in the first two dozen rounds ran with
+`gpu_fluid=0 gpu_maxwell=0 kinetic_backend=cpu` -- a configuration that does
+not ship. The real shipping deficit was 6.7x against the single-core CPU
+build, not the 2.8x being quoted. The equivalence gate pinned the same
+switches off, so the recorded "physics equivalence PASSED" covered a CUDA arm
+nobody runs. Both are fixed; the gate now defaults to shipping values and
+reads all three switches back out of `warpx_job_info`.
+
+**The two things that worked.**
+
+1. `rrea.kinetic_backend = cpu` in the production deck. GPU kinetics costs
+   +12.105 s of a 22.4 s run at 256x128 and has never won at any measured
+   scale. The shipping configuration went 24.70 s -> 11.92 s, **2.07x**, and
+   the deficit against the single-core CPU build fell from 6.7x to 3.2x.
+2. A per-history device arena. The advance kernel's cost was device-heap
+   allocation: 7,679,620 in-kernel `new`/`delete` pairs across 221,257
+   histories in a ten-step run, ~35 per history. Giving each history a private
+   13 KiB bump-pointer slice took GPU kinetics from 25.400 +/- 0.276 s to
+   16.742 +/- 0.253 s, **1.517x**. It still loses to host kinetics (1.107 at
+   the production mesh), so it changes no default.
+
+**What was ruled out, with measurements, so nobody retries it.** Kinetic batch
+size is not the lever and larger batches are sharply worse (19.88 s at 32768
+against 10.76-11.27 s at the 8192 default). Launch overhead, host
+repatriation and the population branch are all dead: the phase timers put
+`advance_wait` at +8.752 s of a +8.763 s excess while `advance_submit` is
+0.127 s, `unpack_consume` 0.087 s and `map_live` + `weight_commit` under
+0.01 s together. `ComputeSpaceChargeField` is not a wasted solve --
+`BeforeFieldSolve` returns true and the ordinary solver is skipped. The
+four-field transport-scratch device-arena flag is a null (1.005, CI
+0.932-1.078); the larger workspace flag has never been timed and that null
+must not be quoted for it.
+
+**Method failures worth remembering.** A particle-scaling test measured
+nothing for a full round: it varied `expected_seed_macro_particles`, a
+constant the deck defines and never reads, and reading the value back out of
+`warpx_job_info` proved only that it was *passed*. Assert on an observable.
+`tiny_profiler.print_threshold` defaults to 1.0 and folds cheap regions into
+`Other`, so an absent region establishes nothing -- pass 0 before reading a
+call count. And a gate whose command line carried literal `\n` sequences
+passed two stray arguments for a whole acceptance round.
+
+**Open at the pause.** The spillover patch (round 8) is applied and compiles
+but is **not yet gated**: heap-vs-pool ownership tracking, `arena_kib=13` and
+`arena_spill=1` as defaults when GPU kinetics is selected. Its acceptance
+cases are listed in `docs/GPU_PORT.md`, and the forced-spill gate at K=1 is
+the only one that exercises the fallback branch. After that, in order: a fresh
+phase profile of pooled kinetics, the fused reaction-conservation audit, the
+batched diagnostic sums, then a tables-only device mirror if advance still
+dominates. The pre-arena plumbing overhead is explicitly unmeasured.

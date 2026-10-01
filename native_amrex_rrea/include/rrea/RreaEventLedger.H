@@ -16,86 +16,43 @@
 
 namespace rrea {
 
+// The ledger's state, one list: counts and reals are order-independent sums
+// (per-chunk merge and checkpoint rank-count fold); max_transport_subcycles is
+// the one running maximum.  The declaration, the fold, the checkpoint registry
+// and the test digest all expand these lists.
+#define RREA_LEDGER_COUNTS(X) \
+    X(photon_interaction_count) X(electron_brems_photon_count) \
+    X(compton_interaction_count) X(photoelectric_interaction_count) \
+    X(pair_production_count) X(pair_nuclear_count) X(pair_triplet_count) \
+    X(positron_thermalized_count) X(positron_bhabha_event_count) \
+    X(positron_brems_event_count) X(hard_moller_event_count)
+#define RREA_LEDGER_REALS(X) \
+    X(photon_interaction_weight) X(total_brems_photon_energy_eV) \
+    X(photon_continuous_soft_brems_energy_eV) X(compton_interaction_weight) \
+    X(photoelectric_interaction_weight) X(pair_production_weight) \
+    X(pair_nuclear_weight) X(pair_triplet_weight) \
+    X(pair_recoil_electron_energy_eV) X(pair_local_deposit_energy_eV) \
+    X(photon_seeded_electron_weight) X(photon_seeded_positron_weight) \
+    X(photon_seeded_kinetic_electron_weight) X(photon_seeded_low_electron_weight) \
+    X(photon_seeded_kinetic_positron_weight) \
+    X(photon_seeded_below_cutoff_positron_weight) X(photon_absorbed_energy_eV) \
+    X(photon_escaped_energy_eV) X(photon_to_charged_energy_eV) \
+    X(photon_local_deposit_energy_eV) X(positron_transport_energy_loss_eV) \
+    X(transport_ionization_weight) X(transport_low_secondary_weight) \
+    X(transport_kinetic_secondary_weight) X(transport_energy_loss_eV)
+
 struct RreaEventLedger {
     // Configuration, not state: the charged cutoff used to classify
     // secondaries, derived from the selected table unless a study overrides it.
     amrex::Real low_energy_cutoff_eV = amrex::Real(0.0);
 
-    std::uint64_t photon_interaction_count = 0;
-    std::uint64_t electron_brems_photon_count = 0;
-    std::uint64_t total_brems_photon_count = 0;
-    amrex::Real photon_interaction_weight = amrex::Real(0.0);
-    amrex::Real electron_brems_photon_weight = amrex::Real(0.0);
-    amrex::Real electron_brems_photon_energy_eV = amrex::Real(0.0);
-    amrex::Real total_brems_photon_weight = amrex::Real(0.0);
-    amrex::Real total_brems_photon_energy_eV = amrex::Real(0.0);
-    amrex::Real photon_continuous_soft_brems_energy_eV = amrex::Real(0.0);
-    std::uint64_t compton_interaction_count = 0;
-    std::uint64_t photoelectric_interaction_count = 0;
-    std::uint64_t pair_production_count = 0;
-    std::uint64_t pair_nuclear_count = 0;
-    std::uint64_t pair_triplet_count = 0;
-    amrex::Real compton_interaction_weight = amrex::Real(0.0);
-    amrex::Real photoelectric_interaction_weight = amrex::Real(0.0);
-    amrex::Real pair_production_weight = amrex::Real(0.0);
-    amrex::Real pair_nuclear_weight = amrex::Real(0.0);
-    amrex::Real pair_triplet_weight = amrex::Real(0.0);
-    amrex::Real pair_recoil_electron_energy_eV = amrex::Real(0.0);
-    amrex::Real pair_local_deposit_energy_eV = amrex::Real(0.0);
-    amrex::Real photon_seeded_electron_weight = amrex::Real(0.0);
-    amrex::Real photon_seeded_positron_weight = amrex::Real(0.0);
-    amrex::Real photon_seeded_kinetic_electron_weight = amrex::Real(0.0);
-    amrex::Real photon_seeded_low_electron_weight = amrex::Real(0.0);
-    amrex::Real photon_seeded_kinetic_positron_weight = amrex::Real(0.0);
-    amrex::Real photon_seeded_below_cutoff_positron_weight = amrex::Real(0.0);
-    amrex::Real compton_kinetic_electron_weight = amrex::Real(0.0);
-    amrex::Real compton_low_electron_weight = amrex::Real(0.0);
-    amrex::Real photoelectric_kinetic_electron_weight = amrex::Real(0.0);
-    amrex::Real photoelectric_low_electron_weight = amrex::Real(0.0);
-    amrex::Real pair_kinetic_electron_weight = amrex::Real(0.0);
-    amrex::Real pair_low_electron_weight = amrex::Real(0.0);
-    amrex::Real pair_kinetic_positron_weight = amrex::Real(0.0);
-    amrex::Real pair_below_cutoff_positron_weight = amrex::Real(0.0);
-    amrex::Real pair_triplet_recoil_kinetic_electron_weight = amrex::Real(0.0);
-    amrex::Real pair_triplet_recoil_low_electron_weight = amrex::Real(0.0);
-    amrex::Real photon_absorbed_energy_eV = amrex::Real(0.0);
-    amrex::Real photon_escaped_energy_eV = amrex::Real(0.0);
-    amrex::Real photon_to_charged_energy_eV = amrex::Real(0.0);
-    amrex::Real photon_local_deposit_energy_eV = amrex::Real(0.0);
-    amrex::Real positron_transport_energy_loss_eV = amrex::Real(0.0);
-    std::uint64_t positron_thermalized_count = 0;
-    std::uint64_t positron_bhabha_event_count = 0;
-    amrex::Real positron_bhabha_event_weight = amrex::Real(0.0);
-    amrex::Real positron_bhabha_secondary_energy_eV = amrex::Real(0.0);
-    amrex::Real positron_bhabha_kinetic_secondary_weight = amrex::Real(0.0);
-    std::uint64_t positron_brems_event_count = 0;
-    amrex::Real positron_brems_event_weight = amrex::Real(0.0);
-    amrex::Real positron_brems_photon_energy_eV = amrex::Real(0.0);
-    amrex::Real transport_ionization_weight = amrex::Real(0.0);
-    amrex::Real transport_low_secondary_weight = amrex::Real(0.0);
-    amrex::Real transport_kinetic_secondary_weight = amrex::Real(0.0);
-    amrex::Real transport_energy_loss_eV = amrex::Real(0.0);
-    std::uint64_t hard_moller_event_count = 0;
-    amrex::Real hard_moller_event_weight = amrex::Real(0.0);
-    amrex::Real direct_hard_moller_electron_weight = amrex::Real(0.0);
-    amrex::Real hard_moller_expected_event_weight = amrex::Real(0.0);
-    amrex::Real hard_moller_secondary_energy_weighted_sum_eV = amrex::Real(0.0);
-    amrex::Real hard_moller_secondary_energy_weight_sum = amrex::Real(0.0);
-    amrex::Real hard_moller_secondary_energy_max_eV = amrex::Real(0.0);
-    amrex::Real parent_drag_loss_eV = amrex::Real(0.0);
-    amrex::Real ion_pair_source_loss_eV = amrex::Real(0.0);
-    amrex::Real restricted_collision_loss_eV = amrex::Real(0.0);
-    amrex::Real explicit_hard_moller_energy_loss_eV = amrex::Real(0.0);
-    amrex::Real max_transport_hard_moller_tau = amrex::Real(0.0);
-    amrex::Real max_transport_brems_tau = amrex::Real(0.0);
-    amrex::Real max_transport_electron_total_competing_tau = amrex::Real(0.0);
-    amrex::Real max_transport_photon_tau = amrex::Real(0.0);
-    amrex::Real max_transport_positron_tau = amrex::Real(0.0);
+#define RREA_LEDGER_DECLARE_COUNT(f) std::uint64_t f = 0;
+#define RREA_LEDGER_DECLARE_REAL(f) amrex::Real f = amrex::Real(0.0);
+    RREA_LEDGER_COUNTS(RREA_LEDGER_DECLARE_COUNT)
+    RREA_LEDGER_REALS(RREA_LEDGER_DECLARE_REAL)
+#undef RREA_LEDGER_DECLARE_COUNT
+#undef RREA_LEDGER_DECLARE_REAL
     std::uint64_t max_transport_subcycles = 0;
-    std::uint64_t transport_optical_depth_violation_count = 0;
-    amrex::Real max_transport_electron_energy_eV = amrex::Real(0.0);
-    amrex::Real max_transport_photon_energy_seen_eV = amrex::Real(0.0);
-    amrex::Real max_transport_positron_energy_eV = amrex::Real(0.0);
 
     RREA_HOST_DEVICE void RecordTransportIonization(
         amrex::Real event_weight,
@@ -116,24 +73,6 @@ struct RreaEventLedger {
         }
     }
 
-    RREA_HOST_DEVICE void RecordContinuousLossPartition(
-        amrex::Real event_weight,
-        amrex::Real drag_eV,
-        amrex::Real collision_eV,
-        amrex::Real hard_moller_eV)
-    {
-        if (event_weight <= amrex::Real(0.0)) {
-            return;
-        }
-        parent_drag_loss_eV += event_weight * rrea::kinetic::max(drag_eV, amrex::Real(0.0));
-        ion_pair_source_loss_eV += event_weight
-            * rrea::kinetic::max(collision_eV, amrex::Real(0.0));
-        restricted_collision_loss_eV += event_weight
-            * rrea::kinetic::max(collision_eV, amrex::Real(0.0));
-        explicit_hard_moller_energy_loss_eV += event_weight
-            * rrea::kinetic::max(hard_moller_eV, amrex::Real(0.0));
-    }
-
     RREA_HOST_DEVICE void RecordContinuousSoftBrems(
         amrex::Real event_weight,
         amrex::Real energy_eV)
@@ -143,37 +82,15 @@ struct RreaEventLedger {
         }
     }
 
-    RREA_HOST_DEVICE void RecordHardMollerExpectation(amrex::Real expected_event_weight)
+    RREA_HOST_DEVICE void RecordHardMollerEvent(amrex::Real event_weight)
     {
-        if (expected_event_weight > amrex::Real(0.0)) {
-            hard_moller_expected_event_weight += expected_event_weight;
+        if (event_weight > amrex::Real(0.0)) {
+            ++hard_moller_event_count;
         }
     }
 
-    RREA_HOST_DEVICE void RecordHardMollerEvent(
-        amrex::Real event_weight,
-        amrex::Real secondary_energy_eV)
+    RREA_HOST_DEVICE void RecordPhotonInteraction(amrex::Real event_weight)
     {
-        if (event_weight <= amrex::Real(0.0)) {
-            return;
-        }
-        ++hard_moller_event_count;
-        hard_moller_event_weight += event_weight;
-        if (secondary_energy_eV >= low_energy_cutoff_eV) {
-            direct_hard_moller_electron_weight += event_weight;
-        }
-        hard_moller_secondary_energy_weighted_sum_eV +=
-            event_weight * rrea::kinetic::max(secondary_energy_eV, amrex::Real(0.0));
-        hard_moller_secondary_energy_weight_sum += event_weight;
-        hard_moller_secondary_energy_max_eV =
-            rrea::kinetic::max(hard_moller_secondary_energy_max_eV, secondary_energy_eV);
-    }
-
-    RREA_HOST_DEVICE void RecordPhotonInteraction(
-        amrex::Real event_weight,
-        amrex::Real photon_energy_eV)
-    {
-        rrea::kinetic::ignore_unused(photon_energy_eV);
         if (event_weight <= amrex::Real(0.0)) {
             return;
         }
@@ -198,11 +115,19 @@ struct RreaEventLedger {
             return;
         }
         ++electron_brems_photon_count;
-        ++total_brems_photon_count;
-        electron_brems_photon_weight += event_weight;
-        electron_brems_photon_energy_eV += event_weight * photon_energy_eV;
-        total_brems_photon_weight += event_weight;
         total_brems_photon_energy_eV += event_weight * photon_energy_eV;
+    }
+
+    // A photon-seeded electron is kinetic at or above the charged cutoff.
+    RREA_HOST_DEVICE void RecordPhotonSeededElectron(
+        amrex::Real event_weight, amrex::Real energy_eV)
+    {
+        photon_seeded_electron_weight += event_weight;
+        if (energy_eV >= low_energy_cutoff_eV) {
+            photon_seeded_kinetic_electron_weight += event_weight;
+        } else {
+            photon_seeded_low_electron_weight += event_weight;
+        }
     }
 
     RREA_HOST_DEVICE void RecordComptonInteraction(
@@ -213,19 +138,12 @@ struct RreaEventLedger {
         amrex::Real charged_transfer_energy_eV,
         amrex::Real local_deposit_energy_eV)
     {
-        rrea::kinetic::ignore_unused(scattered_photon_energy_eV);
-        RecordPhotonInteraction(event_weight, photon_energy_eV);
+        rrea::kinetic::ignore_unused(photon_energy_eV, scattered_photon_energy_eV);
+        RecordPhotonInteraction(event_weight);
         ++compton_interaction_count;
         compton_interaction_weight += event_weight;
         if (recoil_energy_eV >= amrex::Real(0.0)) {
-            photon_seeded_electron_weight += event_weight;
-            if (recoil_energy_eV >= low_energy_cutoff_eV) {
-                photon_seeded_kinetic_electron_weight += event_weight;
-                compton_kinetic_electron_weight += event_weight;
-            } else {
-                photon_seeded_low_electron_weight += event_weight;
-                compton_low_electron_weight += event_weight;
-            }
+            RecordPhotonSeededElectron(event_weight, recoil_energy_eV);
         }
         photon_to_charged_energy_eV += event_weight
             * rrea::kinetic::max(charged_transfer_energy_eV, amrex::Real(0.0));
@@ -245,18 +163,11 @@ struct RreaEventLedger {
         amrex::Real local_deposit_energy_eV)
     {
         rrea::kinetic::ignore_unused(binding_energy_eV);
-        RecordPhotonInteraction(event_weight, photon_energy_eV);
+        RecordPhotonInteraction(event_weight);
         ++photoelectric_interaction_count;
         photoelectric_interaction_weight += event_weight;
         if (electron_energy_eV >= amrex::Real(0.0)) {
-            photon_seeded_electron_weight += event_weight;
-            if (electron_energy_eV >= low_energy_cutoff_eV) {
-                photon_seeded_kinetic_electron_weight += event_weight;
-                photoelectric_kinetic_electron_weight += event_weight;
-            } else {
-                photon_seeded_low_electron_weight += event_weight;
-                photoelectric_low_electron_weight += event_weight;
-            }
+            RecordPhotonSeededElectron(event_weight, electron_energy_eV);
         }
         photon_absorbed_energy_eV += event_weight * rrea::kinetic::max(photon_energy_eV, amrex::Real(0.0));
         photon_to_charged_energy_eV += event_weight
@@ -280,7 +191,7 @@ struct RreaEventLedger {
         amrex::Real local_deposit_energy_eV,
         bool triplet_channel)
     {
-        RecordPhotonInteraction(event_weight, photon_energy_eV);
+        RecordPhotonInteraction(event_weight);
         ++pair_production_count;
         pair_production_weight += event_weight;
         if (triplet_channel) {
@@ -291,32 +202,16 @@ struct RreaEventLedger {
             pair_nuclear_weight += event_weight;
         }
         if (electron_energy_eV >= amrex::Real(0.0)) {
-            photon_seeded_electron_weight += event_weight;
-            if (electron_energy_eV >= low_energy_cutoff_eV) {
-                photon_seeded_kinetic_electron_weight += event_weight;
-                pair_kinetic_electron_weight += event_weight;
-            } else {
-                photon_seeded_low_electron_weight += event_weight;
-                pair_low_electron_weight += event_weight;
-            }
+            RecordPhotonSeededElectron(event_weight, electron_energy_eV);
         }
         photon_seeded_positron_weight += event_weight;
         if (positron_energy_eV >= low_energy_cutoff_eV) {
             photon_seeded_kinetic_positron_weight += event_weight;
-            pair_kinetic_positron_weight += event_weight;
         } else {
             photon_seeded_below_cutoff_positron_weight += event_weight;
-            pair_below_cutoff_positron_weight += event_weight;
         }
         if (triplet_channel) {
-            photon_seeded_electron_weight += event_weight;
-            if (recoil_electron_energy_eV >= low_energy_cutoff_eV) {
-                photon_seeded_kinetic_electron_weight += event_weight;
-                pair_triplet_recoil_kinetic_electron_weight += event_weight;
-            } else {
-                photon_seeded_low_electron_weight += event_weight;
-                pair_triplet_recoil_low_electron_weight += event_weight;
-            }
+            RecordPhotonSeededElectron(event_weight, recoil_electron_energy_eV);
         }
         pair_recoil_electron_energy_eV += event_weight
             * rrea::kinetic::max(recoil_electron_energy_eV, amrex::Real(0.0));
@@ -350,20 +245,10 @@ struct RreaEventLedger {
         }
     }
 
-    RREA_HOST_DEVICE void RecordPositronBhabhaEvent(
-        amrex::Real event_weight,
-        amrex::Real secondary_electron_energy_eV,
-        bool kinetic_secondary)
+    RREA_HOST_DEVICE void RecordPositronBhabhaEvent(amrex::Real event_weight)
     {
-        if (event_weight <= amrex::Real(0.0)) {
-            return;
-        }
-        ++positron_bhabha_event_count;
-        positron_bhabha_event_weight += event_weight;
-        positron_bhabha_secondary_energy_eV += event_weight
-            * rrea::kinetic::max(secondary_electron_energy_eV, amrex::Real(0.0));
-        if (kinetic_secondary) {
-            positron_bhabha_kinetic_secondary_weight += event_weight;
+        if (event_weight > amrex::Real(0.0)) {
+            ++positron_bhabha_event_count;
         }
     }
 
@@ -375,43 +260,12 @@ struct RreaEventLedger {
             return;
         }
         ++positron_brems_event_count;
-        ++total_brems_photon_count;
-        positron_brems_event_weight += event_weight;
-        positron_brems_photon_energy_eV += event_weight * photon_energy_eV;
-        total_brems_photon_weight += event_weight;
         total_brems_photon_energy_eV += event_weight * photon_energy_eV;
     }
 
-    RREA_HOST_DEVICE void RecordTransportGuardMetrics(
-        amrex::Real hard_moller_tau,
-        amrex::Real brems_tau,
-        amrex::Real electron_total_competing_tau,
-        amrex::Real photon_tau,
-        amrex::Real positron_tau,
-        std::uint64_t subcycles,
-        amrex::Real electron_energy_eV,
-        amrex::Real photon_energy_eV,
-        amrex::Real positron_energy_eV,
-        bool optical_depth_violation)
+    RREA_HOST_DEVICE void RecordTransportSubcycles(std::uint64_t subcycles)
     {
-        max_transport_hard_moller_tau =
-            rrea::kinetic::max(max_transport_hard_moller_tau, hard_moller_tau);
-        max_transport_brems_tau = rrea::kinetic::max(max_transport_brems_tau, brems_tau);
-        max_transport_electron_total_competing_tau = rrea::kinetic::max(
-            max_transport_electron_total_competing_tau,
-            electron_total_competing_tau);
-        max_transport_photon_tau = rrea::kinetic::max(max_transport_photon_tau, photon_tau);
-        max_transport_positron_tau = rrea::kinetic::max(max_transport_positron_tau, positron_tau);
         max_transport_subcycles = rrea::kinetic::max(max_transport_subcycles, subcycles);
-        max_transport_electron_energy_eV =
-            rrea::kinetic::max(max_transport_electron_energy_eV, electron_energy_eV);
-        max_transport_photon_energy_seen_eV =
-            rrea::kinetic::max(max_transport_photon_energy_seen_eV, photon_energy_eV);
-        max_transport_positron_energy_eV =
-            rrea::kinetic::max(max_transport_positron_energy_eV, positron_energy_eV);
-        if (optical_depth_violation) {
-            ++transport_optical_depth_violation_count;
-        }
     }
 };
 

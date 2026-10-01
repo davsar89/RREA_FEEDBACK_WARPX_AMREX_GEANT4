@@ -29,9 +29,7 @@ run_test() {
 run_test gpu_primitives "$NATIVE/src/RreaGpuPrimitivesSmoke.cpp"
 run_test maxwell "$NATIVE/src/RreaMaxwellTMRZSmoke.cpp"
 run_test segment_deposition "$NATIVE/src/RreaSegmentDepositionSmoke.cpp"
-run_test gauss_legendre8 "$NATIVE/src/RreaGaussLegendre8Smoke.cpp"
-run_test rng_endpoint "$NATIVE/src/RreaRngEndpointSmoke.cpp" \
-    "$NATIVE/warpx_overlay/Source/Rrea/RreaRng.cpp"
-run_test cic_resample "$NATIVE/src/RreaCicResampleSmoke.cpp" \
-    "$NATIVE/warpx_overlay/Source/Rrea/RreaRng.cpp"
+run_test gauss_legendre2 "$NATIVE/src/RreaGaussLegendre2Smoke.cpp"
+run_test rng_endpoint "$NATIVE/src/RreaRngEndpointSmoke.cpp"
+run_test cic_resample "$NATIVE/src/RreaCicResampleSmoke.cpp"
 printf '\nAll six standalone CPU numerical executables passed.\n'

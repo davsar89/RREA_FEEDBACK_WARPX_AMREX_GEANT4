@@ -66,19 +66,23 @@ _ITEM_BYTES = {"f8": 8, "i4": 4, "u4": 4, "u2": 2, "u1": 1}
 _STRUCT = {"f8": "<d", "i4": "<i", "u4": "<I", "u2": "<H", "u1": "<B"}
 
 
-def _shuffle(blob: bytes, item_bytes: int) -> bytes:
-    """Byte k of every item, then byte k+1 of every item, ..."""
-    if item_bytes == 1:
-        return blob
+def byte_shuffle(blob: bytes, item_bytes: int) -> bytes:
+    """blosc SHUFFLE: byte k of every item, then byte k+1 of every item, ...
+
+    For N items of S bytes, out[k*N + i] = in[i*S + k]; like-significance
+    bytes group together so deflate sees smooth-data redundancy.  The table
+    columns and the engine's video frames (RreaVideoFrameCodec.H) both use it.
+    """
     return b"".join(blob[k::item_bytes] for k in range(item_bytes))
 
 
-def _unshuffle(blob: bytes, item_bytes: int) -> bytes:
-    if item_bytes == 1:
-        return blob
+def byte_unshuffle(blob: bytes, item_bytes: int) -> bytes:
+    """Exact inverse of :func:`byte_shuffle` (a pure permutation)."""
     count = len(blob) // item_bytes
-    planes = [blob[k * count:(k + 1) * count] for k in range(item_bytes)]
-    return b"".join(bytes(plane[i] for plane in planes) for i in range(count))
+    out = bytearray(len(blob))
+    for k in range(item_bytes):
+        out[k::item_bytes] = blob[k * count:(k + 1) * count]
+    return bytes(out)
 
 
 def _encode(values: list, dtype: str) -> bytes:
@@ -146,7 +150,7 @@ def _columns_from(header: dict, payload: bytes) -> dict[str, list]:
         blob = payload[offset:offset + size]
         offset += size
         if dtype != "str":
-            blob = _unshuffle(blob, _ITEM_BYTES[dtype])
+            blob = byte_unshuffle(blob, _ITEM_BYTES[dtype])
         out[name] = _decode(blob, dtype)
     return out
 
@@ -173,7 +177,7 @@ def _pack_columns(names: list[str], values: dict[str, list], kind: str, extra: d
             dtype = extra["dtypes"][name]
         blob = _encode(column, dtype)
         if dtype != "str":
-            blob = _shuffle(blob, _ITEM_BYTES[dtype])
+            blob = byte_shuffle(blob, _ITEM_BYTES[dtype])
         blobs.append(blob)
         dtypes.append(dtype)
         sizes.append(str(len(blob)))

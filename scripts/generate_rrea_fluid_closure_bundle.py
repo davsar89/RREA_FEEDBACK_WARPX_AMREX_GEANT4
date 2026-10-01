@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
-"""Generate the dry-air zero--100 Td electron closure table.
+"""Generate the dry-air zero--60 Td electron closure table.
 
 The low-field part combines measured drift/diffusion anchors with cited
-attachment fits and a thermal limit; transport through 100 Td is de Urquijo.
+attachment fits and a thermal limit; transport through 60 Td is de Urquijo.
 Runtime validates
 the unit-bearing table semantically, never through a digest.
 
 Scope and policy, deliberately explicit:
 
 - Dry air, room temperature (293-300 K).  Not a storm-atmosphere closure.
-- Valid range includes the thermal limit through 100 Td.
-- Three-body attachment is measured through 30 Td; the Morrow--Lowke A4/A5
-  transition supplies separate density-linear and density-squared channels.
+- Valid range includes the thermal limit through 60 Td (CLOSURE_MAX_EN_TD:
+  the fluid has no impact ionization, which is 8% of attachment there).
+- Three-body attachment is measured through 30 Td; below 1 Td it is the
+  thermal rate with the Kossyi electron-temperature dependence; the
+  Morrow--Lowke A4/A5 transition supplies separate density-linear and
+  density-squared channels above.
 - The first positive node represents the measured zero-field asymptote; smaller
   realized fields hold that limit rather than extrapolating through log(0).
-- ABOVE 100 Td evaluation is forbidden: the engine must abort, not clamp.
+- ABOVE 60 Td evaluation is forbidden: the engine must abort, not clamp.
 - Blank dry-air Table-5 cells are filled by log-linear interpolation between
   adjacent printed dry-air nodes.  Values in humid columns are never used.
 - The uncertainty columns are broad source-wide ranges (~1.5% W_F,
@@ -23,7 +26,8 @@ Scope and policy, deliberately explicit:
 Usage:
     python scripts/generate_rrea_fluid_closure_bundle.py [--check]
 
---check compares parsed rows and metadata, never file bytes.
+--check compares parsed data rows (the '#' metadata lines are not compared),
+never file bytes.
 """
 
 from __future__ import annotations
@@ -41,6 +45,7 @@ from verify_fluid_closure_anchors import (  # noqa: E402
     DE_URQUIJO_DRY_AIR_ATTACHMENT,
     DE_URQUIJO_DRY_AIR_DRIFT,
     DE_URQUIJO_DRY_AIR_LONGITUDINAL_DIFFUSION,
+    CLOSURE_MAX_EN_TD,
     DUTTON_DRY_AIR_TRANSVERSE_DIFFUSION_TO_MOBILITY,
     derived_coefficients,
     diffusion_coefficients_ref,
@@ -80,7 +85,7 @@ def csv_text() -> str:
     lines = [
         "# citation=Milloy et al., Aust. J. Phys. 28, 231 (1975); Shimamori and Hatano, Chem. Phys. 12, 439 (1976); Hegerberg and Reid, Aust. J. Phys. 33, 227 (1980); Morrow and Lowke, J. Phys. D 30, 614 (1997); de Urquijo et al., J. Phys. D 57, 125205 (2024); Dutton, J. Phys. Chem. Ref. Data 4, 577 (1975)",
         "# gas=dry air (0% H2O); measurement_temperature_K=293..300",
-        "# valid_en_td=0.000001..100; interpolation=positive log-linear plus nonnegative two-body onset; below_range=hold zero-field asymptote; above_range=forbidden",
+        f"# valid_en_td=0.000001..{CLOSURE_MAX_EN_TD:g}; interpolation=positive log-linear plus nonnegative two-body onset; below_range=hold zero-field asymptote; above_range=forbidden",
         ",".join(CSV_COLUMNS),
     ]
     printed_drift = {row[0] for row in DE_URQUIJO_DRY_AIR_DRIFT}
@@ -100,7 +105,7 @@ def csv_text() -> str:
         source = (
             "thermal_limit_milloy_shimamori_hatano"
             if en_td < 0.1 else
-            "hegerberg_reid__morrow_lowke__dutton"
+            "hegerberg_reid__kossyi_shimamori_hatano__dutton"
             if en_td < 1.0 else
             "measured_endpoint_bridge__morrow_lowke__dutton"
             if en_td < 3.0 else

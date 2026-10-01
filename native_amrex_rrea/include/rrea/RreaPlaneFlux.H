@@ -14,6 +14,11 @@
 #include <utility>
 #include <vector>
 
+// Signed flux through horizontal planes z = z_p: a tracked particle of weight
+// w crossing a plane adds w to its upward (dz > 0) or downward tally, per
+// selection (all tracked, local runaway, E >= 1 MeV).  Net = up - down is the
+// Coleman-Dwyer multiplication observable (architecture guide, C&D check).
+
 namespace rrea {
 
 enum class RreaPlaneFluxSelection : std::size_t {
@@ -310,9 +315,8 @@ private:
 };
 
 // Rank-local cumulative state for the compact C&D diagnostic.  MPI reduction
-// is intentionally performed only by the output layer: keeping local counters
-// here makes checkpoint/restart exact with the existing same-rank contract and
-// avoids one collective per particle crossing.
+// happens only in the output layer (no collective per crossing), and a
+// rank-count restart folds these counters as Sum rows.
 class RreaPlaneFluxState {
 public:
     void Configure(
@@ -356,10 +360,6 @@ public:
     [[nodiscard]] amrex::Real NextOutputTimeS() const noexcept
     {
         return m_next_output_time_s;
-    }
-    [[nodiscard]] amrex::Real OutputIntervalS() const noexcept
-    {
-        return m_output_interval_s;
     }
     [[nodiscard]] int LastWriteStep() const noexcept { return m_last_write_step; }
     [[nodiscard]] amrex::Real LastWriteTimeS() const noexcept

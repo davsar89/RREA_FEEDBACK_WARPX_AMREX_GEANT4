@@ -61,18 +61,6 @@ inline Derived derive(Row const& row)
     return out;
 }
 
-// A row whose derived pair is exactly (k0_target/..., nu3_target/...) up to
-// round-off: invert the derivation identities for (w, eta) at this node.
-inline Row row_for_targets(double en_td, double k0_target, double nu3_target)
-{
-    double const w_m_s =
-        k0_target * en_td * rrea::townsend_v_m2 * rrea::n_loschmidt_m3;
-    double const n0_cm3 = rrea::n_loschmidt_m3 * 1.0e-6;
-    double const k3 = nu3_target / (n0_cm3 * n0_cm3);
-    double const eta_cm5 = k3 / (w_m_s * 100.0);
-    return Row{en_td, w_m_s / 1.0e3, eta_cm5 * 1.0e39};
-}
-
 inline std::string csv_text(
     std::vector<Row> const& rows,
     double two_body_value = 0.0,

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Open (or reuse) a reusable SSH ControlMaster socket to OLIVIA noninteractively.
 #
-# Normally invoked automatically by scripts/olivia.py (ensure_socket). To run
-# by hand, use a Windows-side shell (NOT git-bash — `wsl ssh` exits 255 there)
+# Windows/WSL only (native Linux uses `ssh olivia`). Normally invoked
+# automatically by scripts/olivia.py (ensure_socket). To run
+# by hand, use a Windows-side shell (NOT git-bash: `wsl ssh` exits 255 there)
 # and set the env var INSIDE WSL (Windows env does not cross the boundary):
 #   wsl -e env OLIVIA_TOTP_AUTOMATED=1 bash scripts/olivia_open_socket.sh
 #
@@ -12,8 +13,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-PROJECT="${OLIVIA_LOCAL_PROJECT:-$(cd -- "${SCRIPT_DIR}/.." && pwd -P)}"
-export OLIVIA_LOCAL_PROJECT="${PROJECT}"
+PROJECT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 STATE_DIR="${OLIVIA_STATE_DIR:-${HOME}/.local/share/rrea_warpx_amrex/olivia}"
 export OLIVIA_STATE_DIR="${STATE_DIR}"
 SOCK="${OLIVIA_SOCK:-/tmp/codex_olivia_dsarria_mux}"
@@ -21,15 +21,7 @@ LOGIN="${OLIVIA_LOGIN:-dsarria@olivia.sigma2.no}"
 # Host-key pinning: refuse anything but the out-of-band-verified local pin so
 # a first-connect MITM cannot harvest a live password + TOTP. There is
 # intentionally no accept-new/TOFU fallback.
-if [[ -n "${OLIVIA_KNOWN_HOSTS:-}" ]]; then
-  KNOWN_HOSTS="${OLIVIA_KNOWN_HOSTS}"
-elif [[ -s "${STATE_DIR}/known_hosts" ]]; then
-  KNOWN_HOSTS="${STATE_DIR}/known_hosts"
-else
-  # Compatibility fallback for existing workspaces. New installations pin
-  # into STATE_DIR so reusable authentication material is not kept on drvfs.
-  KNOWN_HOSTS="${PROJECT}/.olivia_known_hosts"
-fi
+KNOWN_HOSTS="${OLIVIA_KNOWN_HOSTS:-${STATE_DIR}/known_hosts}"
 if [[ -s "$KNOWN_HOSTS" ]]; then
   HK_OPTS=(-o "UserKnownHostsFile=$KNOWN_HOSTS" -o StrictHostKeyChecking=yes)
 else

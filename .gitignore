@@ -54,21 +54,13 @@ id_ed25519*
 EFIELD_profile/*.png
 
 # Literature lives in one tracked directory. Everything else matching *.pdf
-# stays ignored, including PDFs compiled from tracked LaTeX sources.
+# stays ignored; the two guide PDFs are force-added (see docs/README.md).
 !docs/papers/
-!docs/papers/*.pdf
+!docs/papers/**/*.pdf
 
-# Local review helpers are not source. The schema-6 RREATBL bundle is tracked.
-/scripts/build_code_bundle.py
-# Generated code bundles are local review artifacts, never repository source.
-**/*[Cc][Oo][Dd][Ee]_[Bb][Uu][Nn][Dd][Ll][Ee]*.[Mm][Dd]
-**/*[Cc][Oo][Dd][Ee]-[Bb][Uu][Nn][Dd][Ll][Ee]*.[Mm][Dd]
-# MAKE_ARCHIVE.py output (and any hand-made zips beside it).
+# MAKE_ARCHIVE.py output.
 /rrea_warpx_amrex_*.zip
 /rrea_warpx_amrex_*.tar.gz
-/patch_candidate/
-/UPDATE_CANDIDATE/
-/docs/papers.zip
 
 # WarpX/openPMD/generated simulation outputs
 runs*/
@@ -126,15 +118,9 @@ Thumbs.db
 docs/*.aux
 docs/*.toc
 docs/*.synctex.gz
-
-# Deliverable products (see docs/README.md). GB-scale MP4s and rendered
-# figures -- build products of a capture, never sources.
-# Retired generated products remain ignored until their deliberate cleanup.
+docs/*.fls
+docs/*.fdb_latexmk
+# Rendered videos and product folders are build products, never sources.
+*.mp4
 /e[0-9]*_radio/
 /e[0-9]*_videos/
-
-# ChatGPT review-loop scratch (see docs/CHATGPT_REVIEW_LOOP.md): the uploaded
-# source zips are regenerated from the tree each round, and REVIEW_GPU/ holds
-# the reviewer's own returned artifacts. Neither is a source.
-/*.zip
-/REVIEW_GPU/

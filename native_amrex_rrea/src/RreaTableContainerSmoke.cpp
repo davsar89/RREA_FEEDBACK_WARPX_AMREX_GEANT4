@@ -7,6 +7,7 @@
 // name-based column lookup, the un-shuffle, and every header refusal.
 
 #include "rrea/RreaTableContainer.H"
+#include "rrea/RreaSmokeRequire.H"
 #include "RreaCheckpointJson.H"
 
 #include <AMReX.H>
@@ -15,7 +16,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -23,22 +23,8 @@
 
 namespace {
 
-void require(bool condition, char const* message)
-{
-    if (!condition) {
-        throw std::runtime_error(message);
-    }
-}
-
-void require_throws(std::function<void()> const& action, char const* message)
-{
-    try {
-        action();
-    } catch (std::exception const&) {
-        return;
-    }
-    throw std::runtime_error(message);
-}
+using rrea::smoke::require;
+using rrea::smoke::require_throws;
 
 //! The packer's permutation: byte k of every item, contiguously.
 std::string shuffle(std::string const& plain, std::size_t width)
@@ -100,8 +86,7 @@ void run_smoke()
         rrea::warpx::json_string_value(json, "value") == "a\"b\\c",
         "shared JSON reader decoded escapes incorrectly");
     require(
-        rrea::warpx::json_has_key(json, "empty")
-            && rrea::warpx::json_string_value(json, "empty").empty(),
+        rrea::warpx::json_string_value(json, "empty").empty(),
         "shared JSON reader rejected an empty checkpoint string");
     require(
         rrea::warpx::json_string_value(json, "missing").empty(),

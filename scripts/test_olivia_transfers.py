@@ -36,3 +36,9 @@ def test_push_uses_real_checkpoint_location(tmp_path, monkeypatch, layout):
     olivia.cmd_push_restart(SimpleNamespace(local_run=str(tmp_path), run="scratch_test", checkpoint="auto"))
     assert copied[0][0] == checkpoint.as_posix() + "/"
     assert copied[0][1].endswith("/runs/scratch_test/chk000120/")
+
+
+def test_script_forwards_driver_options_verbatim():
+    argv = ["script", "submit_gpu.sh", "CPUS=48", "run", "--dt-s", "2.5e-9"]
+    args = olivia.build_parser().parse_args(argv)
+    assert args.args == ["CPUS=48", "run", "--dt-s", "2.5e-9"]

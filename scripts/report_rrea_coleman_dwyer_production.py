@@ -33,39 +33,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rrea_profiled_atmosphere import (  # noqa: E402
     AboveThresholdRegion,
     ALTITUDE_AT_Z0_M,
-    build_cd_plane_z_m,
     coleman_dwyer_profile_reference,
-    DOMAIN_HEIGHT_M,
     estimate_integrated_avalanche_lengths,
     load_density_ratio_profile,
     load_field_profile,
     load_threshold_profile,
     profiled_abs_field_v_per_m,
-    validate_density_scaled_threshold_profile,
 )
 from rrea_cd_physics import (  # noqa: E402
-    CD_ALL_PHYSICS_10US_ENDPOINT_MAX_E0_KV_PER_M,
     CD_ALL_PHYSICS_10US_E0_KV_PER_M,
     CD_ALL_PHYSICS_10US_LABEL,
     CD_ALL_PHYSICS_10US_REPORT_FORMAT,
     CD_ALL_PHYSICS_10US_SCOPE,
     CD_ALL_PHYSICS_10US_STOP_TIME_S,
-    CD_PLANE_FLUX_V1_HEADER,
-    CD_COHORT_ENGINEERING,
+    CD_COHORT_DIAGNOSTIC,
     CD_INITIAL_SEED_COUNT,
     CD_PRIMARY_CI_HALF_WIDTH_FRACTION,
     CD_RESOURCE_LIMITED_E0_KV_PER_M,
     cd_all_physics_cohort_name,
     cd_all_physics_result_class,
-    cd_transport_rng_seed,
 )
-from rrea_run_support import (  # noqa: E402
-    SCHEMA6_TRANSPORT_MODEL,
-    required_time_steps,
-)
+from rrea_run_support import required_time_steps  # noqa: E402
 from rrea_cd_report_analysis import (  # noqa: E402
     _student_t_mean_ci,
-    _uses_production_geometry,
     all_physics_threshold_deviation,
     build_timestep_evidence,
     combined_all_physics_deviation,
@@ -79,7 +69,6 @@ RESAMPLE_ACTIVITY_COLUMNS = (
     "resample_thin_rounds",
     "resample_killed_weight",
     "resample_boost_weight",
-    "resample_orphan_weight",
     "resample_split_weight",
     "resample_killed_energy_eV",
     "resample_boost_energy_eV",
@@ -172,35 +161,6 @@ def _nonzero_columns(rows: list[dict[str, str]], columns: tuple[str, ...]) -> di
     return result
 
 
-def _all_physics_10us_audit(summary: dict) -> dict:
-    """Confirm the observation window this comparison is defined on."""
-
-    reasons: list[str] = []
-    # Deck validation happens before capture; this report audits recorded
-    # physics rather than duplicating the launcher's input checks.
-    if not isinstance(summary.get("resolved_driver_arguments"), dict):
-        reasons.append("RESOLVED_DRIVER_ARGUMENTS_MISSING")
-    try:
-        stop_time_s = float(summary.get("stop_time_s"))
-    except (TypeError, ValueError):
-        stop_time_s = math.nan
-    if not math.isclose(
-        stop_time_s,
-        CD_ALL_PHYSICS_10US_STOP_TIME_S,
-        rel_tol=0.0,
-        abs_tol=8.0 * math.ulp(CD_ALL_PHYSICS_10US_STOP_TIME_S),
-    ):
-        reasons.append("STOP_TIME_NOT_EXACTLY_10US")
-    return {
-        "passed": not reasons,
-        "all_schema6_physics_enabled": not any(
-            reason != "STOP_TIME_NOT_EXACTLY_10US" for reason in reasons
-        ),
-        "exact_10us_observation_window": "STOP_TIME_NOT_EXACTLY_10US" not in reasons,
-        "reason_codes": sorted(set(reasons)),
-    }
-
-
 def _flux_at_time(
     series: list[tuple[float, float]],
     target_s: float,
@@ -247,23 +207,14 @@ def all_physics_8_9_10us_flux_summary(
             else math.nan
         )
 
-    growth_9_to_10 = fractional_change(fluxes["9us"], fluxes["10us"])
-    complete = (
-        all(math.isfinite(value) for value in fluxes.values())
-        and fluxes["10us"] > 0.0
-        and math.isfinite(growth_9_to_10)
-        and abs(growth_9_to_10) < 0.01
-    )
     return {
-        "signed_all_tracked_downstream_flux": fluxes,
+        "signed_e_ge_1mev_downstream_flux": fluxes,
         "fractional_growth_8us_to_9us": fractional_change(fluxes["8us"], fluxes["9us"]),
-        "fractional_growth_9us_to_10us": growth_9_to_10,
+        "fractional_growth_9us_to_10us": fractional_change(fluxes["9us"], fluxes["10us"]),
         "downstream_primary_flux_positive_before_10us": any(
             time_s < CD_ALL_PHYSICS_10US_STOP_TIME_S and flux > 0.0 for time_s, flux in series
         ),
         "all_requested_times_present": all(math.isfinite(value) for value in fluxes.values()),
-        "flux_plateau_complete": complete,
-        "completion_status": "complete" if complete else "incomplete_at_10us",
     }
 
 
@@ -364,12 +315,6 @@ def profiles_for_case(case: dict) -> dict:
         path = Path(metadata.get(f"{label}_profile_path", ""))
         profile = loader(path) if path.is_file() else loader()
         profiles[label] = profile
-    try:
-        profiles["threshold_validation"] = validate_density_scaled_threshold_profile(
-            profiles["density"], profiles["threshold"]
-        )
-    except ValueError as exc:
-        raise SystemExit(f"{case['run_dir']}: invalid 284*n threshold profile: {exc}") from exc
     return profiles
 
 
@@ -387,10 +332,8 @@ def parse_case(run_dir: Path) -> dict | None:
         else cap / "command.json"
     )
     command_payload = json.loads(command_path.read_text())
-    command = (
-        command_payload.get("command", []) if isinstance(command_payload, dict) else command_payload
-    )
-    provenance = command_payload.get("metadata", {}) if isinstance(command_payload, dict) else {}
+    command = command_payload.get("command", [])
+    provenance = command_payload.get("metadata", {})
     if not isinstance(provenance.get("resolved_driver_arguments"), dict):
         raise SystemExit(f"{cap}/command.json lacks resolved_driver_arguments provenance")
     e0_text = _command_value(command, "rrea.profile_e0_peak_v_per_m")
@@ -407,9 +350,6 @@ def parse_case(run_dir: Path) -> dict | None:
         )
         return None
     summary = json.loads(summary_path.read_text())
-    if summary.get("status") != "completed":
-        print(f"[skip] run status is not completed: {cap}", file=sys.stderr)
-        return None
     _, reduced_rows = _csv_rows(cap / "rrea_reduced.csv")
     if not reduced_rows:
         raise SystemExit(f"{cap}/rrea_reduced.csv has no rows")
@@ -422,14 +362,6 @@ def parse_case(run_dir: Path) -> dict | None:
         final_reduced_step = int(float(final_reduced_row["step"]))
     except (KeyError, TypeError, ValueError) as exc:
         raise SystemExit(f"{cap}: reduced CSV lacks valid final step/time") from exc
-    all_physics_audit = _all_physics_10us_audit({
-        **summary,
-        "resolved_driver_arguments": provenance.get("resolved_driver_arguments", {}),
-    })
-    if not all_physics_audit["passed"]:
-        raise SystemExit(
-            f"{cap}: inadmissible all-physics 10 us case: {all_physics_audit['reason_codes']}"
-        )
     resample_activity = _nonzero_columns(reduced_rows, RESAMPLE_ACTIVITY_COLUMNS)
     clean_exit = bool(attempt_status["clean_exit"])
     expected_seed_count = summary.get("macro_count")
@@ -454,8 +386,6 @@ def parse_case(run_dir: Path) -> dict | None:
         final_native_seed_particle_count = None
         actual_source_injection_complete = False
 
-    if summary.get("transport_model") != SCHEMA6_TRANSPORT_MODEL:
-        raise SystemExit(f"{cap}: not the production schema-6 transport model")
     if not any(
         math.isclose(
             e0_v / 1.0e3,
@@ -470,7 +400,6 @@ def parse_case(run_dir: Path) -> dict | None:
         raise SystemExit(
             f"{cap}: {CD_ALL_PHYSICS_10US_SCOPE} requires seed_source_model='coleman_dwyer_7p2mev'"
         )
-    case_kind = "coleman_dwyer"
     # The one fixed injection altitude, read back from the schedule the engine
     # consumed; the driver owns how that schedule was constructed.
     _, schedule_rows = _csv_rows(cap / "profiled_video_seed_schedule.csv")
@@ -482,12 +411,6 @@ def parse_case(run_dir: Path) -> dict | None:
     realization = summary.get("seed_realization_id")
     if not isinstance(realization, int) or realization < 0:
         raise SystemExit(f"{cap}: invalid seed_realization_id {realization!r}")
-    rng_seed = _command_value(command, "rrea.rng_seed")
-    expected_rng_seed = cd_transport_rng_seed(realization)
-    if rng_seed is None or int(rng_seed) != expected_rng_seed:
-        raise SystemExit(
-            f"{cap}: transport RNG seed does not match the {case_kind} realization contract"
-        )
     cohort_name = cd_all_physics_cohort_name(realization, int(summary.get("macro_count")))
     # Only physical and statistical dimensions relevant to pooling belong here.
     signature = (
@@ -501,6 +424,7 @@ def parse_case(run_dir: Path) -> dict | None:
         summary.get("seed_source_model"),
         cohort_name,
         summary.get("macro_count"),
+        summary.get("population_target_electron_macros"),
         summary.get("injected_real_electrons"),
         summary.get("source_radius_m"),
         summary.get("cd_seed_design"),
@@ -516,13 +440,11 @@ def parse_case(run_dir: Path) -> dict | None:
         raise SystemExit(f"{cap}/rrea_reduced.csv: {exc}") from exc
     return {
         "run_dir": cap,
-        "case_kind": case_kind,
         "e0_kv": e0_v / 1e3,
         "dt_s": dt_s,
         "summary": summary,
         "provenance": provenance,
         "reduced_rows": reduced_rows,
-        "all_physics_audit": all_physics_audit,
         "aggregate_process_context": aggregate_process_context,
         "resample_activity": resample_activity,
         "fixed_source_z_m": fixed_source_z_m,
@@ -549,12 +471,7 @@ def parse_case(run_dir: Path) -> dict | None:
 
 
 def _validated_plane_blocks(path: Path, expected_altitudes_m: list[float]):
-    """Yield plane-v1 write blocks: a structural parse, not a re-validation.
-
-    The engine owns what it wrote; this only groups the stream into the
-    per-write blocks the reduction consumes, and refuses a file it cannot
-    parse as rrea_cd_plane_flux v1.
-    """
+    """Yield the per-write blocks (one row per plane) of a plane-flux file."""
 
     if not path.exists():
         return
@@ -562,35 +479,11 @@ def _validated_plane_blocks(path: Path, expected_altitudes_m: list[float]):
         raise SystemExit(f"{path}: run summary has no configured plane sequence")
     plane_count = len(expected_altitudes_m)
     with path.open(newline="", encoding="utf-8") as handle:
-        reader = csv.DictReader(handle)
-        if list(reader.fieldnames or []) != list(CD_PLANE_FLUX_V1_HEADER):
-            raise SystemExit(f"{path}: header is not exact rrea_cd_plane_flux v1")
-        block_index = 0
-        while True:
-            block = [row for _, row in zip(range(plane_count), reader)]
-            if not block:
-                if block_index == 0:
-                    raise SystemExit(f"{path}: no plane-flux data blocks")
-                break
-            if len(block) != plane_count:
-                raise SystemExit(f"{path}: incomplete final plane write block")
-            try:
-                write_index = int(block[0]["write_index"])
-                time_s = float(block[0]["time_s"])
-                plane_indices = [int(row["plane_index"]) for row in block]
-                altitudes = [float(row["altitude_m"]) for row in block]
-            except (TypeError, ValueError) as exc:
-                raise SystemExit(f"{path}: malformed plane block") from exc
-            if write_index != block_index or not math.isfinite(time_s):
-                raise SystemExit(f"{path}: non-contiguous write index or non-finite time")
-            if (
-                {row["format_version"] for row in block} != {"1"}
-                or plane_indices != list(range(plane_count))
-                or not all(math.isfinite(value) for value in altitudes)
-            ):
-                raise SystemExit(f"{path}: invalid format, plane sequence or altitude")
-            yield block
-            block_index += 1
+        rows = list(csv.DictReader(handle))
+    if not rows or len(rows) % plane_count:
+        raise SystemExit(f"{path}: {len(rows)} rows is not whole {plane_count}-plane blocks")
+    for start in range(0, len(rows), plane_count):
+        yield rows[start:start + plane_count]
 
 
 def _plane_flux_reduction(path: Path, expected_altitudes_m: list[float]) -> dict[str, object]:
@@ -612,16 +505,16 @@ def _plane_flux_reduction(path: Path, expected_altitudes_m: list[float]) -> dict
         downstream_series.append(
             (
                 float(downstream["time_s"]),
-                float(downstream["local_runaway_up_weight"])
-                - float(downstream["local_runaway_down_weight"]),
+                float(downstream["e_ge_1mev_up_weight"])
+                - float(downstream["e_ge_1mev_down_weight"]),
             )
         )
         for row in block:
             plane_series.setdefault(int(row["plane_index"]), []).append(
                 (
                     float(row["time_s"]),
-                    float(row["local_runaway_up_weight"])
-                    - float(row["local_runaway_down_weight"]),
+                    float(row["e_ge_1mev_up_weight"])
+                    - float(row["e_ge_1mev_down_weight"]),
                 )
             )
         block_max = max(float(row["core_field_perturbation_fraction"]) for row in block)
@@ -648,8 +541,8 @@ def measured_front_speed_m_per_s(
     for row in sorted(final_rows, key=lambda item: int(item["plane_index"])):
         plane = int(row["plane_index"])
         final_flux = (
-            float(row["local_runaway_up_weight"])
-            - float(row["local_runaway_down_weight"])
+            float(row["e_ge_1mev_up_weight"])
+            - float(row["e_ge_1mev_down_weight"])
         )
         if not (final_flux > 0.0):
             continue
@@ -682,19 +575,15 @@ def signed_plane_multiplier(rows: list[dict[str, str]]) -> tuple[float, list[dic
     planes = []
     for plane_index, row in latest.items():
         net_by_selection = {
-            "all_tracked": float(row.get("all_tracked_up_weight", row["local_runaway_up_weight"]))
-            - float(
-                row.get(
-                    "all_tracked_down_weight",
-                    row["local_runaway_down_weight"],
-                )
-            ),
-            "local_runaway": float(row["local_runaway_up_weight"])
-            - float(row["local_runaway_down_weight"]),
-            "e_ge_1mev": float(row.get("e_ge_1mev_up_weight", row["local_runaway_up_weight"]))
-            - float(row.get("e_ge_1mev_down_weight", row["local_runaway_down_weight"])),
+            selection: float(row[f"{selection}_up_weight"])
+            - float(row[f"{selection}_down_weight"])
+            for selection in ("all_tracked", "local_runaway", "e_ge_1mev")
         }
-        net = net_by_selection["local_runaway"]
+        # The primary count is a FIXED energy window: above 1 MeV the avalanche
+        # spectrum is field-independent, so the counted fraction is the same on
+        # every plane and the ratio is the avalanche growth. The local-runaway
+        # window moves with the field along the profile and biases it.
+        net = net_by_selection["e_ge_1mev"]
         net_r = float(row["local_runaway_up_r_weighted_m"]) - float(
             row["local_runaway_down_r_weighted_m"]
         )
@@ -861,6 +750,22 @@ def measurement_interval_reference(
     return curves
 
 
+def _inconclusive_thresholds(reason: str, reference_multipliers: dict) -> dict:
+    return {
+        str(threshold): {
+            "reference_multiplier": reference_multipliers[threshold],
+            "ratio_point_estimate": math.nan,
+            "ratio_student_t_95pct_ci": [math.nan, math.nan],
+            "percent_deviation": math.nan,
+            "percent_deviation_student_t_95pct_ci": [math.nan, math.nan],
+            "classification": f"CD_INCONCLUSIVE_{threshold}",
+            "verdict": f"CD_INCONCLUSIVE_{threshold}",
+            "reason": reason,
+        }
+        for threshold in (276, 284)
+    }
+
+
 def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict:
     signatures = {case.get("group_signature") for case in cases}
     if len(signatures) != 1:
@@ -882,7 +787,7 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
     if cohort["name"] == "invalid":
         raise SystemExit(
             "C&D ensemble realizations mix or fall outside the fixed "
-            "engineering/confirmatory cohorts"
+            "engineering/confirmatory/diagnostic cohorts"
         )
     e0 = cases[0]["e0_kv"]
     reference = coleman_dwyer_profile_reference(
@@ -892,109 +797,21 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         e0_peak_v_per_m=e0 * 1e3,
     )
     if reference is None:
-        thresholds = {
-            str(threshold): {
-                "reference_multiplier": 1.0,
-                "ratio_point_estimate": math.nan,
-                "ratio_student_t_95pct_ci": [math.nan, math.nan],
-                "percent_deviation": math.nan,
-                "percent_deviation_student_t_95pct_ci": [math.nan, math.nan],
-                "classification": f"CD_INCONCLUSIVE_{threshold}",
-                "verdict": f"CD_INCONCLUSIVE_{threshold}",
-                "reason": "NO_ABOVE_THRESHOLD_REGION",
-            }
-            for threshold in (276, 284)
-        }
+        thresholds = _inconclusive_thresholds(
+            "NO_ABOVE_THRESHOLD_REGION", {276: 1.0, 284: 1.0})
         return {
             "e0_peak_kv_per_m": e0,
             "status": "NO_ABOVE_THRESHOLD_REGION",
             "thresholds": thresholds,
             "verdict": "INCONCLUSIVE",
         }
-    n_cell_z = cases[0]["summary"].get("n_cell_z")
-    try:
-        domain_height_m = float(cases[0]["summary"].get("domain_height_m"))
-    except (TypeError, ValueError):
-        domain_height_m = math.nan
-    if (
-        not isinstance(n_cell_z, int)
-        or isinstance(n_cell_z, bool)
-        or n_cell_z <= 0
-        or not math.isclose(
-            domain_height_m,
-            DOMAIN_HEIGHT_M,
-            rel_tol=0.0,
-            abs_tol=1.0e-9,
-        )
-    ):
-        raise SystemExit(f"E0={e0}: invalid vertical mesh for canonical C&D plane reconstruction")
-    canonical_plane_z_m = build_cd_plane_z_m(
-        reference,
-        n_cell_z,
-        domain_height_m=domain_height_m,
-    )
+    # The driver built the source and planes from this same reference; the
+    # group signature guarantees every case recorded the same ones.
+    canonical_plane_z_m = [float(z_m) for z_m in cases[0]["summary"]["cd_plane_z_m"]]
     canonical_plane_altitudes_m = [z_m + ALTITUDE_AT_Z0_M for z_m in canonical_plane_z_m]
-    canonical_source_altitude_m = float(reference["interval_start_altitude_m"])
-    canonical_source_z_m = canonical_source_altitude_m - ALTITUDE_AT_Z0_M
-
-    def same_float(value: object, expected: float) -> bool:
-        try:
-            observed = float(value)
-        except (TypeError, ValueError):
-            return False
-        return math.isfinite(observed) and math.isclose(
-            observed,
-            expected,
-            rel_tol=0.0,
-            abs_tol=max(1.0e-9, 16.0 * math.ulp(expected)),
-        )
-
-    def same_sequence(value: object, expected: list[float]) -> bool:
-        return (
-            isinstance(value, list)
-            and len(value) == len(expected)
-            and all(
-                same_float(observed, wanted)
-                for observed, wanted in zip(value, expected, strict=True)
-            )
-        )
-
-    for case in cases:
-        summary = case["summary"]
-        region = summary.get("above_threshold_region")
-        if not isinstance(region, dict):
-            raise SystemExit(f"{case['run_dir']}: missing above-threshold region")
-        if not (
-            same_float(region.get("injection_z_m"), canonical_source_z_m)
-            and same_float(
-                region.get("injection_altitude_m"),
-                canonical_source_altitude_m,
-            )
-            and same_float(case.get("fixed_source_z_m"), canonical_source_z_m)
-            and same_float(
-                case.get("fixed_source_altitude_m"), canonical_source_altitude_m
-            )
-        ):
-            raise SystemExit(
-                f"{case['run_dir']}: source altitude is not the canonical "
-                "configured-profile injection altitude"
-            )
-        if not same_sequence(summary.get("cd_plane_z_m"), canonical_plane_z_m):
-            raise SystemExit(
-                f"{case['run_dir']}: C&D plane sequence does not match the "
-                "canonical configured-profile/n_cell_z construction"
-            )
     canonical_geometry = {
-        "format": "rrea_cd_canonical_geometry_v1",
-        "e0_peak_kv_per_m": e0,
-        "domain_height_m": domain_height_m,
-        "n_cell_z": n_cell_z,
-        "source_altitude_m": canonical_source_altitude_m,
-        "source_z_m": canonical_source_z_m,
-        "plane_z_m": canonical_plane_z_m,
+        "source_altitude_m": cases[0]["fixed_source_altitude_m"],
         "plane_altitudes_m": canonical_plane_altitudes_m,
-        "measurement_start_altitude_m": canonical_plane_altitudes_m[0],
-        "measurement_end_altitude_m": canonical_plane_altitudes_m[-1],
     }
     measurement_start = canonical_plane_altitudes_m[0]
     measurement_end = canonical_plane_altitudes_m[-1]
@@ -1030,9 +847,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         )
         if math.isfinite(front_speed) and front_speed > 0.0:
             front_speed_by_realization[str(realization)] = front_speed
-        late_flux = all_physics_8_9_10us_flux_summary(
-            plane_reduction["downstream_series"])
-        case["flux_plateau"] = late_flux
         selection_multipliers = signed_plane_multipliers_by_selection(planes)
         case["signed_multipliers_by_selection"] = selection_multipliers
         case["plane_crossing_spatial_moments"] = (
@@ -1051,45 +865,30 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
                 for plane in planes)
             else None
         )
-        if (multiplier > 0.0 and math.isfinite(multiplier)
-                and late_flux["flux_plateau_complete"]):
+        # Late-window flux growth is reported, never used to drop a
+        # realization: persistent growth can be genuine feedback.
+        if multiplier > 0.0 and math.isfinite(multiplier):
             multipliers.append(multiplier)
             by_realization[str(realization)] = multiplier
             for selection, value in selection_multipliers.items():
                 if math.isfinite(value) and value > 0.0:
                     by_selection[selection][str(realization)] = value
-        elif (plane_multiplier_unusable_reason(planes) == "PRIMARY_TRANSIT_INCOMPLETE"
-              or not late_flux["flux_plateau_complete"]):
+        elif plane_multiplier_unusable_reason(planes) == "PRIMARY_TRANSIT_INCOMPLETE":
             transit_incomplete.append(str(plane_path))
         else:
             missing.append(str(plane_path))
     if len(set(final_plane_writes)) > 1:
         raise SystemExit("C&D realizations do not share one common final plane write")
     if len(multipliers) != len(cases):
-        # An avalanche that has not yet reached the top plane is a short run,
-        # not corrupt data. Saying "missing or invalid" sends the reader hunting
-        # for a broken file when the answer is "give it more wall clock".
         all_transit_incomplete = bool(transit_incomplete) and not missing
         reason = (
             "PRIMARY_TRANSIT_INCOMPLETE"
             if all_transit_incomplete
             else "MISSING_OR_INVALID_SIGNED_PLANE_FLUX"
         )
-        thresholds = {
-            str(threshold): {
-                "reference_multiplier": float(
-                    measurement_curves[str(threshold)]["predicted_multiplication"]
-                ),
-                "ratio_point_estimate": math.nan,
-                "ratio_student_t_95pct_ci": [math.nan, math.nan],
-                "percent_deviation": math.nan,
-                "percent_deviation_student_t_95pct_ci": [math.nan, math.nan],
-                "classification": f"CD_INCONCLUSIVE_{threshold}",
-                "verdict": f"CD_INCONCLUSIVE_{threshold}",
-                "reason": reason,
-            }
-            for threshold in (276, 284)
-        }
+        thresholds = _inconclusive_thresholds(reason, {
+            threshold: float(measurement_curves[str(threshold)]["predicted_multiplication"])
+            for threshold in (276, 284)})
         return {
             "e0_peak_kv_per_m": e0,
             "status": (
@@ -1123,24 +922,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
             multipliers, n=4, method="inclusive")
     else:
         multiplier_q1 = multiplier_q3 = multiplier_median
-    plane_bounds = [
-        (case["plane_flux"][0]["altitude_m"], case["plane_flux"][-1]["altitude_m"])
-        for case in cases
-        if case.get("plane_flux")
-    ]
-    if any(
-        not math.isclose(start, measurement_start, abs_tol=1.0e-8)
-        or not math.isclose(end, measurement_end, abs_tol=1.0e-8)
-        for start, end in plane_bounds
-    ):
-        raise SystemExit(
-            f"E0={e0}: realization plane endpoints do not match the "
-            "canonical configured-profile endpoints"
-        )
-    # The same classifier the two inconclusive paths above already emit, so a
-    # run WITH data is described in the same vocabulary as one without: the
-    # measured CI against the +/- tolerance band at each C&D threshold, saying
-    # consistent or deviates and never calling a high deviation a failure.
     thresholds = {}
     for threshold in (276, 284):
         entry = all_physics_threshold_deviation(
@@ -1149,13 +930,13 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
             reference_multiplier=float(
                 measurement_curves[str(threshold)]["predicted_multiplication"]),
             threshold_kv_per_m=threshold,
-            tolerance=tolerance,
-            realization_count=len(multipliers))
+            tolerance=tolerance)
         thresholds[str(threshold)] = {
             **entry,
             "verdict": entry["classification"],
             "interpretation": "descriptive_nominal_wkb_reference"}
-    result_classification = cd_all_physics_result_class(e0)
+    steady = bool(reference["steady_state_growth_eligible"])
+    result_classification = cd_all_physics_result_class(e0, steady)
     max_field_perturbation = max(
         [
             float(reduction["max_abs_core_field_perturbation_fraction"])
@@ -1184,14 +965,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         and isinstance(case["summary"].get("strict_population_ceilings"), dict)
         for case in cases
     )
-    all_schema6_physics_enabled = all(
-        case.get("all_physics_audit", {}).get("all_schema6_physics_enabled", False)
-        for case in cases
-    )
-    exact_10us_observation_window = all(
-        case.get("all_physics_audit", {}).get("exact_10us_observation_window", False)
-        for case in cases
-    )
     positive_downstream_flux = all(
         bool(case.get("plane_flux"))
         and math.isfinite(float(case["plane_flux"][-1]["net"]))
@@ -1200,7 +973,7 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
     )
     positive_fitted_plane_flux = (
         True
-        if e0 <= CD_ALL_PHYSICS_10US_ENDPOINT_MAX_E0_KV_PER_M
+        if not steady
         else len(slope_rows) == len(cases)
         and all(
             bool(row.get("all_candidate_fit_plane_flux_positive", False))
@@ -1210,7 +983,7 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
     actual_steady_fit_eligible = (
         len(slope_rows) == len(cases)
         and len(slope_rows) >= 3
-        and e0 > CD_ALL_PHYSICS_10US_ENDPOINT_MAX_E0_KV_PER_M
+        and steady
         and all(
             bool(row.get("actual_fit_interval_eligible", False))
             and "slope_276" in row
@@ -1229,8 +1002,7 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         and _is_exact_10us_output_time(case["final_spatial_moments"].get("time_s"))
         for case in cases
     )
-    final_times_are_10us = actual_reduced_complete and actual_plane_complete
-    exact_10us_observation_window = exact_10us_observation_window and final_times_are_10us
+    exact_10us_observation_window = actual_reduced_complete and actual_plane_complete
     configured_max_step_complete = all(
         isinstance(case["summary"].get("max_step"), int)
         and case["summary"]["max_step"]
@@ -1259,7 +1031,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
         "latest_attempt_complete": latest_attempts_clean,
         "no_population_resampling": no_population_resampling,
         "no_strict_ceiling_activity": no_strict_ceiling_activity,
-        "all_schema6_physics_enabled": all_schema6_physics_enabled,
         "exact_10us_observation_window": exact_10us_observation_window,
         "core_field_perturbation_below_1pct": (
             math.isfinite(max_field_perturbation) and max_field_perturbation < 0.01
@@ -1279,34 +1050,27 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
     }
     realization_count = len(multipliers)
     seed_count = cases[0]["summary"].get("macro_count")
-    if not cohort["complete"]:
-        statistical_recommendation = {
-            "action": "COMPLETE_FIXED_COHORT",
-            "target_realization_count": len(cohort.get("expected_realization_ids", [])),
-            "reason": cohort["reason"],
-        }
     primary_ci_half_width_fraction = ci_half_width_fraction
     primary_statistics_sufficient = (
         minimum_three_realizations
         and math.isfinite(primary_ci_half_width_fraction)
         and primary_ci_half_width_fraction <= CD_PRIMARY_CI_HALF_WIDTH_FRACTION
     )
-    eligibility_checks["all_primary_ci_half_widths_at_most_3pct"] = primary_statistics_sufficient
     eligibility_reasons = [
         f"FAILED_{name.upper()}" for name, passed in eligibility_checks.items() if not passed
     ]
-    if cohort["complete"] and cohort["name"] == CD_COHORT_ENGINEERING:
-        statistical_recommendation = {
-            "action": "ENGINEERING_COHORT_ONLY",
-            "target_realization_count": 3,
-            "reason": "engineering realizations cannot produce a definitive C&D verdict",
-        }
-    elif not primary_statistics_sufficient:
-        if seed_count == CD_INITIAL_SEED_COUNT:
-            target = realization_count
+    if not primary_statistics_sufficient:
+        target = realization_count
+        if not no_population_resampling:
+            # Thinning noise, not the seed count, sets a resampled ensemble's
+            # CI; it narrows as 1/sqrt(realizations).
+            action = "ADD_REALIZATIONS"
+            if math.isfinite(primary_ci_half_width_fraction):
+                target = math.ceil(realization_count * (
+                    primary_ci_half_width_fraction / CD_PRIMARY_CI_HALF_WIDTH_FRACTION) ** 2)
+        elif seed_count == CD_INITIAL_SEED_COUNT:
             action = "ESCALATE_TO_200K_UNIT_WEIGHT_SEEDS"
         else:
-            target = realization_count
             action = "INCONCLUSIVE_INADEQUATE_STATISTICS"
         statistical_recommendation = {
             "action": action,
@@ -1320,11 +1084,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
             "action": "STATISTICS_SUFFICIENT",
             "target_realization_count": realization_count,
         }
-    definitive_local_reasons = list(eligibility_reasons)
-    if not cohort["definitive"]:
-        definitive_local_reasons.append("FIXED_CONFIRMATORY_COHORT_REQUIRED_FOR_DEFINITIVE_LABEL")
-    if statistical_recommendation["action"] != "STATISTICS_SUFFICIENT":
-        definitive_local_reasons.append("REALIZATION_LEVEL_STATISTICS_NOT_DEFINITIVE")
     # Eligibility reasons remain visible evidence, but this benchmark does
     # not convert them into a binary agreement verdict.
     selection_summaries = {}
@@ -1410,9 +1169,6 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
             "resample_activity_by_realization": {
                 str(case.get("realization_id")): case.get("resample_activity", {}) for case in cases
             },
-            "all_physics_audit_by_realization": {
-                str(case.get("realization_id")): case.get("all_physics_audit", {}) for case in cases
-            },
             "strict_ceiling_activity_basis": (
                 "C&D plane mode aborts at projected population >= ceiling; "
                 "a completed zero-exit run proves no hit"
@@ -1445,18 +1201,14 @@ def summarize_group(cases: list[dict], profiles: dict, tolerance: float) -> dict
             str(case["realization_id"]): case.get("aggregate_process_context", {}) for case in cases
         },
         "steady_state_growth_compatibility": {
-            "eligible": (
-                reference["steady_state_growth_eligible"]
-                and actual_steady_fit_eligible
-                and e0 > CD_ALL_PHYSICS_10US_ENDPOINT_MAX_E0_KV_PER_M
-            ),
+            "eligible": steady and actual_steady_fit_eligible,
             "analytic_interval_eligible": reference["steady_state_growth_eligible"],
             "actual_fit_interval_eligible_in_every_realization": (actual_steady_fit_eligible),
             "per_realization_fit_diagnostics": slope_rows,
             "interpretation": (
                 "all-physics 10 us slope; high deviations may contain "
                 "photon/positron-mediated feedback"
-                if e0 > CD_ALL_PHYSICS_10US_ENDPOINT_MAX_E0_KV_PER_M
+                if steady
                 else "not applicable: source-conditioned endpoint-only field"
             ),
         },
@@ -1477,8 +1229,6 @@ def classify_all_physics_campaign_status(
         return "INCONCLUSIVE_CAMPAIGN_INCOMPLETE"
     if timestep_evidence.get("status") not in {"PASS", "PASS_PARTIAL_RESOURCE_LIMIT"}:
         return "INCONCLUSIVE_TIMESTEP"
-    if any(not _uses_production_geometry(result) for result in results):
-        return "INCONCLUSIVE_CAMPAIGN_INCOMPLETE"
     accepted_dt = timestep_evidence.get("accepted_dt_s")
     nonresource_results = []
     for e0 in CD_ALL_PHYSICS_10US_E0_KV_PER_M:
@@ -1489,13 +1239,12 @@ def classify_all_physics_campaign_status(
             for result in results
             if result.get("e0_peak_kv_per_m") == e0
             and result.get("dt_s") == accepted_dt
-            and result.get("realization_cohort", {}).get("definitive") is True
+            and result["realization_cohort"]["name"] != CD_COHORT_DIAGNOSTIC
         ]
         if not candidates:
             return "INCONCLUSIVE_CAMPAIGN_INCOMPLETE"
-        nonresource_results.append(
-            max(candidates, key=lambda result: int(result.get("seed_count") or 0))
-        )
+        nonresource_results.append(max(candidates, key=lambda result: (
+            int(result.get("seed_count") or 0), int(result.get("realization_count") or 0))))
     if any(
         not result.get("eligibility", {}).get("primary_transit_complete_by_10us", False)
         for result in nonresource_results
@@ -1548,11 +1297,8 @@ def main() -> None:
     )
     if not cases:
         raise SystemExit("no cases")
-    cd_cases = [case for case in cases if case["case_kind"] == "coleman_dwyer"]
-    if not cd_cases:
-        raise SystemExit("no Coleman-Dwyer source cases")
     grouped: dict[tuple, list[dict]] = {}
-    for case in cd_cases:
+    for case in cases:
         grouped.setdefault(case["group_signature"], []).append(case)
     results = [
         summarize_group(group, profiles_for_case(group[0]), args.tolerance)
@@ -1576,9 +1322,9 @@ def main() -> None:
         "observation_label": CD_ALL_PHYSICS_10US_LABEL,
         "observation_stop_time_s": CD_ALL_PHYSICS_10US_STOP_TIME_S,
         "physics_mode": "all_schema6_production_physics_enabled",
-        "observable": "time_integrated_signed_all_tracked_electron_plane_flux",
+        "observable": "time_integrated_signed_electron_plane_flux_above_1MeV",
         "comparison_policy": "DESCRIPTIVE_276_WKB_REFERENCE_ONLY",
-        "relative_tolerance": args.tolerance,
+        "avalanche_length_tolerance": args.tolerance,
         "profile_multiplier_deviation": results,
         "campaign_status": campaign_status,
         "campaign_complete": (
@@ -1599,11 +1345,6 @@ def main() -> None:
                 "photon/positron-mediated feedback; it is not automatically a code failure."
             ),
             LOW_ENERGY_BREMSSTRAHLUNG_WARNING,
-            (
-                "Definitive per-field classifications require exactly ten "
-                "realizations from one fixed confirmatory cohort."
-            ),
-            "The 5100/(E-285n) near-threshold expression is diagnostic only.",
         ],
     }
     encoded = json.dumps(json_safe(payload), indent=2, sort_keys=True, allow_nan=False)

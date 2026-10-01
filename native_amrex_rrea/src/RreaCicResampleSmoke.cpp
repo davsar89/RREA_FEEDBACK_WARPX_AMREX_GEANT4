@@ -287,7 +287,7 @@ auto deterministic_global_plan(
     std::size_t target)
 {
     return rrea::RreaPlanGlobalCicThinning<double>(
-        particles, target, 4, 0x656c656374726f6eULL,
+        particles, target, 0x656c656374726f6eULL,
         [](std::uint64_t group, std::size_t reduction) {
             double const value = std::fmod(
                 0.2718281828459045
@@ -314,38 +314,31 @@ void exercise_global_candidate_capacity_and_floor()
     auto five = std::vector<rrea::RreaGlobalCicParticle>(
         particles.begin(), particles.begin() + 5);
     five.back().candidate = true;
-    // A lower-key singleton has zero capacity. It must be skipped, not
-    // mistaken for a failed reduction before the thinnable mixed group.
-    five.insert(five.begin(), rrea::RreaGlobalCicParticle{
-        0, 0, 0, 0, 999U, 0.5, 0.5, 1.0, false});
-    auto const candidate_plan = deterministic_global_plan(five, 5);
+    auto const candidate_plan = deterministic_global_plan(five, 4);
     require(candidate_plan.valid() && candidate_plan.capacity == 1
-            && candidate_plan.geometric_floor == 5
+            && candidate_plan.geometric_floor == 4
             && candidate_plan.removed >= 1,
         "global survivor-plus-candidate support did not expose its true capacity");
-    auto const mixed_support = std::find_if(
-        candidate_plan.supports.begin(), candidate_plan.supports.end(),
-        [](auto const& support) {
-            return support.support_r == 17 && support.support_z == -4;
-        });
-    require(mixed_support != candidate_plan.supports.end()
-            && mixed_support->owner_rank == rrea::RreaGlobalCicSupportOwner(
-                17, -4, 4, 0x656c656374726f6eULL),
-        "global CIC support owner was not deterministic");
 
-    std::vector<rrea::RreaGlobalCicParticle> floors{
+    // The geometric floor is the rank of the support's CIC columns: coincident
+    // particles span one column, five generic ones span all four.
+    std::vector<rrea::RreaGlobalCicParticle> coincident{
         {1, 2, 0, 0, 1, 0.5, 0.5, 1.0, false},
         {1, 2, 0, 1, 2, 0.5, 0.5, 2.0, true},
-        {1, 2, 0, 2, 3, 0.5, 0.5, 3.0, false},
+        {1, 2, 0, 2, 3, 0.5, 0.5, 3.0, false}};
+    std::vector<rrea::RreaGlobalCicParticle> generic{
         {8, 9, 0, 0, 4, 0.1, 0.2, 1.0, false},
         {8, 9, 0, 1, 5, 0.7, 0.1, 1.0, false},
         {8, 9, 0, 2, 6, 0.2, 0.8, 1.0, false},
         {8, 9, 0, 3, 7, 0.9, 0.7, 1.0, false},
         {8, 9, 0, 0, 8, 0.4, 0.3, 1.0, true}};
-    auto const floor_plan = deterministic_global_plan(floors, floors.size());
-    require(floor_plan.valid() && floor_plan.geometric_floor == 5
-            && floor_plan.capacity == 3,
-        "global CIC geometric floor did not equal the sum of support ranks");
+    auto const coincident_plan = deterministic_global_plan(coincident, 3);
+    auto const generic_plan = deterministic_global_plan(generic, 5);
+    require(coincident_plan.valid() && coincident_plan.geometric_floor == 1
+            && coincident_plan.capacity == 2
+            && generic_plan.valid() && generic_plan.geometric_floor == 4
+            && generic_plan.capacity == 1,
+        "global CIC geometric floor did not equal the support rank");
 }
 
 void exercise_decomposition_invariance_and_atomic_rejection()
@@ -373,7 +366,7 @@ void exercise_decomposition_invariance_and_atomic_rejection()
 
     auto const unchanged = first;
     auto const rejected = rrea::RreaPlanGlobalCicThinning<double>(
-        first, 7, 4, 99,
+        first, 7, 99,
         [](std::uint64_t, std::size_t) { return 0.0; });
     require(!rejected.valid() && rejected.updates.empty(),
         "invalid global CIC draw did not reject the complete plan atomically");

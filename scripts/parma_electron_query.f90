@@ -1,6 +1,6 @@
 ! parma_electron_query: thin batch evaluator for the PARMA cosmic-ray model.
 !
-! Physics owner: scripts/rrea_parma_source.py (column-normalized RREA seed
+! Physics owner: scripts/rrea_parma_source.py (CSDA birth-rate RREA seed
 ! source).  This program only evaluates the upstream PARMA parametrization on
 ! grids supplied by Python via stdin; it owns no quadrature, normalization,
 ! or RREA geometry.  Link against the vendored rrea_parma_upstream/
@@ -19,11 +19,12 @@
 ! Fixed model state (deliberate; do not read the clock):
 !   solar reference 2019-05-27 -- the most recent valid daily W-index in the
 !   bundled tables, and the state behind the recorded upstream anchor fluxes;
-!   local geometry parameter g = 0.15; US Standard 1976 atmosphere;
-!   spectral IDs 31 electron and 32 positron (getSpec), angular class 5
-!   'elepos' (one shared e-/e+ law).
+!   local geometry parameter g = 0.15; spectral IDs 31 electron and 32
+!   positron (getSpec), angular class 5 'elepos' (one shared e-/e+ law).
+!   Atmospheric depth is an INPUT: Python integrates the simulation's own
+!   density profile, so the flux is evaluated at the column the run has.
 !
-! stdin (list-directed):  lat lon / nz / alt_km(nz) / ne / e_mev(ne) /
+! stdin (list-directed):  lat lon / nz / depth_g_cm2(nz) / ne / e_mev(ne) /
 !                         nea / ea_mev(nea) / nmu / mu(nmu)
 ! stdout: PARMA_QUERY_V2 header, SOLAR/RIGIDITY_GV lines, then DEPTH_G_CM2,
 !         SPEC31 and SPEC32 (z-major) and ANG (z, then energy, then mu)
@@ -47,14 +48,6 @@ program parma_electron_query
          real(real64) :: value
       end function getr
 
-      function getd_model(altitude, latitude, model, status_code) result(value)
-         import real64
-         real(real64), intent(in) :: altitude, latitude
-         integer, intent(in) :: model
-         integer, intent(out) :: status_code
-         real(real64) :: value
-      end function getd_model
-
       function getSpec(particle_id, solar_index, cutoff_rigidity, atmospheric_depth, energy, g) result(value)
          import real64
          integer, intent(in) :: particle_id
@@ -74,19 +67,21 @@ program parma_electron_query
    integer, parameter :: electron_particle_id = 31
    integer, parameter :: positron_particle_id = 32
    integer, parameter :: angular_particle_class = 5
-   integer, parameter :: atmosphere_us76 = 0
    real(real64), parameter :: geometry = 0.15_real64
 
-   integer :: solar_status, depth_status, nz, ne, nea, nmu, iz, ie, imu, isp
+   integer :: solar_status, nz, ne, nea, nmu, iz, ie, imu, isp
    integer :: species_id
    real(real64) :: lat, lon, solar_w, rigidity, value
-   real(real64), allocatable :: alt_km(:), energy_mev(:), ang_energy_mev(:), mu(:), depth(:)
+   real(real64), allocatable :: energy_mev(:), ang_energy_mev(:), mu(:), depth(:)
 
    read (*, *) lat, lon
    read (*, *) nz
    if (nz < 2) call fail('need at least two altitude nodes')
-   allocate (alt_km(nz), depth(nz))
-   read (*, *) alt_km
+   allocate (depth(nz))
+   read (*, *) depth
+   if (.not. all(ieee_is_finite(depth)) .or. any(depth <= 0.0_real64)) then
+      call fail('atmospheric depths must be finite and positive')
+   end if
    read (*, *) ne
    if (ne < 2) call fail('need at least two spectral energy nodes')
    allocate (energy_mev(ne))
@@ -108,12 +103,6 @@ program parma_electron_query
    if (.not. ieee_is_finite(rigidity) .or. rigidity < 0.0_real64) then
       call fail('cut-off rigidity calculation failed for the requested location')
    end if
-   do iz = 1, nz
-      depth(iz) = getd_model(alt_km(iz), lat, atmosphere_us76, depth_status)
-      if (depth_status /= 0 .or. .not. ieee_is_finite(depth(iz)) .or. depth(iz) <= 0.0_real64) then
-         call fail('atmospheric-depth calculation failed for a requested altitude')
-      end if
-   end do
 
    write (output_unit, '(A)') 'PARMA_QUERY_V2'
    write (output_unit, '(A,I0,1X,I0,1X,I0,1X,ES25.17E3,1X,I0)') &

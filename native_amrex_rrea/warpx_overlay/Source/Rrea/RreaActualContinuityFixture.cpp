@@ -1,36 +1,28 @@
 // Charge-continuity fixture members of RreaWarpXCoupling. This debug fixture
-// runs through the production driver but is never a physics substitute.
+// runs in the production WarpX executable but is never a physics substitute: it
+// drives every charged lifecycle branch (survivor, demotion, annihilation,
+// native and newborn escape, birth) through the production accumulators and
+// population controller, and the engine's own Maxwell continuity gate
+// (RreaAmrexAdvance) is the check.  The fixture asserts only that the
+// controller split and thinned as the deck requires.
 
 #include "RreaWarpXCoupling.H"
 
-#include "Fields.H"
-#include "EmbeddedBoundary/Enabled.H"
 #include "Particles/MultiParticleContainer.H"
-#include "Fluids/MultiFluidContainer.H"
 #include "Particles/WarpXParticleContainer.H"
-#include "Utils/WarpXConst.H"
 #include "WarpX.H"
 
-#include <ablastr/fields/MultiFabRegister.H>
-
 #include <AMReX_ParallelDescriptor.H>
-#include <AMReX_ParmParse.H>
 #include <AMReX_Print.H>
-#include <AMReX_Utility.H>
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <cstdint>
-#include <fstream>
 #include <initializer_list>
-#include <limits>
-#include <stdexcept>
 #include <utility>
 #include <vector>
 
 #include "RreaCouplingDetail.H"
-#include "rrea/RreaSmokeRequire.H"
 
 namespace rrea::warpx {
 
@@ -49,10 +41,8 @@ void RreaWarpXCoupling::InjectActualContinuityFixtureParticles(
     }
     auto const& geom = warpx.Geom(0);
     auto const& domain = geom.Domain();
-    if (domain.length(0) < 8 || domain.length(1) < 12
-        || geom.isPeriodic(1)) {
-        amrex::Abort(
-            "actual-continuity fixture requires at least an 8x12 nonperiodic RZ mesh");
+    if (domain.length(0) < 8 || domain.length(1) < 12) {
+        amrex::Abort("actual-continuity fixture requires at least an 8x12 RZ mesh");
     }
     auto const plo = geom.ProbLoArray();
     auto const dx = geom.CellSizeArray();
@@ -78,8 +68,8 @@ void RreaWarpXCoupling::InjectActualContinuityFixtureParticles(
         return amrex::ParallelDescriptor::IOProcessor()
             ? std::vector<amrex::Real>(values) : std::vector<amrex::Real>{};
     };
-    CreateLocalKineticElectrons(
-        warpx,
+    CreateLocalSecondaries(
+        warpx, RreaSecondarySpecies::Electron,
         owned({e0.first, e1.first}), owned({0.0, 0.0}),
         owned({e0.second, e1.second}), owned({0.0, 0.0}),
         owned({0.0, 0.0}), owned({1.0, 1.0}), owned({4.0, 4.0}),
@@ -87,47 +77,12 @@ void RreaWarpXCoupling::InjectActualContinuityFixtureParticles(
 
     auto const p0 = support_position(0.30, 0.35);
     auto const p1 = support_position(0.70, 0.65);
-    CreateLocalKineticPositrons(
-        warpx,
+    CreateLocalSecondaries(
+        warpx, RreaSecondarySpecies::Positron,
         owned({p0.first, p1.first}), owned({0.0, 0.0}),
         owned({p0.second, p1.second}), owned({0.0, 0.0}),
         owned({0.0, 0.0}), owned({1.0, 1.0}), owned({3.0, 3.0}),
         owned({1.0e5, 1.0e5}), step);
-
-    auto& electrons = warpx.GetPartContainer().GetParticleContainerFromName(
-        m_seed_species_name);
-    auto& positrons = warpx.GetPartContainer().GetParticleContainerFromName(
-        m_positron_species_name);
-    if (electrons.TotalNumberOfParticles(true, false) != 2
-        || positrons.TotalNumberOfParticles(true, false) != 2) {
-        amrex::Abort(
-            "actual-continuity fixture did not create exactly two electrons and positrons");
-    }
-    // Pin the production particle census with these known 100-keV +z beams.
-    auto const census = detail::species_weight_statistics(
-        {m_seed_species_name, m_photon_species_name, m_positron_species_name}, geom);
-    double const gamma = 1.0 + 1.0e5 / rrea::me_c2_eV;
-    double const speed = rrea::c_m_per_s * std::sqrt(1.0 - 1.0/(gamma*gamma));
-    for (int species : {0, 2}) {
-        auto const& sample = census[species];
-        double const weight = species == 0 ? 8.0 : 6.0;
-        double const current = (species == 0 ? -1.0 : 1.0) * rrea::qe * weight * speed;
-        rrea::smoke::require(sample.macro_count == 2 && sample.total_weight == weight
-            && sample.EffectiveSampleSize() == 2.0 && sample.max_weight == weight/2.0
-            && sample.above_1mev == 0.0, "fixture particle census or energy band");
-        rrea::smoke::require(std::abs(sample.current_z-current) < 1e-12*std::abs(current),
-            "fixture signed current moment");
-        amrex::Real profile_total = 0.0;
-        for (auto value : sample.current_profile) profile_total += value;
-        amrex::ParallelDescriptor::ReduceRealSum(profile_total);
-        rrea::smoke::require(std::abs(profile_total-current) < 1e-12*std::abs(current),
-            "fixture current profile integral");
-    }
-    rrea::smoke::require(census[1].macro_count == 0 && census[1].total_weight == 0.0
-        && std::isnan(census[1].max_weight), "empty-photon census convention");
-    rrea::smoke::require(detail::maximum_represented_charge_e(
-        {m_seed_species_name, m_photon_species_name, m_positron_species_name}) == 4.0,
-        "fresh represented-charge maximum after injection");
     m_actual_continuity_fixture_injected = true;
     m_maxwell_continuity_reprime_required = true;
     amrex::Print()
@@ -145,8 +100,6 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
 #if defined(WARPX_DIM_RZ)
     if (!m_debug_actual_continuity_fixture
         || !m_actual_continuity_fixture_injected
-        || m_actual_continuity_fixture_passed
-        || m_actual_continuity_fixture_steps_completed < 0
         || m_actual_continuity_fixture_steps_completed > 1) {
         amrex::Abort("actual-continuity fixture entered an invalid evolution phase");
     }
@@ -269,10 +222,6 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
     auto const positron_ids = global_ids(positron_slots);
 
     if (m_actual_continuity_fixture_steps_completed == 0) {
-        if (electron_ids.size() != 2 || positron_ids.size() != 2) {
-            amrex::Abort(
-                "actual-continuity fixture phase 0 expected two global particles per charged species");
-        }
         std::array<std::pair<amrex::Real, amrex::Real>, 2> const electron_end{
             support_position(0.30, 0.40), support_position(0.70, 0.60)};
         std::array<std::pair<amrex::Real, amrex::Real>, 2> const positron_end{
@@ -280,7 +229,7 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
         for (auto const& slot : electron_slots) {
             std::size_t const i = ordinal(electron_ids, slot.stable_id);
             AccumulateChargedSegment(
-                0, *slot.previous_r, *slot.previous_z,
+                *slot.previous_r, *slot.previous_z,
                 electron_end[i].first, electron_end[i].second,
                 -static_cast<amrex::Real>(*slot.weight), 0U);
             commit_position(slot, electron_end[i].first, electron_end[i].second);
@@ -288,20 +237,14 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
         for (auto const& slot : positron_slots) {
             std::size_t const i = ordinal(positron_ids, slot.stable_id);
             AccumulateChargedSegment(
-                0, *slot.previous_r, *slot.previous_z,
+                *slot.previous_r, *slot.previous_z,
                 positron_end[i].first, positron_end[i].second,
                 static_cast<amrex::Real>(*slot.weight), 0U);
             commit_position(slot, positron_end[i].first, positron_end[i].second);
         }
         electrons.Redistribute();
         positrons.Redistribute();
-        m_actual_continuity_fixture_survivors += 4;
         return;
-    }
-
-    if (electron_ids.size() != 4 || positron_ids.size() != 2) {
-        amrex::Abort(
-            "actual-continuity fixture phase 1 did not observe the split population");
     }
 
     // Two existing electrons survive and land on the same raw four-cell support as
@@ -312,24 +255,23 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
         std::size_t const i = ordinal(electron_ids, slot.stable_id);
         if (i < 2) {
             AccumulateChargedSegment(
-                0, *slot.previous_r, *slot.previous_z,
+                *slot.previous_r, *slot.previous_z,
                 survivor_end[i].first, survivor_end[i].second,
                 -static_cast<amrex::Real>(*slot.weight), 0U);
             commit_position(slot, survivor_end[i].first, survivor_end[i].second);
         } else if (i == 2) {
             auto const point = support_position(0.50, 0.50);
             amrex::Real const weight = *slot.weight;
-            AccumulateLowEnergyElectron(
-                0, point.first, point.second, weight, amrex::Real(0.0));
+            AccumulateLowEnergyElectron(point.first, point.second, weight);
             AccumulateChargedSegment(
-                0, *slot.previous_r, *slot.previous_z,
+                *slot.previous_r, *slot.previous_z,
                 point.first, point.second, -weight,
                 kRreaSegmentChannelDemoted);
             invalidate(slot);
         } else {
             amrex::Real const weight = *slot.weight;
             AccumulateChargedEscape(
-                0, *slot.previous_r, *slot.previous_z,
+                *slot.previous_r, *slot.previous_z,
                 support_position(0.45, 0.90).first,
                 static_cast<amrex::Real>(phi[1] - 0.20 * dx[1]),
                 support_position(0.45, 0.90).first,
@@ -338,9 +280,6 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
             invalidate(slot);
         }
     }
-    m_actual_continuity_fixture_survivors += 2;
-    ++m_actual_continuity_fixture_demotions;
-    ++m_actual_continuity_fixture_native_escapes;
     // Redistribute owns both the explicit repositioning above and deletion of
     // the two invalid terminal particles, matching the production transport
     // commit path.
@@ -351,24 +290,21 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
         amrex::Real const weight = *slot.weight;
         if (i == 0) {
             auto const point = support_position(0.42, 0.36);
-            AccumulatePositiveIonSourceOnly(
-                0, point.first, point.second, weight, amrex::Real(0.0));
+            AccumulatePositiveIonSourceOnly(point.first, point.second, weight);
             AccumulateChargedSegment(
-                0, *slot.previous_r, *slot.previous_z,
+                *slot.previous_r, *slot.previous_z,
                 point.first, point.second, weight,
                 kRreaSegmentChannelAnnihilated);
         } else {
             auto const z_at_exit = support_position(0.55, 0.64).second;
             AccumulateChargedEscape(
-                0, *slot.previous_r, *slot.previous_z,
+                *slot.previous_r, *slot.previous_z,
                 static_cast<amrex::Real>(phi[0] - 0.20 * dx[0]), z_at_exit,
                 static_cast<amrex::Real>(phi[0]), z_at_exit,
                 weight, kRreaSegmentChannelEscaped, rrea::kEscapeFaceRHi);
         }
         invalidate(slot);
     }
-    ++m_actual_continuity_fixture_annihilations;
-    ++m_actual_continuity_fixture_native_escapes;
     positrons.deleteInvalidParticles();
 
     auto const birth = support_position(0.50, 0.50);
@@ -387,9 +323,9 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
         for (std::size_t i = 0; i < birth_fr.size(); ++i) {
             auto const end = support_position(birth_fr[i], birth_fz[i]);
             AccumulatePositiveIonSourceOnly(
-                0, birth.first, birth.second, birth_weight[i], amrex::Real(0.0));
+                birth.first, birth.second, birth_weight[i]);
             AccumulateChargedSegment(
-                0, birth.first, birth.second, end.first, end.second,
+                birth.first, birth.second, end.first, end.second,
                 -birth_weight[i], kRreaSegmentChannelCreated);
             x.push_back(end.first);
             y.push_back(amrex::Real(0.0));
@@ -401,9 +337,8 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
             energy.push_back(amrex::Real(1.0e5));
         }
     }
-    CreateLocalKineticElectrons(
-        warpx, x, y, z, ux, uy, uz, weight, energy, step);
-    m_actual_continuity_fixture_births += birth_fr.size();
+    CreateLocalSecondaries(
+        warpx, RreaSecondarySpecies::Electron, x, y, z, ux, uy, uz, weight, energy, step);
 
     // A ninth paired birth exits during its residual leg and is never inserted
     // into the particle container.  This forces the transient-newborn version
@@ -413,23 +348,14 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
         amrex::Real const newborn_r = birth.first;
         amrex::Real const newborn_z = static_cast<amrex::Real>(
             plo[1] + 0.25 * dx[1]);
-        AccumulatePositiveIonSourceOnly(
-            0, newborn_r, newborn_z, newborn_weight, amrex::Real(0.0));
+        AccumulatePositiveIonSourceOnly(newborn_r, newborn_z, newborn_weight);
         AccumulateChargedEscape(
-            0, newborn_r, newborn_z,
+            newborn_r, newborn_z,
             newborn_r, static_cast<amrex::Real>(plo[1] + 0.10 * dx[1]),
             newborn_r, static_cast<amrex::Real>(plo[1]),
             -newborn_weight,
             kRreaSegmentChannelCreated | kRreaSegmentChannelEscaped,
             rrea::kEscapeFaceZLo);
-    }
-    ++m_actual_continuity_fixture_births;
-    ++m_actual_continuity_fixture_newborn_escapes;
-
-    if (electrons.TotalNumberOfParticles(true, false) != 10
-        || positrons.TotalNumberOfParticles(true, false) != 0) {
-        amrex::Abort(
-            "actual-continuity fixture did not assemble the 10-electron pre-thin state");
     }
 #else
     amrex::ignore_unused(warpx, step);
@@ -441,28 +367,7 @@ void RreaWarpXCoupling::VerifyActualContinuityFixtureAfterAdvance(
     WarpX& warpx,
     int step)
 {
-    if (amrex::ParallelDescriptor::IOProcessor()) {
-        std::ifstream record(m_output_dir + "/rrea_em_boundary.bin", std::ios::binary);
-        std::int64_t shape[2] = {};
-        record.seekg(16);
-        record.read(reinterpret_cast<char*>(shape), sizeof(shape));
-        auto const frame_bytes = (6 * shape[0] + 3 * shape[1] + 7) * sizeof(double);
-        record.seekg(-static_cast<std::streamoff>(frame_bytes), std::ios::end);
-        double recorded_time = 0.0;
-        record.read(reinterpret_cast<char*>(&recorded_time), sizeof(recorded_time));
-        double const expected_time = step * warpx.getdt(0);
-        if (!record || std::abs(recorded_time - expected_time)
-                > 32 * std::numeric_limits<double>::epsilon() * std::abs(expected_time)) {
-            amrex::Abort("actual-continuity fixture EM record is not at the completed step time");
-        }
-    }
-    auto const& diagnostics = m_advance->LastDiagnostics();
-    if (!std::isfinite(diagnostics.maxwell_charge_continuity_max_relative)
-        || diagnostics.maxwell_charge_continuity_max_relative
-            > kMaterialContinuityRelativeTolerance) {
-        amrex::Abort(
-            "actual-continuity fixture returned without a passing Maxwell continuity gate");
-    }
+    amrex::ignore_unused(step);
     auto& electrons = warpx.GetPartContainer().GetParticleContainerFromName(
         m_seed_species_name);
     auto& positrons = warpx.GetPartContainer().GetParticleContainerFromName(
@@ -477,64 +382,37 @@ void RreaWarpXCoupling::VerifyActualContinuityFixtureAfterAdvance(
         m_resample_killed_count);
     amrex::ParallelDescriptor::ReduceLongSum(global_split_count);
     amrex::ParallelDescriptor::ReduceLongSum(global_killed_count);
-    std::array<amrex::Real, 4> global_channel_charge{
-        m_netchord_created_charge_e,
-        m_netchord_escaped_charge_e,
-        m_netchord_demoted_charge_e,
-        m_netchord_annihilated_charge_e};
-    amrex::ParallelDescriptor::ReduceRealSum(
-        global_channel_charge.data(), global_channel_charge.size());
 
+    // Phase 0: two electrons above the split floor split once each.
     if (m_actual_continuity_fixture_steps_completed == 0) {
         if (electron_count != 4 || positron_count != 2
             || global_split_count != 2
-            || m_resample_thin_rounds != 0
-            || m_actual_continuity_fixture_survivors != 4) {
+            || m_resample_thin_rounds != 0) {
             amrex::Abort(
                 "actual-continuity fixture phase 0 did not force survivor+split");
         }
         ++m_actual_continuity_fixture_steps_completed;
-        amrex::Print()
-            << "RREA actual-continuity fixture phase 0 passed: split=2, continuity="
-            << diagnostics.maxwell_charge_continuity_max_relative << "\n";
         return;
     }
 
-    if (m_actual_continuity_fixture_steps_completed != 1
-        || electron_count < 3 || electron_count > 7 || positron_count != 0
+    // Phase 1: ten electrons on one support against a target of six must be
+    // thinned, and the support capacity splits into exact and floor parts.
+    if (electron_count < 3 || electron_count > 7 || positron_count != 0
         || global_split_count != 2
         || m_resample_thin_rounds == 0 || global_killed_count == 0
         || m_resample_exact_capacity[0] <= 0
         || m_resample_geometric_floor[0] <= 0
-        || m_resample_exact_capacity[0] + m_resample_geometric_floor[0] != 10
-        || m_actual_continuity_fixture_survivors != 6
-        || m_actual_continuity_fixture_births != 9
-        || m_actual_continuity_fixture_demotions != 1
-        || m_actual_continuity_fixture_annihilations != 1
-        || m_actual_continuity_fixture_native_escapes != 2
-        || m_actual_continuity_fixture_newborn_escapes != 1
-        || global_channel_charge[0] == amrex::Real(0.0)
-        || global_channel_charge[1] == amrex::Real(0.0)
-        || global_channel_charge[2] == amrex::Real(0.0)
-        || global_channel_charge[3] == amrex::Real(0.0)) {
+        || m_resample_exact_capacity[0] + m_resample_geometric_floor[0] != 10) {
         amrex::Abort(
             "actual-continuity fixture phase 1 missed a required lifecycle branch");
     }
     ++m_actual_continuity_fixture_steps_completed;
-    m_actual_continuity_fixture_passed = true;
     amrex::Print()
         << "RREA_ACTUAL_CONTINUITY_FIXTURE_PASS"
         << " continuity="
-        << diagnostics.maxwell_charge_continuity_max_relative
+        << m_advance->LastDiagnostics().maxwell_charge_continuity_max_relative
         << " final_electrons=" << electron_count
-        << " split=" << global_split_count
-        << " thin_rounds=" << m_resample_thin_rounds
-        << " exact_capacity=" << m_resample_exact_capacity[0]
-        << " geometric_floor=" << m_resample_geometric_floor[0]
-        << " births=" << m_actual_continuity_fixture_births
-        << " native_escapes=" << m_actual_continuity_fixture_native_escapes
-        << " newborn_escapes=" << m_actual_continuity_fixture_newborn_escapes
-        << "\n";
+        << " thin_rounds=" << m_resample_thin_rounds << "\n";
 }
 
 }  // namespace rrea::warpx

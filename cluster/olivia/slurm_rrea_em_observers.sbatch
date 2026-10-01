@@ -18,7 +18,7 @@
 #   EM_INPUT_DIR     capture dir holding rrea_em_boundary.bin (required)
 #   EM_TIME_STRIDE   output cadence in record steps (default 4 = 10 ns at
 #                    dt 2.5 ns; Nyquist 50 MHz against a 300 kHz LF band edge
-#                    and a 1.24 MHz EFCM digitizer limit)
+#                    and the 0.5/5 MHz EFCM digitizer Nyquists)
 #   EM_AZIMUTH       azimuthal quadrature nodes, off-axis observers only
 #   EM_OBSERVERS     which of the three to run (default all); one observer at a
 #                    coarse stride is how you calibrate wall time before

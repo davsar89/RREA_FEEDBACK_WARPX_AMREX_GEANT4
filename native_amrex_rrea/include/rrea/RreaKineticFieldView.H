@@ -9,7 +9,6 @@ struct RreaKineticFieldView {
     MaxwellTMRZConstView ambient;
     double prob_lo_r=0.0, prob_lo_z=0.0;
     int lo[2]{0,0}, hi[2]{0,0};
-    bool periodic_z=false;
     RREA_HOST_DEVICE double MaxwellBthetaAt(double r_m, double z_m) const noexcept {
 
     if (r_m <= 0.0) {
@@ -38,17 +37,11 @@ struct RreaKineticFieldView {
         RreaCellCenteredGatherIndexCoordinate(
             z_m, prob_lo_z, field.dz, lo[1]),
         lo[0], hi[0],
-        lo[1], hi[1],
-        periodic_z);
-    // The periodic stencil addresses one cell into the FillBoundary ghost the
-    // cell fields carry; on the replicated vectors that is the wrap itself.
-    auto const wrap_j = [&](int j) {
-        return periodic_z ? (j + field.nz) % field.nz : j;
-    };
+        lo[1], hi[1]);
     int const i0 = build.stencil.i0;
     int const i1 = build.stencil.i1;
-    int const j0 = wrap_j(build.stencil.j0);
-    int const j1 = wrap_j(build.stencil.j1);
+    int const j0 = build.stencil.j0;
+    int const j1 = build.stencil.j1;
     // The identical cell-centred face averages CommitMaxwellTotalField writes.
     auto const cell_er = [&](int i, int j) {
         double const lo = field.er[field.ErIndex(i, j)]

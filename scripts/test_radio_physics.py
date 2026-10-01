@@ -19,7 +19,8 @@ import compute_rrea_em_radio
 from compute_rrea_em_radio import (C, MAGIC, load_observer_series,
                                    off_axis_fields,
                                    on_axis_longitudinal_fields, read_boundary)
-from compute_rrea_radio_waveform import EPS0, rc_highpass, spectral_energy_density
+from compute_rrea_radio_waveform import (
+    EPS0, butterworth_filter, rc_highpass, spectral_energy_density)
 from plot_rrea_radio_multiband import (
     draw_scattered_overlay,
     ground_theta_field,
@@ -162,7 +163,7 @@ def test_physical_spectral_energy_uses_unwindowed_parseval(count) -> None:
     pulse[37] = 1.0
     for signal in (pulse, (-1.0) ** np.arange(count), np.ones(count),
                    np.sin(2 * np.pi * 7 * np.arange(count) / count)):
-        frequency, density = spectral_energy_density(signal, dt, "none")
+        frequency, density = spectral_energy_density(signal, dt)
         spectral = np.sum(density) * (frequency[1] - frequency[0])
         y = signal - np.mean(signal)
         time_domain = C * 8.8541878128e-12 * np.sum(y * y) * dt
@@ -247,7 +248,7 @@ def _ramped_side_bt(nr=2, nz=2, count=20, dt=1e-8):
 
 
 def _pack_record(path, frames, nr=2, nz=2, dr=10.0, dz=10.0, z_lo=0.0):
-    path.write_bytes(struct.pack("<4q3d", MAGIC, 3, nr, nz, dr, dz, z_lo)
+    path.write_bytes(struct.pack("<4q3d", MAGIC, 4, nr, nz, dr, dz, z_lo)
                      + np.ascontiguousarray(frames).tobytes())
 
 
@@ -387,16 +388,12 @@ def _write_observer(capture, tag, times, columns, *, offset_m=0.0,
                header=header, comments="")
     (video / f"rrea_em_observer_{tag}_metadata.json").write_text(
         json.dumps({"format": "rrea_em_off_axis_vector_v1",
-                    "boundary_record_time_offset_s": 0.0,
                     "observer_r_m": offset_m,
                     "observer_altitude_msl_m": altitude_msl_m}),
         encoding="utf-8")
 
 
 def test_observer_series_lands_on_the_source_time_axis(tmp_path) -> None:
-    # The integral reports OBSERVER time; every panel of the figure is on
-    # source time with the common R/c deliberately unapplied. A missed shift
-    # would silently slide the ground panels by R/c = 333 us at 100 km.
     reference_m, offset_m = 100.8e3, 100e3
     delay_s = reference_m / C
     times = delay_s + np.arange(64) * 1.0e-8
@@ -411,20 +408,9 @@ def test_observer_series_lands_on_the_source_time_axis(tmp_path) -> None:
     assert series["t_source_s"][0] == pytest.approx(0.0, abs=1e-12)
     assert load_observer_series(tmp_path, "aircraft", reference_m,
                                 offset_m=offset_m, altitude_msl_m=0.0) is None
-    path = tmp_path / "rrea_video/rrea_em_observer_ground_metadata.json"
-    meta = json.loads(path.read_text())
-    del meta["boundary_record_time_offset_s"]
-    meta["dt_source_s"] = 2.5e-9
-    path.write_text(json.dumps(meta))
-    legacy = load_observer_series(tmp_path, "ground", reference_m,
-                                  offset_m=offset_m, altitude_msl_m=0.0)
-    assert legacy["t_source_s"][0] == pytest.approx(-2.5e-9, abs=1e-15)
 
 
 def test_observer_series_refuses_a_geometry_it_was_not_reduced_at(tmp_path):
-    # The reduction fixes the observer hours before the figure is drawn, so a
-    # --distance-km override must not relabel, re-delay and re-project a series
-    # computed somewhere else. The sidecar's own metadata is the owner.
     times = 3.36e-4 + np.arange(8) * 1.0e-8
     _write_observer(tmp_path, "ground", times,
                     {"ex_v_per_m": np.ones(8), "ez_v_per_m": np.zeros(8)},
@@ -449,3 +435,38 @@ def test_ground_theta_projection_matches_the_dipole_convention() -> None:
     projected = ground_theta_field(series, zenith)
     assert projected[0] == pytest.approx(3.0)
     assert projected[1] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_butterworth_receiver_is_causal_with_butterworth_gain() -> None:
+    # A real receiver cannot respond before its input, and each band edge
+    # has the Butterworth magnitude 1/sqrt(1 + (f/f_c)^2N).
+    dt, n, f_lo, f_hi = 1.0e-8, 20000, 3.0e4, 3.0e5
+    impulse = np.zeros(n)
+    impulse[n // 2] = 1.0
+    response = butterworth_filter(impulse, dt, f_lo, f_hi)
+    assert np.max(np.abs(response[:n // 2])) < 1e-6 * np.max(np.abs(response))
+    f = 1.0e5
+    tone = butterworth_filter(np.sin(2.0 * np.pi * f * dt * np.arange(n)), dt, f_lo, f_hi)
+    steady = tone[n // 2:]
+    gain = (steady.max() - steady.min()) / 2.0
+    assert gain == pytest.approx(
+        1.0 / np.sqrt((1.0 + (f_lo / f) ** 8) * (1.0 + (f / f_hi) ** 8)), rel=2e-3)
+
+
+def test_resolved_band_is_the_yee_dispersion_budget(tmp_path) -> None:
+    # Exact 1-D Yee dispersion sin(w dt/2)/(c dt) = sin(k h/2)/h: at the
+    # resolved frequency the phase error accumulated across the longer axis
+    # is the 0.1 rad budget; a coarse azimuth quadrature binds instead.
+    nr, nz, dr, dz, dt = 2000, 1440, 5.0, 10000.0 / 1440, 2.5e-9
+    path = tmp_path / "rrea_em_boundary.bin"
+    path.write_bytes(struct.pack("<4q3d", MAGIC, 4, nr, nz, dr, dz, 6000.0))
+    mesh = compute_rrea_em_radio.read_boundary_header(path)[:4]
+    assert mesh == (nr, nz, dr, dz)
+    f = compute_rrea_em_radio.resolved_max_hz(mesh, dt, 10**6)
+    w = 2.0 * math.pi * f
+    phase = max(
+        (2.0 / h * math.asin(h / (C * dt) * math.sin(w * dt / 2.0)) - w / C) * n * h
+        for n, h in ((nr, dr), (nz, dz)))
+    assert phase == pytest.approx(0.1, rel=0.03)
+    assert compute_rrea_em_radio.resolved_max_hz(mesh, dt, 8) == pytest.approx(
+        8 * C / (2.0 * math.pi * nr * dr))

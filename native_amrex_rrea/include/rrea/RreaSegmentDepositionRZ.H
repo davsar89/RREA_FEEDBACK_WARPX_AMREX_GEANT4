@@ -15,11 +15,11 @@
 // charge transport has no theta term in the divergence; J_theta (a ring
 // current from v_theta) affects B, never this continuity identity.
 //
-// Method: Umeda-style zigzag.  The segment is subdivided so no piece crosses
-// more than one cell boundary per direction (pieces split at boundary
-// crossings), and each in-cell piece deposits its index-space fluxes
-// F = q_w * d(index)/dt to the two faces per direction with midpoint CIC
-// weights.  Index-space continuity then telescopes exactly; the physical
+// Method: Umeda-style zigzag.  The segment is cut where it crosses a CIC node
+// line (a cell centre, an integer of the index frame), so each piece lies in
+// one node interval per direction and deposits its index-space flux
+// F = q_w * d(index)/dt to the one face inside that interval, with midpoint
+// CIC weights across it.  Index-space continuity then telescopes exactly; the physical
 // r-metric factors cancel between J and the weighted divergence because both
 // are defined from the same face/cell radii.  The smoke
 // (RreaSegmentDepositionSmoke.cpp) is the arbiter: it asserts the identity
@@ -29,6 +29,8 @@
 // folded back (|r| reflection), consistent with an even m = 0 density; the
 // axis face carries r_f = 0 and therefore no flux, matching the solver's
 // exact-zero axis coefficient.
+
+#include "rrea/RreaConstants.H"
 
 #include <algorithm>
 #include <array>
@@ -63,22 +65,18 @@ struct SegmentGridRZ {
 };
 
 // Cell-centered CIC deposit of charge q_w at (r, z); support folded at the
-// axis (even reflection) and clamped at the outer/z edges (the smoke keeps
-// fixtures interior; production escape handling is the boundary ledger's job).
+// axis (even reflection) and clamped at the outer/z edges.  Callers keep the
+// point interior; an escaping segment goes through DepositEscapingSegmentRZ.
 inline void DepositChargeCIC(SegmentGridRZ& g, double q_w, double r, double z)
 {
-    double const xr = (r - g.r_lo) / g.dr - 0.5;
-    double const xz = (z - g.z_lo) / g.dz - 0.5;
-    int const i0 = static_cast<int>(std::floor(xr));
-    int const j0 = static_cast<int>(std::floor(xz));
-    double const fr = xr - i0;
-    double const fz = xz - j0;
-    double const wr[2] = {1.0 - fr, fr};
-    double const wz[2] = {1.0 - fz, fz};
+    auto const cr = cic_axis(r, g.r_lo, g.dr);
+    auto const cz = cic_axis(z, g.z_lo, g.dz);
+    double const wr[2] = {1.0 - cr.frac, cr.frac};
+    double const wz[2] = {1.0 - cz.frac, cz.frac};
     for (int a = 0; a < 2; ++a) {
         for (int b = 0; b < 2; ++b) {
-            int i = i0 + a;
-            int j = j0 + b;
+            int i = cr.lo + a;
+            int j = cz.lo + b;
             if (i < 0) { i = -1 - i; }              // axis fold (even m=0)
             if (i >= g.nr) { i = g.nr - 1; }
             if (j < 0) { j = 0; }
@@ -221,8 +219,8 @@ struct EscapingSegmentDepositResult {
 // outward faces.  The split is immaterial to charge conservation but avoids a
 // coordinate-order preference in the emitted current.
 //
-// `physical_z_begin` is the first physical z-cell in the padded SegmentGridRZ
-// (production uses two low-z pad cells).  rho is updated on both sides of each
+// `physical_z_begin` is the first physical z-cell in the padded SegmentGridRZ.
+// rho is updated on both sides of each
 // physical boundary face as a scratch-grid transfer.  Consequently the full
 // padded identity remains exact while, on the physical cells, rho is exactly
 // the deletion of the starting particle cloud.
@@ -282,18 +280,14 @@ inline EscapingSegmentDepositResult DepositEscapingSegmentRZ(
     std::vector<BoundaryMove> moves;
     moves.reserve(8);
 
-    double const xr = (crossing_r - g.r_lo) / g.dr - 0.5;
-    double const xz = (crossing_z - g.z_lo) / g.dz - 0.5;
-    int const i0 = static_cast<int>(std::floor(xr));
-    int const j0 = static_cast<int>(std::floor(xz));
-    double const fr = xr - i0;
-    double const fz = xz - j0;
-    double const wr[2] = {1.0 - fr, fr};
-    double const wz[2] = {1.0 - fz, fz};
+    auto const cr = cic_axis(crossing_r, g.r_lo, g.dr);
+    auto const cz = cic_axis(crossing_z, g.z_lo, g.dz);
+    double const wr[2] = {1.0 - cr.frac, cr.frac};
+    double const wz[2] = {1.0 - cz.frac, cz.frac};
     for (int a = 0; a < 2; ++a) {
         for (int b = 0; b < 2; ++b) {
-            int i = i0 + a;
-            int j = j0 + b;
+            int i = cr.lo + a;
+            int j = cz.lo + b;
             if (i < 0) { i = -1 - i; }
             if (i < 0 || i >= g.nr || j < 0 || j >= g.nz) {
                 return result;
@@ -405,7 +399,6 @@ inline void ConvertPaddedIndexCurrentToPhysicalRZ(
     RadialOutput& jr_a_per_m2,
     AxialOutput& jz_a_per_m2)
 {
-    double constexpr pi = 3.14159265358979323846;
     int const nr_pad = nr + pad_cells;
     jr_a_per_m2.assign(
         static_cast<std::size_t>(nr + 1) * nz, 0.0);

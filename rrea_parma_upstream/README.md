@@ -13,11 +13,8 @@ not vendored, so commands from the upstream project README do not apply here.
 
 `scripts/parma_electron_query.f90` is the thin project adapter, and
 `scripts/rrea_parma_source.py` owns compilation, numerical integration,
-electron/positron sampling, source normalization, and the production audit.
-On a fresh PARMA-source run it builds the adapter with `gfortran`, queries this
-vendored model, and stores `parma_source_table.txt` in the run directory.
-Restart schedule generation reads that stored table and does not require a
-compiler or another PARMA query.
+electron/positron sampling, source normalization, and the production audit
+(run behaviour: `docs/RREA_RERUN_GUIDE.md`).
 
 The production integration uses electron ID 31, positron ID 32, and PARMA
 angular class 5. Its fixed solar, atmosphere, and geometry assumptions and its

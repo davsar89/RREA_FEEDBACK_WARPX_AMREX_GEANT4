@@ -12,23 +12,10 @@ import generate_rrea_fluid_closure_bundle as closure_bundle
 import rrea_table_pack
 from rrea_table_pack import main as pack_main
 import verify_fluid_closure_anchors as closure_anchors
-from rrea_run_support import SCHEMA6_TRANSPORT_MODEL, require_schema6_config
 
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = Path(os.environ.get("RREA_BUNDLE") or (
     ROOT / "rrea_transport_tables/schema6/production"))
-
-
-def test_driver_requires_the_schema6_model_string(tmp_path: Path) -> None:
-    """The driver checks identity only; RreaInteractionTables::Load owns semantics."""
-    config = tmp_path / "transport_physics.json"
-    identity = {"schema_version": 6, "transport_model": SCHEMA6_TRANSPORT_MODEL}
-    config.write_text(json.dumps(identity), encoding="utf-8")
-    assert require_schema6_config(config) == config.resolve()
-    for key, wrong in (("schema_version", 5), ("transport_model", "other_v1")):
-        config.write_text(json.dumps({**identity, key: wrong}), encoding="utf-8")
-        with pytest.raises(SystemExit, match=key):
-            require_schema6_config(config)
 
 
 def _transport_entries() -> dict[str, dict]:
@@ -104,11 +91,18 @@ def test_conditional_cdf_axes_are_ascending() -> None:
         assert seen == sorted(seen)
 
 
+# The runtime conditional CDFs, i.e. the tables the engine samples.
+BREMS_CDF = {
+    "electron": "mc_tables/brems_photon_energy_cdf_air.csv.rtb",
+    "positron": "mc_tables/positron_brems_photon_energy_cdf_air.csv.rtb",
+}
+
+
 def _cdf_by_parent(path: Path) -> dict[float, list[tuple[float, float]]]:
     groups: dict[float, list[tuple[float, float]]] = {}
     for row in _csv_rows(path):
-        groups.setdefault(float(row["parent_energy_eV"]), []).append(
-            (float(row["cdf_u"]), float(row["photon_energy_fraction"])))
+        groups.setdefault(float(row["primary_energy_eV"]), []).append(
+            (float(row["cdf_u"]), float(row["photon_fraction"])))
     for rows in groups.values():
         rows.sort()
     return groups
@@ -138,9 +132,8 @@ def _active_holdout() -> list[dict]:
 
 def test_brems_inverse_cdf_matches_independent_holdout() -> None:
     cdfs = {
-        species: _cdf_by_parent(
-            BUNDLE / f"final_state/schema6_brems_quantiles_{species}.csv.rtb")
-        for species in ("electron", "positron")
+        species: _cdf_by_parent(BUNDLE / path)
+        for species, path in BREMS_CDF.items()
     }
     worst = 0.0
     compared = 0
@@ -157,9 +150,8 @@ def test_brems_inverse_cdf_matches_independent_holdout() -> None:
 
 def test_brems_holdout_active_groups_exist_in_cdf() -> None:
     cdfs = {
-        species: set(_cdf_by_parent(
-            BUNDLE / f"final_state/schema6_brems_quantiles_{species}.csv.rtb"))
-        for species in ("electron", "positron")
+        species: set(_cdf_by_parent(BUNDLE / path))
+        for species, path in BREMS_CDF.items()
     }
     for group in _active_holdout():
         assert float(group["parent_energy_eV"]) in cdfs[str(group["species"])]

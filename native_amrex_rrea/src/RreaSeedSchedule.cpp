@@ -25,18 +25,7 @@ namespace {
 using rrea::csv_text::split_csv_line;
 using rrea::csv_text::trim;
 
-template <typename T>
-T parse_number(std::string const& text, char const* column)
-{
-    std::istringstream stream(text);
-    T value{};
-    stream >> value;
-    if (!stream || !stream.eof()) {
-        throw std::runtime_error(std::string("Invalid numeric value in seed schedule column ")
-            + column + ": " + text);
-    }
-    return value;
-}
+using rrea::csv_text::parse_number;
 
 std::string require_cell(
     amrex::Vector<std::string> const& row,
@@ -83,14 +72,7 @@ void RreaSeedSchedule::Load(std::string const& path, std::string const& case_id)
     if (!std::getline(input, header_line)) {
         throw std::runtime_error("Empty RREA seed schedule: " + path);
     }
-    auto const headers = split_csv_line(header_line);
-    std::map<std::string, int> columns;
-    for (std::size_t i = 0; i < headers.size(); ++i) {
-        auto const [_, inserted] = columns.emplace(headers[i], static_cast<int>(i));
-        if (!inserted) {
-            throw std::runtime_error("Duplicate seed schedule column: " + headers[i]);
-        }
-    }
+    auto const columns = rrea::csv_text::column_indices(header_line, "seed schedule");
 
     amrex::Vector<RreaSeedEvent> events;
     std::string line;
@@ -138,7 +120,6 @@ void RreaSeedSchedule::Load(std::string const& path, std::string const& case_id)
         return lhs.macro_index < rhs.macro_index;
     });
 
-    m_path = path;
     m_case_id = case_id;
     m_events = std::move(events);
 }
@@ -251,11 +232,6 @@ bool RreaSeedSchedule::Empty() const noexcept
 std::size_t RreaSeedSchedule::Size() const noexcept
 {
     return m_events.size();
-}
-
-std::string const& RreaSeedSchedule::Path() const noexcept
-{
-    return m_path;
 }
 
 RreaSeedEvent const& RreaSeedSchedule::Event(std::size_t index) const

@@ -13,8 +13,11 @@
 #include "Particles/WarpXParticleContainer.H"
 #include "WarpX.H"
 
+#include <AMReX_Array4.H>
+#include <AMReX_Loop.H>
+#include <AMReX_MFIter.H>
 #include <AMReX_ParallelDescriptor.H>
-#include <AMReX_ParticleReduce.H>
+#include <AMReX_ParmParse.H>
 #include <AMReX_Print.H>
 #include <AMReX_Utility.H>
 
@@ -22,9 +25,12 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <limits>
+#include <numeric>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -33,13 +39,12 @@
 
 namespace rrea::warpx {
 
-using detail::checkpoint_reduced_diagnostic_schema_version;
 using detail::collective_create_dir_all;
+using detail::global_count_sum;
 using detail::global_vector_max;
 using detail::global_vector_sum;
 using detail::join_path;
-using detail::kRreaCurrentProfileBins;
-using detail::species_weight_statistics;
+using detail::photon_species_energy;
 
 namespace {
 
@@ -51,6 +56,11 @@ std::string step_dir_name(int step)
 }
 
 using rrea::csv_text::split_csv_line;
+
+amrex::Real max_field(amrex::MultiFab const& mf)
+{
+    return mf.max(0, 0, false);
+}
 
 // Long companion to the detail header's batched real reductions.
 void global_vector_long_sum(std::vector<amrex::Long>& values)
@@ -65,68 +75,71 @@ void global_vector_long_sum(std::vector<amrex::Long>& values)
     }
 }
 
-}  // namespace
+amrex::Real volume_integral_rz(amrex::MultiFab const& mf, amrex::Geometry const& geom)
+{
+    amrex::Real local = amrex::Real(0.0);
+    for (amrex::MFIter mfi(mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        auto const arr = mf.const_array(mfi);
+        amrex::LoopOnCpu(mfi.tilebox(), [&](int i, int j, int k) noexcept {
+            local += arr(i, j, k) * cell_volume_rz(geom, i, j);
+        });
+    }
+    amrex::ParallelDescriptor::ReduceRealSum(local);
+    return local;
+}
 
-// One census per species: weights, charged energy bands, q sum(w v_z) [A*m],
-// its fixed 128-bin z profile, and photon energy for the existing energy ledger.
-std::array<detail::SpeciesWeightStatistics, 3> detail::species_weight_statistics(
-    std::array<std::string, 3> const& names, amrex::Geometry const& geom)
+struct SpeciesWeightStatistics {
+    amrex::Long macro_count = 0;
+    amrex::Real total_weight = amrex::Real(0.0);
+    amrex::Real sum_weight_squared = amrex::Real(0.0);
+    amrex::Real max_weight = std::numeric_limits<amrex::Real>::quiet_NaN();
+
+    [[nodiscard]] amrex::Real EffectiveSampleSize() const noexcept
+    {
+        return sum_weight_squared > amrex::Real(0.0)
+            ? total_weight * total_weight / sum_weight_squared
+            : amrex::Real(0.0);
+    }
+};
+
+std::array<SpeciesWeightStatistics, 3> species_weight_statistics(
+    std::array<std::string, 3> const& names)
 {
     std::array<SpeciesWeightStatistics, 3> stats;
-    std::vector<amrex::Long> counts(3, 0);
-    std::vector<amrex::Real> sums(21, 0.0), maxima(3, -std::numeric_limits<amrex::Real>::infinity());
-    amrex::Real const z_lo = geom.ProbLo(1);
-    amrex::Real const inv_dz = kRreaCurrentProfileBins / (geom.ProbHi(1)-z_lo);
-    using Real = amrex::Real;
-    using Sum = amrex::ReduceOpSum;
-    using Data = amrex::ReduceData<amrex::Long, Real, Real, Real, Real, Real, Real, Real, Real>;
+    std::vector<amrex::Long> counts(names.size(), 0);
+    std::vector<amrex::Real> sums(2 * names.size(), amrex::Real(0.0));
+    std::vector<amrex::Real> maxima(
+        names.size(), -std::numeric_limits<amrex::Real>::infinity());
     for (std::size_t species_index = 0; species_index < names.size(); ++species_index) {
-        if (names[species_index].empty()) continue;
-        bool const charged = species_index != 1;
-        Real const charge = species_index == 0 ? -qe : species_index == 2 ? qe : 0.0;
-        auto& species = WarpX::GetInstance().GetPartContainer().GetParticleContainerFromName(names[species_index]);
-        GpuVector<Real> profile(kRreaCurrentProfileBins, 0.0);
-        auto* bins = profile.data();
-        amrex::ReduceOps<Sum, Sum, Sum, Sum, Sum, Sum, Sum, Sum, amrex::ReduceOpMax> op;
-        auto const values = amrex::ParticleReduce<Data>(species, 0,
-            [=] AMREX_GPU_DEVICE(WarpXParticleContainer::ConstPTDType const& tile, int i) noexcept -> Data::Type {
-                if (!tile.id(i).is_valid()) return {0, 0, 0, 0, 0, 0, 0, 0, -std::numeric_limits<Real>::infinity()};
-                auto weight = tile.rdata(PIdx::w)[i];
-                auto idcpu = tile.idcpu(i);
-                RreaLiveParticle const p{tile.rdata(PIdx::r)[i], tile.rdata(PIdx::z)[i],
-                    tile.rdata(PIdx::theta)[i], tile.rdata(PIdx::ux)[i], tile.rdata(PIdx::uy)[i],
-                    tile.rdata(PIdx::uz)[i], weight, idcpu,
-                    static_cast<amrex::Long>(tile.id(i)), static_cast<int>(tile.cpu(i))};
-                Real const energy = charged ? p.KineticEnergyEv() : p.PhotonEnergyEv();
-                Real const current = charged ? charge * weight * p.uz / p.Gamma() : 0.0;
-                if (charged) {
-                    int const bin = std::min(kRreaCurrentProfileBins-1, std::max(0, static_cast<int>((p.z-z_lo)*inv_dz)));
-                    amrex::Gpu::Atomic::Add(bins+bin, current);
-                }
-                return {1, weight, weight*weight, energy >= 1e5 ? weight : 0.0,
-                    energy >= 1e6 ? weight : 0.0, current, energy >= 1e6 ? current : 0.0,
-                    charged ? 0.0 : weight*energy, weight};
-            }, op);
-        counts[species_index] = amrex::get<0>(values);
-        Real const reduced[] = {amrex::get<1>(values), amrex::get<2>(values), amrex::get<3>(values),
-            amrex::get<4>(values), amrex::get<5>(values), amrex::get<6>(values), amrex::get<7>(values)};
-        std::copy_n(reduced, 7, sums.begin()+7*species_index);
-        maxima[species_index] = amrex::get<8>(values);
-        stats[species_index].current_profile.assign(profile.begin(), profile.end());
+        if (names[species_index].empty()) {
+            continue;
+        }
+        RreaForEachValidParticle(
+            WarpX::GetInstance().GetPartContainer()
+                .GetParticleContainerFromName(names[species_index]),
+            [&, species_index](RreaLiveParticle const& particle) {
+                amrex::Real const w = particle.weight;
+                ++counts[species_index];
+                sums[2 * species_index] += w;
+                sums[2 * species_index + 1] += w * w;
+                maxima[species_index] = amrex::max(maxima[species_index], w);
+            });
     }
     global_vector_long_sum(counts);
     global_vector_sum(sums);
     global_vector_max(maxima);
     for (std::size_t i = 0; i < names.size(); ++i) {
         stats[i].macro_count = counts[i];
-        stats[i].total_weight = sums[7*i]; stats[i].sum_weight_squared = sums[7*i+1];
-        stats[i].above_100kev = sums[7*i+2]; stats[i].above_1mev = sums[7*i+3];
-        stats[i].current_z = sums[7*i+4]; stats[i].current_ge_1mev_z = sums[7*i+5];
-        stats[i].photon_energy_eV = sums[7*i+6];
-        stats[i].max_weight = counts[i] > 0 ? maxima[i] : std::numeric_limits<Real>::quiet_NaN();
+        stats[i].total_weight = sums[2 * i];
+        stats[i].sum_weight_squared = sums[2 * i + 1];
+        stats[i].max_weight = counts[i] > 0
+            ? maxima[i]
+            : std::numeric_limits<amrex::Real>::quiet_NaN();
     }
     return stats;
 }
+
+}  // namespace
 
 amrex::Real detail::maximum_represented_charge_e(
     std::array<std::string, 3> const& names)
@@ -134,53 +147,82 @@ amrex::Real detail::maximum_represented_charge_e(
     // One electron floors an empty domain: the gate needs a positive quantum
     // before any macro exists, and no smaller one is representable.
     amrex::Real maximum = amrex::Real(1.0);
-    for (auto const& name : names) {
-        if (name.empty()) continue;
-        auto const& species = WarpX::GetInstance().GetPartContainer().GetParticleContainerFromName(name);
-        auto const local = amrex::ReduceMax(species, 0,
-            [] AMREX_GPU_HOST_DEVICE(WarpXParticleContainer::ConstPTDType const& tile, int i) noexcept {
-                return tile.id(i).is_valid() ? tile.rdata(PIdx::w)[i] : amrex::ParticleReal(0.0);
-            });
-        maximum = std::max(maximum, static_cast<amrex::Real>(local));
+    for (auto const& stats : species_weight_statistics(names)) {
+        if (stats.macro_count > 0) {
+            maximum = amrex::max(maximum, stats.max_weight);
+        }
     }
-    amrex::ParallelDescriptor::ReduceRealMax(maximum);
     return maximum;
 }
 
 namespace {
 
-std::vector<amrex::Real> fluid_current_profile_z(
-    amrex::MultiFab const& ez,
-    amrex::MultiFab const& sigma,
-    amrex::Geometry const& geom)
+amrex::Real electron_species_weight_above_energy(
+    std::string const& name,
+    amrex::Real threshold_eV)
 {
-    GpuVector<amrex::Real> bins(kRreaCurrentProfileBins, amrex::Real(0.0));
-    auto* histogram = bins.data();
-#if (AMREX_SPACEDIM >= 2)
-    auto const dx = geom.CellSizeArray();
-    auto const plo = cell_index_origin(geom);
-    amrex::Real const z_lo = geom.ProbLo(1);
-    amrex::Real const inv_dz_bin =
-        static_cast<amrex::Real>(kRreaCurrentProfileBins)
-        / (geom.ProbHi(1) - geom.ProbLo(1));
-    auto const geometry = geom.data();
-    auto const fields = ez.const_arrays(), conductivities = sigma.const_arrays();
-    amrex::ParallelFor(ez, amrex::IntVect(0),
-        [=] AMREX_GPU_DEVICE(int box, int i, int j, int k) noexcept {
-            amrex::Real const z = plo[1]
-                + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1];
-            amrex::Real const sigma_value =
-                amrex::max(conductivities[box](i, j, k), amrex::Real(0.0));
-            int bin = static_cast<int>((z - z_lo) * inv_dz_bin);
-            bin = amrex::min(amrex::max(bin, 0), kRreaCurrentProfileBins - 1);
-            amrex::Gpu::Atomic::Add(histogram+bin,
-                sigma_value * fields[box](i, j, k) * cell_volume_rz(geometry, i, j));
+    if (name.empty()) {
+        return amrex::Real(0.0);
+    }
+    amrex::Real local = amrex::Real(0.0);
+    RreaForEachValidParticle(
+        WarpX::GetInstance().GetPartContainer().GetParticleContainerFromName(name),
+        [&](RreaLiveParticle const& p) {
+            if (p.KineticEnergyEv() >= threshold_eV) {
+                local += p.weight;
+            }
         });
-    GpuSynchronize();
-#else
-    amrex::ignore_unused(ez, sigma, geom);
-#endif
-    return {bins.begin(), bins.end()};
+    amrex::ParallelDescriptor::ReduceRealSum(local);
+    return local;
+}
+
+// Signed vertical current moment of one kinetic species above an energy,
+// M_z = q * sum_i w_i v_z,i [A*m] over K_i >= threshold_eV, with v_z = u_z /
+// gamma (u is the stored proper velocity).  Recorded for the offline radio
+// waveform reconstruction (architecture guide, "From Simulation to Radio, Longitudinal-Field and
+// Optical Observables");
+// diagnostics only -- never fed back into the physics.
+amrex::Real species_current_moment_z_A_m(
+    std::string const& name,
+    amrex::Real charge_C,
+    amrex::Real threshold_eV)
+{
+    if (name.empty()) {
+        return amrex::Real(0.0);
+    }
+    amrex::Real local = amrex::Real(0.0);
+    RreaForEachValidParticle(
+        WarpX::GetInstance().GetPartContainer().GetParticleContainerFromName(name),
+        [&](RreaLiveParticle const& p) {
+            if (p.KineticEnergyEv() < threshold_eV) {
+                return;
+            }
+            local += p.weight * p.uz / p.Gamma();
+        });
+    amrex::ParallelDescriptor::ReduceRealSum(local);
+    return charge_C * local;
+}
+
+constexpr int kRreaCurrentProfileBins = 128;
+
+void species_current_profile_z(
+    std::string const& name,
+    amrex::Real charge_C,
+    amrex::Real z_lo_m,
+    amrex::Real inv_dz_bin,
+    std::vector<amrex::Real>& bins)
+{
+    if (name.empty()) {
+        return;
+    }
+    RreaForEachValidParticle(
+        WarpX::GetInstance().GetPartContainer().GetParticleContainerFromName(name),
+        [&](RreaLiveParticle const& p) {
+            int bin = static_cast<int>((p.z - z_lo_m) * inv_dz_bin);
+            bin = amrex::min(amrex::max(bin, 0), kRreaCurrentProfileBins - 1);
+            bins[static_cast<std::size_t>(bin)] +=
+                charge_C * p.weight * p.uz / p.Gamma();
+        });
 }
 
 }  // namespace
@@ -223,141 +265,38 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
     if (!m_initialized || !m_advance || !m_events) {
         return;
     }
-    auto const& fluid = m_advance->Fluid(0);
-    auto const& geom0 = m_level_bindings[0].geom;
-    auto const census = fluid_census_rz(fluid.LowElectronDensity(), fluid.PositiveIonDensity(),
-        fluid.NegativeIonDensity(), fluid.FluidChargeDensity(), fluid.Conductivity(), fluid.MaxwellTime(), geom0);
-    amrex::Real const total_ne_low = census.sums[0], total_n_pos = census.sums[1];
-    amrex::Real const total_n_neg = census.sums[2], total_rho_fluid = census.sums[3];
-    amrex::Real const n_low_e_real = census.integrals[0], n_pos_real = census.integrals[1];
-    amrex::Real const n_neg_real = census.integrals[2], rho_fluid_c = census.integrals[3];
+    auto const& fluid = m_advance->Fluid();
+    auto const& geom0 = m_level.geom;
+    amrex::Real const n_low_e_real =
+        volume_integral_rz(fluid.LowElectronDensity(), geom0);
+    amrex::Real const n_pos_real =
+        volume_integral_rz(fluid.PositiveIonDensity(), geom0);
+    amrex::Real const n_neg_real =
+        volume_integral_rz(fluid.NegativeIonDensity(), geom0);
+    amrex::Real const rho_fluid_c =
+        volume_integral_rz(fluid.FluidChargeDensity(), geom0);
     auto const particle_weight_stats = species_weight_statistics(
-        {m_seed_species_name, m_photon_species_name, m_positron_species_name}, geom0);
+        {m_seed_species_name, m_photon_species_name, m_positron_species_name});
     amrex::Real const n_kinetic_e_real = particle_weight_stats[0].total_weight;
-    amrex::Real const n_kinetic_e_ge_1mev_real = particle_weight_stats[0].above_1mev;
-    // Fixed energy bands retain their physical definitions and CSV column names.
-    amrex::Real const n_kinetic_e_ge_100kev_real = particle_weight_stats[0].above_100kev;
-    amrex::Real const n_positron_ge_100kev_real = particle_weight_stats[2].above_100kev;
+    amrex::Real const n_kinetic_e_ge_1mev_real =
+        electron_species_weight_above_energy(m_seed_species_name, amrex::Real(1.0e6));
+    // Near-cutoff band census.  Every "low" bucket in this file is defined
+    // relative to the selected transport cutoff, so weight sitting just above
+    // it is invisible inside the undifferentiated kinetic bucket. The 100-keV
+    // probe is near the runaway-energy scale for the profiled fields, so its
+    // complement is the weight
+    // that is transported but NOT runaway-capable, which is what a rise in
+    // the cutoff removes first.  A probe at or below the cutoff would return
+    // the species total and measure nothing; keeping the energy in the column
+    // name rather than a deck knob means changing it creates a distinct column.
+    amrex::Real const n_kinetic_e_ge_100kev_real =
+        electron_species_weight_above_energy(m_seed_species_name, amrex::Real(1.0e5));
+    amrex::Real const n_positron_ge_100kev_real =
+        electron_species_weight_above_energy(m_positron_species_name, amrex::Real(1.0e5));
     amrex::Real const n_photon_real = particle_weight_stats[1].total_weight;
     amrex::Real const n_positron_real = particle_weight_stats[2].total_weight;
-    amrex::Real const n_inst_e_real = n_kinetic_e_real + n_low_e_real;
-    // Gather all per-append scalar counters into
-    // two array allreduces (long-sum, real-sum) instead of sequential scalar
-    // allreduces.  Elementwise arithmetic is unchanged; the unpack order below
-    // matches the initializer order exactly.
-    std::vector<amrex::Long> batched_counts = {
-        static_cast<amrex::Long>(m_kinetic_secondary_electron_count),
-        static_cast<amrex::Long>(m_photon_created_count),
-        static_cast<amrex::Long>(m_ledger.photon_interaction_count),
-        static_cast<amrex::Long>(m_ledger.electron_brems_photon_count),
-        static_cast<amrex::Long>(m_positron_created_count),
-        static_cast<amrex::Long>(m_ledger.compton_interaction_count),
-        static_cast<amrex::Long>(m_ledger.photoelectric_interaction_count),
-        static_cast<amrex::Long>(m_ledger.pair_production_count),
-        static_cast<amrex::Long>(m_ledger.pair_nuclear_count),
-        static_cast<amrex::Long>(m_ledger.pair_triplet_count),
-        static_cast<amrex::Long>(m_ledger.positron_thermalized_count),
-        static_cast<amrex::Long>(m_ledger.positron_bhabha_event_count),
-        static_cast<amrex::Long>(m_ledger.positron_brems_event_count),
-        static_cast<amrex::Long>(m_positron_annihilation_count),
-        static_cast<amrex::Long>(m_positron_annihilation_at_rest_count),
-        static_cast<amrex::Long>(m_positron_annihilation_in_flight_count),
-        static_cast<amrex::Long>(m_ledger.hard_moller_event_count)};
-    global_vector_long_sum(batched_counts);
-    std::size_t batched_count_index = 0;
-    auto next_batched_count = [&]() {
-        return static_cast<std::uint64_t>(batched_counts[batched_count_index++]);
-    };
-    std::vector<amrex::Real> batched_sums = {
-        m_kinetic_secondary_weight,
-        m_photon_created_weight,
-        m_ledger.photon_interaction_weight,
-        m_ledger.total_brems_photon_energy_eV,
-        m_ledger.photon_continuous_soft_brems_energy_eV,
-        m_ledger.transport_ionization_weight,
-        m_ion_pair_source_weight,
-        m_ion_pair_source_z_weighted_m,
-        m_ledger.transport_low_secondary_weight,
-        m_ledger.transport_kinetic_secondary_weight,
-        m_ledger.transport_energy_loss_eV,
-        m_positron_created_weight,
-        m_ledger.compton_interaction_weight,
-        m_ledger.photoelectric_interaction_weight,
-        m_ledger.pair_production_weight,
-        m_ledger.pair_nuclear_weight,
-        m_ledger.pair_triplet_weight,
-        m_ledger.pair_recoil_electron_energy_eV,
-        m_ledger.pair_local_deposit_energy_eV,
-        m_ledger.photon_seeded_electron_weight,
-        m_ledger.photon_seeded_positron_weight,
-        m_ledger.photon_seeded_kinetic_electron_weight,
-        m_ledger.photon_seeded_low_electron_weight,
-        m_ledger.photon_seeded_kinetic_positron_weight,
-        m_ledger.photon_seeded_below_cutoff_positron_weight,
-        m_ledger.photon_absorbed_energy_eV,
-        m_ledger.positron_transport_energy_loss_eV,
-        m_positron_annihilation_photon_energy_eV};
-    global_vector_sum(batched_sums);
-    std::size_t batched_sum_index = 0;
-    auto next_batched_sum = [&]() {
-        return batched_sums[batched_sum_index++];
-    };
-    std::uint64_t const global_kinetic_secondary_electron_count = next_batched_count();
-    std::uint64_t const global_photon_created_count = next_batched_count();
-    std::uint64_t const global_photon_interaction_count = next_batched_count();
-    std::uint64_t const global_electron_brems_photon_count = next_batched_count();
-    std::uint64_t const global_positron_created_count = next_batched_count();
-    std::uint64_t const global_compton_interaction_count = next_batched_count();
-    std::uint64_t const global_photoelectric_interaction_count = next_batched_count();
-    std::uint64_t const global_pair_production_count = next_batched_count();
-    std::uint64_t const global_pair_nuclear_count = next_batched_count();
-    std::uint64_t const global_pair_triplet_count = next_batched_count();
-    std::uint64_t const global_positron_thermalized_count = next_batched_count();
-    std::uint64_t const global_positron_bhabha_event_count = next_batched_count();
-    std::uint64_t const global_positron_brems_event_count = next_batched_count();
-    std::uint64_t const global_positron_annihilation_count = next_batched_count();
-    std::uint64_t const global_positron_annihilation_at_rest_count = next_batched_count();
-    std::uint64_t const global_positron_annihilation_in_flight_count = next_batched_count();
-    std::uint64_t const global_hard_moller_event_count = next_batched_count();
-    amrex::Real const global_kinetic_secondary_weight = next_batched_sum();
-    amrex::Real const global_photon_created_weight = next_batched_sum();
-    amrex::Real const global_photon_interaction_weight = next_batched_sum();
-    amrex::Real const global_total_brems_photon_energy_eV = next_batched_sum();
-    amrex::Real const global_photon_continuous_soft_brems_energy_eV = next_batched_sum();
-    amrex::Real const global_transport_ionization_weight = next_batched_sum();
-    amrex::Real const global_ion_pair_source_weight = next_batched_sum();
-    amrex::Real const global_ion_pair_source_z_weighted_m = next_batched_sum();
-    amrex::Real const global_transport_low_secondary_weight = next_batched_sum();
-    amrex::Real const global_transport_kinetic_secondary_weight = next_batched_sum();
-    amrex::Real const global_transport_energy_loss_eV = next_batched_sum();
-    amrex::Real const global_positron_created_weight = next_batched_sum();
-    amrex::Real const global_compton_interaction_weight = next_batched_sum();
-    amrex::Real const global_photoelectric_interaction_weight = next_batched_sum();
-    amrex::Real const global_pair_production_weight = next_batched_sum();
-    amrex::Real const global_pair_nuclear_weight = next_batched_sum();
-    amrex::Real const global_pair_triplet_weight = next_batched_sum();
-    amrex::Real const global_pair_recoil_electron_energy_eV = next_batched_sum();
-    amrex::Real const global_pair_local_deposit_energy_eV = next_batched_sum();
-    amrex::Real const global_photon_seeded_electron_weight = next_batched_sum();
-    amrex::Real const global_photon_seeded_positron_weight = next_batched_sum();
-    amrex::Real const global_photon_seeded_kinetic_electron_weight = next_batched_sum();
-    amrex::Real const global_photon_seeded_low_electron_weight = next_batched_sum();
-    amrex::Real const global_photon_seeded_kinetic_positron_weight = next_batched_sum();
-    amrex::Real const global_photon_seeded_below_cutoff_positron_weight = next_batched_sum();
-    amrex::Real const global_photon_absorbed_energy_eV = next_batched_sum();
-    amrex::Real const global_positron_transport_energy_loss_eV = next_batched_sum();
-    amrex::Real const global_positron_annihilation_photon_energy_eV = next_batched_sum();
-    if (batched_count_index != batched_counts.size()
-        || batched_sum_index != batched_sums.size()) {
-        amrex::Abort("RREA reduced-diagnostic registry index mismatch");
-    }
-    amrex::Real const n_cumulative_e_created =
-        m_injected_physical_weight
-        + global_transport_low_secondary_weight
-        + global_transport_kinetic_secondary_weight;
-    amrex::Real const max_ne_low = census.max_ne;
-    amrex::Real const max_sigma = census.max_sigma;
-    amrex::Real const min_tau_m = census.min_tau;
+    amrex::Real const max_ne_low = max_field(fluid.LowElectronDensity());
+    amrex::Real const max_sigma = max_field(fluid.Conductivity());
     auto const& field_init = m_advance_config.field_initializer;
     amrex::Real const e0_abs = std::abs(field_init.ez_acceleration_v_per_m);
     // The field_fraction_*_accel_region columns cover only where the ambient
@@ -370,7 +309,7 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
         && std::isfinite(static_cast<double>(m_profile_active_z_max_m))
         && m_profile_active_z_max_m > m_profile_active_z_min_m;
     auto const field_metrics = acceleration_field_metrics_rz(
-        *m_level_bindings[0].efield_z,
+        *m_level.efield_z,
         geom0,
         e0_abs,
         profile_band_valid ? m_profile_active_z_min_m : amrex::Real(0.0),
@@ -382,12 +321,12 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
     // Realized E/N over the same acceleration region as the field-fraction
     // columns; always on so the production closure band stays visible.
     auto const en_metrics = en_td_region_metrics_rz(
-        *m_level_bindings[0].efield_x,
-        *m_level_bindings[0].efield_z,
-        m_level_bindings[0].density_ratio,
+        *m_level.efield_x,
+        *m_level.efield_z,
+        m_level.density_ratio,
         amrex::Real(m_advance_config.fluid.transport_density_ratio),
         fluid.LowElectronDensity(),
-        m_events->LowElectronSourceRate(0),
+        m_events->LowElectronSourceRate(),
         geom0,
         profile_band_valid ? m_profile_active_z_min_m : amrex::Real(0.0),
         profile_band_valid ? m_profile_active_z_max_m
@@ -395,100 +334,174 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
         field_init.TaperActive()
             ? amrex::Real(field_init.taper_r_start_m)
             : std::numeric_limits<amrex::Real>::infinity());
-    static constexpr amrex::GpuArray<amrex::Real, 5> channel_radii_m = {
-        amrex::Real(42.0),
-        amrex::Real(50.0),
-        amrex::Real(100.0),
-        amrex::Real(200.0),
-        amrex::Real(1200.0)};
-    static constexpr std::array<char const*, 5> channel_labels = {
-        "r42m",
-        "r50m",
-        "r100m",
-        "r200m",
-        "r1200m"};
-    std::vector<std::pair<std::string, amrex::Real>> extra_metrics;
-    extra_metrics.reserve(64);
-    // Global vertical current moments [A*m]
-    // for offline radio-waveform reconstruction.  The fluid conduction
-    // moment is integral sigma*Ez dV over the whole domain (sigma already
-    // sums the low-energy electron and both ion drift channels); the kinetic
+    double fluid_unlimited_outgoing_cfl = 0.0;
+    double fluid_min_outflow_scale = 1.0;
+    double fluid_limited_outflow_fraction = 0.0;
+    double fluid_limited_electron_number_fraction = 0.0;
+    if (m_advance) {
+        auto const& drift = m_advance->Fluid().LastCarrierDriftDiagnostics();
+        fluid_unlimited_outgoing_cfl = drift.unlimited_max_outgoing_cfl;
+        fluid_min_outflow_scale =
+            std::min(fluid_min_outflow_scale, drift.min_outflow_scale);
+        fluid_limited_outflow_fraction = drift.limited_outflow_fraction;
+        fluid_limited_electron_number_fraction =
+            drift.limited_electron_number_fraction;
+    }
+    // One ordered column list owns the header and the row.  Rank-local
+    // counters are marked and summed by one batched allreduce below.
+    struct Column {
+        Column(std::string n, amrex::Real v, bool local = false)
+            : name(std::move(n)), value(v), rank_local(local) {}
+        std::string name;
+        amrex::Real value;
+        bool rank_local;
+    };
+    auto const local = [](auto value) { return static_cast<amrex::Real>(value); };
+    std::vector<Column> columns = {
+        {"step", local(step)},
+        {"time_s", time_s},
+        {"injected_macro_count", local(m_injected_macro_count)},
+        {"native_seed_particle_count", local(m_native_seed_particle_count)},
+        {"injected_physical_weight", m_injected_physical_weight},
+        {"next_seed_event", local(m_next_seed_event)},
+        {"fluid_unlimited_outgoing_cfl", fluid_unlimited_outgoing_cfl},
+        {"fluid_min_outflow_scale", fluid_min_outflow_scale},
+        {"fluid_limited_outflow_fraction", fluid_limited_outflow_fraction},
+        {"fluid_limited_electron_number_fraction",
+         fluid_limited_electron_number_fraction},
+        {"kinetic_secondary_electron_count",
+         local(m_kinetic_secondary_electron_count), true},
+        {"kinetic_secondary_weight", m_kinetic_secondary_weight, true},
+        {"photon_created_count", local(m_photon_created_count), true},
+        {"photon_created_weight", m_photon_created_weight, true},
+        {"photon_interaction_count", local(m_ledger.photon_interaction_count), true},
+        {"photon_interaction_weight", m_ledger.photon_interaction_weight, true},
+        {"positron_created_count", local(m_positron_created_count), true},
+        {"positron_created_weight", m_positron_created_weight, true},
+        {"compton_interaction_count", local(m_ledger.compton_interaction_count), true},
+        {"compton_interaction_weight", m_ledger.compton_interaction_weight, true},
+        {"photoelectric_interaction_count",
+         local(m_ledger.photoelectric_interaction_count), true},
+        {"photoelectric_interaction_weight",
+         m_ledger.photoelectric_interaction_weight, true},
+        {"pair_production_count", local(m_ledger.pair_production_count), true},
+        {"pair_production_weight", m_ledger.pair_production_weight, true},
+        {"pair_nuclear_count", local(m_ledger.pair_nuclear_count), true},
+        {"pair_nuclear_weight", m_ledger.pair_nuclear_weight, true},
+        {"pair_triplet_count", local(m_ledger.pair_triplet_count), true},
+        {"pair_triplet_weight", m_ledger.pair_triplet_weight, true},
+        {"pair_recoil_electron_energy_eV", m_ledger.pair_recoil_electron_energy_eV, true},
+        {"pair_local_deposit_energy_eV", m_ledger.pair_local_deposit_energy_eV, true},
+        {"photon_seeded_electron_weight", m_ledger.photon_seeded_electron_weight, true},
+        {"photon_seeded_positron_weight", m_ledger.photon_seeded_positron_weight, true},
+        {"photon_absorbed_energy_eV", m_ledger.photon_absorbed_energy_eV, true},
+        {"positron_transport_energy_loss_eV",
+         m_ledger.positron_transport_energy_loss_eV, true},
+        {"positron_thermalized_count", local(m_ledger.positron_thermalized_count), true},
+        {"transport_ionization_weight", m_ledger.transport_ionization_weight, true},
+        {"transport_low_secondary_weight", m_ledger.transport_low_secondary_weight, true},
+        {"transport_kinetic_secondary_weight",
+         m_ledger.transport_kinetic_secondary_weight, true},
+        {"transport_energy_loss_eV", m_ledger.transport_energy_loss_eV, true},
+        {"N_low_e_real", n_low_e_real},
+        {"N_pos_real", n_pos_real},
+        {"N_neg_real", n_neg_real},
+        {"N_kinetic_e_real", n_kinetic_e_real},
+        {"N_kinetic_e_ge_1MeV_real", n_kinetic_e_ge_1mev_real},
+        {"N_photon_real", n_photon_real},
+        {"N_positron_real", n_positron_real},
+        {"rho_fluid_C", rho_fluid_c},
+        {"max_ne_low", max_ne_low},
+        {"field_fraction_mean_accel_region", field_metrics.mean_fraction},
+        {"field_fraction_min_accel_region", field_metrics.min_fraction},
+        {"field_fraction_p10_accel_region", field_metrics.p10_fraction},
+        {"field_fraction_max_accel_region", field_metrics.max_fraction},
+        {"fraction_acceleration_volume_below_half_field",
+         field_metrics.fraction_below_half},
+        {"acceleration_volume_m3", field_metrics.volume_m3},
+        {"max_sigma", max_sigma}};
+    columns.reserve(columns.size() + 128);
+    // Global vertical current moments [A*m] for offline radio-waveform
+    // reconstruction.  The fluid moment is the step-averaged fluid face
+    // current Maxwell received (drift and diffusion of every carrier), the
+    // current that closes charge continuity with the field solve; the
+    // sigma|Ez|-weighted rms extents only size its region.  The kinetic
     // moments are exact per-macro sums q*w*v_z over every energy, so the
     // >=1 MeV column directly validates the offline -e*N*<beta_z>*c
     // approximation.  Diagnostics only; nothing feeds back into the physics.
-    std::vector<amrex::Real> current_profile_fluid;
-    std::vector<amrex::Real> current_profile_kinetic_e;
-    std::vector<amrex::Real> current_profile_positron;
-    amrex::Real current_profile_z_lo = amrex::Real(0.0);
-    amrex::Real current_profile_z_hi = amrex::Real(0.0);
+    amrex::Real const current_profile_z_lo = geom0.ProbLo(1);
+    amrex::Real const current_profile_z_hi = geom0.ProbHi(1);
+    std::vector<amrex::Real> current_profile_fluid =
+        m_advance->FluidCurrentMomentProfile(kRreaCurrentProfileBins);
+    std::vector<amrex::Real> current_profile_kinetic_e(kRreaCurrentProfileBins, amrex::Real(0.0));
+    std::vector<amrex::Real> current_profile_positron(kRreaCurrentProfileBins, amrex::Real(0.0));
     {
+        static constexpr amrex::Real elementary_charge_C = amrex::Real(rrea::qe);
+        auto const total = [](std::vector<amrex::Real> const& bins) {
+            return std::accumulate(bins.begin(), bins.end(), amrex::Real(0.0));
+        };
         auto const global_ohmic = ohmic_discharge_metrics_rz(
-            *m_level_bindings[0].efield_z,
+            *m_level.efield_z,
             fluid.Conductivity(),
             geom0,
             geom0.ProbLo(1),
             geom0.ProbHi(1),
             std::numeric_limits<amrex::Real>::max());
-        extra_metrics.emplace_back(
-            "global_jz_fluid_A_m",
-            global_ohmic.mean_sigma_ez_A_per_m2 * global_ohmic.volume_m3);
-        extra_metrics.emplace_back(
+        columns.emplace_back("global_jz_fluid_A_m", total(current_profile_fluid));
+        columns.emplace_back(
             "fluid_current_rms_r_m", global_ohmic.fluid_current_rms_r_m);
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "fluid_current_rms_z_m", global_ohmic.fluid_current_rms_z_m);
-        extra_metrics.emplace_back(
-            "global_jz_kinetic_e_A_m",
-            particle_weight_stats[0].current_z);
-        extra_metrics.emplace_back(
-            "global_jz_kinetic_e_ge_1MeV_A_m",
-            particle_weight_stats[0].current_ge_1mev_z);
-        extra_metrics.emplace_back(
-            "global_jz_positron_A_m",
-            particle_weight_stats[2].current_z);
-        // Z-binned partial sums of the same moments, with one batched allreduce
-        // for all three components.
-        current_profile_z_lo = geom0.ProbLo(1);
-        current_profile_z_hi = geom0.ProbHi(1);
-        current_profile_fluid = fluid_current_profile_z(
-            *m_level_bindings[0].efield_z, fluid.Conductivity(), geom0);
-        current_profile_kinetic_e = particle_weight_stats[0].current_profile;
-        current_profile_positron = particle_weight_stats[2].current_profile;
-        std::vector<amrex::Real> all_bins;
-        all_bins.reserve(3 * kRreaCurrentProfileBins);
-        for (auto const* vec : {&current_profile_fluid,
-                                &current_profile_kinetic_e,
-                                &current_profile_positron}) {
-            all_bins.insert(all_bins.end(), vec->begin(), vec->end());
-        }
-        amrex::ParallelDescriptor::ReduceRealSum(
-            all_bins.data(), static_cast<int>(all_bins.size()));
-        std::copy(all_bins.begin(),
-                  all_bins.begin() + kRreaCurrentProfileBins,
-                  current_profile_fluid.begin());
-        std::copy(all_bins.begin() + kRreaCurrentProfileBins,
-                  all_bins.begin() + 2 * kRreaCurrentProfileBins,
+        // Rank-local z-binned kinetic moments, one batched allreduce; each
+        // global kinetic moment is the sum of its bins.
+        amrex::Real const inv_dz_bin =
+            static_cast<amrex::Real>(kRreaCurrentProfileBins)
+            / (current_profile_z_hi - current_profile_z_lo);
+        species_current_profile_z(
+            m_seed_species_name, -elementary_charge_C,
+            current_profile_z_lo, inv_dz_bin, current_profile_kinetic_e);
+        species_current_profile_z(
+            m_positron_species_name, elementary_charge_C,
+            current_profile_z_lo, inv_dz_bin, current_profile_positron);
+        std::vector<amrex::Real> kinetic_bins = current_profile_kinetic_e;
+        kinetic_bins.insert(kinetic_bins.end(),
+                            current_profile_positron.begin(),
+                            current_profile_positron.end());
+        global_vector_sum(kinetic_bins);
+        std::copy(kinetic_bins.begin(),
+                  kinetic_bins.begin() + kRreaCurrentProfileBins,
                   current_profile_kinetic_e.begin());
-        std::copy(all_bins.begin() + 2 * kRreaCurrentProfileBins,
-                  all_bins.end(),
+        std::copy(kinetic_bins.begin() + kRreaCurrentProfileBins,
+                  kinetic_bins.end(),
                   current_profile_positron.begin());
+        columns.emplace_back(
+            "global_jz_kinetic_e_A_m", total(current_profile_kinetic_e));
+        columns.emplace_back(
+            "global_jz_kinetic_e_ge_1MeV_A_m",
+            species_current_moment_z_A_m(
+                m_seed_species_name, -elementary_charge_C, amrex::Real(1.0e6)));
+        columns.emplace_back(
+            "global_jz_positron_A_m", total(current_profile_positron));
     }
-    amrex::Real const photon_alive_energy_eV = particle_weight_stats[1].photon_energy_eV;
+    amrex::Real const photon_alive_energy_eV = photon_species_energy(m_photon_species_name);
     std::vector<amrex::Real> photon_ledger_flows = {
-        // External photon injection is absent; keep its zero flow explicit.
-        amrex::Real(0.0),
         m_ledger.photon_escaped_energy_eV,
         m_ledger.photon_to_charged_energy_eV,
-        m_ledger.photon_local_deposit_energy_eV};
+        m_ledger.photon_local_deposit_energy_eV,
+        m_ledger.total_brems_photon_energy_eV,
+        m_positron_annihilation_photon_energy_eV};
     global_vector_sum(photon_ledger_flows);
+    amrex::Real const global_total_brems_photon_energy_eV = photon_ledger_flows[3];
+    amrex::Real const global_positron_annihilation_photon_energy_eV =
+        photon_ledger_flows[4];
     RreaPhotonLedgerFlows const photon_ledger{
         m_initial_photon_alive_energy_eV,
-        photon_ledger_flows[0],
         global_total_brems_photon_energy_eV,
         global_positron_annihilation_photon_energy_eV,
         photon_alive_energy_eV,
+        photon_ledger_flows[0],
         photon_ledger_flows[1],
-        photon_ledger_flows[2],
-        photon_ledger_flows[3]};
+        photon_ledger_flows[2]};
     amrex::Real const photon_ledger_left_eV = photon_ledger.SourceEv();
     amrex::Real const photon_ledger_right_eV = photon_ledger.SinkEv();
     amrex::Real const photon_ledger_residual_eV = photon_ledger.ResidualEv();
@@ -508,35 +521,22 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
                 << ", source_throughput_eV=" << photon_ledger_left_eV
                 << ", sink_throughput_eV=" << photon_ledger_right_eV
                 << ", initial_alive_eV=" << m_initial_photon_alive_energy_eV
-                << ", external_injected_eV=" << photon_ledger_flows[0]
                 << ", brems_created_eV=" << global_total_brems_photon_energy_eV
                 << ", annihilation_created_eV="
                 << global_positron_annihilation_photon_energy_eV
                 << ", alive_eV=" << photon_alive_energy_eV
-                << ", escaped_eV=" << photon_ledger_flows[1]
-                << ", to_charged_eV=" << photon_ledger_flows[2]
-                << ", local_deposit_eV=" << photon_ledger_flows[3];
+                << ", escaped_eV=" << photon_ledger_flows[0]
+                << ", to_charged_eV=" << photon_ledger_flows[1]
+                << ", local_deposit_eV=" << photon_ledger_flows[2];
         amrex::Abort(message.str());
     }
-    extra_metrics.emplace_back(
+    columns.emplace_back(
         "photon_continuous_soft_brems_energy_eV",
-        global_photon_continuous_soft_brems_energy_eV);
-    // profile_active ne_low-weighted |E|/E0_peak per channel radius: the
-    // optical-emissions pipeline reads the largest recorded radius as its
-    // field-screening input.
-    if (profile_band_valid) {
-        auto const weighted = weighted_field_fractions_rz(*m_level_bindings[0].efield_z,
-            fluid.LowElectronDensity(), geom0, e0_abs, m_profile_active_z_min_m,
-            m_profile_active_z_max_m, channel_radii_m);
-        for (std::size_t index = 0; index < channel_radii_m.size(); ++index)
-            extra_metrics.emplace_back(
-                std::string("profile_active_abs_e_over_e0_peak_ne_low_weighted_")
-                    + channel_labels[index], weighted[index].fraction);
-    }
+        m_ledger.photon_continuous_soft_brems_energy_eV, true);
     // Realized reduced-field columns (see en_td_region_metrics_rz): three
     // weightings plus the de Urquijo certified-range occupation fractions.
-    extra_metrics.emplace_back("en_td_accel_min", en_metrics.min_en_td);
-    extra_metrics.emplace_back("en_td_accel_max", en_metrics.max_en_td);
+    columns.emplace_back("en_td_accel_min", en_metrics.min_en_td);
+    columns.emplace_back("en_td_accel_max", en_metrics.max_en_td);
     {
         static constexpr std::array<char const*, 3> channel_names = {
             "vol", "ne_low", "src"};
@@ -544,23 +544,23 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
             "p10", "p50", "p90"};
         for (std::size_t channel = 0; channel < channel_names.size();
              ++channel) {
-            extra_metrics.emplace_back(
+            columns.emplace_back(
                 std::string("en_td_accel_") + channel_names[channel]
                     + "_weighted_mean",
                 en_metrics.weighted_mean_en_td[channel]);
             for (std::size_t q = 0; q < quantile_names.size(); ++q) {
-                extra_metrics.emplace_back(
+                columns.emplace_back(
                     std::string("en_td_accel_") + channel_names[channel]
                         + "_" + quantile_names[q],
                     en_metrics.p10_p50_p90[channel][q]);
             }
         }
     }
-    extra_metrics.emplace_back(
+    columns.emplace_back(
         "en_td_accel_vol_frac_below_3td", en_metrics.vol_frac_below_3td);
-    extra_metrics.emplace_back(
+    columns.emplace_back(
         "en_td_accel_vol_frac_above_30td", en_metrics.vol_frac_above_30td);
-    extra_metrics.emplace_back(
+    columns.emplace_back(
         "en_td_accel_ne_low_frac_below_3td", en_metrics.ne_frac_below_3td);
     if (m_advance_config.electron_closure != nullptr
         && m_advance_config.electron_closure->Loaded()) {
@@ -569,141 +569,96 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
         // RreaAmrexAdvanceDiagnostics); above-range/invalid states abort, so
         // their absence here is load-bearing, not optimistic.
         auto const& advance_diag = m_advance->LastDiagnostics();
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "closure_realized_min_en_td",
             advance_diag.closure_evaluated
                 ? static_cast<amrex::Real>(advance_diag.closure_min_en_td)
                 : std::numeric_limits<amrex::Real>::quiet_NaN());
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "closure_realized_max_en_td",
             advance_diag.closure_evaluated
                 ? static_cast<amrex::Real>(advance_diag.closure_max_en_td)
                 : std::numeric_limits<amrex::Real>::quiet_NaN());
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "closure_held_below_cells",
             static_cast<amrex::Real>(
                 advance_diag.closure_held_below_cells));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "closure_held_below_electron_fraction",
             static_cast<amrex::Real>(
                 advance_diag.closure_max_held_below_electron_fraction));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "closure_held_below_source_fraction",
             static_cast<amrex::Real>(
                 advance_diag.closure_max_held_below_source_fraction));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "closure_held_below_conductivity_fraction",
             static_cast<amrex::Real>(
                 advance_diag.closure_max_held_below_conductivity_fraction));
     }
 
-    amrex::Real const total_s_low_electron = m_events->LowElectronSourceRate(0).sum(0, false);
-    amrex::Real const total_s_positive_ion = m_events->PositiveIonSourceRate(0).sum(0, false);
-    amrex::Real const total_s_direct_negative_ion =
-        m_events->DirectNegativeIonSourceRate(0).sum(0, false);
-    amrex::Real const ionization_event_count = m_events->IonizationEventCount(0).sum(0, false);
-    amrex::Real const total_energy_loss_ev_m3 =
-        m_events->EnergyLossDensityEvPerM3(0).sum(0, false);
     if (m_population_ceiling_policy == "adaptive_resample_v1") {
         // adaptive_resample_v1 population-control ledger (global cumulative).
         // "killed" records every negative weight increment (including partial
         // reductions), while "boost" records every positive increment.  The
         // CIC null-space move balances their total to deposition round-off in
-        // each realization; orphan is structurally zero.
-        std::vector<amrex::Real> resample_reals = {
-            m_resample_killed_weight,
-            m_resample_boost_weight,
-            m_resample_orphan_weight,
-            m_resample_split_weight,
-            m_resample_killed_energy_eV,
-            m_resample_boost_energy_eV,
-            static_cast<amrex::Real>(m_resample_killed_count),
-            static_cast<amrex::Real>(m_resample_split_count)};
-        global_vector_sum(resample_reals);
-        extra_metrics.emplace_back("resample_killed_weight", resample_reals[0]);
-        extra_metrics.emplace_back("resample_boost_weight", resample_reals[1]);
-        extra_metrics.emplace_back("resample_orphan_weight", resample_reals[2]);
-        extra_metrics.emplace_back("resample_split_weight", resample_reals[3]);
-        extra_metrics.emplace_back(
-            "resample_killed_energy_eV", resample_reals[4]);
-        extra_metrics.emplace_back(
-            "resample_boost_energy_eV", resample_reals[5]);
-        extra_metrics.emplace_back("resample_killed_count", resample_reals[6]);
-        extra_metrics.emplace_back("resample_split_count", resample_reals[7]);
-        extra_metrics.emplace_back(
+        // each realization.
+        columns.insert(columns.end(), {
+            {"resample_killed_weight", m_resample_killed_weight, true},
+            {"resample_boost_weight", m_resample_boost_weight, true},
+            {"resample_split_weight", m_resample_split_weight, true},
+            {"resample_killed_energy_eV", m_resample_killed_energy_eV, true},
+            {"resample_boost_energy_eV", m_resample_boost_energy_eV, true},
+            {"resample_killed_count", local(m_resample_killed_count), true},
+            {"resample_split_count", local(m_resample_split_count), true}});
+        columns.emplace_back(
             "resample_thin_rounds",
             static_cast<amrex::Real>(m_resample_thin_rounds));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "resample_electron_exact_capacity",
             static_cast<amrex::Real>(m_resample_exact_capacity[0]));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "resample_electron_geometric_floor",
             static_cast<amrex::Real>(m_resample_geometric_floor[0]));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "resample_positron_exact_capacity",
             static_cast<amrex::Real>(m_resample_exact_capacity[1]));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "resample_positron_geometric_floor",
             static_cast<amrex::Real>(m_resample_geometric_floor[1]));
     }
     static constexpr std::array<char const*, 3> particle_labels = {
         "kinetic_e", "photon", "positron"};
     for (std::size_t i = 0; i < particle_weight_stats.size(); ++i) {
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             std::string(particle_labels[i]) + "_N_eff",
             particle_weight_stats[i].EffectiveSampleSize());
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             std::string(particle_labels[i]) + "_max_weight",
             particle_weight_stats[i].max_weight);
     }
-    extra_metrics.emplace_back(
-        "profile_e0_peak_v_per_m",
-        std::abs(m_advance_config.field_initializer.ez_acceleration_v_per_m));
-    extra_metrics.emplace_back(
-        "positive_ion_center_z_m",
-        fluid.LastCarrierDriftDiagnostics().positive_ion_center_z_m);
-    extra_metrics.emplace_back(
-        "ion_pair_source_weight_cumulative", global_ion_pair_source_weight);
-    extra_metrics.emplace_back(
-        "ion_pair_source_z_weighted_m_cumulative",
-        global_ion_pair_source_z_weighted_m);
-    extra_metrics.emplace_back(
-        "hard_moller_event_count",
-        static_cast<amrex::Real>(global_hard_moller_event_count));
-    extra_metrics.emplace_back(
-        "electron_brems_photon_count",
-        static_cast<amrex::Real>(global_electron_brems_photon_count));
-    extra_metrics.emplace_back(
-        "N_kinetic_e_ge_100keV_real", n_kinetic_e_ge_100kev_real);
-    extra_metrics.emplace_back(
-        "N_positron_ge_100keV_real", n_positron_ge_100kev_real);
-    extra_metrics.emplace_back(
-        "photon_seeded_kinetic_electron_weight",
-        global_photon_seeded_kinetic_electron_weight);
-    extra_metrics.emplace_back(
-        "photon_seeded_low_electron_weight",
-        global_photon_seeded_low_electron_weight);
-    extra_metrics.emplace_back(
-        "photon_seeded_kinetic_positron_weight",
-        global_photon_seeded_kinetic_positron_weight);
-    extra_metrics.emplace_back(
-        "photon_seeded_below_cutoff_positron_weight",
-        global_photon_seeded_below_cutoff_positron_weight);
-    extra_metrics.emplace_back(
-        "positron_bhabha_event_count",
-        static_cast<amrex::Real>(global_positron_bhabha_event_count));
-    extra_metrics.emplace_back(
-        "positron_brems_event_count",
-        static_cast<amrex::Real>(global_positron_brems_event_count));
-    extra_metrics.emplace_back(
-        "positron_annihilation_count",
-        static_cast<amrex::Real>(global_positron_annihilation_count));
-    extra_metrics.emplace_back(
-        "positron_annihilation_at_rest_count",
-        static_cast<amrex::Real>(global_positron_annihilation_at_rest_count));
-    extra_metrics.emplace_back(
-        "positron_annihilation_in_flight_count",
-        static_cast<amrex::Real>(global_positron_annihilation_in_flight_count));
+    columns.insert(columns.end(), {
+        {"ion_pair_source_weight_cumulative", m_ion_pair_source_weight, true},
+        {"ion_pair_source_z_weighted_m_cumulative", m_ion_pair_source_z_weighted_m, true},
+        {"hard_moller_event_count", local(m_ledger.hard_moller_event_count), true},
+        {"electron_brems_photon_count", local(m_ledger.electron_brems_photon_count), true},
+        {"N_kinetic_e_ge_100keV_real", n_kinetic_e_ge_100kev_real},
+        {"N_positron_ge_100keV_real", n_positron_ge_100kev_real},
+        {"photon_seeded_kinetic_electron_weight",
+         m_ledger.photon_seeded_kinetic_electron_weight, true},
+        {"photon_seeded_low_electron_weight",
+         m_ledger.photon_seeded_low_electron_weight, true},
+        {"photon_seeded_kinetic_positron_weight",
+         m_ledger.photon_seeded_kinetic_positron_weight, true},
+        {"photon_seeded_below_cutoff_positron_weight",
+         m_ledger.photon_seeded_below_cutoff_positron_weight, true},
+        {"positron_bhabha_event_count", local(m_ledger.positron_bhabha_event_count), true},
+        {"positron_brems_event_count", local(m_ledger.positron_brems_event_count), true},
+        {"positron_annihilation_count", local(m_positron_annihilation_count), true},
+        {"positron_annihilation_at_rest_count",
+         local(m_positron_annihilation_at_rest_count), true},
+        {"positron_annihilation_in_flight_count",
+         local(m_positron_annihilation_in_flight_count), true}});
     // Net-chord current diagnostic, using values from this step's transport
     // (the scratch is rearmed every step).  The channel sums are the signed
     // charge (units e) that entered or left the kinetic population, made
@@ -720,152 +675,114 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
             m_netchord_annihilated_charge_e};
         global_vector_sum(netchord_sums);
         static constexpr amrex::Real qe_C = amrex::Real(rrea::qe);
-        extra_metrics.emplace_back("netchord_segment_count", netchord_sums[0]);
-        extra_metrics.emplace_back(
+        columns.emplace_back("netchord_segment_count", netchord_sums[0]);
+        columns.emplace_back(
             "netchord_jz_moment_A_m",
             m_netchord_dt_s > amrex::Real(0.0)
                 ? qe_C * netchord_sums[1] / m_netchord_dt_s
                 : amrex::Real(0.0));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "netchord_created_charge_e", netchord_sums[2]);
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "netchord_escaped_charge_e", netchord_sums[3]);
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "netchord_demoted_charge_e", netchord_sums[4]);
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "netchord_annihilated_charge_e", netchord_sums[5]);
     }
-    // Maxwell TM columns: the eps0-Gauss monitor (roulette + boundary-escape
-    // channels), the peak Btheta available to near-to-far analysis, the
+    // Maxwell TM columns: the eps0-Gauss monitor (current-free seed-injection
+    // baseline), the peak Btheta available to near-to-far analysis, the
     // scattered field energy, and the physical total-field energy change
     // relative to the ambient (which includes the ambient/scattered cross
     // term).
     {
         auto const& advance_diag = m_advance->LastDiagnostics();
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "em_gauss_residual_rel",
             static_cast<amrex::Real>(
                 advance_diag.maxwell_gauss_residual_normalized));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "em_charge_continuity_max_rel",
             static_cast<amrex::Real>(
                 advance_diag.maxwell_charge_continuity_max_relative));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "em_charge_continuity_max_abs_e_per_cell",
             static_cast<amrex::Real>(
                 advance_diag.maxwell_charge_continuity_max_abs_e_per_cell));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "em_charge_continuity_signed_accum_e",
             static_cast<amrex::Real>(
                 advance_diag.maxwell_charge_continuity_signed_accum_e));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "em_btheta_max_T",
             static_cast<amrex::Real>(advance_diag.maxwell_btheta_max_t));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "em_max_dt_sigma_face_over_eps0",
             static_cast<amrex::Real>(
                 advance_diag.maxwell_max_dt_sigma_face_over_eps0));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "fluid_explicit_diffusion_number",
             static_cast<amrex::Real>(
                 advance_diag.fluid_max_explicit_diffusion_number));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "material_substeps",
             static_cast<amrex::Real>(advance_diag.material_substeps));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "fluid_max_reaction_number",
             static_cast<amrex::Real>(
                 advance_diag.fluid_max_reaction_number));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "em_scattered_energy_J",
             static_cast<amrex::Real>(
                 advance_diag.maxwell_scattered_energy_j));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "em_energy_change_from_ambient_J",
             static_cast<amrex::Real>(
                 advance_diag.maxwell_energy_change_from_ambient_j));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "em_joule_work_J",
             static_cast<amrex::Real>(advance_diag.maxwell_joule_work_j));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "em_poynting_out_J",
             static_cast<amrex::Real>(advance_diag.maxwell_poynting_out_j));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "em_energy_balance_residual_J",
             static_cast<amrex::Real>(
                 advance_diag.maxwell_energy_balance_residual_j));
-        extra_metrics.emplace_back(
+        columns.emplace_back(
             "maxwell_jz_moment_A_m",
             static_cast<amrex::Real>(advance_diag.maxwell_jz_moment_a_m));
     }
-    std::string const table_class = m_interaction_tables.TableClass();
-    double fluid_unlimited_outgoing_cfl = 0.0;
-    double fluid_min_outflow_scale = 1.0;
-    double fluid_limited_outflow_fraction = 0.0;
-    double fluid_limited_electron_number_fraction = 0.0;
-    if (m_advance) {
-        auto const& drift = m_advance->Fluid(0).LastCarrierDriftDiagnostics();
-        fluid_unlimited_outgoing_cfl = drift.unlimited_max_outgoing_cfl;
-        fluid_min_outflow_scale =
-            std::min(fluid_min_outflow_scale, drift.min_outflow_scale);
-        fluid_limited_outflow_fraction = drift.limited_outflow_fraction;
-        fluid_limited_electron_number_fraction =
-            drift.limited_electron_number_fraction;
+    {
+        std::vector<amrex::Real> sums;
+        for (auto const& column : columns) {
+            if (column.rank_local) {
+                sums.push_back(column.value);
+            }
+        }
+        global_vector_sum(sums);
+        std::size_t next = 0;
+        for (auto& column : columns) {
+            if (column.rank_local) {
+                column.value = sums[next++];
+            }
+        }
     }
 
     if (!amrex::ParallelDescriptor::IOProcessor()) {
         return;
     }
     std::string const path = join_path(dir, "rrea_reduced.csv");
-    std::string const fixed_header =
-        "step,time_s,injected_macro_count,native_seed_particle_count,"
-        "injected_physical_weight,"
-        "next_seed_event,injection_hook_count,hook_call_count,"
-        "field_advance_count,fluid_unlimited_outgoing_cfl,"
-        "fluid_min_outflow_scale,fluid_limited_outflow_fraction,"
-        "fluid_limited_electron_number_fraction,"
-        "kinetic_secondary_electron_count,"
-        "kinetic_secondary_weight,photon_created_count,photon_created_weight,"
-        "photon_interaction_count,photon_interaction_weight,"
-        "positron_created_count,positron_created_weight,"
-        "compton_interaction_count,compton_interaction_weight,"
-        "photoelectric_interaction_count,photoelectric_interaction_weight,"
-        "pair_production_count,pair_production_weight,"
-        "pair_nuclear_count,pair_nuclear_weight,"
-        "pair_triplet_count,pair_triplet_weight,"
-        "pair_recoil_electron_energy_eV,pair_local_deposit_energy_eV,"
-        "photon_seeded_electron_weight,photon_seeded_positron_weight,"
-        "photon_absorbed_energy_eV,positron_transport_energy_loss_eV,"
-        "positron_thermalized_count,"
-        "transport_ionization_weight,transport_low_secondary_weight,"
-        "transport_kinetic_secondary_weight,transport_energy_loss_eV,"
-        "reduced_schema_version,rng_seed,transport_table_class,"
-        "total_ne_low,total_n_pos,total_n_neg,"
-        "N_low_e_real,N_pos_real,N_neg_real,N_kinetic_e_real,"
-        "N_kinetic_e_ge_1MeV_real,N_photon_real,N_positron_real,"
-        "N_inst_e_real,N_cumulative_e_created,rho_fluid_C,max_ne_low,"
-        "field_fraction_mean_accel_region,"
-        "field_fraction_min_accel_region,field_fraction_p10_accel_region,"
-        "field_fraction_max_accel_region,"
-        "fraction_acceleration_volume_below_half_field,"
-        "acceleration_volume_m3,"
-        "total_rho_fluid,max_sigma,min_tau_m,total_S_low_electron,"
-        "total_S_positive_ion,total_S_direct_negative_ion,"
-        "ionization_event_count,total_energy_loss_ev_m3";
-    auto const fixed_columns = split_csv_line(fixed_header);
-    std::set<std::string> reduced_column_names(
-        fixed_columns.begin(), fixed_columns.end());
-    for (auto const& metric : extra_metrics) {
-        if (metric.first.empty()
-            || !reduced_column_names.insert(metric.first).second) {
+    std::set<std::string> reduced_column_names;
+    std::string full_header;
+    for (auto const& metric : columns) {
+        if (metric.name.empty()
+            || !reduced_column_names.insert(metric.name).second) {
             amrex::Abort(
                 "RREA reduced-diagnostic header contains an empty or duplicate column: "
-                + metric.first);
+                + metric.name);
         }
-    }
-    std::string full_header = fixed_header;
-    for (auto const& metric : extra_metrics) {
-        full_header += "," + metric.first;
+        full_header += (full_header.empty() ? "" : ",") + metric.name;
     }
     bool const write_header = ArchiveCsvIfHeaderChanged(path, full_header, step);
     std::ofstream output(path, std::ios::app);
@@ -875,82 +792,9 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
     if (write_header) {
         output << full_header << "\n";
     }
-    output << std::setprecision(17)
-           << step << ","
-           << time_s << ","
-           << m_injected_macro_count << ","
-           << m_native_seed_particle_count << ","
-           << m_injected_physical_weight << ","
-           << m_next_seed_event << ","
-           << m_injection_hook_count << ","
-           << m_before_field_solve_count << ","
-           << m_field_advance_count << ","
-           << fluid_unlimited_outgoing_cfl << ","
-           << fluid_min_outflow_scale << ","
-           << fluid_limited_outflow_fraction << ","
-           << fluid_limited_electron_number_fraction << ","
-           << global_kinetic_secondary_electron_count << ","
-           << global_kinetic_secondary_weight << ","
-           << global_photon_created_count << ","
-           << global_photon_created_weight << ","
-           << global_photon_interaction_count << ","
-           << global_photon_interaction_weight << ","
-           << global_positron_created_count << ","
-           << global_positron_created_weight << ","
-           << global_compton_interaction_count << ","
-           << global_compton_interaction_weight << ","
-           << global_photoelectric_interaction_count << ","
-           << global_photoelectric_interaction_weight << ","
-           << global_pair_production_count << ","
-           << global_pair_production_weight << ","
-           << global_pair_nuclear_count << ","
-           << global_pair_nuclear_weight << ","
-           << global_pair_triplet_count << ","
-           << global_pair_triplet_weight << ","
-           << global_pair_recoil_electron_energy_eV << ","
-           << global_pair_local_deposit_energy_eV << ","
-           << global_photon_seeded_electron_weight << ","
-           << global_photon_seeded_positron_weight << ","
-           << global_photon_absorbed_energy_eV << ","
-           << global_positron_transport_energy_loss_eV << ","
-           << global_positron_thermalized_count << ","
-           << global_transport_ionization_weight << ","
-           << global_transport_low_secondary_weight << ","
-           << global_transport_kinetic_secondary_weight << ","
-           << global_transport_energy_loss_eV << ","
-           << checkpoint_reduced_diagnostic_schema_version << ","
-           << m_rng_seed << ","
-           << table_class << ","
-           << total_ne_low << ","
-           << total_n_pos << ","
-           << total_n_neg << ","
-           << n_low_e_real << ","
-           << n_pos_real << ","
-           << n_neg_real << ","
-           << n_kinetic_e_real << ","
-           << n_kinetic_e_ge_1mev_real << ","
-           << n_photon_real << ","
-           << n_positron_real << ","
-           << n_inst_e_real << ","
-           << n_cumulative_e_created << ","
-           << rho_fluid_c << ","
-           << max_ne_low << ","
-           << field_metrics.mean_fraction << ","
-           << field_metrics.min_fraction << ","
-           << field_metrics.p10_fraction << ","
-           << field_metrics.max_fraction << ","
-           << field_metrics.fraction_below_half << ","
-           << field_metrics.volume_m3 << ","
-           << total_rho_fluid << ","
-           << max_sigma << ","
-           << min_tau_m << ","
-           << total_s_low_electron << ","
-           << total_s_positive_ion << ","
-           << total_s_direct_negative_ion << ","
-           << ionization_event_count << ","
-           << total_energy_loss_ev_m3;
-    for (auto const& metric : extra_metrics) {
-        output << "," << metric.second;
+    output << std::setprecision(17);
+    for (std::size_t c = 0; c < columns.size(); ++c) {
+        output << (c == 0 ? "" : ",") << columns[c].value;
     }
     output << "\n";
 
@@ -1006,11 +850,10 @@ void RreaWarpXCoupling::WriteDiagnostics(
     if (!m_initialized) {
         return;
     }
-    ++m_diagnostics_write_count;
     // Mesh trees are inode-heavy (one file per box per field), so
     // rrea.mesh_diag_interval decouples them
-    // from the reduced-CSV cadence.  -1 (default): every diag write, unchanged.
-    // 0: never.  N > 0: only when step % N == 0.
+    // from the reduced-CSV cadence.  -1: every diag write; 0 (default): never;
+    // N > 0: only when step % N == 0.
     bool const write_mesh_tree =
         m_mesh_diag_interval < 0
         || (m_mesh_diag_interval > 0 && step % m_mesh_diag_interval == 0);

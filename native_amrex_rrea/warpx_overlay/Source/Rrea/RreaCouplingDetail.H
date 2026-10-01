@@ -1,11 +1,10 @@
 #ifndef RREA_COUPLING_DETAIL_H
 #define RREA_COUPLING_DETAIL_H
 
-// Shared file-local helpers and version constants for the checkpoint,
-// diagnostics, continuity-fixture and core RreaWarpXCoupling translation units.
+// Helpers shared by the RreaWarpXCoupling translation units, and the
+// checkpoint COMPLETE marker.
 
 #include <AMReX.H>
-#include <AMReX_Geometry.H>
 #include <AMReX_ParallelDescriptor.H>
 #include <AMReX_ParmParse.H>
 #include <AMReX_REAL.H>
@@ -27,10 +26,6 @@ class WarpXParticleContainer;
 namespace rrea::warpx::detail {
 
 inline char constexpr checkpoint_complete_marker[] = "rrea_checkpoint_v2\n";
-// Schema 9 includes realized and weighted E/N diagnostics, closure endpoint
-// activity, net-chord current/continuity ledgers, material stiffness/substeps,
-// particle effective sample size and exact-CIC capacity/geometric floors.
-inline int constexpr checkpoint_reduced_diagnostic_schema_version = 9;
 
 inline std::string lower_copy(std::string value)
 {
@@ -113,12 +108,6 @@ inline void global_vector_max(std::vector<amrex::Real>& values)
     global_vector_reduce(values, true);
 }
 
-inline amrex::Real global_real_min(amrex::Real value)
-{
-    amrex::ParallelDescriptor::ReduceRealMin(value);
-    return value;
-}
-
 inline std::uint64_t global_count_sum(std::uint64_t value)
 {
     amrex::Long reduced = static_cast<amrex::Long>(value);
@@ -126,31 +115,9 @@ inline std::uint64_t global_count_sum(std::uint64_t value)
     return static_cast<std::uint64_t>(reduced);
 }
 
-inline constexpr int kRreaCurrentProfileBins = 128;
-
-struct SpeciesWeightStatistics {
-    amrex::Long macro_count = 0;
-    amrex::Real total_weight = amrex::Real(0.0);
-    amrex::Real sum_weight_squared = amrex::Real(0.0);
-    amrex::Real max_weight = std::numeric_limits<amrex::Real>::quiet_NaN();
-    amrex::Real above_100kev = 0.0, above_1mev = 0.0;
-    amrex::Real current_z = 0.0, current_ge_1mev_z = 0.0, photon_energy_eV = 0.0;
-    std::vector<amrex::Real> current_profile = std::vector<amrex::Real>(kRreaCurrentProfileBins, 0.0);
-
-    [[nodiscard]] amrex::Real EffectiveSampleSize() const noexcept
-    {
-        return sum_weight_squared > amrex::Real(0.0)
-            ? total_weight * total_weight / sum_weight_squared
-            : amrex::Real(0.0);
-    }
-};
-
-std::array<SpeciesWeightStatistics, 3> species_weight_statistics(
-    std::array<std::string, 3> const& names, amrex::Geometry const& geom);
-
 // Largest live macro weight over the named species, in physical electrons;
 // the continuity gate's absolute allowance scales with it.  Defined in
-// RreaCouplingDiagnostics.cpp. Evaluated fresh after any particle mutation.
+// RreaCouplingDiagnostics.cpp, where the weight sweep it reuses lives.
 amrex::Real maximum_represented_charge_e(
     std::array<std::string, 3> const& names);
 

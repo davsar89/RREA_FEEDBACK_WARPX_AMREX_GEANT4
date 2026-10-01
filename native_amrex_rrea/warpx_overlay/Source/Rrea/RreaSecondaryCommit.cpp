@@ -19,12 +19,10 @@ void TransportStep::DrainAndCommitSecondaries()
         // bad group on one rank then aborts the whole original-root
         // transaction before any correlated population or ledger mutation.
         auto validate_complete_transaction = [&]() {
-          // [0] position, [1] payload/source-ledger, [2] missing/non-finite
-          // conservation contract, [3] finite charge/energy residual
-          // violation, [4] tracked charged photon product outside its
-          // certified range.
-          std::array<amrex::Long, 5> global_transaction_validation_errors{
-              0, 0, 0, 0, 0};
+          // [0] position, [1] payload, [2] missing/non-finite conservation
+          // contract, [3] finite charge/energy residual violation.
+          std::array<amrex::Long, 4> global_transaction_validation_errors{
+              0, 0, 0, 0};
           global_transaction_validation_errors =
               ValidateKineticGroups(kinetic,pending_side_effects);
 
@@ -34,8 +32,7 @@ void TransportStep::DrainAndCommitSecondaries()
           if (global_transaction_validation_errors[0] != 0
             || global_transaction_validation_errors[1] != 0
             || global_transaction_validation_errors[2] != 0
-            || global_transaction_validation_errors[3] != 0
-            || global_transaction_validation_errors[4] != 0) {
+            || global_transaction_validation_errors[3] != 0) {
             std::ostringstream message;
             message
                 << "RREA secondary transaction failed collective atomic validation: "
@@ -47,11 +44,7 @@ void TransportStep::DrainAndCommitSecondaries()
                 << " interaction closures are missing/non-finite, and "
                 << global_transaction_validation_errors[3]
                 << " interaction closures exceed the 64-binary64-epsilon "
-                   "charge/energy residual gates, and "
-                << global_transaction_validation_errors[4]
-                << " tracked charged products of certified-range photons are "
-                   "outside their charged certified ranges (sub-floor products "
-                   "must be fluid-demoted); no group was committed";
+                   "charge/energy residual gates; no group was committed";
               amrex::Abort(message.str());
           }
         };
@@ -124,51 +117,10 @@ void TransportStep::DrainAndCommitSecondaries()
         // group replay, descendant order, and RNG lineage remain unchanged.
         // Only final surviving payloads reach AddNParticles.
         std::vector<RreaSecondaryParticle> transient_work;
+        // Birth payloads are validated with the complete transaction
+        // (ValidateKineticGroup) before anything is committed.
         std::size_t initial_transient_count = 0;
         for (auto const& group : pending_side_effects.groups) {
-            for (auto const& particle : group.particles) {
-                bool const known_species =
-                    particle.species == RreaSecondarySpecies::Electron
-                    || particle.species == RreaSecondarySpecies::Photon
-                    || particle.species == RreaSecondarySpecies::Positron;
-                bool const known_root_species =
-                    particle.root_species == RreaSecondarySpecies::Electron
-                    || particle.root_species == RreaSecondarySpecies::Photon
-                    || particle.root_species == RreaSecondarySpecies::Positron;
-                bool const finite_payload =
-                    std::isfinite(static_cast<double>(particle.x_m))
-                    && std::isfinite(static_cast<double>(particle.y_m))
-                    && std::isfinite(static_cast<double>(particle.z_m))
-                    && std::isfinite(static_cast<double>(particle.dir_x))
-                    && std::isfinite(static_cast<double>(particle.dir_y))
-                    && std::isfinite(static_cast<double>(particle.dir_z))
-                    && std::isfinite(static_cast<double>(particle.weight))
-                    && std::isfinite(static_cast<double>(
-                        particle.kinetic_or_photon_energy_eV))
-                    && std::isfinite(static_cast<double>(
-                        particle.birth_elapsed_step_fraction));
-                bool const valid_energy =
-                    particle.species == RreaSecondarySpecies::Photon
-                    ? particle.kinetic_or_photon_energy_eV > amrex::Real(0.0)
-                    : particle.kinetic_or_photon_energy_eV >= amrex::Real(0.0);
-                if (!known_species || !known_root_species || !finite_payload
-                    || !(particle.weight > amrex::Real(0.0)) || !valid_energy
-                    || particle.birth_elapsed_step_fraction < amrex::Real(0.0)
-                    || particle.birth_elapsed_step_fraction > amrex::Real(1.0)
-                    || particle.transient_lineage
-                        >= kRreaTransientLineageCapacity) {
-                    amrex::Abort(
-                        "RREA transient FIFO received an invalid birth payload; "
-                        "the uncommitted transaction is rejected");
-                }
-            }
-            if (group.particles.size()
-                > std::numeric_limits<std::size_t>::max()
-                    - initial_transient_count) {
-                amrex::Abort(
-                    "RREA transient FIFO initial-size overflow; the "
-                    "uncommitted transaction is rejected");
-            }
             initial_transient_count += group.particles.size();
         }
         transient_work.reserve(initial_transient_count);
@@ -223,14 +175,12 @@ void TransportStep::DrainAndCommitSecondaries()
                 rrea::GpuVector<int> live(count,1);
                 auto* payload=work.data();auto* survives=live.data();
                 RunKineticGpuHistories(kinetic,static_cast<long>(count),
-                    [=] AMREX_GPU_DEVICE(KineticStep const& k,long i,DeviceTransportSideEffects& fx) noexcept {
+                    [=] AMREX_GPU_DEVICE(KineticStep const& k,long i,TransportSideEffects& fx) noexcept {
                         auto& particle=payload[i];
                         if(!k.TransientEnergyIsCertified(particle))
                             rrea::KineticFail("transient FIFO particle outside certified energy range");
                         if(particle.birth_elapsed_step_fraction<amrex::Real(1.0))
-                            survives[i]=particle.species==RreaSecondarySpecies::Photon
-                                ? k.AdvancePhotonNewborn(particle,fx)
-                                : k.AdvanceChargedNewborn(particle,fx);
+                            survives[i]=k.AdvanceNewborn(particle,fx);
                     },
                     [&](long i,TransportSideEffects& fx) {
                         results[i].effects=std::move(fx);
@@ -257,9 +207,7 @@ void TransportStep::DrainAndCommitSecondaries()
                 }
                 if (particle.birth_elapsed_step_fraction < amrex::Real(1.0)) {
                     result.survives =
-                        particle.species == RreaSecondarySpecies::Photon
-                            ? kinetic.AdvancePhotonNewborn(particle, result.effects)
-                            : kinetic.AdvanceChargedNewborn(particle, result.effects);
+                        kinetic.AdvanceNewborn(particle, result.effects);
                 }
             }
             }
@@ -384,8 +332,8 @@ void TransportStep::DrainAndCommitSecondaries()
         } else if (invalidated_positrons) {
             positron_container.deleteInvalidParticles();
         }
-        coupling.CreateLocalKineticElectrons(
-            warpx,
+        coupling.CreateLocalSecondaries(
+            warpx, RreaSecondarySpecies::Electron,
             spawn_x,
             spawn_y,
             spawn_z,
@@ -396,8 +344,8 @@ void TransportStep::DrainAndCommitSecondaries()
             spawn_energy,
             step,
             /*population_ceiling_preflighted=*/true);
-        coupling.CreateLocalPhotons(
-            warpx,
+        coupling.CreateLocalSecondaries(
+            warpx, RreaSecondarySpecies::Photon,
             photon_x,
             photon_y,
             photon_z,
@@ -408,8 +356,8 @@ void TransportStep::DrainAndCommitSecondaries()
             photon_energy,
             step,
             /*population_ceiling_preflighted=*/true);
-        coupling.CreateLocalKineticPositrons(
-            warpx,
+        coupling.CreateLocalSecondaries(
+            warpx, RreaSecondarySpecies::Positron,
             positron_x,
             positron_y,
             positron_z,

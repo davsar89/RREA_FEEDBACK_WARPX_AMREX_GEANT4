@@ -12,8 +12,7 @@
 # Production OLIVIA-side render+encode of a profiled-video capture directory.
 # Frames never leave the cluster; only the resulting .mp4 files are downloaded.
 #
-# Submitted by hand after capture; the capture launcher names this file in its
-# completion message. It is the production host-side renderer, not an orphan.
+# Submitted by hand after capture; it is the production host-side renderer.
 #   RENDER_INPUT_DIR   capture dir containing rrea_video/ (required)
 #   RENDER_OUTPUT_DIR  output dir (default: <input>/rendered_video)
 #   RENDER_EXTRA_ARGS  extra render_rrea_profiled_video.py args (optional)
@@ -22,9 +21,6 @@
 # of rows in rrea_video/video_frame_metadata.csv, and the 24G directive is a
 # preview-sized floor. Billing is memory-dominated, so request measured headroom
 # for the capture being rendered.
-#
-# If using `--qos=devel`, verify the account's current eligibility and limits
-# first; scheduler policy is external to this repository.
 #
 # The optical strip's cloudscat transport is derived by the renderer: ON when
 # the capture is complete (final render),

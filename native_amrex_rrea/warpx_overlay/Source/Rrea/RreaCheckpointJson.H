@@ -29,23 +29,6 @@ inline std::string json_escape(std::string const& value)
     return out;
 }
 
-inline bool json_has_key(std::string const& text, std::string const& key)
-{
-    std::string const quoted_key = "\"" + key + "\"";
-    std::size_t pos = 0;
-    while ((pos = text.find(quoted_key, pos)) != std::string::npos) {
-        pos += quoted_key.size();
-        while (pos < text.size()
-               && std::isspace(static_cast<unsigned char>(text[pos])) != 0) {
-            ++pos;
-        }
-        if (pos < text.size() && text[pos] == ':') {
-            return true;
-        }
-    }
-    return false;
-}
-
 inline std::string json_string_value(
     std::string const& text, std::string const& key)
 {

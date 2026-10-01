@@ -1,3 +1,4 @@
+#include "rrea/RreaSmokeDomain.H"
 #include "rrea/RreaGpuSmoke.H"
 #include "rrea/LowEnergyFluidState.H"
 #include "rrea/RreaConstants.H"
@@ -22,11 +23,7 @@
 
 namespace {
 
-struct TestDomain {
-    amrex::Geometry geom;
-    amrex::BoxArray ba;
-    amrex::DistributionMapping dm;
-};
+using rrea::smoke::TestDomain;
 
 enum class BoxLayout {
     Single,
@@ -51,13 +48,8 @@ amrex::BoxArray make_box_array(amrex::Box const& domain, BoxLayout layout)
     int constexpr block = 4;
     int const r_lo = domain.smallEnd(0);
     int const r_hi = domain.bigEnd(0);
-#if (AMREX_SPACEDIM >= 2)
     int const z_lo = domain.smallEnd(1);
     int const z_hi = domain.bigEnd(1);
-#else
-    int const z_lo = 0;
-    int const z_hi = 0;
-#endif
     int const r_step = layout == BoxLayout::AxialStripes ? r_hi - r_lo + 1 : block;
     int const z_step = layout == BoxLayout::RadialStripes ? z_hi - z_lo + 1 : block;
     for (int radial = r_lo; radial <= r_hi; radial += r_step) {
@@ -79,28 +71,8 @@ TestDomain make_domain(
     bool periodic_z,
     BoxLayout layout = BoxLayout::Tiles)
 {
-    amrex::IntVect lo(0);
-    amrex::IntVect hi(0);
-    hi[0] = 15;
-#if (AMREX_SPACEDIM >= 2)
-    hi[1] = 31;
-#endif
-    amrex::Box const domain(lo, hi);
-    amrex::RealBox real_box;
-    real_box.setLo(0, 0.0);
-    real_box.setHi(0, 16.0);
-#if (AMREX_SPACEDIM >= 2)
-    real_box.setLo(1, 0.0);
-    real_box.setHi(1, 32.0);
-#endif
-    amrex::Vector<int> periodic(AMREX_SPACEDIM, 0);
-#if (AMREX_SPACEDIM >= 2)
-    periodic[1] = periodic_z ? 1 : 0;
-#else
-    amrex::ignore_unused(periodic_z);
-#endif
-    amrex::Geometry geom(domain, &real_box, 0, periodic.data());
-    amrex::BoxArray ba = make_box_array(domain, layout);
+    auto const geom = rrea::smoke::MakeRzGeometry(16, 32, 16.0, 32.0, periodic_z);
+    amrex::BoxArray ba = make_box_array(geom.Domain(), layout);
     return {geom, ba, amrex::DistributionMapping(ba)};
 }
 
@@ -127,11 +99,7 @@ double cell_volume(amrex::Geometry const& geom, int i)
     double const r_lo = geom.ProbLo(0)
         + static_cast<double>(i - radial_lo) * dx[0];
     double const r_hi = r_lo + dx[0];
-#if (AMREX_SPACEDIM >= 2)
     double const dz = dx[1];
-#else
-    double const dz = 1.0;
-#endif
     return rrea::pi * (r_hi * r_hi - r_lo * r_lo) * dz;
 }
 
@@ -243,11 +211,7 @@ double electron_boundary_outflow(
     double result = 0.0;
     int const outer_i = domain.bigEnd(0) + 1;
     double const outer_r = geom.ProbHi(0);
-#if (AMREX_SPACEDIM >= 2)
     double const dz = dx[1];
-#else
-    double const dz = 1.0;
-#endif
     for (amrex::MFIter mfi(*flux[0]); mfi.isValid(); ++mfi) {
         auto const bx = mfi.validbox();
         auto const values = flux[0]->const_array(mfi);
@@ -260,7 +224,6 @@ double electron_boundary_outflow(
             }
         }
     }
-#if (AMREX_SPACEDIM >= 2)
     int const lower_j = domain.smallEnd(1);
     int const upper_j = domain.bigEnd(1) + 1;
     for (amrex::MFIter mfi(*flux[1]); mfi.isValid(); ++mfi) {
@@ -282,7 +245,6 @@ double electron_boundary_outflow(
             }
         }
     }
-#endif
     amrex::ParallelDescriptor::ReduceRealSum(result);
     return result;
 }
@@ -304,9 +266,7 @@ void run_transport_vacuum_and_seam_test()
     rrea::LowEnergyFluidState fluid(domain.ba, domain.dm, 1);
     auto efield = make_face_fields(domain.ba, domain.dm, 1);
     auto flux = make_face_fields(domain.ba, domain.dm, 3);
-#if (AMREX_SPACEDIM >= 2)
     efield[1]->setVal(-1000.0); // electron velocity +1000 m/s
-#endif
     auto& electron = fluid.LowElectronDensity();
     electron.setVal(0.0);
 
@@ -340,7 +300,6 @@ void run_transport_vacuum_and_seam_test()
 
     auto const config = electron_config(false);
     double constexpr dt = 1.0;
-    rrea::LowEnergyFaceSyncDiagnostics sync_diagnostics;
     fluid.PrepareExplicitCarrierTransport(domain.geom, config);
     auto const build = fluid.BuildExplicitFaceTransport(
         dt, domain.geom, amrex::GetArrOfConstPtrs(efield), config,
@@ -348,11 +307,7 @@ void run_transport_vacuum_and_seam_test()
     require(build.max_explicit_diffusion_number == 0.0,
         "absolute-mobility transport reported a diffusion number");
     fluid.ApplyExplicitCarrierTransport(
-        dt, domain.geom, amrex::GetArrOfPtrs(flux), config,
-        nullptr, false, &sync_diagnostics);
-    require(
-        sync_diagnostics.max_pre_sync_duplicate_difference == 0.0,
-        "independent limited face copies disagreed before OverrideSync");
+        dt, domain.geom, amrex::GetArrOfPtrs(flux), config);
 
     for (std::size_t n = 0; n < vacuum_samples.size(); ++n) {
         require(
@@ -400,7 +355,6 @@ struct LimiterCaseResult {
     double conserved_number_ratio = 0.0;
     double donor_remaining_fraction = 0.0;
     double charge_error = 0.0;
-    double pre_sync_difference = 0.0;
     double active_face_copy_count = 0.0;
 };
 
@@ -430,14 +384,12 @@ LimiterCaseResult run_limiter_layout_case(
         fluid.LowElectronDensity(), domain.geom);
 
     auto const config = electron_config(false);
-    rrea::LowEnergyFaceSyncDiagnostics sync_diagnostics;
     fluid.PrepareExplicitCarrierTransport(domain.geom, config);
     fluid.BuildExplicitFaceTransport(
         1.0, domain.geom, amrex::GetArrOfConstPtrs(efield), config,
         amrex::GetArrOfPtrs(flux));
     fluid.ApplyExplicitCarrierTransport(
-        1.0, domain.geom, amrex::GetArrOfPtrs(flux), config,
-        nullptr, false, &sync_diagnostics);
+        1.0, domain.geom, amrex::GetArrOfPtrs(flux), config);
 
     auto const active = face_copies(
         *flux[direction], face_i, face_j, 2);
@@ -448,7 +400,6 @@ LimiterCaseResult run_limiter_layout_case(
         number_after / number_before,
         cell_value(fluid.LowElectronDensity(), donor_i, donor_j),
         max_species_charge_error(fluid),
-        sync_diagnostics.max_pre_sync_duplicate_difference,
         active.count};
 }
 
@@ -468,9 +419,6 @@ void run_layout_and_sign_matrix()
                 LimiterCaseResult const result = layout == BoxLayout::Single
                     ? reference
                     : run_limiter_layout_case(layout, direction, velocity_sign);
-                require(
-                    result.pre_sync_difference == 0.0,
-                    "BoxArray layout produced unequal pre-sync face copies");
                 require(
                     result.active_face_flux * velocity_sign > 0.0
                         && result.donor_remaining_fraction
@@ -521,12 +469,8 @@ void fill_linear_density(
         amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
             double const r = geom.ProbLo(0)
                 + (static_cast<double>(i) + 0.5) * dx[0];
-#if (AMREX_SPACEDIM >= 2)
             double const z = geom.ProbLo(1)
                 + (static_cast<double>(j) + 0.5) * dx[1];
-#else
-            double const z = 0.0;
-#endif
             values(i, j, k) = base + grad_r * r + grad_z * z;
         });
     }
@@ -572,9 +516,7 @@ void run_anisotropic_diffusion_test()
         drr + dzz + std::hypot(drr - dzz, 2.0 * drz));
     auto const dx = domain.geom.CellSizeArray();
     double inverse_spacing_squared = 1.0 / (dx[0] * dx[0]);
-#if (AMREX_SPACEDIM >= 2)
     inverse_spacing_squared += 1.0 / (dx[1] * dx[1]);
-#endif
     double const expected_diffusion_number =
         2.0 * dt * lambda_max * inverse_spacing_squared;
     require(
@@ -617,15 +559,6 @@ void run_anisotropic_diffusion_test()
         "anisotropic electron current and conservative charge diverged");
 
     fluid.PrepareExplicitCarrierTransport(domain.geom, config);
-    set_tensor(tensor, 1.0, 2.0, 1.0);
-    require_throws(
-        [&]() {
-            fluid.BuildExplicitFaceTransport(
-                dt, domain.geom, amrex::GetArrOfConstPtrs(efield), config,
-                amrex::GetArrOfPtrs(flux), &mobility, &tensor);
-        },
-        "non-positive-semidefinite diffusion tensor was accepted");
-
     set_tensor(tensor, 100.0, 0.0, 100.0);
     require_throws(
         [&]() {

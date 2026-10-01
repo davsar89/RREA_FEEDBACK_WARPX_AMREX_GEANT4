@@ -13,14 +13,11 @@ authors = "RREA WarpX/AMReX production base template"
 rrea.case_id = "production"
 rrea.seed_schedule_path = "__RREA_RUNNER_MUST_SET_SEED_SCHEDULE__"
 rrea.seed_species = rrea_electrons
-rrea.electron_species = rrea_electrons
 rrea.photon_species = rrea_photons
 rrea.positron_species = rrea_positrons
 rrea.interaction_table_config = "__RREA_RUNNER_MUST_SET_TRANSPORT_CONFIG__"
-rrea.transport_model = rrea_mc_pic_v6_geant4_10_7_4p04
 rrea.transport_max_optical_depth_per_substep = 0.05
 rrea.transport_max_subcycles = 8192
-rrea.transport_strict_guards = 1
 rrea.transport_density_ratio = my_constants.rho_air_stp_ratio
 rrea.rng_seed = 20240623
 rrea.enable = 1
@@ -40,13 +37,9 @@ rrea.acceleration_field_v_per_m = -400000
 # second source of truth.
 rrea.air_density_model = constant_altitude
 my_constants.rho_air_stp_ratio = 0.25
-my_constants.altitude_m = 12000
-my_constants.domain_radius_m = 10000
-my_constants.domain_height_m = 7000
 my_constants.seed_energy_eV = 1000000
 my_constants.seed_uz = 2.78272533714
 my_constants.seed_macro_particle_weight = 4909.8
-my_constants.injected_physical_electrons_at_final_time = 49098000
 my_constants.final_time_s = 1.67e-06
 my_constants.dt_const = 2.5e-09
 
@@ -57,9 +50,9 @@ warpx.verbose = 1
 amr.max_level = 0
 
 geometry.dims = RZ
-amr.n_cell = 2000 1000
+amr.n_cell = 2000 1440
 geometry.prob_lo = 0.0 0.0
-geometry.prob_hi = 10000 7000
+geometry.prob_hi = 10000 10000
 
 # NOTE: the field-boundary, electrostatic and pusher keys below are HOOK
 # PLUMBING, not the physics: BeforeFieldSolve returns true so WarpX's
@@ -85,8 +78,6 @@ rrea_electrons.initialize_self_fields = 0
 rrea_electrons.do_not_deposit = 0
 rrea_electrons.do_resampling = 0
 rrea_electrons.injection_style = none
-rrea_electrons.source_schedule_file = "__RREA_RUNNER_MUST_SET_SEED_SCHEDULE__"
-rrea_electrons.source_schedule_case_id = "production"
 rrea_electrons.source_schedule_weight = my_constants.seed_macro_particle_weight
 rrea_electrons.source_schedule_energy_eV = my_constants.seed_energy_eV
 rrea_electrons.source_schedule_uz = my_constants.seed_uz

@@ -2,7 +2,7 @@
 #define RREA_SMOKE_REQUIRE_H
 
 // Shared fail-fast assertion helpers for the native smokes.  One tolerance
-// convention lives here instead of ~15 per-file copies.  Comparisons are
+// convention lives here.  Comparisons are
 // written NaN-rejecting (`!(diff <= tol)`), so a NaN never passes a
 // closeness check.  Count-and-continue smokes keep their local counters on
 // purpose; this header only owns the throwing idiom.

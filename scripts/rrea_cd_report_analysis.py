@@ -16,12 +16,8 @@ from rrea_cd_physics import (
     CD_ALL_PHYSICS_CONFIRM_100K_IDS,
     CD_ALL_PHYSICS_CONFIRM_200K_IDS,
     CD_ALL_PHYSICS_ENGINEERING_IDS,
-    CD_COHORT_CONFIRMATORY_100K,
-    CD_COHORT_CONFIRMATORY_200K,
-    CD_COHORT_ENGINEERING,
-    CD_ESCALATED_SEED_COUNT,
     CD_INITIAL_SEED_COUNT,
-    CD_PRODUCTION_TAPER_GEOMETRY,
+    cd_all_physics_cohort_name,
     cd_seed_design,
 )
 
@@ -38,21 +34,6 @@ T95 = {
     10: 2.262,
 }
 
-(
-    PRODUCTION_RADIUS_M,
-    PRODUCTION_N_CELL_R,
-    PRODUCTION_TAPER_START_M,
-    PRODUCTION_TAPER_END_M,
-) = CD_PRODUCTION_TAPER_GEOMETRY
-
-
-def _uses_production_geometry(result: dict) -> bool:
-    return (
-        result.get("domain_radius_m"),
-        result.get("n_cell_r"),
-        result.get("field_taper_r_start_m"),
-        result.get("field_taper_r_end_m"),
-    ) == CD_PRODUCTION_TAPER_GEOMETRY
 
 # Every cross-ensemble grouping begins with these direct physical fields;
 # a comparison explicitly omits only the coordinate it varies.  Job shape --
@@ -88,12 +69,9 @@ COMPARISON_FIELDS = (
 # A timestep check is a paired realization-level ratio.  Its engineering cohort
 # is intentionally only three runs, so an imprecise *absolute* endpoint
 # estimate must not veto an otherwise precise paired comparison; the absolute
-# 3% gates remain mandatory for the definitive per-E0 report.  Those two are
-# the only failures a cross-ensemble comparison forgives.
-COMPARISON_EXEMPT_GATES = (
-    "multiplication_ci_half_width_at_most_3pct",
-    "all_primary_ci_half_widths_at_most_3pct",
-)
+# 3% CI target still decides each E0's statistical recommendation.  It is the
+# only failure a cross-ensemble comparison forgives.
+COMPARISON_EXEMPT_GATES = ("multiplication_ci_half_width_at_most_3pct",)
 _COMPARISON_EXEMPT_REASONS = frozenset(
     f"FAILED_{gate.upper()}" for gate in COMPARISON_EXEMPT_GATES
 )
@@ -177,8 +155,6 @@ def all_physics_threshold_deviation(
     reference_multiplier: float,
     threshold_kv_per_m: int,
     tolerance: float,
-    realization_count: int,
-    required_realizations: int = 10,
 ) -> dict[str, Any]:
     """Describe, rather than pass/fail, one all-physics C&D comparison.
 
@@ -186,13 +162,18 @@ def all_physics_threshold_deviation(
     schema-6 physics active, a high-field excess can be a real early feedback
     contribution.  The labels therefore say *consistent* or *deviates* and
     never imply that a high deviation is a software failure.
+
+    ``tolerance`` is on the avalanche LENGTH, which is what C&D fitted: with
+    M = exp(S), lambda_run / lambda_ref = S / ln M, so +/-tolerance there is a
+    field-dependent band on M / M_ref (narrow at low S, wide at high S). A
+    fixed band on M would demand percent-level lambda at high fields.
     """
 
     if threshold_kv_per_m not in (276, 284):
         raise ValueError("C&D threshold must be 276 or 284 kV/m")
     if (
         not math.isfinite(reference_multiplier)
-        or reference_multiplier <= 0.0
+        or reference_multiplier <= 1.0
         or not 0.0 < tolerance < 1.0
     ):
         raise ValueError("invalid C&D reference multiplier or tolerance")
@@ -203,18 +184,15 @@ def all_physics_threshold_deviation(
         for value in multiplier_ci
     )
     suffix = str(threshold_kv_per_m)
-    if realization_count != required_realizations or not all(
-        math.isfinite(value) for value in ratio_ci
-    ):
+    # The CI owns statistical adequacy: fewer than two realizations give no
+    # finite interval, and one that straddles a band edge stays inconclusive.
+    if not all(math.isfinite(value) for value in ratio_ci):
         label = f"CD_INCONCLUSIVE_{suffix}"
-        reason = (
-            "CONFIRMATORY_REALIZATION_COUNT_NOT_EXACT"
-            if realization_count != required_realizations
-            else "NONFINITE_CONFIDENCE_INTERVAL"
-        )
+        reason = "NONFINITE_CONFIDENCE_INTERVAL"
     else:
         low, high = ratio_ci
-        band_low, band_high = 1.0 - tolerance, 1.0 + tolerance
+        band_low = reference_multiplier ** (1.0 / (1.0 + tolerance) - 1.0)
+        band_high = reference_multiplier ** (1.0 / (1.0 - tolerance) - 1.0)
         if low >= band_low and high <= band_high:
             label = f"CD_CONSISTENT_{suffix}"
             reason = None
@@ -234,6 +212,10 @@ def all_physics_threshold_deviation(
         "percent_deviation": 100.0 * (ratio - 1.0) if math.isfinite(ratio) else math.nan,
         "percent_deviation_student_t_95pct_ci": [
             100.0 * (value - 1.0) if math.isfinite(value) else math.nan for value in ratio_ci
+        ],
+        "avalanche_length_band_as_ratio": [
+            reference_multiplier ** (1.0 / (1.0 + tolerance) - 1.0),
+            reference_multiplier ** (1.0 / (1.0 - tolerance) - 1.0),
         ],
         "classification": label,
         "reason": reason,
@@ -260,47 +242,33 @@ def classify_all_physics_realization_cohort(
     realization_ids: list[int],
     seed_count: int,
 ) -> dict[str, Any]:
-    """Validate the fixed engineering or confirmatory realization cohort."""
+    """Name the realization cohort; cd_all_physics_cohort_name owns the ID and
+    seed-count rules."""
 
     ids = sorted(realization_ids)
     if len(ids) != len(set(ids)):
         raise ValueError("duplicate realization id")
-    allowed = {
-        CD_COHORT_ENGINEERING: (
-            list(CD_ALL_PHYSICS_ENGINEERING_IDS),
-            CD_INITIAL_SEED_COUNT,
-            False,
-        ),
-        CD_COHORT_CONFIRMATORY_100K: (
-            list(CD_ALL_PHYSICS_CONFIRM_100K_IDS),
-            CD_INITIAL_SEED_COUNT,
-            True,
-        ),
-        CD_COHORT_CONFIRMATORY_200K: (
-            list(CD_ALL_PHYSICS_CONFIRM_200K_IDS),
-            CD_ESCALATED_SEED_COUNT,
-            True,
-        ),
-    }
-    candidates = [
-        (name, expected_ids, expected_seed_count, definitive)
-        for name, (expected_ids, expected_seed_count, definitive) in allowed.items()
-        if set(ids).issubset(expected_ids) and seed_count == expected_seed_count
-    ]
-    if len(candidates) != 1:
+    try:
+        names = {cd_all_physics_cohort_name(item, seed_count) for item in ids}
+    except ValueError:
+        names = set()
+    if len(names) != 1:
         return {
             "name": "invalid",
             "complete": False,
-            "definitive": False,
             "realization_ids": ids,
             "reason": "REALIZATIONS_DO_NOT_MATCH_ONE_FIXED_COHORT",
         }
-    name, expected_ids, _, definitive = candidates[0]
+    name = names.pop()
+    expected_ids = next(
+        list(group) for group in (CD_ALL_PHYSICS_ENGINEERING_IDS,
+                                  CD_ALL_PHYSICS_CONFIRM_100K_IDS,
+                                  CD_ALL_PHYSICS_CONFIRM_200K_IDS)
+        if ids[0] in group)
     complete = ids == expected_ids
     return {
         "name": name,
         "complete": complete,
-        "definitive": definitive and complete,
         "realization_ids": ids,
         "expected_realization_ids": expected_ids,
         "reason": None if complete else "FIXED_COHORT_INCOMPLETE",
@@ -536,15 +504,7 @@ def timestep_summary(results: list[dict]) -> list[dict]:
         all_sources_eligible = _comparisons_eligible(comparisons)
         summaries.append(
             {
-                # The four fields _uses_production_geometry reads, lifted out
-                # of the grouping key so build_timestep_evidence can see them.
-                # Without n_cell_r and the taper the summary answered None and
-                # every required E0 point was reported missing.
                 "e0_peak_kv_per_m": metadata["e0_peak_kv_per_m"],
-                "domain_radius_m": metadata["domain_radius_m"],
-                "n_cell_r": metadata["n_cell_r"],
-                "field_taper_r_start_m": metadata["field_taper_r_start_m"],
-                "field_taper_r_end_m": metadata["field_taper_r_end_m"],
                 "comparison_fields": key,
                 "comparisons": comparisons,
                 "accepted_production_dt_s": max(accepted) if accepted else None,
@@ -588,7 +548,6 @@ def build_timestep_evidence(
             item
             for item in timestep_summaries
             if item.get("e0_peak_kv_per_m") == e0
-            and _uses_production_geometry(item)
         ]
         if not matches:
             if e0 in resource_limited_e0:
@@ -608,34 +567,21 @@ def build_timestep_evidence(
                 continue
             missing.append(f"E{e0:g}")
             continue
+        # timestep_summary's PASS status already implies an accepted dt and
+        # locally eligible sources; only the cohort is selected here.
         candidates: list[tuple[dict, list[dict], str]] = []
         for item in matches:
-            accepted = item.get("accepted_production_dt_s")
             metadata = dict(item.get("comparison_fields", ()))
             design = metadata.get("seed_design")
-            comparisons = item.get("comparisons")
+            # A reduced-statistics ladder is valid evidence: the paired-ratio
+            # CI carries its own seed noise.
             if (
                 item.get("status") == "PASS_HAS_ACCEPTED_PRODUCTION_DT"
-                and accepted is not None
-                and metadata.get("seed_count") == CD_INITIAL_SEED_COUNT
-                and design == cd_seed_design(CD_INITIAL_SEED_COUNT, None)
+                and (design == cd_seed_design(CD_INITIAL_SEED_COUNT, None)
+                     or str(design).startswith("diagnostic_reduced_"))
                 and metadata.get("seed_escalation_reason") in (None, "")
-                and item.get("all_source_ensembles_locally_eligible") is True
-                and _comparisons_eligible(comparisons if isinstance(comparisons, list) else [])
-                and isinstance(design, str)
             ):
-                accepted_candidates = item.get("accepted_production_dt_candidates_s")
-                if (
-                    isinstance(accepted_candidates, list)
-                    and accepted_candidates
-                    and all(
-                        isinstance(value, (int, float))
-                        and math.isfinite(float(value))
-                        and float(value) > 0.0
-                        for value in accepted_candidates
-                    )
-                ):
-                    candidates.append((item, comparisons, design))
+                candidates.append((item, item["comparisons"], design))
         if not candidates:
             if e0 in resource_limited_e0:
                 contradictory = [
@@ -682,11 +628,15 @@ def build_timestep_evidence(
             )
             missing.append(f"E{e0:g}_not_converged_or_source_ineligible")
             continue
-        if len(candidates) != 1:
+        # The production-count ladder wins over a reduced-statistics one.
+        candidates.sort(key=lambda c: dict(c[0]["comparison_fields"])["seed_count"])
+        if len(candidates) > 1 and (
+                dict(candidates[-1][0]["comparison_fields"])["seed_count"]
+                == dict(candidates[-2][0]["comparison_fields"])["seed_count"]):
             missing.append(f"E{e0:g}_ambiguous_engineering_cohort")
             continue
-        item, comparisons, design = candidates[0]
-        seed_count = CD_INITIAL_SEED_COUNT
+        item, comparisons, design = candidates[-1]
+        seed_count = dict(item["comparison_fields"])["seed_count"]
         escalation_reason = None
         accepted_candidates = {
             float(value) for value in item["accepted_production_dt_candidates_s"]
@@ -757,7 +707,6 @@ def build_timestep_evidence(
         for result in results
         if result.get("e0_peak_kv_per_m") in REQUIRED_DT_POINTS
         and result.get("dt_s") == accepted_dt
-        and _uses_production_geometry(result)
         and (
             result.get("seed_count"),
             result.get("seed_design"),

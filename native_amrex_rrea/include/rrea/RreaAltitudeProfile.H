@@ -7,8 +7,11 @@
 
 #include <string>
 
-namespace rrea {
+// Altitude profiles (ambient field, neutral density) read from the CSVs in
+// EFIELD_profile/ and interpolated piecewise-linearly in altitude; a query
+// outside the tabulated range aborts, never extrapolates.
 
+namespace rrea {
 
 // Immutable numeric profile; storage is owned by the host loader, not a kernel.
 struct RreaAltitudeProfileView {
@@ -20,19 +23,14 @@ struct RreaAltitudeProfileView {
             || altitude_m<altitudes.front() || altitude_m>altitudes.back()) {
             KineticFail("RREA altitude outside loaded profile range");
         }
+    // In range, so upper_bound is past the first node; altitudes strictly increase.
     auto const upper = rrea::kinetic::upper_bound(altitudes.begin(), altitudes.end(), altitude_m);
-    if (upper == altitudes.begin()) {
-        return values.front();
-    }
     if (upper == altitudes.end()) {
         return values.back();
     }
     std::size_t const hi = static_cast<std::size_t>(upper - altitudes.begin());
     std::size_t const lo = hi - 1U;
-    amrex::Real const span = altitudes[hi] - altitudes[lo];
-    amrex::Real const t = span > amrex::Real(0.0)
-        ? (altitude_m - altitudes[lo]) / span
-        : amrex::Real(0.0);
+    amrex::Real const t = (altitude_m - altitudes[lo]) / (altitudes[hi] - altitudes[lo]);
     return (amrex::Real(1.0) - t) * values[lo] + t * values[hi];
     }
 };
@@ -57,14 +55,8 @@ public:
     [[nodiscard]] amrex::Real MaxAbsValue() const noexcept;
     [[nodiscard]] amrex::Real MinAltitudeM() const noexcept;
     [[nodiscard]] amrex::Real MaxAltitudeM() const noexcept;
-    [[nodiscard]] std::string const& Path() const noexcept;
-    [[nodiscard]] std::string const& AltitudeColumn() const noexcept;
-    [[nodiscard]] std::string const& ValueColumn() const noexcept;
 
 private:
-    std::string m_path;
-    std::string m_altitude_column;
-    std::string m_value_column;
     GpuVector<amrex::Real> m_altitude_m;
     GpuVector<amrex::Real> m_value;
     amrex::Real m_max_abs_value = amrex::Real(0.0);

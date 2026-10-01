@@ -1,25 +1,26 @@
 #!/usr/bin/env python3
 """PARMA continuous cosmic-ray e-/e+ source (``parma_continuous_column``).
 
-PHYSICS MODULE — single owner of the column-normalized seed-exposure model,
-applied independently to each species s in {electron, positron}:
+PHYSICS MODULE: single owner of the cosmic-ray seed source, applied to each
+species s in {electron, positron}.  PARMA gives the steady omnidirectional
+flux phi_s(E, z) (cm^-2 s^-1 MeV^-1, ``getSpec`` IDs 31 and 32).  The stream
+is the birth rate that keeps that flux alive against slowing down; CSDA
+continuity in energy gives the births above E and their spectrum,
 
-    q_s(E, z)  = phi_s(E, z) / H                   [cm^-3 s^-1 MeV^-1]
-    Ndot_s     = A_cm2 * <int phi_s(E, z) dE>_z    [particles / s]
+    Q_s(>E, z) = phi_s(E, z) S(E) chi(z)       [cm^-3 s^-1]
+    q_s(E, z)  = -dQ_s/dE,   Ndot_s = A int Q_s(>E_min, z) dz,
 
-where ``phi_s(E, z)`` is PARMA's omnidirectional differential fluence rate
-(cm^-2 s^-1 MeV^-1), H the column height, and A the horizontal source area;
-H cancels against the column average so a constant integrated flux of
-1 cm^-2 s^-1 injects exactly A_cm2 particles per second.  This is a clearly
-defined RREA seed-exposure model, NOT a claim that PARMA predicts a local
-volumetric birth density, and NOT a transport-calibrated stationary
-background.
+with S the ensemble mean drag at the transport tables' reference density
+(``RreaInteractionTablesView::ElectronEnsembleDrag`` through the table probe;
+positrons use it too, the tables differing by under 5% above 100 keV) and
+chi = rho/rho_ref from the run's density profile.  Q is made non-increasing
+in E (a local rise of phi S would be a negative birth rate).  The rate does
+not depend on the column height.
 
-Sampling factorizes per Sato (2016): energy from the omnidirectional
-spectrum ``getSpec`` (electron ID 31, positron ID 32 — each species has its
-own spectrum and altitude marginal), direction zenith from the normalized
+Sampling factorizes per Sato (2016): altitude and energy from q, direction
+zenith from the normalized
 angular law ``getSpecAngFinal`` (class 5, the shared electron/positron
-parametrization — a stated model limitation), uniform azimuth.  PARMA uses
+parametrization, a stated model limitation), uniform azimuth.  PARMA uses
 ``mu = cos(theta) = 1`` for vertically DOWNWARD motion while simulation +z is
 up, so the emitted direction has ``d_z = -mu``.  Macro resolution is split
 between the species in proportion to their physical rates, so all macro
@@ -34,18 +35,19 @@ gives the stationary differential density
 
 sampled per species with the 1/beta weight (slightly softer than the flux
 spectrum -- slow particles accumulate) and the same angular law, at the same
-per-species macro weight as the stream. The continuous q = phi/H stream then
-maintains the bath only approximately: its implied maintenance time is the
-free-crossing time H/(beta c), not a calibrated atmospheric loss time.
+per-species macro weight as the stream, which replaces it within its
+slowing-down time.
 
 Citations: Sato (2015) PLoS ONE 10:e0144679; Sato (2016) PLoS ONE
 11:e0160390; https://phits.jaea.go.jp/expacs/ (research use with citation;
 commercial use requires JAEA agreement).  Fixed model assumptions: solar reference
-2019-05-27 (most recent bundled daily W index), US Standard 1976 atmosphere,
-geometry parameter g = 0.15; only latitude/longitude are configurable.
+2019-05-27 (most recent bundled daily W index), geometry parameter g = 0.15;
+only latitude/longitude are configurable.  PARMA is evaluated at the
+atmospheric depth of the run's own density profile
+(``atmospheric_depth_g_cm2``), not at a standard atmosphere.
 
 Determinism: a fresh run queries the Fortran adapter once and stores the
-resulting flux/angle table (text, %.17e) inside the run directory; schedule
+resulting flux/angle/drag table (text, %.17e) inside the run directory; schedule
 generation reads only that table, so restart regeneration needs neither PARMA
 nor gfortran. Across machines the platform libm (exp/log/pow) can shift values
 by last-ulp amounts, so the driver compares numeric cells with a tight relative
@@ -66,6 +68,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 import subprocess
 import shutil
@@ -75,12 +78,16 @@ from pathlib import Path
 
 from rrea_profiled_atmosphere import (
     ALTITUDE_AT_Z0_M,
+    atmospheric_depth_g_cm2,
+    load_air_density_profile,
     DOMAIN_HEIGHT_M,
     ELECTRON_REST_ENERGY_EV,
     SCHEMA6_CHARGED_ENERGY_MAX_EV,
+    SEED_SCHEDULE_FIELDS,
     SPLITMIX64_STREAM_BASE,
     splitmix64_permutation,
 )
+from rrea_run_support import C, PARMA_CONTINUOUS_SOURCE_DEFAULTS
 
 
 def relativistic_beta(kinetic_energy_eV: float) -> float:
@@ -95,7 +102,7 @@ ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM_DIR = ROOT / "rrea_parma_upstream"
 ADAPTER_SOURCE = ROOT / "scripts/parma_electron_query.f90"
 
-TABLE_FORMAT = "PARMA_SOURCE_TABLE_V2"
+TABLE_FORMAT = "PARMA_SOURCE_TABLE_V3"
 SOLAR_REFERENCE = "2019-05-27"
 GEOMETRY_PARAMETER = 0.15
 ELECTRON_PARTICLE_ID = 31
@@ -109,7 +116,7 @@ SPECIES_SEED_ID = {"electron": 1, "positron": 2}
 _SPECIES_SALTS = {"electron": 0, "positron": 0x9BD3F27A51C86E15}
 # Extra salt for the t=0 bath block's own hypercube.
 _BATH_SALT = 0x7C55E1A94D3B26F7
-SPEED_OF_LIGHT_CM_PER_S = 2.99792458e10
+SPEED_OF_LIGHT_CM_PER_S = 100.0 * C
 
 # Baseline grids; the committed refinement test doubles them.
 ALTITUDE_NODE_COUNT = 29
@@ -146,6 +153,8 @@ class ParmaSourceTable:
     angular_energy_eV: list[float]
     mu: list[float]
     angular: list[list[list[float]]]  # shared e-/e+ law [alt][ang energy][mu]
+    stopping_eV_per_m_stp: list[float]  # ensemble drag at rho_ref [energy]
+    density_ratio: list[float]  # rho/rho_ref of the transport tables [altitude]
 
     def species_spec(self, species: str) -> list[list[float]]:
         if species == "electron":
@@ -182,7 +191,7 @@ def _ensure_adapter_binary() -> Path:
     if not (UPSTREAM_DIR / "subroutines.f90").is_file():
         raise SystemExit(
             f"vendored PARMA model missing at {UPSTREAM_DIR}; it is tracked "
-            "in this repository — restore it from Git"
+            "in this repository; restore it from Git"
         )
     binary = UPSTREAM_DIR / "parma_electron_query"
     sources = (UPSTREAM_DIR / "subroutines.f90", ADAPTER_SOURCE)
@@ -218,16 +227,20 @@ def query_parma_table(
     longitude_deg: float,
     minimum_energy_eV: float,
     maximum_energy_eV: float,
+    probe: Path,
+    transport_config: Path,
     refine: int = 1,
 ) -> ParmaSourceTable:
-    """Evaluate PARMA on the module grids via the batch adapter (fresh runs)."""
+    """Evaluate PARMA on the module grids via the batch adapter (fresh runs),
+    and the ensemble drag there via the transport tables' own probe."""
     altitude_km, energy_eV, angular_energy_eV, mu = _build_grids(
         minimum_energy_eV, maximum_energy_eV, refine
     )
     lines = [
         f"{latitude_deg!r} {longitude_deg!r}",
         str(len(altitude_km)),
-        " ".join(repr(v) for v in altitude_km),
+        " ".join(repr(v) for v in atmospheric_depth_g_cm2(
+            [1000.0 * a for a in altitude_km])),
         str(len(energy_eV)),
         " ".join(repr(v / 1.0e6) for v in energy_eV),
         str(len(angular_energy_eV)),
@@ -235,6 +248,14 @@ def query_parma_table(
         str(len(mu)),
         " ".join(repr(v) for v in mu),
     ]
+    drag = subprocess.run(
+        [str(probe), str(transport_config), "drag"],
+        input="\n".join(repr(e) for e in energy_eV) + "\n",
+        capture_output=True, text=True, check=True).stdout.splitlines()
+    stopping = [float(line.split("=", 1)[1]) for line in drag
+                if line.startswith("drag_eV_per_m=")]
+    if len(stopping) != len(energy_eV):
+        raise SystemExit(f"{probe}: expected {len(energy_eV)} drag values")
     binary = _ensure_adapter_binary()
     result = subprocess.run(
         [str(binary)],
@@ -264,7 +285,7 @@ def query_parma_table(
     expect("PARMA_QUERY_V2")
     expect("SOLAR")
     solar_date = "-".join(f"{int(v):02d}" for v in take(3))
-    if solar_date != "2019-05-27":
+    if solar_date != SOLAR_REFERENCE:
         raise SystemExit(f"PARMA adapter reports foreign solar date {solar_date}")
     solar_w_index = float(take(1)[0])
     solar_status = int(take(1)[0])
@@ -313,6 +334,12 @@ def query_parma_table(
         angular_energy_eV=angular_energy_eV,
         mu=mu,
         angular=angular,
+        stopping_eV_per_m_stp=stopping,
+        density_ratio=[
+            load_air_density_profile().interpolate(1000.0 * a)
+            / json.loads(transport_config.read_text())["reference_density_kg_m3"]
+            for a in altitude_km
+        ],
     )
 
 
@@ -334,7 +361,7 @@ def write_parma_source_table(table: ParmaSourceTable, path: Path) -> None:
         f"electron_particle_id {ELECTRON_PARTICLE_ID}",
         f"positron_particle_id {POSITRON_PARTICLE_ID}",
         f"angular_particle_class {ANGULAR_PARTICLE_CLASS}",
-        "atmosphere_model us_standard_1976",
+        "atmosphere_model run_density_profile",
         *block("altitude_km", table.altitude_km),
         *block("depth_g_cm2", table.depth_g_cm2),
         *block("energy_eV", table.energy_eV),
@@ -352,6 +379,8 @@ def write_parma_source_table(table: ParmaSourceTable, path: Path) -> None:
             "angular",
             [v for plane in table.angular for row in plane for v in row],
         ),
+        *block("stopping_eV_per_m_stp", table.stopping_eV_per_m_stp),
+        *block("density_ratio", table.density_ratio),
     ]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
@@ -398,7 +427,7 @@ def load_parma_source_table(path: Path) -> ParmaSourceTable:
         raise SystemExit(f"{path}: foreign positron particle id")
     if int(scalar("angular_particle_class")) != ANGULAR_PARTICLE_CLASS:
         raise SystemExit(f"{path}: foreign angular particle class")
-    if scalar("atmosphere_model") != "us_standard_1976":
+    if scalar("atmosphere_model") != "run_density_profile":
         raise SystemExit(f"{path}: foreign atmosphere model")
     altitude_km = block("altitude_km")
     depth = block("depth_g_cm2")
@@ -408,6 +437,8 @@ def load_parma_source_table(path: Path) -> ParmaSourceTable:
     angular_energy_eV = block("angular_energy_eV")
     mu = block("mu")
     ang_flat = block("angular")
+    stopping = block("stopping_eV_per_m_stp")
+    density_ratio = block("density_ratio")
     nz, ne, nea, nmu = (
         len(altitude_km), len(energy_eV), len(angular_energy_eV), len(mu)
     )
@@ -416,6 +447,8 @@ def load_parma_source_table(path: Path) -> ParmaSourceTable:
         or len(electron_flat) != nz * ne
         or len(positron_flat) != nz * ne
         or len(ang_flat) != nz * nea * nmu
+        or len(stopping) != ne
+        or len(density_ratio) != nz
     ):
         raise SystemExit(f"{path}: inconsistent PARMA table block sizes")
     return ParmaSourceTable(
@@ -444,6 +477,8 @@ def load_parma_source_table(path: Path) -> ParmaSourceTable:
             ]
             for iz in range(nz)
         ],
+        stopping_eV_per_m_stp=stopping,
+        density_ratio=density_ratio,
     )
 
 
@@ -454,6 +489,8 @@ def ensure_parma_source_table(
     longitude_deg: float,
     minimum_energy_eV: float,
     maximum_energy_eV: float,
+    probe: Path,
+    transport_config: Path,
 ) -> ParmaSourceTable:
     """Load the run's stored table, or generate it once on a fresh start.
 
@@ -483,9 +520,27 @@ def ensure_parma_source_table(
         longitude_deg=longitude_deg,
         minimum_energy_eV=minimum_energy_eV,
         maximum_energy_eV=maximum_energy_eV,
+        probe=probe,
+        transport_config=transport_config,
     )
     write_parma_source_table(table, table_path)
     return table
+
+
+def _production_density(
+    energy_mev: list[float], phi: list[float], stopping_mev_per_cm: list[float],
+    chi: float,
+) -> list[float]:
+    """q = -dQ/dE on the energy nodes, Q(>E) = chi phi S made non-increasing."""
+    rate_above = [chi * f * s for f, s in zip(phi, stopping_mev_per_cm)]
+    for i in range(len(rate_above) - 2, -1, -1):
+        rate_above[i] = max(rate_above[i], rate_above[i + 1])
+    last = len(rate_above) - 1
+    return [
+        (rate_above[max(i - 1, 0)] - rate_above[min(i + 1, last)])
+        / (energy_mev[min(i + 1, last)] - energy_mev[max(i - 1, 0)])
+        for i in range(len(rate_above))
+    ]
 
 
 def _trapezoid_cumulative(x: list[float], y: list[float]) -> list[float]:
@@ -539,7 +594,7 @@ def _forward_piecewise_linear_cdf(
 class PreparedParmaSource:
     """CDF machinery precomputed from one stored table (single owner).
 
-    Spectrum-dependent parts (integrated flux, altitude marginal, energy
+    Spectrum-dependent parts (column birth rate, altitude marginal, energy
     CDFs) are held per species; the angular machinery is shared because the
     class-5 law is one e-/e+ parametrization.
     """
@@ -548,9 +603,12 @@ class PreparedParmaSource:
         self.table = table
         energy_mev = [e / 1.0e6 for e in table.energy_eV]
         self._energy_mev = energy_mev
-        # Integrated flux per altitude node, F_s(z) = int phi_s dE.
-        self.integrated_flux: dict[str, list[float]] = {}
-        self.mean_integrated_flux: dict[str, float] = {}
+        stopping_mev_per_cm = [v * 1.0e-8 for v in table.stopping_eV_per_m_stp]
+        # Birth density q_s [altitude][energy], its rate per altitude node
+        # (cm^-3 s^-1) and the column rate (cm^-2 s^-1).
+        self.production: dict[str, list[list[float]]] = {}
+        self.production_rate: dict[str, list[float]] = {}
+        self.column_rate_cm2_s: dict[str, float] = {}
         self._altitude_cumulative: dict[str, list[float]] = {}
         self._energy_cumulative: dict[str, list[list[float]]] = {}
         # Bath machinery: density n = phi/(beta c), so every bath CDF is the
@@ -565,22 +623,22 @@ class PreparedParmaSource:
         self._bath_altitude_cumulative: dict[str, list[float]] = {}
         self._bath_energy_cumulative: dict[str, list[list[float]]] = {}
         for name in SPECIES:
-            spec = table.species_spec(name)
-            flux = [_trapezoid_cumulative(energy_mev, row)[-1] for row in spec]
-            if min(flux) < 0.0:
-                raise SystemExit("PARMA table carries a negative integrated flux")
-            alt_cum = _trapezoid_cumulative(table.altitude_km, flux)
-            self.integrated_flux[name] = flux
+            spec = [
+                _production_density(energy_mev, row, stopping_mev_per_cm, chi)
+                for row, chi in zip(table.species_spec(name), table.density_ratio)
+            ]
+            rate = [_trapezoid_cumulative(energy_mev, row)[-1] for row in spec]
+            alt_cum = _trapezoid_cumulative(table.altitude_km, rate)
+            self.production[name] = spec
+            self.production_rate[name] = rate
             self._altitude_cumulative[name] = alt_cum
-            self.mean_integrated_flux[name] = alt_cum[-1] / (
-                table.altitude_km[-1] - table.altitude_km[0]
-            )
+            self.column_rate_cm2_s[name] = alt_cum[-1] * 1.0e5  # dz km -> cm
             self._energy_cumulative[name] = [
                 _trapezoid_cumulative(energy_mev, row) for row in spec
             ]
             density = [
                 [phi * inv for phi, inv in zip(row, inverse_speed)]
-                for row in spec
+                for row in table.species_spec(name)
             ]
             self._bath_density[name] = density
             self.bath_density_cm3[name] = [
@@ -595,8 +653,8 @@ class PreparedParmaSource:
             self._bath_energy_cumulative[name] = [
                 _trapezoid_cumulative(energy_mev, row) for row in density
             ]
-        if max(self.mean_integrated_flux.values()) <= 0.0:
-            raise SystemExit("PARMA table carries no positive integrated flux")
+        if max(self.column_rate_cm2_s.values()) <= 0.0:
+            raise SystemExit("PARMA table carries no positive production rate")
         # Shared angular CDFs at (altitude, angular-energy) nodes.
         self._mu_cumulative = [
             [_trapezoid_cumulative(table.mu, row) for row in plane]
@@ -607,13 +665,13 @@ class PreparedParmaSource:
     # -- forward CDFs (exposed for the committed marginal tests) ----------
     def altitude_cdf(self, species: str, altitude_km: float) -> float:
         return _forward_piecewise_linear_cdf(
-            self.table.altitude_km, self.integrated_flux[species],
+            self.table.altitude_km, self.production_rate[species],
             self._altitude_cumulative[species], altitude_km,
         )
 
     def energy_cdf_at_node(self, species: str, iz: int, energy_eV: float) -> float:
         return _forward_piecewise_linear_cdf(
-            self._energy_mev, self.table.species_spec(species)[iz],
+            self._energy_mev, self.production[species][iz],
             self._energy_cumulative[species][iz], energy_eV / 1.0e6,
         )
 
@@ -640,7 +698,7 @@ class PreparedParmaSource:
     # -- inversions -------------------------------------------------------
     def sample_altitude(self, species: str, q: float) -> float:
         return _invert_piecewise_linear_density(
-            self.table.altitude_km, self.integrated_flux[species],
+            self.table.altitude_km, self.production_rate[species],
             self._altitude_cumulative[species], q,
         )
 
@@ -653,20 +711,9 @@ class PreparedParmaSource:
     def sample_bath_energy_eV(
         self, species: str, q: float, altitude_km: float
     ) -> float:
-        k, w = self._altitude_bracket(altitude_km)
-        density = self._bath_density[species]
-        cums = self._bath_energy_cumulative[species]
-        lo = _invert_piecewise_linear_density(
-            self._energy_mev, density[k], cums[k], q,
-        )
-        hi = _invert_piecewise_linear_density(
-            self._energy_mev, density[k + 1], cums[k + 1], q,
-        )
-        blended = math.exp((1.0 - w) * math.log(lo) + w * math.log(hi)) * 1.0e6
-        return min(
-            max(blended, self.table.minimum_energy_eV),
-            self.table.maximum_energy_eV,
-        )
+        return self._sample_energy(
+            self._bath_density[species], self._bath_energy_cumulative[species],
+            q, altitude_km)
 
     def _altitude_bracket(self, altitude_km: float) -> tuple[int, float]:
         grid = self.table.altitude_km
@@ -676,11 +723,17 @@ class PreparedParmaSource:
     def sample_energy_eV(
         self, species: str, q: float, altitude_km: float
     ) -> float:
+        return self._sample_energy(
+            self.production[species], self._energy_cumulative[species],
+            q, altitude_km)
+
+    def _sample_energy(
+        self, spec: list[list[float]], cums: list[list[float]], q: float,
+        altitude_km: float,
+    ) -> float:
         # Quantile blending between altitude nodes; geometric blend because
         # the spectrum spans five decades and quantiles live in log E.
         k, w = self._altitude_bracket(altitude_km)
-        spec = self.table.species_spec(species)
-        cums = self._energy_cumulative[species]
         lo = _invert_piecewise_linear_density(
             self._energy_mev, spec[k], cums[k], q,
         )
@@ -714,7 +767,7 @@ class PreparedParmaSource:
     # -- audit moments ----------------------------------------------------
     def mean_energy_eV_per_altitude(self, species: str) -> list[float]:
         result = []
-        for iz, row in enumerate(self.table.species_spec(species)):
+        for iz, row in enumerate(self.production[species]):
             weighted = [e * phi for e, phi in zip(self._energy_mev, row)]
             total = self._energy_cumulative[species][iz][-1]
             result.append(
@@ -727,7 +780,7 @@ class PreparedParmaSource:
         """Spectrum-weighted mean zenith cosine (mu=1 is downward)."""
         result = []
         ang_e_mev = [e / 1.0e6 for e in self.table.angular_energy_eV]
-        spec = self.table.species_spec(species)
+        spec = self.production[species]
         for iz, plane in enumerate(self.table.angular):
             mu_means = []
             for ie, row in enumerate(plane):
@@ -764,13 +817,11 @@ def parma_source_audit(
     species = {
         name: {
             "physical_particles_per_s": (
-                area_cm2 * prepared.mean_integrated_flux[name]
+                area_cm2 * prepared.column_rate_cm2_s[name]
             ),
-            "column_mean_integrated_flux_cm2_s": (
-                prepared.mean_integrated_flux[name]
-            ),
-            "integrated_flux_cm2_s_per_altitude": list(
-                prepared.integrated_flux[name]
+            "column_rate_cm2_s": prepared.column_rate_cm2_s[name],
+            "production_rate_cm3_s_per_altitude": list(
+                prepared.production_rate[name]
             ),
             "mean_energy_eV_per_altitude": (
                 prepared.mean_energy_eV_per_altitude(name)
@@ -788,7 +839,7 @@ def parma_source_audit(
     }
     return {
         "model": "parma_continuous_column",
-        "governing_equation": "q_s(E,z)=phi_s(E,z)/H; Ndot_s=A_cm2*<int phi_s dE>_z",
+        "governing_equation": "Q_s(>E,z)=phi_s(E,z)*S(E)*chi(z); q_s=-dQ_s/dE; Ndot_s=A*int Q_s(>E_min,z) dz",
         "latitude_deg": table.latitude_deg,
         "longitude_deg": table.longitude_deg,
         "solar_reference": SOLAR_REFERENCE,
@@ -837,19 +888,12 @@ def write_parma_seed_schedule(
     The first interval fixes weights and the stationary bath. Extensions use
     independent permutations at the same resolution, never resampling history.
     Returns the scheduled weight (bath included) and its physical-rate audit.
+    The driver validates the counts, times and radius.
     """
-    if macro_count <= 0:
-        raise ValueError("macro_count must be positive")
-    if realization_id < 0:
-        raise ValueError("realization_id must be non-negative")
-    if stop_time_s <= 0.0 or not math.isfinite(stop_time_s):
-        raise ValueError("stop_time_s must be finite and positive")
     if sampling_interval_s is None:
         sampling_interval_s = stop_time_s
     if not 0.0 < sampling_interval_s <= stop_time_s:
         raise ValueError("sampling_interval_s must be positive and no longer than stop_time_s")
-    if source_radius_m <= 0.0 or not math.isfinite(source_radius_m):
-        raise ValueError("source_radius_m must be finite and positive")
     prepared = PreparedParmaSource(table)
     audit = parma_source_audit(prepared, source_radius_m=source_radius_m)
     ndot = {
@@ -905,15 +949,9 @@ def write_parma_seed_schedule(
     bath_perms = channel_permutations(bath_counts, _BATH_SALT)
     stream_counts = dict.fromkeys(SPECIES, 0)
 
-    fieldnames = [
-        "case_id", "macro_index", "time_s", "x_m", "y_m", "r_m", "z_m",
-        "phi_rad", "source_radius_m", "kinetic_energy_eV", "ux", "uy", "uz",
-        "weight_real_electrons", "represented_real_electrons", "species_id",
-        "generation_id", "source_region", "direction_model",
-    ]
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer = csv.DictWriter(handle, fieldnames=SEED_SCHEDULE_FIELDS)
         writer.writeheader()
         macro_index = 0
 
@@ -1038,7 +1076,7 @@ def write_parma_seed_schedule(
             "species_macro_weights": dict(weights),
             "bath_macro_counts": dict(bath_counts),
             "bath_injected_real_particles": bath_total,
-            "bath_implied_maintenance_time_s": (
+            "bath_replacement_time_s": (
                 bath_total / ndot_total if ndot_total > 0.0 else 0.0
             ),
             "injected_real_particles_total": injected_total,
@@ -1051,15 +1089,18 @@ def write_parma_seed_schedule(
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "PARMA continuous-column source audit: print the truncated "
-            "integrated-flux profile, spectral/angular moments, and the "
-            "physical injection rate without launching WarpX."
+            "PARMA continuous-column source audit: print the birth-rate "
+            "profile, spectral/angular moments, and the physical injection "
+            "rate without launching WarpX."
         )
     )
-    parser.add_argument("--latitude-deg", type=float, default=28.7)
-    parser.add_argument("--longitude-deg", type=float, default=-80.8)
-    parser.add_argument("--minimum-energy-eV", type=float, default=1.0e5)
-    parser.add_argument("--source-radius-m", type=float, default=2000.0)
+    defaults = PARMA_CONTINUOUS_SOURCE_DEFAULTS
+    parser.add_argument("--latitude-deg", type=float, default=defaults["latitude_deg"])
+    parser.add_argument("--longitude-deg", type=float, default=defaults["longitude_deg"])
+    parser.add_argument("--minimum-energy-eV", type=float,
+                        default=defaults["minimum_energy_eV"])
+    parser.add_argument("--source-radius-m", type=float,
+                        default=defaults["source_radius_m"])
     parser.add_argument(
         "--table", type=Path, default=None,
         help="load this stored table instead of querying PARMA",
@@ -1072,6 +1113,8 @@ def main() -> None:
         "--refine", type=int, default=1,
         help="grid refinement factor for convergence checks",
     )
+    parser.add_argument("--probe", type=Path, help="rrea_interaction_table_probe "
+                        "built next to warpx.rz (fresh queries)")
     args = parser.parse_args()
     if args.table is not None:
         table = load_parma_source_table(args.table)
@@ -1081,6 +1124,8 @@ def main() -> None:
             longitude_deg=args.longitude_deg,
             minimum_energy_eV=args.minimum_energy_eV,
             maximum_energy_eV=SCHEMA6_CHARGED_ENERGY_MAX_EV,
+            probe=args.probe,
+            transport_config=ROOT / "rrea_transport_tables/schema6/production/transport_physics.json",
             refine=args.refine,
         )
         if args.write_table is not None:
@@ -1100,13 +1145,13 @@ def main() -> None:
     electron = audit["species"]["electron"]
     positron = audit["species"]["positron"]
     print(
-        "altitude_km   flux_e-      flux_e+     mean_E_MeV(e-/e+)  "
+        "altitude_km   birth_e-     birth_e+    mean_E_MeV(e-/e+)  "
         "mean_mu_down(e-/e+)"
     )
     for iz, alt in enumerate(audit["altitude_km"]):
         print(
-            f"{alt:11.3f}  {electron['integrated_flux_cm2_s_per_altitude'][iz]:.5e}"
-            f"  {positron['integrated_flux_cm2_s_per_altitude'][iz]:.5e}"
+            f"{alt:11.3f}  {electron['production_rate_cm3_s_per_altitude'][iz]:.5e}"
+            f"  {positron['production_rate_cm3_s_per_altitude'][iz]:.5e}"
             f"  {electron['mean_energy_eV_per_altitude'][iz] / 1.0e6:8.3f}/"
             f"{positron['mean_energy_eV_per_altitude'][iz] / 1.0e6:<8.3f}"
             f"  {electron['mean_mu_per_altitude'][iz]:7.4f}/"
@@ -1115,8 +1160,8 @@ def main() -> None:
     for name in SPECIES:
         entry = audit["species"][name]
         print(
-            f"{name}: column mean flux "
-            f"{entry['column_mean_integrated_flux_cm2_s']:.6e} cm^-2 s^-1 -> "
+            f"{name}: column birth rate "
+            f"{entry['column_rate_cm2_s']:.6e} cm^-2 s^-1 -> "
             f"Ndot = {entry['physical_particles_per_s']:.6e} /s at radius "
             f"{args.source_radius_m:g} m"
         )
@@ -1130,9 +1175,8 @@ def main() -> None:
         )
     bath_total = audit["physical_bath_particles_total"]
     print(
-        f"bath total: {bath_total:.6e} particles; implied maintenance time "
-        f"{bath_total / total:.3e} s (free-crossing H/(beta c); the column "
-        "stream maintains the bath only approximately)"
+        f"bath total: {bath_total:.6e} particles; replaced by the stream in "
+        f"{bath_total / total:.3e} s"
     )
 
 

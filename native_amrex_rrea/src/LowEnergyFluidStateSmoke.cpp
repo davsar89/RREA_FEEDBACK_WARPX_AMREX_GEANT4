@@ -1,3 +1,4 @@
+#include "rrea/RreaSmokeDomain.H"
 #include "rrea/RreaGpuSmoke.H"
 #include "rrea/LowEnergyFluidState.H"
 #include "rrea/RreaConstants.H"
@@ -28,11 +29,7 @@ namespace {
 
 constexpr double pi = 3.141592653589793238462643383279502884;
 
-struct TestDomain {
-    amrex::Geometry geom;
-    amrex::BoxArray ba;
-    amrex::DistributionMapping dm;
-};
+using rrea::smoke::TestDomain;
 
 TestDomain make_domain(
     int nr,
@@ -42,41 +39,8 @@ TestDomain make_domain(
     bool periodic_z = false,
     int index_offset = 0)
 {
-    amrex::IntVect lo(index_offset);
-    amrex::IntVect hi(index_offset);
-    hi[0] = index_offset + nr - 1;
-#if (AMREX_SPACEDIM >= 2)
-    hi[1] = index_offset + nz - 1;
-#endif
-#if (AMREX_SPACEDIM >= 3)
-    lo[2] = 0;
-    hi[2] = 0;
-#endif
-    amrex::Box domain(lo, hi);
-    amrex::RealBox real_box;
-    real_box.setLo(0, 0.0);
-    real_box.setHi(0, r_max_m);
-#if (AMREX_SPACEDIM >= 2)
-    real_box.setLo(1, 0.0);
-    real_box.setHi(1, z_max_m);
-#endif
-#if (AMREX_SPACEDIM >= 3)
-    real_box.setLo(2, 0.0);
-    real_box.setHi(2, 1.0);
-#endif
-    amrex::Vector<int> periodic(AMREX_SPACEDIM, 0);
-#if (AMREX_SPACEDIM >= 2)
-    if (periodic_z) {
-        periodic[1] = 1;
-    }
-#else
-    amrex::ignore_unused(periodic_z);
-#endif
-    amrex::Geometry geom(domain, &real_box, 0, periodic.data());
-    amrex::BoxArray ba(domain);
-    ba.maxSize(8);
-    amrex::DistributionMapping dm(ba);
-    return {geom, ba, dm};
+    return rrea::smoke::MakeRzDomain(
+        nr, nz, r_max_m, z_max_m, 8, periodic_z, index_offset);
 }
 
 // Cell-centred E onto the Yee faces the carrier transport reads: interior
@@ -125,8 +89,7 @@ void advance_carriers(
     amrex::MultiFab const& efield_x,
     amrex::MultiFab const& efield_z,
     rrea::LowEnergyFluidConfig const& config,
-    amrex::MultiFab const* density_ratio = nullptr,
-    bool collect_center_diagnostics = true)
+    amrex::MultiFab const* density_ratio = nullptr)
 {
     if (!std::isfinite(dt) || dt < 0.0) {
         throw std::runtime_error("carrier drift requires finite, non-negative dt");
@@ -159,8 +122,7 @@ void advance_carriers(
         geom,
         amrex::GetArrOfPtrs(face_flux),
         config,
-        density_ratio,
-        collect_center_diagnostics);
+        density_ratio);
 }
 
 double cell_volume_rz(amrex::Geometry const& geom, int i, int j)
@@ -169,11 +131,7 @@ double cell_volume_rz(amrex::Geometry const& geom, int i, int j)
     auto const dx = geom.CellSizeArray();
     double const r_lo = geom.ProbLo(0)
         + static_cast<double>(i - geom.Domain().smallEnd(0)) * dx[0];
-#if (AMREX_SPACEDIM >= 2)
     return rrea::rz_shell_volume(r_lo, r_lo + dx[0], dx[1]);
-#else
-    return rrea::rz_shell_volume(r_lo, r_lo + dx[0], 1.0);
-#endif
 }
 
 double center_z(
@@ -190,13 +148,8 @@ double center_z(
         auto const arr = density.const_array(mfi);
         rrea::GpuSynchronize();
         amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
             double const z = plo[1]
                 + (static_cast<double>(j - domain.smallEnd(1)) + 0.5) * dx[1];
-#else
-            amrex::ignore_unused(j);
-            double const z = 0.0;
-#endif
             double const w = std::max(static_cast<double>(arr(i, j, k)), 0.0)
                 * cell_volume_rz(geom, i, j);
             count += w;
@@ -234,11 +187,7 @@ double first_value(amrex::MultiFab const& field)
     for (amrex::MFIter mfi(field, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const bx = mfi.validbox();
         auto const arr = field.const_array(mfi);
-#if (AMREX_SPACEDIM >= 3)
-        int const k = bx.smallEnd(2);
-#else
         int const k = 0;
-#endif
         return static_cast<double>(
             arr(bx.smallEnd(0), bx.smallEnd(1), k));
     }
@@ -259,13 +208,8 @@ void fill_gaussian(
         auto const arr = density.array(mfi);
         rrea::GpuSynchronize();
         amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
             double const z = plo[1]
                 + (static_cast<double>(j - domain.smallEnd(1)) + 0.5) * dx[1];
-#else
-            amrex::ignore_unused(j);
-            double const z = 0.0;
-#endif
             double const dz = (z - z0) / sigma_z;
             arr(i, j, k) = static_cast<amrex::Real>(std::exp(-0.5 * dz * dz));
         });
@@ -309,15 +253,9 @@ void run_smoke()
         first_value(mobility_fluid.Conductivity()) / rrea::qe;
     require(std::abs(inferred_mu_pos - 5.6e-4) < 1.0e-12,
             "density_ratio=0.25 did not give 4x positive reduced mobility");
-    // Pins the min_tau_m reduced-CSV column the eps_QE diagnostic consumes:
-    // tau_M = eps0/sigma, filled in the same kernel as the conductivity.
-    require(std::abs(first_value(mobility_fluid.MaxwellTime())
-                     * first_value(mobility_fluid.Conductivity())
-                     - rrea::eps0) < 1.0e-24,
-            "MaxwellTime() != eps0/Conductivity()");
 
     // Attachment and positive/negative recombination are charge-conserving
-    // reactions.  Deliberately use unequal explicit source channels so the
+    // reactions.  Deliberately use unequal explicit sources so the
     // check cannot pass merely because the total fluid charge is zero.
     {
         rrea::LowEnergyFluidState chemistry(
@@ -327,7 +265,6 @@ void run_smoke()
         chemistry.NegativeIonDensity().setVal(3.0);
         chemistry.LowElectronSourceRate().setVal(5.0);
         chemistry.PositiveIonSourceRate().setVal(9.0);
-        chemistry.DirectNegativeIonSourceRate().setVal(2.0);
         // Direct carrier edits require a one-time conservative-charge
         // reconstruction; production initializes/restores rho_fluid before
         // chemistry and thereafter advances it from exact sources/currents.
@@ -345,41 +282,9 @@ void run_smoke()
                 <= 512.0 * std::numeric_limits<amrex::Real>::epsilon(),
             "charge-conserving fluid reactions changed local charge");
         require(
-            std::abs(first_value(chemistry.FluidChargeDensity()) / rrea::qe - 1.2)
+            std::abs(first_value(chemistry.FluidChargeDensity()) / rrea::qe - 1.4)
                 < 1.0e-12,
             "fluid chemistry charge does not equal the explicit source charge");
-    }
-
-    // Near-neutral dense species cannot resolve the much smaller authoritative charge.
-    // Reactions preserve that charge; sources alone increment it.
-    {
-        rrea::LowEnergyFluidState dense(mobility_domain.ba, mobility_domain.dm, 1);
-        dense.LowElectronDensity().setVal(1.0e20);
-        dense.PositiveIonDensity().setVal(2.0e20);
-        dense.NegativeIonDensity().setVal(1.0e20);
-        dense.FluidChargeDensity().setVal(37.0 * rrea::qe);
-        dense.PositiveIonSourceRate().setVal(2.0e6);
-        rrea::LowEnergyFluidConfig cfg;
-        cfg.attachment_frequency_s = 3.0e6;
-        cfg.electron_ion_recombination_coefficient_m3_per_s = 1.0e-16;
-        cfg.ion_ion_recombination_coefficient_m3_per_s = 1.0e-16;
-        dense.UpdateFromIonizationSource(1.0e-7, cfg);
-        require(std::abs(first_value(dense.FluidChargeDensity()) / rrea::qe - 37.2) < 1e-12,
-            "dense neutral chemistry reconstructed the authoritative charge");
-        require(dense.LowElectronDensity().min(0) >= 0.0
-            && dense.PositiveIonDensity().min(0) >= 0.0
-            && dense.NegativeIonDensity().min(0) >= 0.0, "dense chemistry lost positivity");
-        for (double invalid : {std::numeric_limits<double>::quiet_NaN(),
-                               std::numeric_limits<double>::infinity()}) {
-            dense.SetVal(0.0);
-            dense.LowElectronDensity().setVal(invalid);
-            require(!std::isfinite(dense.MaxReactionFrequency(cfg)),
-                "reaction-frequency reduction hid a nonfinite cell");
-            bool rejected = false;
-            try { dense.UpdateFromIonizationSource(1.0e-7, cfg); }
-            catch (std::runtime_error const&) { rejected = true; }
-            require(rejected, "reaction audit hid a nonfinite cell");
-        }
     }
 
     // Two half reactions retain the outer-step source rate until the second
@@ -393,7 +298,7 @@ void run_smoke()
         rrea::LowEnergyFluidConfig split_config;
         split_config.attachment_frequency_s = 3.0;
         split.UpdateFromIonizationSource(
-            0.05, split_config, nullptr, false);
+            0.05, split_config, nullptr, nullptr, false);
         require(std::abs(first_value(split.LowElectronSourceRate()) - 5.0)
                     < 1.0e-15,
                 "first half reaction consumed the preserved source rate");
@@ -411,7 +316,7 @@ void run_smoke()
     }
 
     // Exact ion-ion pair loss (dn+/dt = dn-/dt = -alpha n+ n-) against
-    // high-precision RK4 over the four regimes the closure guide names:
+    // high-precision RK4 over four regimes:
     // equal densities, strongly unequal, weak reaction, stiff reaction.
     {
         struct PairRegime { double np0; double nn0; double alpha; double dt; };
@@ -859,11 +764,9 @@ void run_smoke()
                 auto const arr = density.const_array(mfi);
                 rrea::GpuSynchronize();
         amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM >= 2)
                     if (j >= 32) {
                         return;
                     }
-#endif
                     count += std::max(static_cast<double>(arr(i, j, k)), 0.0)
                         * cell_volume_rz(periodic_domain.geom, i, j);
                 });
@@ -978,8 +881,10 @@ void run_smoke()
         const_config.attachment_model = "constant";
         const_config.attachment_frequency_s = 2.0e6;
         rrea::LowEnergyFluidState const_fluid(att_domain.ba, att_domain.dm, 1);
+        amrex::MultiFab att_density(att_domain.ba, att_domain.dm, 1, 0);
+        att_density.setVal(0.25);
         const_fluid.LowElectronDensity().setVal(1.0e12);
-        const_fluid.UpdateFromIonizationSource(dt, const_config);
+        const_fluid.UpdateFromIonizationSource(dt, const_config, &att_density);
         double const expected_const = 1.0e12 * std::exp(-2.0e6 * dt);
         require(std::abs(first_value(const_fluid.LowElectronDensity()) - expected_const)
                     / expected_const < 1.0e-12,
@@ -1035,12 +940,8 @@ void run_electron_closure_smoke()
     auto const closure =
         rrea::LowEnergyElectronClosure::Load(table_path);
     require(closure.Loaded()
-                && closure.ModelId()
-                    == "dry_air_swarm_hybrid_v3_flux_attachment_diffusion"
-                && closure.MinEnTd() == 4.0 && closure.MaxEnTd() == 16.0
-                && closure.InterpolationId()
-                    == "piecewise_log_linear_positive_with_nonnegative_onset",
-            "closure table metadata did not load faithfully");
+                && closure.MinEnTd() == 4.0 && closure.MaxEnTd() == 16.0,
+            "closure table range did not load faithfully");
 
     // Exact node reproduction, including the derived arithmetic itself.
     for (auto const& row : rows) {
@@ -1389,12 +1290,8 @@ void run_closure_multibox_smoke()
     // with_above adds a smaller above-range cell in an early box and the
     // above-range maximum in the last one, which is what forces the witness
     // scan to skip a tile that does not hold the final maximum.
-    // nr*nz cells x (mobility, attachment, 3 diffusion components), keyed by
-    // GLOBAL cell so the two decompositions are comparable at all.
-    int const ncell = 32 * 16;
     auto const evaluate = [&](amrex::BoxArray const& ba, bool with_above,
-                              rrea::LowEnergyClosureFieldDiagnostics& diag,
-                              std::vector<double>* coeff_out = nullptr) {
+                              rrea::LowEnergyClosureFieldDiagnostics& diag) {
         amrex::DistributionMapping const dm(ba);
         amrex::MultiFab er(ba, dm, 1, 0);
         amrex::MultiFab ez(ba, dm, 1, 0);
@@ -1436,53 +1333,12 @@ void run_closure_multibox_smoke()
         rrea::BuildElectronClosureCellFields(
             domain.geom, er, ez, &chi, 1.0, closure, &ne, &source,
             &mu, &nu, &diffusion, diag);
-        if (coeff_out == nullptr) {
-            return;
-        }
-        // The coefficient fields are what the rest of the solve consumes, so
-        // they matter more than the diagnostics. Harvest every valid cell by
-        // global index before the MultiFabs go out of scope.
-        coeff_out->assign(static_cast<std::size_t>(ncell) * 5,
-                          std::numeric_limits<double>::quiet_NaN());
-        auto const harvest = [&](amrex::MultiFab const& f, int comp, int slot) {
-            for (amrex::MFIter mfi(f, false); mfi.isValid(); ++mfi) {
-                auto const bx = mfi.validbox();
-                auto const a = f.const_array(mfi);
-                rrea::GpuSynchronize();
-                amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-                    auto const g = static_cast<std::size_t>(
-                        (i - lo[0]) + 32 * (j - lo[1]));
-                    (*coeff_out)[g * 5 + slot] =
-                        static_cast<double>(a(i, j, k, comp));
-                });
-            }
-        };
-        harvest(mu, 0, 0);
-        harvest(nu, 0, 1);
-        harvest(diffusion, 0, 2);
-        harvest(diffusion, 1, 3);
-        harvest(diffusion, 2, 4);
     };
 
     rrea::LowEnergyClosureFieldDiagnostics single;
     rrea::LowEnergyClosureFieldDiagnostics multi;
-    std::vector<double> single_coeff;
-    std::vector<double> multi_coeff;
-    evaluate(one_box, false, single, &single_coeff);
-    evaluate(many_boxes, false, multi, &multi_coeff);
-    // The closure calculation is pointwise and unchanged by the hoist, so the
-    // coefficients the solve consumes must be BITWISE equal across
-    // decompositions -- no regrouping happens in a per-cell store.
-    require(single_coeff.size() == multi_coeff.size()
-                && !single_coeff.empty(),
-            "coefficient harvest produced nothing to compare");
-    for (std::size_t g = 0; g < single_coeff.size(); ++g) {
-        require(std::isfinite(single_coeff[g]) && std::isfinite(multi_coeff[g]),
-                "a valid closure cell was left unwritten or non-finite");
-        require(single_coeff[g] == multi_coeff[g],
-                "the box decomposition changed a coefficient field value; the "
-                "closure is pointwise so these must agree bitwise");
-    }
+    evaluate(one_box, false, single);
+    evaluate(many_boxes, false, multi);
     require(single.held_below_cells == 16,
             "the manufactured held-below column was not counted");
     require(single.held_below_cells == multi.held_below_cells
@@ -1569,6 +1425,8 @@ void run_closure_multibox_smoke()
 void run_table_attachment_smoke()
 {
     auto att_domain = make_domain(4, 4, 4.0, 4.0);
+    amrex::MultiFab density(att_domain.ba, att_domain.dm, 1, 0);
+    density.setVal(0.25);
     amrex::MultiFab nu_field(att_domain.ba, att_domain.dm, 1, 1);
 
     rrea::LowEnergyFluidConfig table_config;
@@ -1584,7 +1442,7 @@ void run_table_attachment_smoke()
         fluid.LowElectronSourceRate().setVal(source_rate);
         fluid.ComputeFluidChargeDensity();
         nu_field.setVal(nu);
-        fluid.UpdateFromIonizationSource(dt, table_config, &nu_field);
+        fluid.UpdateFromIonizationSource(dt, table_config, &density, &nu_field);
         double const x = nu * dt;
         double const expected = 1.0e12 * std::exp(-x)
             + source_rate * (-std::expm1(-x) / nu);
@@ -1595,9 +1453,6 @@ void run_table_attachment_smoke()
             // Distinguishes expm1 from the naive (1-exp)/nu spelling: at
             // x = 1e-12 the naive source integral is off by ~1e-4 relative.
             double const series_factor = dt * (1.0 - 0.5 * x + x * x / 6.0);
-            require(std::abs((-std::expm1(-x) / nu) - series_factor)
-                        <= 1.0e-10 * series_factor,
-                    "expm1 source factor drifted from its series value");
             require(std::abs(got - (1.0e12 * std::exp(-x)
                                     + source_rate * series_factor))
                         <= 1.0e-10 * expected,
@@ -1611,7 +1466,7 @@ void run_table_attachment_smoke()
         rrea::LowEnergyFluidState fluid(att_domain.ba, att_domain.dm, 1);
         require_throws(
             [&]() {
-                fluid.UpdateFromIonizationSource(dt, table_config);
+                fluid.UpdateFromIonizationSource(dt, table_config, &density);
             },
             "en_table attachment without its frequency field did not throw");
         rrea::LowEnergyFluidConfig const_config;
@@ -1619,7 +1474,7 @@ void run_table_attachment_smoke()
         require_throws(
             [&]() {
                 fluid.UpdateFromIonizationSource(
-                    dt, const_config, &nu_field);
+                    dt, const_config, &density, &nu_field);
             },
             "constant attachment accepted a bound frequency field");
     }

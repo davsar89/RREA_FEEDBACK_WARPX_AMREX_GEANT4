@@ -1,39 +1,37 @@
 # Olivia: one to four GH200s
 
-Use branch `main`. The historical parent name `warpx_rrea_smoke` also
-holds production runs and must not be treated as disposable test output. GPU nodes have ARM64 hosts; a laptop or Olivia CPU-node
+The project directory `warpx_rrea_smoke` also holds production runs and must
+not be treated as disposable test output. GPU nodes have ARM64 hosts; a laptop or Olivia CPU-node
 executable cannot run there. The job loads `NRIS/GPU`, GCC 13.3, CUDA 12.6,
 CMake, Python and OpenMPI, builds for CUDA architecture 90, and runs one MPI
 process per GPU on one node. `accel` consumes GPU hours, separately from the
-CPU allocation. MPI is also used within a node; it is not only for inter-node
-communication. The selected OpenMPI module supports CUDA buffers.
+CPU allocation. The selected OpenMPI module supports CUDA buffers.
 [Sigma2 job settings](https://documentation.sigma2.no/jobs/job_scripts/olivia_job_scripts.html)
 and [accounting](https://documentation.sigma2.no/jobs/projects_accounting.html).
 
 Authentication and downloads use the existing `scripts/olivia.py` helper;
 see `OLIVIA_CONNECTION_AND_2FA.md`. Complete the local production build and
-native physics tests required by `CLAUDE.md` before submitting a build or run.
+native physics tests required by `AGENTS.md` before submitting a build or run.
 
 ## Build
 
 `sync` transfers committed HEAD only. Commit intended changes before syncing,
-or explicitly `push` each changed file for a working-tree experiment. CPU
-performance references also run on Olivia, using its CPU partition; workstation
-runs are correctness checks only. The GPU builder below uses `accel`.
+or explicitly `push` each changed file for a working-tree experiment. The GPU
+build needs the pinned upstream clones that `olivia.py build` (the CPU build)
+creates.
+
+After the checks in `OLIVIA_COMMAND_WORKFLOW_NOTES.md` (Before submitting):
 
 ```text
-python scripts/olivia.py quota
-python scripts/olivia.py jobs
-python scripts/olivia.py sync
 python scripts/olivia.py script cluster/olivia/submit_gpu.sh WARPX_SOURCE=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/upstream_git/davsar89-WarpX-8f3ee117692d AMREX_SOURCE=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/upstream_git/davsar89-AMReX-bf15fdce5209 build
 python scripts/olivia.py status <job-id> --tail 40
 ```
 
-The pinned upstream trees already exist at those paths. The default build is
+The upstream paths carry the gitlink commit prefixes; update both after a
+gitlink change. The default build is
 `/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/gpu_cuda_mpi/build` (MPI+CUDA).
 Build jobs need only the default one GPU.
-The build job compiles the full overlay and runs native CUDA tests serially;
-four-rank fixtures are excluded from that one-GPU build job.
+The build job runs `scripts/build_rrea_cuda.sh` (tests: `GPU_PORT.md`).
 Read the Slurm exit status and test summary before launching a capture.
 
 ## Configure and run
@@ -42,36 +40,32 @@ Settings `KEY=VALUE` precede `run`; subsequent arguments go directly to the
 production driver. There is no second set of physics defaults. For example:
 
 ```text
-python scripts/olivia.py script cluster/olivia/submit_gpu.sh WALLTIME=00:20:00 run --run-root /cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs --output-dir /cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gpu_short/capture --e0-peak-kv-per-m 120 --stop-time-s 1e-7 --dt-s 2.5e-9 --macro-count 50 --diag-interval 10 --checkpoint-interval 20
+python scripts/olivia.py script cluster/olivia/submit_gpu.sh CPUS=48 WALLTIME=00:20:00 run --transport-omp-threads 48 --run-root /cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs --output-dir /cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/gpu_short/capture --e0-peak-kv-per-m 120 --stop-time-s 1e-7 --dt-s 2.5e-9 --macro-count 50 --diag-interval 10 --checkpoint-interval 20
 ```
 
 This is a short fresh capture, not the mature population of a long discharge.
-PARMA's macro count is per initial time interval: 50 per 100 ns has the same
-sampling rate as 100000 per 200 us. Shortening the interval while retaining
-100000 macros makes their weights tiny and the stationary bath enormous.
+PARMA's macro count is per initial time interval, so scale it with the stop
+time: the production count over a short interval makes the weights tiny.
 The diagnostic interval is shorter than the 40-step run so the reduced CSV
 needed by analysis and capture continuation is produced.
-The wrapper defaults to one GH200, CPU kinetics with 48 allocated host cores
-and 48 transport threads, GPU fluid/Maxwell, and the managed arena. Global
-OpenMP remains one thread. Set `CPUS=N` to request N host cores and transport
-threads; an explicit `--transport-omp-threads` argument can override that count.
-Use `--extra-warpx-arg rrea.kinetic_backend=gpu` for GPU kinetics. Set `GPUS=2`, `GPUS=3` or `GPUS=4` before `run` to
+The wrapper sets the managed arena; the deck selects host kinetics and the
+engine defaults field and fluid updates to the GPU. Pass
+`--extra-warpx-arg rrea.kinetic_backend=gpu` for device kinetics. It uses one
+GPU by default. Set `GPUS=2`, `GPUS=3` or `GPUS=4` before `run` to
 use that many MPI ranks and GPUs on the same node. Slurm binds one GPU per
 rank (`--gpus-per-task=1 --gpu-bind=single:1`); the driver launches the engine
 with `srun` and PMIx. GPU count does not change the physical mesh or timestep.
 Some field arrays and work remain replicated, so linear scaling is not assumed.
 Use driver `--help` for mesh, seed, diagnostic and material-closure settings.
 Change `GPUS`, `CPUS`, `MEMORY`, `WALLTIME`, `QOS`, `GPU_WORK` or `REPO_ROOT` before
-`build`/`run`. Runs allocate 48 host cores per rank; build and custom `exec`
-jobs default to 12. Build parallelism remains `JOBS=12`. Memory is 96 GiB per
-GPU, walltime two hours and `QOS=devel`; use `QOS=nn9526k` for longer jobs.
-`exec <command> <arguments>` runs a custom
+`build`/`run` (defaults in `submit_gpu.sh`); use `QOS=nn9526k` (the project
+default QoS) for jobs longer than `devel` allows. `exec <command> <arguments>` runs a custom
 controller command on the allocated node (for example `exec nvidia-smi`).
 That command owns any `srun` launches; do not start one Python controller per
 GPU when all of them would write the same run directory.
 
-Select an existing build with `GPU_WORK`; rebuild the chosen directory from
-current `main` before production use.
+The example above is the retained single-GH200 configuration: host kinetics
+with 48 transport threads and GPU field/fluid updates.
 
 For a scaling comparison, use the MPI executable for **every** GPU count,
 including one. Keep the checkpoint, mesh, physics and diagnostics fixed; vary
@@ -96,12 +90,8 @@ python scripts/olivia.py cancel <job-id>
 python scripts/olivia.py pull-restart gpu_short --dest /home/david/rrea_runs
 ```
 
-Check for a recent `rrea_checkpoint/COMPLETE` before cancelling. A continuation
-requires the checkpoint **and** capture streams; a checkpoint-only timing
-experiment is not a resumable capture. Use the driver's explicit checkpoint
-path, `--restart-epoch-break --restart-epoch-reason local_to_gpu` for an engine
-or rank change, and keep the original stop time or extend it. See
-`RREA_RERUN_GUIDE.md` for the full restart rules.
+A continuation needs the checkpoint **and** the capture streams; restart
+rules are in `RREA_RERUN_GUIDE.md`.
 
 ## Products on a GH200 host
 

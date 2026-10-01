@@ -140,9 +140,6 @@ public:
             KineticFail("cannot rebind allocated kinetic vector");
         arena_=r.arena;
     }
-    RREA_HOST_DEVICE KineticArena* resource() const noexcept {
-        return arena_;
-    }
     RREA_HOST_DEVICE explicit KineticVector(std::size_t n) { resize(n); }
     RREA_HOST_DEVICE KineticVector(std::size_t n,T const& value) { resize(n,value); }
     template<class It, std::enable_if_t<!std::is_integral_v<It>, int> = 0>
@@ -266,14 +263,24 @@ public:
     RREA_HOST_DEVICE T const& back() const noexcept { return p_[n_-1]; }
 };
 
-namespace kinetic {
-template<class It> RREA_HOST_DEVICE It adjacent_find(It first,It last) {
-    if(first==last)return last;
-    for(It next=first+1;next!=last;++next,++first)if(*first==*next)return first;
-    return last;
+// splitmix64 (Steele, Lea & Flood 2014): the one 64-bit mixer behind the
+// counter RNG, the rejection-sampler stream and the CIC support keys.
+RREA_HOST_DEVICE inline std::uint64_t splitmix64(std::uint64_t value) noexcept
+{
+    value += 0x9e3779b97f4a7c15ULL;
+    value = (value ^ (value >> 30U)) * 0xbf58476d1ce4e5b9ULL;
+    value = (value ^ (value >> 27U)) * 0x94d049bb133111ebULL;
+    return value ^ (value >> 31U);
 }
 
+namespace kinetic {
 RREA_HOST_DEVICE inline long long abs_id(long long v){return v<0?-v:v;}
+// The one particle key: folding the birth-rank cpu() into the id keeps per-rank
+// id reuse from colliding RNG streams or staged parent removals.
+RREA_HOST_DEVICE inline std::uint64_t stable_particle_key(long long id, int cpu)
+{
+    return static_cast<std::uint64_t>(abs_id(id)) ^ (static_cast<std::uint64_t>(cpu) << 40);
+}
 
 template<class... T> RREA_HOST_DEVICE void ignore_unused(T const&...) {}
 
@@ -283,11 +290,6 @@ template<class T> RREA_HOST_DEVICE constexpr T min(T a,T b) { return b<a ? b:a; 
 template<class T> RREA_HOST_DEVICE constexpr T max(T a,T b) { return a<b ? b:a; }
 template<class T> RREA_HOST_DEVICE T max(std::initializer_list<T> xs) {
     auto it=xs.begin();T value=*it++;for(;it!=xs.end();++it)if(value<*it)value=*it;return value;
-}
-template<class It,class Equal> RREA_HOST_DEVICE It unique(It first,It last,Equal equal) {
-    if(first==last)return last;
-    It out=first;for(It it=first+1;it!=last;++it)if(!equal(*out,*it))*++out=*it;
-    return out+1;
 }
 
 template<class T> RREA_HOST_DEVICE void swap(T& a,T& b) { T tmp=static_cast<T&&>(a); a=static_cast<T&&>(b); b=static_cast<T&&>(tmp); }
@@ -321,12 +323,6 @@ RREA_HOST_DEVICE void sort(It first,It last,LessT less={}) {
     };
     for(auto start=n/2;start>0;--start) sift(start-1,n);
     for(auto end=n;end>1;--end) { kinetic::swap(first[0],first[end-1]); sift(0,end-1); }
-}
-template<class It> RREA_HOST_DEVICE It unique(It first,It last) {
-    if(first==last) return last;
-    auto out=first;
-    for(auto p=first+1;p!=last;++p) if(!(*out==*p)) *++out=*p;
-    return out+1;
 }
 template<class It,class Pred> RREA_HOST_DEVICE std::size_t count_if(It first,It last,Pred pred) {
     std::size_t n=0; for(;first!=last;++first) if(pred(*first)) ++n; return n;

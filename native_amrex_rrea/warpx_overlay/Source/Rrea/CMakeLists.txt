@@ -1,8 +1,3 @@
-# The video-v4 frame stream deflates each frame as it is written
-# (RreaVideoFrameCodec.H). zlib is already present in the WarpX/AMReX
-# toolchain, avoiding another codec dependency.
-find_package(ZLIB REQUIRED)
-
 # WarpX intentionally keeps AMReX host-side OpenMP off in CUDA builds.
 # Retain a threaded CPU reference/fallback independently of CUDA transport.
 # Do not redefine AMREX_USE_OMP or change AMReX's GPU launch policy.
@@ -25,13 +20,9 @@ foreach(D IN LISTS WarpX_DIMS)
             RreaCouplingPopulation.cpp
             RreaCouplingSources.cpp
             RreaCouplingVideoFrame.cpp
-            RreaElectronTransport.cpp
-            RreaNewbornAdvance.cpp
             RreaParticleInteraction.cpp
-            RreaPhotonTransport.cpp
-            RreaPositronTransport.cpp
-            RreaRng.cpp
             RreaSecondaryCommit.cpp
+            RreaSpeciesTransport.cpp
             RreaWarpXCoupling.cpp
     )
 
@@ -44,7 +35,6 @@ foreach(D IN LISTS WarpX_DIMS)
     target_link_libraries(lib_${SD}
         PRIVATE
             rrea_amrex_field_solver
-            ZLIB::ZLIB
     )
 
     target_compile_definitions(lib_${SD}

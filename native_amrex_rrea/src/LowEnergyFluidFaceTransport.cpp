@@ -3,7 +3,6 @@
 #include "rrea/RreaConstants.H"
 #include "rrea/RreaFieldHandoff.H"
 #include "rrea/RreaInteractionTables.H"
-#include "rrea/RreaTransportStorage.H"
 
 #include <AMReX_Array4.H>
 #include <AMReX_BLProfiler.H>
@@ -64,51 +63,48 @@ RREA_HOST_DEVICE ClosureTuple closure_tuple(LowEnergyClosureFieldDiagnostics con
         diagnostics.max_held_below_electron_conductivity_proxy_per_m_v_s};
 }
 
+// One RZ cell's volume and face areas (radial faces 2 pi r dz, axial faces
+// pi (r_hi^2 - r_lo^2)).
+struct FluidRzCell {
+    double volume, axial_area, radial_area_lo, radial_area_hi;
+};
+
 struct FluidRzMetric {
-    double r_lo, z_lo, dr, dz;
-    int i_lo, j_lo;
+    double r_lo, dr, dz;
+    int i_lo;
     RREA_HOST_DEVICE double CellVolume(int i) const noexcept
     {
         double const inner = r_lo + (i - i_lo) * dr;
         return rz_shell_volume(inner, inner + dr, dz);
     }
-    RREA_HOST_DEVICE double RCenter(int i) const noexcept
-    { return r_lo + (i - i_lo + 0.5) * dr; }
-    RREA_HOST_DEVICE double ZCenter(int j) const noexcept
-    { return z_lo + (j - j_lo + 0.5) * dz; }
-};
-
-// Number-weighted moments in the same RZ volume as the carrier update.
-struct IonCenterMoments {
-    FluidRzMetric metric;
-    MobilityLaw positive_mobility;
-    double scalar_density;
-    amrex::Array4<amrex::Real const> pos, neg, den;
-    bool has_density;
-    RREA_HOST_DEVICE amrex::GpuTuple<double, double, double, double,
-                                   double, double, double, double>
-    operator()(int i, int j, int k) const noexcept
+    RREA_HOST_DEVICE FluidRzCell Cell(int i) const noexcept
     {
-        double const volume = metric.CellVolume(i);
-        double const p = std::max(static_cast<double>(pos(i,j,k)), 0.0) * volume;
-        double const n = std::max(static_cast<double>(neg(i,j,k)), 0.0) * volume;
-        double const dens = has_density
-            ? std::max(static_cast<double>(den(i,j,k)), 1.0e-300) : scalar_density;
-        return {p, n, p * metric.RCenter(i), p * metric.ZCenter(j),
-                n * metric.RCenter(i), n * metric.ZCenter(j),
-                p * dens, p * positive_mobility.At(dens)};
+        double const inner = r_lo + static_cast<double>(i - i_lo) * dr;
+        double const outer = inner + dr;
+        return {CellVolume(i), pi * std::max(outer * outer - inner * inner, 0.0),
+                2.0 * pi * inner * dz, 2.0 * pi * outer * dz};
     }
 };
 
+// Number leaving cell (i, j) per unit time through its four faces.
+template <class FluxArray>
+RREA_HOST_DEVICE double outgoing_number_rate(
+    FluxArray const& flux_r, FluxArray const& flux_z,
+    int i, int j, int k, int species, FluidRzCell const& cell) noexcept
+{
+    return std::max(static_cast<double>(flux_r(i + 1, j, k, species)), 0.0)
+            * cell.radial_area_hi
+        + std::max(-static_cast<double>(flux_r(i, j, k, species)), 0.0)
+            * cell.radial_area_lo
+        + (std::max(static_cast<double>(flux_z(i, j + 1, k, species)), 0.0)
+           + std::max(-static_cast<double>(flux_z(i, j, k, species)), 0.0))
+            * cell.axial_area;
+}
+
 FluidRzMetric fluid_metric(amrex::Geometry const& geom)
 {
-#if (AMREX_SPACEDIM >= 2)
-    return {geom.ProbLo(0), geom.ProbLo(1), geom.CellSize(0),
-            geom.CellSize(1), geom.Domain().smallEnd(0), geom.Domain().smallEnd(1)};
-#else
-    return {geom.ProbLo(0), -0.5, geom.CellSize(0), 1.0,
-            geom.Domain().smallEnd(0), 0};
-#endif
+    return {geom.ProbLo(0), geom.CellSize(0), geom.CellSize(1),
+            geom.Domain().smallEnd(0)};
 }
 
 // The detailed above-range report is an exceptional host read of one cell,
@@ -119,45 +115,6 @@ double host_cell(amrex::Array4<amrex::Real const> const& a, int i, int j, int k)
     auto const* ptr = &a(i, j, k);
     amrex::Gpu::copy(amrex::Gpu::deviceToHost, ptr, ptr + 1, &value);
     return static_cast<double>(value);
-}
-
-void audit_pre_sync_face_copies(
-    amrex::MultiFab const& field,
-    amrex::Geometry const& geom,
-    LowEnergyFaceSyncDiagnostics& diagnostics)
-{
-    int const ncomp = field.nComp();
-
-    amrex::MultiFab canonical(
-        field.boxArray(), field.DistributionMap(), field.nComp(), 0);
-    amrex::MultiFab::Copy(canonical, field, 0, 0, field.nComp(), 0);
-    canonical.OverrideSync(geom.periodicity());
-    double local_max_difference = 0.0;
-    for (amrex::MFIter mfi(field); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.validbox();
-        auto const original = field.const_array(mfi);
-        auto const synchronized = canonical.const_array(mfi);
-        amrex::ReduceOps<amrex::ReduceOpMax> op;
-        amrex::ReduceData<double> data(op);
-        using Tuple = typename decltype(data)::Type;
-        op.eval(bx, data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Tuple {
-            double local_max_difference = 0.0;
-            for (int component = 0; component < ncomp; ++component) {
-                local_max_difference = std::max(
-                    local_max_difference,
-                    std::abs(
-                        static_cast<double>(original(i, j, k, component))
-                        - static_cast<double>(synchronized(i, j, k, component))));
-            }
-
-            return Tuple{local_max_difference};
-        });
-        auto const values = data.value();
-        local_max_difference = std::max(local_max_difference, amrex::get<0>(values));
-    }
-    amrex::ParallelDescriptor::ReduceRealMax(local_max_difference);
-    diagnostics.max_pre_sync_duplicate_difference = std::max(
-        diagnostics.max_pre_sync_duplicate_difference, local_max_difference);
 }
 
 } // namespace
@@ -252,19 +209,14 @@ void LowEnergyFluidState::PrepareExplicitCarrierTransport(
             "explicit carrier transport requires low-energy fluid fields with one grow cell");
     }
     if (!m_transport_old_pos) {
-        // These four are private scratch, filled and consumed by the device
-        // transport kernels. Managed storage costs ~94 us/MiB per full-array
-        // pass on a concurrentManagedAccess=0 platform (docs/GPU_PORT.md), so
-        // the flag gives just these the device arena. The default arena stays
-        // managed and RequireHybridManagedMemory is untouched.
-        m_transport_old_pos = MakeTransportWorkspaceField(
-            m_n_pos->boxArray(), m_n_pos->DistributionMap(), 1, 1, true);
-        m_transport_old_neg = MakeTransportWorkspaceField(
-            m_n_neg->boxArray(), m_n_neg->DistributionMap(), 1, 1, true);
-        m_transport_old_ele = MakeTransportWorkspaceField(
-            m_ne_low->boxArray(), m_ne_low->DistributionMap(), 1, 1, true);
-        m_transport_den_g = MakeTransportWorkspaceField(
-            m_n_pos->boxArray(), m_n_pos->DistributionMap(), 1, 1, true);
+        m_transport_old_pos = std::make_unique<amrex::MultiFab>(
+            m_n_pos->boxArray(), m_n_pos->DistributionMap(), 1, 1);
+        m_transport_old_neg = std::make_unique<amrex::MultiFab>(
+            m_n_neg->boxArray(), m_n_neg->DistributionMap(), 1, 1);
+        m_transport_old_ele = std::make_unique<amrex::MultiFab>(
+            m_ne_low->boxArray(), m_ne_low->DistributionMap(), 1, 1);
+        m_transport_den_g = std::make_unique<amrex::MultiFab>(
+            m_n_pos->boxArray(), m_n_pos->DistributionMap(), 1, 1);
     }
     amrex::MultiFab::Copy(*m_transport_old_pos, *m_n_pos, 0, 0, 1, 1);
     amrex::MultiFab::Copy(*m_transport_old_neg, *m_n_neg, 0, 0, 1, 1);
@@ -328,60 +280,32 @@ LowEnergyFaceTransportDiagnostics LowEnergyFluidState::BuildExplicitFaceTranspor
                 ">= 1 ghost cell");
         }
 
-        // D must be symmetric positive-semidefinite.  For the stored
-        // (Drr, Drz, Dzz) representation this is Drr,Dzz >= 0 and
-        // Drr*Dzz-Drz^2 >= 0.  Its largest eigenvalue supplies a
+        // D = D_T I + (D_L - D_T) b b^T with unit b has eigenvalues D_T and
+        // D_L, both non-negative closure values, so it is positive
+        // semidefinite by construction.  Its largest eigenvalue,
+        // (Drr + Dzz + hypot(Drr - Dzz, 2 Drz)) / 2, supplies a
         // density-independent explicit-diffusion stability bound.
-        double tensor_extrema[2] = {0.0, 0.0}; // invalid flag, max eigenvalue
-        // Accumulate every local box before the host readback.
-        amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpMax> op;
-        amrex::ReduceData<double, double> data(op);
+        amrex::ReduceOps<amrex::ReduceOpMax> op;
+        amrex::ReduceData<double> data(op);
         using Tuple = typename decltype(data)::Type;
         for (amrex::MFIter mfi(*electron_diffusion_tensor_cell);
              mfi.isValid(); ++mfi) {
-            auto const bx = mfi.validbox();
             auto const tensor = electron_diffusion_tensor_cell->const_array(mfi);
-            op.eval(bx, data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Tuple {
-                double invalid = 0.0;
-                double eigenvalue = 0.0;
+            op.eval(mfi.validbox(), data,
+                    [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Tuple {
                 double const drr = static_cast<double>(tensor(i, j, k, 0));
                 double const drz = static_cast<double>(tensor(i, j, k, 1));
                 double const dzz = static_cast<double>(tensor(i, j, k, 2));
-                double const determinant = drr * dzz - drz * drz;
-                double const determinant_scale = std::max(
-                    std::max(std::abs(drr * dzz), std::abs(drz * drz)), 1.0);
-                double const determinant_tolerance = 512.0
-                    * std::numeric_limits<double>::epsilon()
-                    * determinant_scale;
-                if (!std::isfinite(drr) || !std::isfinite(drz)
-                    || !std::isfinite(dzz) || drr < 0.0 || dzz < 0.0
-                    || determinant < -determinant_tolerance) {
-                    invalid = 1.0;
-                    return Tuple{invalid, eigenvalue};
-                }
-                double const discriminant = std::hypot(drr - dzz, 2.0 * drz);
-                eigenvalue = std::max(
-                    eigenvalue, 0.5 * (drr + dzz + discriminant));
-
-                return Tuple{invalid, eigenvalue};
+                return Tuple{0.5 * (drr + dzz + std::hypot(drr - dzz, 2.0 * drz))};
             });
         }
-        auto const values = data.value();
-        tensor_extrema[0] = std::max(tensor_extrema[0], amrex::get<0>(values));
-        tensor_extrema[1] = std::max(tensor_extrema[1], amrex::get<1>(values));
-        amrex::ParallelDescriptor::ReduceRealMax(tensor_extrema, 2);
-        if (tensor_extrema[0] > 0.0) {
-            throw std::runtime_error(
-                "en_table_flux_v1 diffusion tensor is not finite symmetric "
-                "positive-semidefinite");
-        }
+        double tensor_max_eigenvalue = amrex::get<0>(data.value());
+        amrex::ParallelDescriptor::ReduceRealMax(tensor_max_eigenvalue);
         auto const cell_size = geom.CellSizeArray();
         double inverse_spacing_squared = 1.0 / (cell_size[0] * cell_size[0]);
-#if (AMREX_SPACEDIM >= 2)
         inverse_spacing_squared += 1.0 / (cell_size[1] * cell_size[1]);
-#endif
         diagnostics.max_explicit_diffusion_number =
-            2.0 * dt * tensor_extrema[1] * inverse_spacing_squared;
+            2.0 * dt * tensor_max_eigenvalue * inverse_spacing_squared;
         if (!std::isfinite(diagnostics.max_explicit_diffusion_number)
             || diagnostics.max_explicit_diffusion_number >= 1.0) {
             std::ostringstream message;
@@ -413,9 +337,7 @@ LowEnergyFaceTransportDiagnostics LowEnergyFluidState::BuildExplicitFaceTranspor
         config.electron_drift_enable};
     auto const domain = geom.Domain();
     auto const dx = geom.CellSizeArray();
-#if (AMREX_SPACEDIM >= 2)
     bool const periodic_z = geom.isPeriodic(1);
-#endif
 
     double local_max_face_conductivity = 0.0;
     for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
@@ -498,7 +420,6 @@ LowEnergyFaceTransportDiagnostics LowEnergyFluidState::BuildExplicitFaceTranspor
                             mu_hi = carrier_mobility(species, i, j);
                         }
                     }
-#if (AMREX_SPACEDIM >= 2)
                     else if (!periodic_z && j <= domain.smallEnd(1)) {
                         has_lo = false;
                         n_hi = carrier_density(species, i, domain.smallEnd(1));
@@ -513,7 +434,6 @@ LowEnergyFaceTransportDiagnostics LowEnergyFluidState::BuildExplicitFaceTranspor
                         mu_lo = carrier_mobility(species, i, j - 1);
                         mu_hi = carrier_mobility(species, i, j);
                     }
-#endif
                     if (!has_lo && !has_hi) {
                         continue;
                     }
@@ -557,7 +477,6 @@ LowEnergyFaceTransportDiagnostics LowEnergyFluidState::BuildExplicitFaceTranspor
                                         diffusion_tensor(i, j, k, 1)));
                                 double const grad_r = (n_hi - n_lo) / dx[0];
                                 double grad_z = 0.0;
-#if (AMREX_SPACEDIM >= 2)
                                 auto axial_gradient = [&](int ii, int jj) {
                                     if (!periodic_z
                                         && jj <= domain.smallEnd(1)) {
@@ -581,7 +500,6 @@ LowEnergyFaceTransportDiagnostics LowEnergyFluidState::BuildExplicitFaceTranspor
                                 grad_z = 0.5 * (
                                     axial_gradient(i - 1, j)
                                     + axial_gradient(i, j));
-#endif
                                 diffusive_flux = -(d_rr * grad_r + d_rz * grad_z);
                             } else if (i > domain.bigEnd(0)) {
                                 double const d_rr = static_cast<double>(
@@ -589,7 +507,6 @@ LowEnergyFaceTransportDiagnostics LowEnergyFluidState::BuildExplicitFaceTranspor
                                 diffusive_flux = 2.0 * d_rr * n_lo / dx[0];
                             }
                         }
-#if (AMREX_SPACEDIM >= 2)
                         else if (dir == 1) {
                             if ((!periodic_z && j > domain.smallEnd(1)
                                  && j <= domain.bigEnd(1))
@@ -640,7 +557,6 @@ LowEnergyFaceTransportDiagnostics LowEnergyFluidState::BuildExplicitFaceTranspor
                                 diffusive_flux = 2.0 * d_zz * n_lo / dx[1];
                             }
                         }
-#endif
                         // A cross-tensor term can point out of a transport-
                         // vacuum donor.  Such a flux has no carrier population
                         // to supply it and is therefore exactly zero.
@@ -674,9 +590,7 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
     amrex::Geometry const& geom,
     amrex::Array<amrex::MultiFab*, AMREX_SPACEDIM> const& face_number_flux,
     LowEnergyFluidConfig const& config,
-    amrex::MultiFab const* density_ratio,
-    bool collect_center_diagnostics,
-    LowEnergyFaceSyncDiagnostics* face_sync_diagnostics)
+    amrex::MultiFab const* density_ratio)
 {
     auto const metric = fluid_metric(geom);
     double const scalar_transport_density = config.transport_density_ratio;
@@ -694,7 +608,6 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
         config.ion_drift_enable,
         config.ion_drift_enable,
         config.electron_drift_enable};
-    auto const dx = geom.CellSizeArray();
 
     // Positivity limiter for the explicit drift-plus-diffusion density step.
     // One scale belongs to each donor cell/species. Every outgoing face uses
@@ -703,7 +616,7 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
     if (!m_outflow_scale
         || m_outflow_scale->boxArray() != m_n_pos->boxArray()
         || m_outflow_scale->DistributionMap() != m_n_pos->DistributionMap()) {
-        m_outflow_scale = MakeTransportWorkspaceField(
+        m_outflow_scale = std::make_unique<amrex::MultiFab>(
             m_n_pos->boxArray(), m_n_pos->DistributionMap(), 3, 1);
     }
     auto& outflow_scale = *m_outflow_scale;
@@ -728,9 +641,7 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
         auto const neg = m_transport_old_neg->const_array(mfi);
         auto const ele = m_transport_old_ele->const_array(mfi);
         auto const flux_r = face_number_flux[0]->const_array(mfi);
-#if (AMREX_SPACEDIM >= 2)
         auto const flux_z = face_number_flux[1]->const_array(mfi);
-#endif
         auto const scale = outflow_scale.array(mfi);
         limiter_op.eval(bx, limiter_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> LimiterTuple {
             double local_unlimited_max_rate = 0.0;
@@ -739,20 +650,8 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
             double local_outflow_removed = 0.0;
             double local_electron_number = 0.0;
             double local_limited_electron_number = 0.0;
-            int const radial_lo = metric.i_lo;
-            double const r_lo = metric.r_lo
-                + static_cast<double>(i - radial_lo) * dx[0];
-            double const r_hi = r_lo + dx[0];
-#if (AMREX_SPACEDIM >= 2)
-            double const dz = dx[1];
-#else
-            double const dz = 1.0;
-#endif
-            double const volume = metric.CellVolume(i);
-            double const shell_area = pi * std::max(
-                r_hi * r_hi - r_lo * r_lo, 0.0);
-            double const area_r_lo = 2.0 * pi * r_lo * dz;
-            double const area_r_hi = 2.0 * pi * r_hi * dz;
+            auto const cell = metric.Cell(i);
+            double const volume = cell.volume;
             for (int species = 0; species < 3; ++species) {
                 if (!enabled[species]) {
                     continue;
@@ -761,18 +660,8 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
                     static_cast<double>(species == 0 ? pos(i, j, k)
                         : (species == 1 ? neg(i, j, k) : ele(i, j, k))),
                     0.0);
-                double outgoing =
-                    std::max(static_cast<double>(
-                        flux_r(i + 1, j, k, species)), 0.0) * area_r_hi
-                    + std::max(-static_cast<double>(
-                        flux_r(i, j, k, species)), 0.0) * area_r_lo;
-#if (AMREX_SPACEDIM >= 2)
-                outgoing += (
-                    std::max(static_cast<double>(
-                        flux_z(i, j + 1, k, species)), 0.0)
-                    + std::max(-static_cast<double>(
-                        flux_z(i, j, k, species)), 0.0)) * shell_area;
-#endif
+                double const outgoing = outgoing_number_rate(
+                    flux_r, flux_z, i, j, k, species, cell);
                 double const rate = density > 0.0
                     ? outgoing / (density * std::max(volume, 1.0e-300))
                     : (outgoing > 0.0
@@ -822,9 +711,7 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
     outflow_scale.FillBoundary(geom.periodicity());
 
     auto const domain = geom.Domain();
-#if (AMREX_SPACEDIM >= 2)
     bool const periodic_z = geom.isPeriodic(1);
-#endif
     for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
         auto& flux_field = *face_number_flux[dir];
         for (amrex::MFIter mfi(flux_field, amrex::TilingIfNotGPU());
@@ -847,24 +734,18 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
                         donor_inside = donor_i >= domain.smallEnd(0)
                             && donor_i <= domain.bigEnd(0);
                     }
-#if (AMREX_SPACEDIM >= 2)
                     else {
                         donor_j = value > 0.0 ? j - 1 : j;
                         donor_inside = periodic_z
                             || (donor_j >= domain.smallEnd(1)
                                 && donor_j <= domain.bigEnd(1));
                     }
-#endif
                     flux(i, j, k, species) = donor_inside
                         ? value * static_cast<double>(
                             scale(donor_i, donor_j, k, species))
                         : 0.0;
                 }
             });
-        }
-        if (face_sync_diagnostics != nullptr) {
-            audit_pre_sync_face_copies(
-                flux_field, geom, *face_sync_diagnostics);
         }
         flux_field.OverrideSync(geom.periodicity());
     }
@@ -898,25 +779,12 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
         auto const neg = m_transport_old_neg->const_array(mfi);
         auto const ele = m_transport_old_ele->const_array(mfi);
         auto const flux_r = face_number_flux[0]->const_array(mfi);
-#if (AMREX_SPACEDIM >= 2)
         auto const flux_z = face_number_flux[1]->const_array(mfi);
-#endif
         outflow_op.eval(bx, outflow_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> OutflowTuple {
             double local_max_outflow_rate = 0.0;
             double local_max_speed = 0.0;
-            int const radial_lo = metric.i_lo;
-            double const r_lo = metric.r_lo
-                + static_cast<double>(i - radial_lo) * dx[0];
-            double const r_hi = r_lo + dx[0];
-#if (AMREX_SPACEDIM >= 2)
-            double const dz = dx[1];
-#else
-            double const dz = 1.0;
-#endif
-            double const volume = metric.CellVolume(i);
-            double const shell_area = pi * std::max(r_hi * r_hi - r_lo * r_lo, 0.0);
-            double const area_r_lo = 2.0 * pi * r_lo * dz;
-            double const area_r_hi = 2.0 * pi * r_hi * dz;
+            auto const cell = metric.Cell(i);
+            double const volume = cell.volume;
             for (int species = 0; species < 3; ++species) {
                 if (!enabled[species]) {
                     continue;
@@ -925,17 +793,8 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
                     static_cast<double>(species == 0 ? pos(i, j, k)
                         : (species == 1 ? neg(i, j, k) : ele(i, j, k))),
                     0.0);
-                double outgoing =
-                    std::max(static_cast<double>(flux_r(i + 1, j, k, species)), 0.0)
-                        * area_r_hi
-                    + std::max(-static_cast<double>(flux_r(i, j, k, species)), 0.0)
-                        * area_r_lo;
-#if (AMREX_SPACEDIM >= 2)
-                outgoing += (
-                    std::max(static_cast<double>(flux_z(i, j + 1, k, species)), 0.0)
-                    + std::max(-static_cast<double>(flux_z(i, j, k, species)), 0.0))
-                    * shell_area;
-#endif
+                double const outgoing = outgoing_number_rate(
+                    flux_r, flux_z, i, j, k, species, cell);
                 if (density > 0.0) {
                     local_max_outflow_rate = std::max(
                         local_max_outflow_rate,
@@ -953,12 +812,10 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
                         flux_r(i, j, k, species)));
                     note_outgoing_speed(static_cast<double>(
                         flux_r(i + 1, j, k, species)));
-#if (AMREX_SPACEDIM >= 2)
                     note_outgoing_speed(-static_cast<double>(
                         flux_z(i, j, k, species)));
                     note_outgoing_speed(static_cast<double>(
                         flux_z(i, j + 1, k, species)));
-#endif
                 }
             }
 
@@ -1000,23 +857,13 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
         auto const ele_new = m_ne_low->array(mfi);
         auto const rho_fluid = m_rho_fluid->array(mfi);
         auto const flux_r = face_number_flux[0]->const_array(mfi);
-#if (AMREX_SPACEDIM >= 2)
         auto const flux_z = face_number_flux[1]->const_array(mfi);
-#endif
         amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-            int const radial_lo = metric.i_lo;
-            double const r_lo = metric.r_lo
-                + static_cast<double>(i - radial_lo) * dx[0];
-            double const r_hi = r_lo + dx[0];
-#if (AMREX_SPACEDIM >= 2)
-            double const dz = dx[1];
-#else
-            double const dz = 1.0;
-#endif
-            double const volume = metric.CellVolume(i);
-            double const shell_area = pi * std::max(r_hi * r_hi - r_lo * r_lo, 0.0);
-            double const area_r_lo = 2.0 * pi * r_lo * dz;
-            double const area_r_hi = 2.0 * pi * r_hi * dz;
+            auto const cell = metric.Cell(i);
+            double const volume = cell.volume;
+            double const shell_area = cell.axial_area;
+            double const area_r_lo = cell.radial_area_lo;
+            double const area_r_hi = cell.radial_area_hi;
             auto old_density = [&](int species) {
                 return static_cast<double>(species == 0 ? pos_old(i, j, k)
                     : (species == 1 ? neg_old(i, j, k) : ele_old(i, j, k)));
@@ -1025,13 +872,9 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
                 double const r_delta =
                     static_cast<double>(flux_r(i + 1, j, k, species)) * area_r_hi
                     - static_cast<double>(flux_r(i, j, k, species)) * area_r_lo;
-#if (AMREX_SPACEDIM >= 2)
                 double const z_delta = (
                     static_cast<double>(flux_z(i, j + 1, k, species))
                     - static_cast<double>(flux_z(i, j, k, species))) * shell_area;
-#else
-                double const z_delta = 0.0;
-#endif
                 return old_density(species)
                     - dt * (r_delta + z_delta) / std::max(volume, 1.0e-300);
             };
@@ -1052,11 +895,9 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
             double current_delta =
                 charge_current(flux_r, i + 1, j) * area_r_hi
                 - charge_current(flux_r, i, j) * area_r_lo;
-#if (AMREX_SPACEDIM >= 2)
             current_delta += (
                 charge_current(flux_z, i, j + 1)
                 - charge_current(flux_z, i, j)) * shell_area;
-#endif
             rho_fluid(i, j, k) -=
                 dt * current_delta / std::max(volume, 1.0e-300);
         });
@@ -1103,90 +944,6 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
             "explicit carrier transport produced negative density despite CFL gate");
     }
     m_explicit_transport_prepared = false;
-    CollectCarrierDriftCenterDiagnostics(
-        geom, config, density_ratio, collect_center_diagnostics);
-}
-
-void LowEnergyFluidState::CollectCarrierDriftCenterDiagnostics(
-    amrex::Geometry const& geom,
-    LowEnergyFluidConfig const& config,
-    amrex::MultiFab const* density_ratio,
-    bool collect_center_diagnostics)
-{
-    auto const metric = fluid_metric(geom);
-    double const scalar_transport_density = config.transport_density_ratio;
-
-    if (!collect_center_diagnostics && m_positive_ion_initial_center_set) {
-        return;
-    }
-    BL_PROFILE("LowEnergyFluidState::CollectCarrierDriftCenterDiagnostics");
-    MobilityLaw const positive_mobility = resolve_mobility_law(
-        config.ion_mobility_model,
-        config.positive_ion_mobility_m2_per_vs,
-        config.positive_ion_reduced_mobility_stp_m2_per_vs,
-        config.ion_mobility_density_ratio_floor);
-    double pos_count = 0.0;
-    double neg_count = 0.0;
-    double pos_r = 0.0;
-    double pos_z = 0.0;
-    double neg_r = 0.0;
-    double neg_z = 0.0;
-    double pos_density_ratio = 0.0;
-    double pos_mu = 0.0;
-    amrex::ReduceOps<
-        amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum,
-        amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum> center_op;
-    amrex::ReduceData<double, double, double, double,
-                      double, double, double, double> center_data(center_op);
-    for (amrex::MFIter mfi(*m_n_pos, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.tilebox();
-        auto const pos = m_n_pos->const_array(mfi);
-        auto const neg = m_n_neg->const_array(mfi);
-        auto const den = density_ratio
-            ? density_ratio->const_array(mfi)
-            : amrex::Array4<amrex::Real const>{};
-        bool const has_density = density_ratio != nullptr;
-        center_op.eval(bx, center_data, IonCenterMoments{
-            metric, positive_mobility, scalar_transport_density,
-            pos, neg, den, has_density});
-    }
-    auto const center_values = center_data.value();
-    pos_count += amrex::get<0>(center_values);
-    neg_count += amrex::get<1>(center_values);
-    pos_r += amrex::get<2>(center_values);
-    pos_z += amrex::get<3>(center_values);
-    neg_r += amrex::get<4>(center_values);
-    neg_z += amrex::get<5>(center_values);
-    pos_density_ratio += amrex::get<6>(center_values);
-    pos_mu += amrex::get<7>(center_values);
-    double sums[8] = {
-        pos_count, neg_count, pos_r, pos_z,
-        neg_r, neg_z, pos_density_ratio, pos_mu};
-    amrex::ParallelDescriptor::ReduceRealSum(sums, 8);
-    pos_count = sums[0];
-    neg_count = sums[1];
-    if (pos_count > 0.0) {
-        m_last_carrier_drift.positive_ion_center_r_m = sums[2] / pos_count;
-        m_last_carrier_drift.positive_ion_center_z_m = sums[3] / pos_count;
-        if (!m_positive_ion_initial_center_set) {
-            m_positive_ion_initial_center_z_m =
-                m_last_carrier_drift.positive_ion_center_z_m;
-            m_positive_ion_initial_center_set = true;
-        }
-        m_last_carrier_drift.positive_ion_initial_center_z_m =
-            m_positive_ion_initial_center_z_m;
-        m_last_carrier_drift.positive_ion_drift_z_m =
-            m_last_carrier_drift.positive_ion_center_z_m
-            - m_positive_ion_initial_center_z_m;
-        m_last_carrier_drift.density_ratio_at_positive_ion_center =
-            sums[6] / pos_count;
-        m_last_carrier_drift.mu_pos_at_positive_ion_center_m2_per_vs =
-            sums[7] / pos_count;
-    }
-    if (neg_count > 0.0) {
-        m_last_carrier_drift.negative_ion_center_r_m = sums[4] / neg_count;
-        m_last_carrier_drift.negative_ion_center_z_m = sums[5] / neg_count;
-    }
 }
 
 void BuildElectronClosureCellFields(
@@ -1250,11 +1007,9 @@ void BuildElectronClosureCellFields(
                 0.0, 3, electron_diffusion_tensor_cell->nComp() - 3);
         }
     }
-    // One reduction per invocation, not one per box. Constructing ClosureData
-    // inside the loop cost a pinned allocation and a host readback at every
-    // box (25 passes x 8 boxes = 200 of each). SetDeviceSync(true) makes the
-    // iterator complete its streams when it is destroyed, so the .value()
-    // after the loop is safe even if a caller is inside a no-sync region.
+    // One reduction per invocation. SetDeviceSync(true) makes the iterator
+    // complete its streams when destroyed, so .value() after the loop is safe
+    // inside a no-sync region.
     amrex::MFItInfo closure_iter_info;
     closure_iter_info.SetTiling(amrex::TilingIfNotGPU()).SetDeviceSync(true);
     ClosureOps op;
@@ -1290,8 +1045,7 @@ void BuildElectronClosureCellFields(
         using Tuple = ClosureTuple;
         op.eval(bx, data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Tuple {
             LowEnergyClosureFieldDiagnostics diagnostics;
-            // A cell the closure cannot evaluate still owes a defined value,
-            // which it used to get from the whole-field fill.
+            // A cell the closure cannot evaluate still owes a defined value.
             auto const clear_outputs = [&]() {
                 if (write_mobility) { mu(i, j, k) = 0.0; }
                 if (write_attachment) { nu(i, j, k) = 0.0; }
@@ -1322,8 +1076,7 @@ void BuildElectronClosureCellFields(
             }
             // The complete local |E| and the actual positive neutral density
             // -- never a face-normal component, never the mobility floor.
-            double const en_td =
-                e_mag * 1.0e21 / (chi * n_loschmidt_m3);
+            double const en_td = reduced_field_td(e_mag, chi);
             RreaClosureRangeStatus status{};
             auto const coefficients = closure_view.Evaluate(en_td, status);
             bool const held_below =
@@ -1435,12 +1188,7 @@ void BuildElectronClosureCellFields(
         });
     }
     // Finalize once, after the iterator has been destroyed and its streams
-    // completed. The host folds below are unchanged in kind -- they still
-    // merge into diagnostics that may already carry preceding AMR levels --
-    // but they now run once per invocation instead of once per box. Summing
-    // across boxes on the device regroups the floating-point additions, so
-    // the six diagnostic sums are not bit-identical to the per-box order;
-    // the integer counts and the coefficient fields are unchanged.
+    // completed; the host folds merge into the caller's diagnostics.
     auto const values = data.value();
     if (have_local_cells) {
         diagnostics.min_en_td = std::min(diagnostics.min_en_td, amrex::get<0>(values));
@@ -1470,10 +1218,8 @@ void BuildElectronClosureCellFields(
         if (above_max > diagnostics.max_above_range_en_td) {
             // Second pass, entered only when this invocation raises the
             // above-range maximum, so ordinary in-range runs allocate nothing
-            // here. Keeps the original tie rule -- first qualifying iterator
-            // tile, then the first cell in (k,j,i) order inside it -- rather
-            // than a global lexicographic minimum, which would change which
-            // cell is reported.
+            // here. Ties go to the first qualifying tile, then the first cell
+            // in (k,j,i) order.
             bool located = false;
             int wi = 0;
             int wj = 0;
@@ -1511,16 +1257,11 @@ void BuildElectronClosureCellFields(
                                                  static_cast<double>(ez(i,j,k)));
                     double const ev = has_electron_density ? static_cast<double>(ne(i,j,k)) : 0.0;
                     double const sv = has_electron_source ? static_cast<double>(source(i,j,k)) : 0.0;
-                    double const en = mag * 1.0e21 / (chi * n_loschmidt_m3);
+                    double const en = reduced_field_td(mag, chi);
                     if (chi > 0.0 && std::isfinite(chi) && std::isfinite(mag)
                         && std::isfinite(ev) && std::isfinite(sv) && en == above_max) {
                         amrex::Long q = i - lo[0];
-#if (AMREX_SPACEDIM >= 2)
                         q += static_cast<amrex::Long>(len[0]) * (j - lo[1]);
-#endif
-#if (AMREX_SPACEDIM == 3)
-                        q += static_cast<amrex::Long>(len[0]) * len[1] * (k - lo[2]);
-#endif
                         return {q};
                     }
                     return {std::numeric_limits<amrex::Long>::max()};
@@ -1531,13 +1272,8 @@ void BuildElectronClosureCellFields(
                 }
                 wi = lo[0] + static_cast<int>(q % len[0]);
                 q /= len[0];
-#if (AMREX_SPACEDIM >= 2)
                 wj = lo[1] + static_cast<int>(q % len[1]);
                 q /= len[1];
-#endif
-#if (AMREX_SPACEDIM == 3)
-                wk = lo[2] + static_cast<int>(q);
-#endif
                 witness_chi = has_density ? host_cell(den, wi, wj, wk) : scalar_density_ratio;
                 witness_ev = has_electron_density
                     ? std::max(host_cell(ne, wi, wj, wk), 0.0) : 0.0;

@@ -15,13 +15,12 @@ implementation with the far-field one.
 
 The current capture contract records the current moments every diagnostic
 interval in global_jz_kinetic_e_A_m (all kinetic electrons),
-global_jz_positron_A_m, and global_jz_fluid_A_m (sigma*Ez conduction,
-including low-energy electron and both ion drift channels). M(t) is
+global_jz_positron_A_m, and global_jz_fluid_A_m (the step-averaged fluid
+face current Maxwell receives: drift and diffusion of every carrier). M(t) is
 maxwell_jz_moment_A_m, the moment Ampere's law is actually sourced from
-(chord-averaged kinetic + fluid face current, averaged over substeps), and
-falls back to the sum of those three columns when it is absent. The companion
-global_jz_kinetic_e_ge_1MeV_A_m column is the >= 1 MeV runaway moment, used
-for N_re and Omega. All four columns are required and must be finite.
+(chord-averaged kinetic + fluid face current, averaged over substeps). The
+companion global_jz_kinetic_e_ge_1MeV_A_m column is the >= 1 MeV runaway
+moment, used for N_re and Omega. All five columns are required and finite.
 
 M(t) is the moment of the TRUNCATED source: an electron absorbed at the top
 boundary stops contributing, so an escape burst injects a spurious dM/dt.
@@ -39,7 +38,8 @@ from pathlib import Path
 
 import numpy as np
 
-from rrea_video_contract import dedup_reduced_rows_by_step
+from rrea_profiled_atmosphere import read_csv_rows
+from rrea_video_stream import dedup_reduced_rows_by_step
 from rrea_run_support import (  # SI constants have one owner
     C as C_LIGHT, ELEMENTARY_CHARGE as ELEMENTARY_CHARGE_C, EPS0, MU0)
 
@@ -56,19 +56,10 @@ EXACT_JZ_COLUMNS = (
     "global_jz_kinetic_e_ge_1MeV_A_m",
     "global_jz_positron_A_m",
     "global_jz_fluid_A_m",
+    "maxwell_jz_moment_A_m",
 )
 
 # Local CSV conversion for the radio-waveform inputs.
-def read_csv_rows(path: Path) -> list[dict[str, str]]:
-    if not path.exists():
-        raise SystemExit(f"missing input file: {path}")
-    with path.open(newline="", encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
-    if not rows:
-        raise SystemExit(f"{path} has no data rows")
-    return rows
-
-
 def as_float(row: dict[str, str], key: str, default: float = math.nan) -> float:
     raw = (row.get(key) or "").strip()
     if not raw:
@@ -108,25 +99,16 @@ def load_reduced(path: Path) -> dict:
                 "contains a missing, malformed, or non-finite value"
             )
         out[key] = values
-    if "maxwell_jz_moment_A_m" in ordered[0]:
-        values = np.array([as_float(row, "maxwell_jz_moment_A_m") for row in ordered])
-        if np.all(np.isfinite(values)):
-            out["maxwell_jz_moment_A_m"] = values
-    # Fluid Maxwell time (domain min) is optional; eps_QE degrades rather than
-    # failing when the column is absent.
-    out["min_tau_m"] = np.array([as_float(r, "min_tau_m") for r in ordered])
-    # sigma|Ez|-weighted conduction-current moments; nan-tolerant for captures
-    # that do not carry these optional columns.
+    # sigma|Ez|-weighted conduction-current moments.
     for key in ("fluid_current_rms_r_m", "fluid_current_rms_z_m"):
         out[key] = np.array([as_float(r, key) for r in ordered])
     return out
 
 
 def load_source_geometry(path: Path, min_macros: int) -> dict:
-    """Read the energetic-source dimensions for smearing and eps_QE."""
+    """Energetic-source dimensions at the peak-weight frame."""
     rows = read_csv_rows(path)
     peak = {"w": -1.0, "rms_r": math.nan, "rms_z": math.nan, "span_z": math.nan}
-    frames: dict[str, list[float]] = {"time_s": [], "span_z_m": [], "max_r_m": []}
     for row in rows:
         w = as_float(row, "energetic_weight", 0.0)
         macros = as_float(row, "energetic_macro_count", 0.0)
@@ -139,15 +121,6 @@ def load_source_geometry(path: Path, min_macros: int) -> dict:
                 "rms_z": as_float(row, "rms_z_m"),
                 "span_z": as_float(row, "max_z_m") - as_float(row, "min_z_m"),
             }
-        # Per-frame extent series (eps_QE): as_float defaults to NaN and the
-        # peak-only finiteness check below does not cover these rows.
-        t_row = as_float(row, "time_s")
-        span = as_float(row, "max_z_m") - as_float(row, "min_z_m")
-        r_ext = as_float(row, "max_r_m")
-        if all(math.isfinite(v) and v >= 0.0 for v in (t_row, span, r_ext)):
-            frames["time_s"].append(t_row)
-            frames["span_z_m"].append(span)
-            frames["max_r_m"].append(r_ext)
     if peak["w"] < 0.0:
         raise SystemExit(
             "particle_moments.csv has no usable source-geometry frame "
@@ -160,7 +133,6 @@ def load_source_geometry(path: Path, min_macros: int) -> dict:
         "peak_rms_r_m": peak["rms_r"],
         "peak_rms_z_m": peak["rms_z"],
         "peak_span_z_m": peak["span_z"],
-        "frames": {key: np.array(vals) for key, vals in frames.items()},
     }
 
 
@@ -170,14 +142,10 @@ def load_current_profile(path: Path) -> dict:
     Returns z-bin centers and per-component bin-integral series [A*m]: the
     bins of one row sum to the corresponding global_jz_* value, so the
     finite-source retarded integral can treat each bin as a vertical current
-    element at its bin-center altitude.  Restarted captures can overlap the
-    reduced CSV, so rows are deduplicated by step, keeping the last.
+    element at its bin-center altitude.  Rows a restart re-appended are
+    deduplicated by step, keeping the last.
     """
-    rows = read_csv_rows(path)
-    by_step: dict[int, dict] = {}
-    for row in rows:
-        by_step[int(float(row["step"]))] = row
-    ordered = [by_step[key] for key in sorted(by_step)]
+    ordered = dedup_reduced_rows_by_step(read_csv_rows(path), source=path)
     first = ordered[0]
     nbins = int(float(first["nbins"]))
     z_lo, z_hi = float(first["z_lo_m"]), float(first["z_hi_m"])
@@ -240,27 +208,15 @@ def current_moment_series(
             capture_dir / "rrea_video" / "particle_moments.csv", min_frame_macros
         )
     except SystemExit as exc:
-        print(f"note: particle moments unavailable ({exc}); smearing estimate skipped")
+        print(f"note: particle moments unavailable ({exc}); dipole-error estimate skipped")
     extents = None
     try:
         extents = load_capture_extents(
             capture_dir / "rrea_video" / "video_capture_metadata.json"
         )
     except SystemExit as exc:
-        print(f"note: capture metadata unavailable ({exc}); "
-              "eps_QE and span-saturation checks skipped")
+        print(f"note: capture metadata unavailable ({exc}); span-saturation check skipped")
 
-    proxy_total = (
-        reduced["global_jz_kinetic_e_A_m"]
-        + reduced["global_jz_positron_A_m"]
-        + reduced["global_jz_fluid_A_m"]
-    )
-    if "maxwell_jz_moment_A_m" in reduced:
-        authoritative = reduced["maxwell_jz_moment_A_m"]
-        moment_label = "Maxwell face-current moment"
-    else:
-        authoritative = proxy_total
-        moment_label = "component-sum current proxy"
     t_u, (jk, jg, jp, jf, n1, nk, ja), dt = regrid_uniform(
         reduced["time_s"],
         [
@@ -270,15 +226,14 @@ def current_moment_series(
             reduced["global_jz_fluid_A_m"],
             reduced["n_ge1MeV"],
             reduced["n_kinetic"],
-            authoritative,
+            reduced["maxwell_jz_moment_A_m"],
         ],
     )
     return {
         "t_s": t_u,
         "dt_s": dt,
         "m_moment": ja,
-        "label": moment_label,
-        "proxy_total_moment": jk + jp + jf,
+        "label": "Maxwell face-current moment",
         "components": {
             "kinetic_e": jk,
             "kinetic_e_ge_1MeV": jg,
@@ -351,8 +306,8 @@ def rc_highpass(x: np.ndarray, tau_s: float, dt_s: float) -> np.ndarray:
     offset or initialization step already present at t = 0 is deliberately
     suppressed. This instrument-model convention is independent of the selected
     source model.
-    Single owner for every instrument high-pass (EFCM channels here and in
-    the off-axis radio deliverable); do not reimplement the recursion.
+    Single owner for every instrument high-pass (the multiband EFCM panels and
+    compute_rrea_em_radio.py --efcm-nominal); do not reimplement the recursion.
     """
     alpha = tau_s / (tau_s + dt_s)
     y = np.empty_like(x)
@@ -362,17 +317,28 @@ def rc_highpass(x: np.ndarray, tau_s: float, dt_s: float) -> np.ndarray:
     return y
 
 
-def butterworth_band_mask(freq: np.ndarray, f_lo: float, f_hi: float, order: int = 4) -> np.ndarray:
-    # Zero-phase magnitude-only band-pass applied in the frequency domain
-    # (acausal; fine for analysis, avoids Gibbs ringing of a hard mask and
-    # avoids a scipy dependency).
-    h = np.zeros_like(freq)
-    positive = freq > 0
-    f = freq[positive]
-    h[positive] = 1.0 / np.sqrt(1.0 + (f_lo / f) ** (2 * order)) / np.sqrt(
-        1.0 + (f / f_hi) ** (2 * order)
-    )
-    return h
+def butterworth_filter(
+    x: np.ndarray, dt: float, f_lo: float, f_hi: float, order: int = 4
+) -> np.ndarray:
+    """Causal analog Butterworth band-pass (f_lo = 0: low-pass), as a real
+    receiver responds.  Low-pass prod_k 1/(s/w_hi - p_k) with the left
+    half-plane poles p_k = exp(i pi (2k + N + 1) / (2N)); high-pass is its
+    s -> w_lo^2/s image, prod_k s/(w_lo - p_k s).  |H| is the usual
+    1/sqrt(1 + (f/f_c)^2N) at each edge, and a filtered transient never
+    precedes its input.  Applied by FFT on a record edge-padded by 40/w of
+    the slowest edge (the least damped pole decays as exp(-0.38 w t)), so the
+    circular wrap decays below 1e-6 inside the pad.
+    """
+    f_slow = f_lo if f_lo > 0.0 else f_hi
+    n_pad = int(math.ceil(40.0 / (2.0 * math.pi * f_slow * dt)))
+    x_pad = np.concatenate([np.full(n_pad, x[0]), x, np.full(n_pad, x[-1])])
+    s = 2j * math.pi * np.fft.rfftfreq(len(x_pad), dt)
+    poles = np.exp(1j * math.pi * (2 * np.arange(order) + order + 1) / (2 * order))
+    h = 1.0 / np.prod(s[:, None] / (2.0 * math.pi * f_hi) - poles, axis=1)
+    if f_lo > 0.0:
+        h *= np.prod(s[:, None] / (2.0 * math.pi * f_lo - poles * s[:, None]), axis=1)
+    y = np.fft.irfft(np.fft.rfft(x_pad) * h, n=len(x_pad))
+    return y[n_pad:n_pad + len(x)]
 
 
 def cumulative_charge_moment(m_moment: np.ndarray, dt: float) -> np.ndarray:
@@ -416,12 +382,7 @@ def dipole_field_terms(
 
     which degenerates to E_r for an observer directly overhead (the LIP
     field-mill case, where the radiation term is exactly zero) and to
-    -E_theta for a receiver on the ground at theta = 90 deg.  The EFCM's
-    flat plate points along the aircraft heading and reads the HORIZONTAL
-    in-plane component e_r sin(theta) + e_theta cos(theta) instead, which
-    is sin(theta) cos(theta) (3N + S) in terms of the near bracket N and
-    radiation magnitude S -- zero on axis AND at theta = 90 deg, maximal
-    at 45 deg.  image_factor = 2 adds the co-directed perfectly conducting
+    -E_theta for a receiver on the ground at theta = 90 deg.  image_factor = 2 adds the co-directed perfectly conducting
     ground image (their section 8).
     """
     near = image_factor / (4.0 * math.pi * EPS0)
@@ -555,14 +516,10 @@ def source_context(
 ) -> dict:
     """Measured validity limits and TGF normalization from the recorded run.
 
-    * source-size smearing, carrying the Dwyer & Cummer (1 - beta cos theta)
-      front-motion compression on the axial term (their eqs 18-19; section
-      13.4 notes it matters at small angles, i.e. for an overhead observer),
-      and the corner frequency 1/(2 pi t_smear) above which a point-source
-      waveform overestimates the emission;
-    * the point-dipole error (L/R)^2 at the plotted standoff;
-    * separate energetic-beam and conductivity-weighted fluid extents, so the
-      component dominating the recorded current supplies its own corner;
+    * the point-dipole error (L/R)^2 at the plotted standoff, span- and
+      rms-based, for the energetic beam and the sigma|Ez|-weighted fluid;
+    * the radial corner c/(2 pi rms_r sin theta) of the fluid current, above
+      which the axis-collapsed dipole misses the broadside phase spread;
     * the runaway count and path length the recorded current implies
       (their eq B2, I_re = e v N_re on the >= 1 MeV moment, which is the
       population their N_TGF counts, and Omega = int |I_re| dt / e), against an
@@ -602,8 +559,6 @@ def source_context(
             # The span is an extremal statistic that can saturate at the mesh,
             # so also quote the rms-based convention.
             dipole_error_rms=(2.0 * geometry["peak_rms_z_m"] / distance_m) ** 2,
-            omega_m=omega_m,
-            omega_ratio=omega_m / DC_OMEGA_M,
         )
         extents = series.get("capture_extents")
         if extents and geometry["peak_span_z_m"] > 0.9 * extents["z_max_m"]:
@@ -658,30 +613,17 @@ def source_context(
     return context
 
 
-def amplitude_spectrum(
-    e_field: np.ndarray,
-    dt: float,
-    window: str,
-    gain: str = "coherent",
-) -> tuple[np.ndarray, np.ndarray]:
-    """One-sided |E(f)| [V/m/Hz].
-
-    gain="coherent" preserves peak amplitude and is what the waveform panels
-    want; gain="power" preserves energy (Parseval) and is what the spectral
-    energy density needs.
-    """
+def amplitude_spectrum(e_field: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray]:
+    """One-sided |E(f)| [V/m/Hz] of the whole record, unwindowed: the
+    transient is contained in the record, and a gain-corrected window would
+    inflate a centred pulse by 1/mean(w) (a factor 2 for Hann)."""
     y = e_field - np.mean(e_field)
-    if window == "hann":
-        w = np.hanning(len(y))
-        y = y * w / (np.mean(w) if gain == "coherent" else math.sqrt(np.mean(w**2)))
-    freq = np.fft.rfftfreq(len(y), dt)
-    return freq, dt * np.abs(np.fft.rfft(y))
+    return np.fft.rfftfreq(len(y), dt), dt * np.abs(np.fft.rfft(y))
 
 
 def spectral_energy_density(
     e_field: np.ndarray,
     dt: float,
-    window: str = "none",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Radiated energy per unit area per unit frequency [J/(Hz m^2)].
 
@@ -691,7 +633,7 @@ def spectral_energy_density(
     number of avalanche pulses.  Their extra factor 4 for a ground receiver
     comes free when E already carries image_factor = 2.
     """
-    freq, spec = amplitude_spectrum(e_field, dt, window, gain="power")
+    freq, spec = amplitude_spectrum(e_field, dt)
     density = 2.0 * C_LIGHT * EPS0 * spec**2
     density[0] *= 0.5                     # DC, and the even-N Nyquist bin,
     if e_field.size % 2 == 0:             # occur once in the two-sided sum
@@ -743,7 +685,6 @@ def main() -> None:
     parser.add_argument("--ground-image", dest="ground_image", action="store_true", default=False)
     parser.add_argument("--no-ground-image", dest="ground_image", action="store_false")
     parser.add_argument("--band", type=float, nargs=2, default=[1e3, 5e5], metavar=("F_LO", "F_HI"))
-    parser.add_argument("--spectrum-window", choices=["hann", "none"], default="hann")
     parser.add_argument("--full-field", action="store_true",
                         help="also plot electrostatic + induction terms")
     args = parser.parse_args()
@@ -770,10 +711,8 @@ def main() -> None:
     image = 2.0 if args.ground_image else 1.0
     terms = dipole_field_terms(m_smooth, dt, distance_m, zenith_rad, image)
     e_raw = terms["e_theta"]
-    freq_mask = np.fft.rfftfreq(len(e_raw), dt)
-    mask_h = butterworth_band_mask(freq_mask, args.band[0], args.band[1])
-    e_band = np.fft.irfft(np.fft.rfft(e_raw) * mask_h, n=len(e_raw))
-    freq, spec = amplitude_spectrum(e_raw, dt, args.spectrum_window)
+    e_band = butterworth_filter(e_raw, dt, args.band[0], args.band[1])
+    freq, spec = amplitude_spectrum(e_raw, dt)
     dmdt = np.gradient(m_smooth, dt)
 
     print(
@@ -826,7 +765,7 @@ def main() -> None:
     ax.set_title("Vertical current moment (negative: upward electrons, conventional current down)")
 
     ax = axes[1]
-    ax.plot(t_us, e_raw, lw=0.7, color="#d62728", label="radiation term (raw)")
+    ax.plot(t_us, e_raw, lw=0.7, color="#d62728", label="E_theta, all terms (raw)")
     ax.plot(t_us, e_band, lw=0.9, color="#2ca02c",
             label=f"band {args.band[0]/1e3:.0f}-{args.band[1]/1e3:.0f} kHz")
     if args.full_field:
@@ -853,7 +792,7 @@ def main() -> None:
             rotation=90, va="bottom")
     ax.set_xlabel("frequency (Hz)")
     ax.set_ylabel("spectral amplitude (V/m/Hz)")
-    ax.set_title(f"Amplitude spectrum ({args.spectrum_window} window)")
+    ax.set_title("Amplitude spectrum (unwindowed)")
 
     for ax in axes[:2]:
         ax.set_xlabel(r"source time ($\mu$s)")
@@ -862,7 +801,8 @@ def main() -> None:
     caveats = (
         "Source: recorded per-step current moments (kinetic e- incl. sub-MeV, "
         "positrons, fluid conduction incl. ion drift). Remaining approximations: "
-        "free-space leading current-dipole field with no ground or ionosphere; "
+        "free-space compact current-dipole field (static, induction, radiation), "
+        "no ionosphere; ground image only with --ground-image; "
         f"point-dipole error (L/R)^2 = {context['dipole_error']:.3g}. "
         "Amplitudes scale with this run's seed normalization: "
         f"implied N_re = {context['n_re']:.2e} = {context['n_re_ratio']:.2g}x the "

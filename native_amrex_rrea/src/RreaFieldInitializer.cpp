@@ -62,11 +62,7 @@ double background_phi_from_z(double z, FieldInitializerConfig const& config)
     return -config.ez_acceleration_v_per_m * clamped_z;
 }
 
-#if (AMREX_SPACEDIM == 1)
-int constexpr axial_dir = 0;
-#else
 int constexpr axial_dir = 1;
-#endif
 
 // Radial taper weight: 1 in the core (r <= start), quintic smoothstep down
 // to 0 at r >= end.  C2 at both ends, so the fringe field f'(r) vanishes at
@@ -121,16 +117,8 @@ void validate_taper(
     }
     if (!config.TaperActive()) {
         throw std::runtime_error(
-            "radial field taper requires 0 <= taper_r_start_m < taper_r_end_m "
-            "(set both, or neither)");
-    }
-#if (AMREX_SPACEDIM == 1)
-    throw std::runtime_error("radial field taper requires an RZ (2D) domain");
-#else
-    if (geom.isPeriodic(axial_dir)) {
-        throw std::runtime_error(
-            "radial field taper is unsupported with periodic z: the tapered "
-            "background potential is z-dependent on the wall column");
+            "rrea.field_taper requires 0 <= field_taper_r_start_m < "
+            "field_taper_r_end_m (set both, or neither)");
     }
     double const r_hi = geom.ProbHi(0);
     double const tolerance = 64.0
@@ -141,48 +129,6 @@ void validate_taper(
                 << " m exceeds the domain radius " << r_hi << " m";
         throw std::runtime_error(message.str());
     }
-#endif
-}
-
-void validate_periodic_background(
-    amrex::Geometry const& geom,
-    FieldInitializerConfig const& config)
-{
-    if (!geom.isPeriodic(axial_dir)) {
-        return;
-    }
-
-    // A single-valued electrostatic potential on a periodic domain must have
-    // zero potential jump around the period (equivalently, zero mean Ez).
-    // Do not silently periodize a requested uniform acceleration field: that
-    // would change its physical meaning, and a constant nonzero electrostatic
-    // field cannot be represented by periodic phi.
-    double const phi_lo = background_phi_from_z(geom.ProbLo(axial_dir), config);
-    double const phi_hi = background_phi_from_z(geom.ProbHi(axial_dir), config);
-    double const scale = std::max({1.0, std::abs(phi_lo), std::abs(phi_hi)});
-    double const tolerance = std::max(
-        4096.0 * std::numeric_limits<double>::epsilon() * scale,
-        1.0e-12 * scale);
-    if (!std::isfinite(phi_lo) || !std::isfinite(phi_hi)
-        || std::abs(phi_hi - phi_lo) > tolerance) {
-        std::ostringstream message;
-        message
-            << "periodic axial RREA electrostatics requires a single-valued "
-               "background potential (zero integral of Ez over the z period); "
-               "the configured initializer has phi(z_hi)-phi(z_lo)="
-            << (phi_hi - phi_lo) << " V";
-        throw std::runtime_error(message.str());
-    }
-}
-
-int wrap_periodic_index(int index, int lo, int hi) noexcept
-{
-    int const count = hi - lo + 1;
-    int offset = (index - lo) % count;
-    if (offset < 0) {
-        offset += count;
-    }
-    return lo + offset;
 }
 
 }  // namespace
@@ -202,7 +148,6 @@ void RreaFieldInitializer::InitializePhi(
     amrex::Geometry const& geom,
     FieldInitializerConfig const& config)
 {
-    validate_periodic_background(geom, config);
     validate_taper(geom, config);
     phi.setVal(0.0);
     auto const dx = geom.CellSizeArray();
@@ -214,29 +159,22 @@ void RreaFieldInitializer::InitializePhi(
     int const zhi = phi_domain.bigEnd(z_dir);
     double const z_face_lo = geom.ProbLo(z_dir);
     double const z_face_hi = geom.ProbHi(z_dir);
-    bool const periodic_z = geom.isPeriodic(z_dir);
     double const phi_ref =
         config.TaperActive() ? taper_phi_reference(geom, config) : 0.0;
-#if (AMREX_SPACEDIM >= 2)
     int const rlo = phi_domain.smallEnd(0);
     int const rhi = phi_domain.bigEnd(0);
     double const r_face_lo = geom.ProbLo(0);
     double const r_face_hi = geom.ProbHi(0);
-#endif
 
     // Integrate each axial profile point ONCE, rather than once per radial
     // cell. Only the compact profiles are built on the host; their tensor
-    // product fills the mesh on the GPU. Physical-face ghost coordinates,
-    // the periodic wrap and the tapered-potential gauge are unchanged.
+    // product fills the mesh on the GPU.
     int const profile_zlo = zlo - phi.nGrowVect()[z_dir];
     int const profile_zhi = zhi + phi.nGrowVect()[z_dir];
     GpuVector<double> axial_phi(profile_zhi - profile_zlo + 1);
     for (int iz = profile_zlo; iz <= profile_zhi; ++iz) {
         double z;
-        if (periodic_z) {
-            int const wrapped = wrap_periodic_index(iz, zlo, zhi);
-            z = plo[z_dir] + (wrapped - zlo + 0.5) * dx[z_dir];
-        } else if (iz < zlo) {
+        if (iz < zlo) {
             z = z_face_lo;
         } else if (iz > zhi) {
             z = z_face_hi;
@@ -245,7 +183,6 @@ void RreaFieldInitializer::InitializePhi(
         }
         axial_phi[iz - profile_zlo] = background_phi_from_z(z, config);
     }
-#if (AMREX_SPACEDIM >= 2)
     int const profile_rlo = rlo - phi.nGrowVect()[0];
     int const profile_rhi = rhi + phi.nGrowVect()[0];
     GpuVector<double> radial_taper(profile_rhi - profile_rlo + 1);
@@ -255,24 +192,16 @@ void RreaFieldInitializer::InitializePhi(
         radial_taper[i - profile_rlo] = taper_f(radius, config);
     }
     auto const* const taper = radial_taper.data();
-#endif
     auto const* const profile = axial_phi.data();
     for (amrex::MFIter mfi(phi, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         amrex::Box const bx = mfi.growntilebox(phi.nGrowVect());
         auto const arr = phi.array(mfi);
         amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-#if (AMREX_SPACEDIM == 1)
-            arr(i, j, k) = profile[i - profile_zlo];
-#else
             arr(i, j, k) = phi_ref + taper[i - profile_rlo]
                 * (profile[j - profile_zlo] - phi_ref);
-#endif
         });
     }
     GpuSynchronize();  // local profile storage must outlive every fill kernel
-    if (periodic_z) {
-        phi.FillBoundary(geom.periodicity());
-    }
 }
 
 }  // namespace rrea

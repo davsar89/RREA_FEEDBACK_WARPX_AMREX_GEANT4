@@ -22,9 +22,7 @@ time (R is constant on the ring) and only E_z survives:
 with [] at t_r = t - R/c (piecewise-linear interpolation and its slope).
 The minus sign is (R_hat x M)_z = -(r_s/R) M_theta for an observer on the
 axis. E samples are at the integer frame time; leapfrog Btheta samples are at
-frame_time - dt/2 and are interpolated on that separate time axis. Legacy v3
-labels were one outer step ahead of E; exported times remove that offset.
-Radial J_s
+frame_time - dt/2 and are interpolated on that separate time axis. Radial J_s
 rings on the top and bottom faces integrate to zero on axis by symmetry. The
 ambient is static and absent from the scattered record.
 
@@ -34,9 +32,9 @@ instrument gain is applied. Exact-axis radiation from an axisymmetric source is
 zero. The surviving E_z is longitudinal; on the axis E_r = B_theta = 0 and
 there is no outward Poynting flux. The individual retarded-derivative 1/R
 kernels below are therefore NOT, by themselves, a radio observable: for a
-closed source they cancel in the far-zone on-axis limit. This script is an
-on-axis Coulomb/induction and near-to-far consistency diagnostic. A radio
-prediction requires an off-axis observer and the full transverse vector field.
+closed source they cancel in the far-zone on-axis limit. The on-axis mode is
+therefore a Coulomb/induction and near-to-far consistency diagnostic; the
+radio prediction is the off-axis mode (--observer-offset-km) below.
 
 Output CSV: time_s, ez_on_axis_total_v_per_m,
 ez_undifferentiated_kernel_v_per_m (the undifferentiated 1/R^2 kernels), and
@@ -66,12 +64,11 @@ from compute_rrea_radio_waveform import rc_highpass
 from rrea_run_support import C, MU0
 
 MAGIC = 0x52454D42
+VERSION = 4
 
 
-def read_boundary(path: Path):
-    """Memory-map the record as (n_frames, frame_len) float64; a production
-    capture is several GB, and the reductions copy their geometry-fixed delay
-    window out of the map in blocks (_row_windows)."""
+def read_boundary_header(path: Path):
+    """(nr, nz, dr, dz, z_lo) from the 56-byte record header."""
     with path.open("rb") as handle:
         header = handle.read(56)
     if len(header) != 56:
@@ -79,11 +76,33 @@ def read_boundary(path: Path):
     magic, version, nr, nz = struct.unpack_from("<4q", header, 0)
     if magic != MAGIC:
         raise SystemExit(f"{path}: not an EM boundary record")
-    if version not in (3, 4):
+    if version != VERSION:
         raise SystemExit(
-            f"{path}: unsupported EM boundary record version {version}; expected 3 or 4"
+            f"{path}: unsupported EM boundary record version {version}; expected {VERSION}"
         )
-    dr, dz, z_lo = struct.unpack_from("<3d", header, 32)
+    return (nr, nz, *struct.unpack_from("<3d", header, 32))
+
+
+def resolved_max_hz(mesh, dt_s: float, azimuth_samples: int) -> float:
+    """Highest frequency the reconstructed fields resolve: the smallest of the
+    Yee limits per axis, accumulated phase error k^3 h^2 (1 - s^2) L / 24
+    <= 0.1 rad across the grid (spacing h, path L = n h, s = c dt / h), and
+    the azimuthal trapezoid limit k r_side < N, above which the quadrature of
+    exp(i k r cos phi) aliases.  Above it the waveform is numerical.
+    mesh = (nr, nz, dr, dz) of the surface record."""
+    nr, nz, dr, dz = mesh
+    f_yee = min(
+        C / (2.0 * math.pi)
+        * (2.4 / (n * h**3 * (1.0 - (C * dt_s / h) ** 2))) ** (1.0 / 3.0)
+        for n, h in ((nr, dr), (nz, dz)))
+    return min(f_yee, azimuth_samples * C / (2.0 * math.pi * nr * dr))
+
+
+def read_boundary(path: Path):
+    """Memory-map the record as (n_frames, frame_len) float64; a production
+    capture is several GB, and the reductions copy their geometry-fixed delay
+    window out of the map in blocks (_row_windows)."""
+    nr, nz, dr, dz, z_lo = read_boundary_header(path)
     frame_len = 1 + 4 * (nr + 1) + 2 * nr + nz + 2 * (nz + 1)
     n_frames, trailing_bytes = divmod(path.stat().st_size - 56, frame_len * 8)
     if trailing_bytes:
@@ -91,14 +110,13 @@ def read_boundary(path: Path):
               file=sys.stderr)
     frames = np.memmap(path, dtype="<f8", mode="r", offset=56,
                        shape=(int(n_frames), frame_len))
-    # A restarted capture may append overlapping times; keep the last record.
-    # As a ROW INDEX, never a gather: the engine only ever appends, so this is
-    # the ordinary production case, and materializing it would reinstate the
-    # multi-GB copy this reader exists to avoid.
+    # Captures restarted before the engine trimmed its record on restore carry
+    # overlapping times; keep the last record as a ROW INDEX, never a gather,
+    # which would reinstate the multi-GB copy this reader exists to avoid.
     times = np.asarray(frames[:, 0])
     order = np.argsort(times, kind="stable")
     rows = order[np.append(np.diff(times[order]) > 0.0, True)]
-    return version, nr, nz, dr, dz, z_lo, frames, frame_len, rows
+    return nr, nz, dr, dz, z_lo, frames, frame_len, rows
 
 
 def load_observer_series(capture_dir: Path, tag: str, retard_ref_m: float,
@@ -133,11 +151,6 @@ def load_observer_series(capture_dir: Path, tag: str, retard_ref_m: float,
                 "geometry or drop the override")
     table = np.genfromtxt(csv_path, delimiter=",", names=True)
     series = {name: np.atleast_1d(table[name]) for name in table.dtype.names}
-    if "boundary_record_time_offset_s" not in meta:
-        source_dt = meta.get("dt_source_s")
-        if source_dt is None:
-            source_dt = 2 * (meta["source_time_max_e_s"] - meta["source_time_max_b_s"])
-        series["time_s"] -= source_dt
     series["metadata"] = meta
     series["t_source_s"] = series["time_s"] - retard_ref_m / C
     series["dt_s"] = float(series["time_s"][1] - series["time_s"][0])
@@ -407,10 +420,7 @@ def on_axis_longitudinal_fields(
 
     off = _boundary_record_offsets(nr, nz)
 
-    # Per-ring source list: (face, offset, r_s, z_s, dl). Ring radii: Er/Bt
-    # samples sit at r=i*dr (the i=0 ring has zero area and is skipped), while
-    # Ez sits at (i+1/2)dr. Node-centred sets include both endpoints and use
-    # trapezoid weights; midpoint sets use the full interval.
+    # Per-ring source list: (face, offset, r_s, z_s, dl).
     rings = []
     for i in range(nr + 1):
         r_s = i * dr
@@ -439,11 +449,6 @@ def on_axis_longitudinal_fields(
     delay_min_s = min(ring_distances) / C
     delay_max_s = max(ring_distances) / C
 
-    # The source record is known to be zero before its first sample, so the
-    # observer series may begin at the simulation clock origin. After the
-    # record, however, no continuation is known. Stop at the latest observer
-    # time for which EVERY ring's retarded time remains inside its own E or B
-    # sample interval. B is half a step earlier than E.
     observer_supported_end_s = min(
         (bt_times[-1] if face.endswith("_bt") else times[-1])
         + r_geo / C
@@ -486,9 +491,6 @@ def on_axis_longitudinal_fields(
         c_val[index] = ring * geom / (r_g * r_g)
         c_ddt[index] = ring * geom / (C * r_g)
 
-    # Linear interpolation on each ring's own axis; zero before the record (the
-    # fields ARE zero before the run) and never extrapolated after it, which
-    # would invent a boundary source and an artificial pulse tail.
     axis_t0 = np.where(on_b_axis, bt_times[0], times[0])
     arrival_times = axis_t0 + r_geo / C
     n_samples = len(times)
@@ -554,15 +556,14 @@ def main() -> int:
     args = parser.parse_args()
 
     # One owner for what altitude z = 0 sits at: the capture metadata the
-    # figure and the optical chain already read. A second scan here read a
-    # differently named key from a different file and simply never found it.
+    # figure and the optical chain already read.
     z0_msl_km = capture_altitude_z0_m(
         args.capture_dir,
         None if args.z0_altitude_msl_km is None
         else args.z0_altitude_msl_km * 1000.0,
     ) / 1000.0
 
-    version, nr, nz, dr, dz, z_lo, frames, _, rows = read_boundary(
+    nr, nz, dr, dz, z_lo, frames, _, rows = read_boundary(
         args.capture_dir / "rrea_em_boundary.bin"
     )
     times = np.asarray(frames[rows, 0], dtype=np.float64)
@@ -592,12 +593,11 @@ def main() -> int:
         )
 
     print(
-        f"record v{version}; mesh {nr}x{nz} dr={dr} dz={dz}; "
+        f"mesh {nr}x{nz} dr={dr} dz={dz}; "
         f"observer at z={z_obs:.0f} m "
         f"domain-frame ({args.observer_altitude_km} km MSL, z0 at "
         f"{z0_msl_km} km); {len(times)} frames dt={dt:.3e}s"
     )
-    time_offset = -dt if version == 3 else 0.0
 
     if r_obs > 0.0:
         try:
@@ -626,7 +626,6 @@ def main() -> int:
                 float(np.max(np.linalg.norm(base - fine, axis=1)))
                 / max(float(np.max(np.linalg.norm(fine, axis=1))), 1.0e-300)
                 for base, fine in ((e_vec, fine_e), (b_vec, fine_b)))
-        out_times += time_offset
         poynting = np.cross(e_vec, b_vec) / MU0
         plate_angle = math.radians(args.plate_azimuth_deg)
         plate_field = (
@@ -660,7 +659,6 @@ def main() -> int:
         metadata_path = out_path.with_name(out_path.stem + "_metadata.json")
         metadata_path.write_text(json.dumps({
             "format": "rrea_em_off_axis_vector_v1",
-            "boundary_record_time_offset_s": time_offset,
             "observer_r_m": r_obs,
             "observer_z_domain_m": z_obs,
             "observer_altitude_msl_m": args.observer_altitude_km * 1000.0,
@@ -673,6 +671,7 @@ def main() -> int:
             "plate_azimuth_deg": args.plate_azimuth_deg,
             "azimuth_convergence_relative_e_error": quadrature_error,
             "azimuth_convergence_relative_b_error": quadrature_b_error,
+            "record_mesh": [nr, nz, dr, dz],
             **off_axis_meta,
         }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         print(f"wrote {out_path} and {metadata_path} ({len(out_times)} samples)")
@@ -685,7 +684,7 @@ def main() -> int:
     )
     delay_min_s = on_axis_meta["surface_to_observer_delay_min_s"]
     delay_max_s = on_axis_meta["surface_to_observer_delay_max_s"]
-    observer_times = np.asarray(observer_times) + time_offset
+    observer_times = np.asarray(observer_times)
 
     print(
         "SCOPE: this is the on-axis LONGITUDINAL field (what an overhead "
@@ -711,7 +710,7 @@ def main() -> int:
         )
         for t, total, undifferentiated, derivative in out_rows:
             handle.write(
-                f"{t + time_offset:.9e},{total:.9e},{undifferentiated:.9e},"
+                f"{t:.9e},{total:.9e},{undifferentiated:.9e},"
                 f"{derivative:.9e}\n"
             )
 
@@ -720,7 +719,6 @@ def main() -> int:
         json.dumps(
             {
                 "format": "rrea_em_on_axis_longitudinal_v1",
-                "boundary_record_time_offset_s": time_offset,
                 "observer_geometry": "exact_axis",
                 "observer_r_m": 0.0,
                 "observer_altitude_msl_m": args.observer_altitude_km * 1000.0,
@@ -730,9 +728,9 @@ def main() -> int:
                     "longitudinal Coulomb/induction and closed-surface "
                     "consistency diagnostic; exact-axis m=0 radiation is zero"
                 ),
-                "source_time_min_s": times[0] + time_offset,
-                "source_time_max_e_s": times[-1] + time_offset,
-                "source_time_max_b_s": bt_times[-1] + time_offset,
+                "source_time_min_s": times[0],
+                "source_time_max_e_s": times[-1],
+                "source_time_max_b_s": bt_times[-1],
                 "observer_time_min_s": observer_times[0],
                 "observer_time_supported_max_s": observer_times[-1],
                 "surface_to_observer_delay_min_s": delay_min_s,

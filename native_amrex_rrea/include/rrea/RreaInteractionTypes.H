@@ -42,35 +42,16 @@ struct RreaPhotonProcessInverseLengths {
     }
 };
 
-struct RreaElectronTransportCoefficients {
-    amrex::Real collision_stopping_eV_per_m = 0.0;
-    amrex::Real soft_radiative_stopping_eV_per_m = 0.0;
-    amrex::Real hard_moller_inverse_m = 0.0;
-    amrex::Real tracked_brems_inverse_m = 0.0;
-    amrex::Real elastic_transport_inverse_m = 0.0;
-};
-
-struct RreaPositronTransportCoefficients {
-    amrex::Real collision_stopping_eV_per_m = 0.0;
-    amrex::Real soft_radiative_stopping_eV_per_m = 0.0;
-    amrex::Real hard_bhabha_inverse_m = 0.0;
-    amrex::Real tracked_brems_inverse_m = 0.0;
-    amrex::Real elastic_transport_inverse_m = 0.0;
-    amrex::Real annihilation_inverse_m = 0.0;
-};
-
 // The declared interpolation string, resolved once at load.  The transport
 // loops evaluate tables per particle per substep; a string comparison per
 // query is not a physics decision that has to be re-taken there.
-enum class RreaInterpolationMode { LogLogLinear, LogLogPositiveWithZeroThreshold, LogXLinear, Linear };
+enum class RreaInterpolationMode { LogLogLinear, LogLogPositiveWithZeroThreshold };
 
 struct RreaInteractionTable {
     std::string name;
     std::string path;
     std::string value_column;
-    std::string units;
     std::string interpolation = "loglog_linear";
-    std::string extrapolation = "forbidden";
     RreaInterpolationMode mode = RreaInterpolationMode::LogLogLinear;
     amrex::Vector<amrex::Real> energy_eV;
     amrex::Vector<amrex::Real> values;
@@ -121,11 +102,8 @@ enum class RreaTable : int {
     Count
 };
 
-struct RreaMollerCdfGroup {
-    amrex::Real primary_energy_eV = 0.0;
-    amrex::Vector<amrex::Real> cdf_u;
-    amrex::Vector<amrex::Real> secondary_energy_eV;
-};
+// Device slots of the conditional inverse CDFs, in load order.
+enum class RreaConditionalCdf { ElectronBrems, PositronBrems, PositronBhabha, ElectronMoller };
 
 struct RreaConditionalCdfGroup {
     amrex::Real primary_energy_eV = 0.0;
@@ -252,17 +230,6 @@ struct RreaPairEmpiricalBlock {
     amrex::Real primary_energy_eV = 0.0;
     amrex::Vector<RreaPairEmpiricalRecord> training_records;
 };
-
-[[nodiscard]] RREA_HOST_DEVICE inline bool RreaPairChannelHasPhaseSpace(
-    amrex::Real photon_energy_eV,
-    RreaPhotonChannel channel) noexcept;
-
-[[nodiscard]] RREA_HOST_DEVICE inline RreaPairFinalState BuildRreaPairEmpiricalFinalState(
-    RreaPairEmpiricalRecord const& record,
-    amrex::Real photon_energy_eV,
-    RreaPhotonChannel channel,
-    amrex::Real draw_pair_azimuth);
-
 
 } // namespace rrea
 #endif

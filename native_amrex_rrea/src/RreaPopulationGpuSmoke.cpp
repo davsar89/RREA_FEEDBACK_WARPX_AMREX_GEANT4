@@ -68,12 +68,12 @@ int main() {
         std::vector<PopulationSupportRequest> requests;
         for(int s=0;s<supports;++s)requests.push_back({offsets[s],offsets[s+1],
             capacities[s],capacities[s],offsets[s+1]-offsets[s]-capacities[s]});
-        ExecutePopulationSupportPlans(input,requests,4,0,PopulationRandomStream{
+        ExecutePopulationSupportPlans(input,requests,0,PopulationRandomStream{
             424242,0,42,RreaAdaptiveResampleSpecies::Electron},consume);
 #else
         for(int s=0;s<supports;++s){
             KineticVector<RreaGlobalCicParticle> block(input.data()+offsets[s],input.data()+offsets[s+1]);
-            auto const plan=RreaPlanGlobalCicThinning<double>(block,block.size()-capacities[s],4,0,Stream{});
+            auto const plan=RreaPlanGlobalCicThinning<double>(block,block.size()-capacities[s],0,Stream{});
             require(plan.status==RreaGlobalCicPlanStatus::Ready,"portable support plan failed");
             require(plan.capacity==capacities[s] && plan.removed>=capacities[s],"support rank/progress mismatch");
             consume(plan,{plan.updates.data(),plan.updates.size()});

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import pytest
@@ -11,6 +12,7 @@ from rrea_cd_report_analysis import (
     COMPARISON_EXEMPT_GATES,
     all_physics_threshold_deviation,
     build_timestep_evidence,
+    classify_all_physics_realization_cohort,
     combined_all_physics_deviation,
     timestep_summary,
 )
@@ -20,18 +22,18 @@ from report_rrea_coleman_dwyer_production import (
     signed_plane_multiplier,
     signed_plane_multipliers_by_selection,
 )
-from run_rrea_profiled_video_capture import require_production_geometry
 from rrea_cd_physics import (
     CD_ALL_PHYSICS_10US_DT_ANCHOR_E0_KV_PER_M,
     CD_ALL_PHYSICS_10US_E0_KV_PER_M,
     CD_ALL_PHYSICS_10US_STOP_TIME_S,
+    CD_COHORT_DIAGNOSTIC,
     CD_INITIAL_SEED_COUNT,
-    CD_PRODUCTION_TAPER_GEOMETRY,
     cd_all_physics_cohort_name,
     cd_seed_design,
 )
-from rrea_run_support import CAPTURE_DEFAULTS, CELL_SIZE_M
-from rrea_profiled_atmosphere import ALTITUDE_AT_Z0_M, DOMAIN_HEIGHT_M, SOURCE_RADIUS_M
+from rrea_run_support import CAPTURE_DEFAULTS, TAPER_START_DOMAIN_FRACTION
+from rrea_profiled_atmosphere import (
+    ALTITUDE_AT_Z0_M, DOMAIN_HEIGHT_M, DOMAIN_RADIUS_M, SOURCE_RADIUS_M)
 from rrea_profiled_atmosphere import (
     Profile,
     coleman_dwyer_profile_reference,
@@ -39,81 +41,45 @@ from rrea_profiled_atmosphere import (
     load_density_ratio_profile,
     load_field_profile,
     load_threshold_profile,
-    validate_density_scaled_threshold_profile,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_production_driver_rejects_every_other_geometry() -> None:
-    radius, nr, taper_start, taper_end = CD_PRODUCTION_TAPER_GEOMETRY
-    require_production_geometry(
-        domain_radius_m=radius,
-        n_cell_r=nr,
-        taper_start_m=taper_start,
-        taper_end_m=taper_end,
-    )
-    with pytest.raises(SystemExit, match="one geometry"):
-        require_production_geometry(
-            domain_radius_m=radius - CELL_SIZE_M,
-            n_cell_r=nr,
-            taper_start_m=taper_start,
-            taper_end_m=taper_end - CELL_SIZE_M,
-        )
-
-
-def test_every_cd_stage_uses_only_production_geometry() -> None:
-    cases = [
-        *build_cases("dt-matrix", realization_ids=(0,)),
-            *build_cases("e0-scan", realization_ids=(100,), accepted_dt_ns=1.25),
-        *build_cases(
-            "stats-escalation",
-            realization_ids=(200,),
-            accepted_dt_ns=1.25,
-            target_e0_kv_per_m=105.0,
-            seed_escalation_reason="fresh cohort after CI exceeded target",
-        ),
-    ]
-    assert cases
-    assert all(
-        (
-            case.domain_radius_m,
-            case.n_cell_r,
-            case.field_taper_r_start_m,
-            case.field_taper_r_end_m,
-        )
-        == CD_PRODUCTION_TAPER_GEOMETRY
-        for case in cases
-    )
+def test_unknown_campaign_stage_is_refused() -> None:
     with pytest.raises(ValueError, match="unknown campaign stage"):
         build_cases("geometry")
 
 
-def test_campaign_status_uses_definitive_scan_not_timestep_engineering() -> None:
-    radius, nr, taper_start, taper_end = CD_PRODUCTION_TAPER_GEOMETRY
-
-    def result(e0: float, *, definitive: bool) -> dict:
+def test_campaign_status_uses_the_largest_ensemble_per_field() -> None:
+    def result(e0: float, *, realizations: int, cohort: str = "engineering") -> dict:
         return {
             "e0_peak_kv_per_m": e0,
             "dt_s": 1.25e-9,
-            "domain_radius_m": radius,
-            "n_cell_r": nr,
-            "field_taper_r_start_m": taper_start,
-            "field_taper_r_end_m": taper_end,
-            "realization_cohort": {"definitive": definitive},
+            "realization_count": realizations,
             "seed_count": CD_INITIAL_SEED_COUNT,
+            "realization_cohort": {"name": cohort},
             "eligibility": {"primary_transit_complete_by_10us": True},
             "statistical_recommendation": {"action": "STATISTICS_SUFFICIENT"},
         }
 
-    results = [result(e0, definitive=True) for e0 in CD_ALL_PHYSICS_10US_E0_KV_PER_M]
-    results.append(result(90.0, definitive=False))
+    results = [result(e0, realizations=3) for e0 in CD_ALL_PHYSICS_10US_E0_KV_PER_M]
+    results.append(result(90.0, realizations=10))
     assert classify_all_physics_campaign_status(
         results=results,
         timestep_evidence={"status": "PASS", "accepted_dt_s": 1.25e-9},
         resource_limit_reason=None,
         incomplete_input_count=0,
     ) == "COMPLETE_ALL_PHYSICS_10US_CD_DEVIATION_CAMPAIGN"
+    # A reduced-statistics diagnostic is never a field's scientific result.
+    results = [r for r in results if r["e0_peak_kv_per_m"] != 90.0]
+    results.append(result(90.0, realizations=10, cohort=CD_COHORT_DIAGNOSTIC))
+    assert classify_all_physics_campaign_status(
+        results=results,
+        timestep_evidence={"status": "PASS", "accepted_dt_s": 1.25e-9},
+        resource_limit_reason=None,
+        incomplete_input_count=0,
+    ) == "INCONCLUSIVE_CAMPAIGN_INCOMPLETE"
 
 
 def test_campaign_grid_stays_below_the_feedback_field() -> None:
@@ -125,26 +91,27 @@ def test_campaign_grid_stays_below_the_feedback_field() -> None:
 def test_cohort_identity_pins_seed_weight() -> None:
     assert cd_all_physics_cohort_name(0, 100_000) == "engineering"
     assert cd_all_physics_cohort_name(209, 200_000) == "confirmatory_200k"
+    assert cd_all_physics_cohort_name(1, 25_000) == CD_COHORT_DIAGNOSTIC
+    cohort = classify_all_physics_realization_cohort([0, 1, 2], 25_000)
+    assert (cohort["name"], cohort["complete"]) == (CD_COHORT_DIAGNOSTIC, True)
     with pytest.raises(ValueError):
         cd_all_physics_cohort_name(200, 100_000)
 
 
 _DTS = (5e-9, 2.5e-9, 1.25e-9)
 _IDS = ("0", "1", "2")
-_RADIUS, _NR, _TAPER_START, _TAPER_END = CD_PRODUCTION_TAPER_GEOMETRY
 _MOMENTS = {"axial_centroid_m": 2500.0, "axial_rms_m": 300.0, "radial_rms_m": 40.0}
 _PLANE = {"plane_index": 0, "altitude_m": 3000.0, "mean_r_m": 30.0, "rms_r_m": 45.0}
 # Everything a dt rung needs to group, pair and pass; the varying part is added
 # per rung below.  Identical multipliers and moments at every dt, so the ladder
 # must converge and any refusal is the gate under test, not the statistics.
 _RUNG = {
-    "domain_radius_m": _RADIUS, "domain_height_m": DOMAIN_HEIGHT_M, "n_cell_r": _NR,
+    "domain_height_m": DOMAIN_HEIGHT_M,
     "n_cell_z": int(CAPTURE_DEFAULTS["n_cell_z"]),
     "stop_time_s": CD_ALL_PHYSICS_10US_STOP_TIME_S, "seed_count": CD_INITIAL_SEED_COUNT,
     "seed_design": cd_seed_design(CD_INITIAL_SEED_COUNT, None),
     "seed_escalation_reason": None, "seed_permutation": None,
     "source_radius_m": SOURCE_RADIUS_M, "cd_plane_z_m": [3000.0],
-    "field_taper_r_start_m": _TAPER_START, "field_taper_r_end_m": _TAPER_END,
     "ranks": 12, "cpus_per_rank": 1, "max_grid_size": int(CAPTURE_DEFAULTS["max_grid_size"]),
     "population_policy": "adaptive_resample_v1",
     "strict_population_ceilings": {"electron": 1},
@@ -172,7 +139,7 @@ def _ladder(*, failing: tuple[str, ...] = (), **rung) -> tuple[str, float | None
 def test_dt_ladder_verdict_gates() -> None:
     """A converging ladder is accepted; the gates that must still refuse do.
 
-    Only the two absolute-CI gates are forgiven, because a paired ratio does
+    Only the absolute-CI gate is forgiven, because a paired ratio does
     not need a precise absolute endpoint.  A rung continued at another rank
     count is a job shape, not a physics difference: the OLIVIA/laptop handoff
     must not split a ladder.
@@ -180,31 +147,32 @@ def test_dt_ladder_verdict_gates() -> None:
     assert _ladder() == ("PASS", max(_DTS))
     assert _ladder(handoff=True) == ("PASS", max(_DTS))
     assert _ladder(failing=COMPARISON_EXEMPT_GATES) == ("PASS", max(_DTS))
-    assert _ladder(n_cell_r=1000) == ("INCONCLUSIVE", None)
     assert _ladder(failing=("no_population_resampling",)) == ("INCONCLUSIVE", None)
+    assert _ladder(seed_count=25_000, seed_design="diagnostic_reduced_25000_unit_weight") == (
+        "PASS", max(_DTS))
 
 
 def test_cd_threshold_classification_reports_which_threshold_fits() -> None:
-    """The headline comparison: the CI against the band at BOTH thresholds.
-
-    Representative ratios exercise both threshold labels. A high deviation is
-    never a failure -- it can be real early feedback -- so the labels say
-    consistent or deviates, nothing more.
-    """
-    def label(ratio: float, threshold: int, *, n: int = 10) -> tuple[str, str | None]:
+    """The headline comparison: the CI against the band at BOTH thresholds."""
+    def label(ratio: float, threshold: int) -> tuple[str, str | None]:
         entry = all_physics_threshold_deviation(
             multiplier=ratio * 100.0, multiplier_ci=(ratio * 97.0, ratio * 103.0),
-            reference_multiplier=100.0, threshold_kv_per_m=threshold,
-            tolerance=0.10, realization_count=n)
+            reference_multiplier=100.0, threshold_kv_per_m=threshold, tolerance=0.10)
         return entry["classification"], entry["reason"]
 
-    assert label(0.95, 276) == ("CD_CONSISTENT_276", None)
-    assert label(1.13, 284) == (
+    # M_ref = 100 is S = ln 100; a +/-10% avalanche-length band is
+    # M/M_ref in [100^(1/1.1 - 1), 100^(1/0.9 - 1)] = [0.658, 1.668].
+    band = all_physics_threshold_deviation(
+        multiplier=100.0, multiplier_ci=(97.0, 103.0), reference_multiplier=100.0,
+        threshold_kv_per_m=276, tolerance=0.10)["avalanche_length_band_as_ratio"]
+    s_ref = math.log(100.0)
+    assert s_ref / (s_ref + math.log(band[0])) == pytest.approx(1.10, rel=1e-12)
+    assert s_ref / (s_ref + math.log(band[1])) == pytest.approx(0.90, rel=1e-12)
+    assert label(1.13, 276) == ("CD_CONSISTENT_276", None)
+    assert label(1.65, 284) == (
         "CD_INCONCLUSIVE_284", "CONFIDENCE_INTERVAL_CROSSES_CONSISTENCY_BOUNDARY")
-    assert label(1.50, 284)[0] == "CD_DEVIATES_HIGH_284"
+    assert label(2.00, 284)[0] == "CD_DEVIATES_HIGH_284"
     assert label(0.50, 276)[0] == "CD_DEVIATES_LOW_276"
-    assert label(0.95, 276, n=3) == (
-        "CD_INCONCLUSIVE_276", "CONFIRMATORY_REALIZATION_COUNT_NOT_EXACT")
     assert combined_all_physics_deviation(
         ["CD_CONSISTENT_276", "CD_INCONCLUSIVE_284"]) == "CONSISTENT_EITHER"
     assert combined_all_physics_deviation(
@@ -237,12 +205,6 @@ def test_threshold_crossings_are_solved_at_profile_knots() -> None:
     assert region.top_altitude_m == pytest.approx(9075.0)
 
 
-def test_threshold_profile_values_follow_276_density_reference() -> None:
-    _, density, threshold = _profiles()
-    audit = validate_density_scaled_threshold_profile(density, threshold)
-    assert audit["maximum_relative_error"] < 5.0e-13
-
-
 def test_current_profile_reference_uses_only_276_curve() -> None:
     field, density, threshold = _profiles()
     for e0 in (90.0, 105.0, 110.0):
@@ -256,10 +218,12 @@ def test_current_profile_reference_uses_only_276_curve() -> None:
 
 def test_signed_plane_flux_cancels_recrossings() -> None:
     def row(write, plane, up, down):
+        counts = {f"{selection}_{side}_weight": str(value)
+                  for selection in ("all_tracked", "local_runaway", "e_ge_1mev")
+                  for side, value in (("up", up), ("down", down))}
         return {"write_index": str(write), "time_s": str(write + 1),
                 "plane_index": str(plane), "altitude_m": str(10_000 + plane * 1000),
-                "local_runaway_up_weight": str(up),
-                "local_runaway_down_weight": str(down),
+                **counts,
                 "local_runaway_up_r_weighted_m": str(30 * up),
                 "local_runaway_down_r_weighted_m": str(30 * down),
                 "local_runaway_up_r2_weighted_m2": str(900 * up),
@@ -269,7 +233,7 @@ def test_signed_plane_flux_cancels_recrossings() -> None:
         row(1, 0, 120, 20), row(1, 1, 330, 30)])
     assert multiplier == 3.0
     assert [plane["net"] for plane in planes] == [100.0, 300.0]
-    assert signed_plane_multipliers_by_selection(planes)["local_runaway"] == 3.0
+    assert signed_plane_multipliers_by_selection(planes)["e_ge_1mev"] == 3.0
 
 
 def test_campaign_output_time_is_exactly_10us() -> None:
@@ -284,14 +248,13 @@ def _production_ambient_audit(e0_v_per_m: float) -> dict:
         load_threshold_profile,
     )
 
-    radius, _, taper_start, taper_end = CD_PRODUCTION_TAPER_GEOMETRY
     return audit_ambient_field(
         field=load_field_profile(),
         threshold=load_threshold_profile(),
         e0_peak_v_per_m=e0_v_per_m,
-        domain_radius_m=radius,
-        taper_r_start_m=taper_start,
-        taper_r_end_m=taper_end,
+        domain_radius_m=DOMAIN_RADIUS_M,
+        taper_r_start_m=TAPER_START_DOMAIN_FRACTION * DOMAIN_RADIUS_M,
+        taper_r_end_m=DOMAIN_RADIUS_M,
     )
 
 
@@ -303,7 +266,8 @@ def test_ambient_audit_production_taper_passes_with_stated_margins() -> None:
     assert audit["n_super_threshold_pockets"] == 0
     # Curl-free construction: max fringe |Er| = |f'|max * span/2 exactly
     # (phi_ref is the midrange, |f'|max = 1.875/width at the fade midpoint).
-    expected_fringe = 1.875 / (_TAPER_END - _TAPER_START) * audit["column_potential_span_v"] / 2.0
+    width = (1.0 - TAPER_START_DOMAIN_FRACTION) * DOMAIN_RADIUS_M
+    expected_fringe = 1.875 / width * audit["column_potential_span_v"] / 2.0
     assert audit["max_fringe_er_v_per_m"] == pytest.approx(
         expected_fringe, rel=2e-3)
     # The worst fringe-to-threshold ratio lives above the field top (phi
@@ -327,7 +291,7 @@ def test_ambient_audit_flags_only_taper_created_pockets_when_hot() -> None:
         # Every pocket is the taper's own fringe reaching threshold, in the
         # fade region (the gate never fires on the intended axial column).
         assert abs(pocket["er_v_per_m"]) >= pocket["threshold_v_per_m"]
-        assert pocket["r_m"] > _TAPER_START
+        assert pocket["r_m"] > TAPER_START_DOMAIN_FRACTION * DOMAIN_RADIUS_M
 
 
 def test_avalanche_integral_matches_closed_form_on_a_slab() -> None:
@@ -373,7 +337,7 @@ def test_avalanche_integral_matches_closed_form_on_a_slab() -> None:
             (e0_v_per_m / 1000.0) / (threshold_kv * ratio), rel=1e-12)
 
 
-def test_closure_table_declares_the_100_td_ceiling() -> None:
+def test_closure_table_declares_the_60_td_ceiling() -> None:
     from rrea_profiled_atmosphere import (
         EN_TD_PER_THRESHOLD_RATIO,
         closure_table_max_en_td,
@@ -382,7 +346,7 @@ def test_closure_table_declares_the_100_td_ceiling() -> None:
     table = Path(__file__).resolve().parents[1] / (
         "rrea_fluid_closure/dry_air_swarm_hybrid_v3/"
         "electron_flux_mobility_attachment_diffusion.csv")
-    assert closure_table_max_en_td(table) == 100.0
+    assert closure_table_max_en_td(table) == 60.0
     # 276 kV/m at 1.293 kg/m^3 over the Loschmidt number density: 10.27 Td.
     assert EN_TD_PER_THRESHOLD_RATIO == pytest.approx(10.272, rel=1e-3)
     # A hot E0 that would abort the engine on its first advance is caught

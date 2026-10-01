@@ -44,11 +44,7 @@ struct FillDensityProfile {
     int j_lo;
     RREA_HOST_DEVICE void operator()(int i, int j, int k) const noexcept
     {
-#if (AMREX_SPACEDIM >= 2)
         destination(i, j, k) = profile[j - j_lo];
-#else
-        destination(i, j, k) = profile[0];
-#endif
     }
 };
 
@@ -108,50 +104,34 @@ KineticEnvironment RreaWarpXCoupling::KineticView() const
     }
     KineticEnvironment result;
     if(m_advance)result.field=m_advance->KineticFieldView();
-    result.density_profile=m_transport_density_profile.View();
+    result.density=TransportDensity();
     result.planes={m_kinetic_plane_z.data(),m_kinetic_plane_z.size()};
     result.seed=m_rng_seed;
-    result.density_ratio=m_transport_density_ratio;
-    result.reference_density=TransportReferenceDensityKgM3();
-    result.altitude_at_z0=m_profile_altitude_msl_at_z0_m;
     result.low_cutoff=LowEnergyCutoffEv();
-    result.moller_cutoff=HardMollerSecondaryThresholdEv();
-    result.photon_cutoff=PhotonCutoffEv();
-    result.density_profile_enabled=m_transport_density_profile_enabled;
+    result.moller_cutoff=m_interaction_tables.HardMollerSecondaryThresholdEv();
+    result.photon_cutoff=m_interaction_tables.BremsAbsoluteCutoffEv();
     result.planes_enabled=CdPlaneDiagnosticsEnabled();
     return result;
 }
 
-amrex::Real RreaWarpXCoupling::TransportDensityRatioAtZ(amrex::Real z_m) const
+TransportDensityView RreaWarpXCoupling::TransportDensity() const
 {
-    // The deck's scalar is already expressed against the table density, so it
-    // needs no conversion -- and must not require one, because table-free
-    // coupling smokes run in exactly this mode.
-    if (!m_transport_density_profile_enabled) {
-        return m_transport_density_ratio;
-    }
-    amrex::Real const reference = TransportReferenceDensityKgM3();
-    if (!(reference > amrex::Real(0.0))) {
-        amrex::Abort(
-            "rrea.air_density_model=altitude_profile supplies absolute density "
-            "and cannot be scaled without the transport configuration reference_density_kg_m3");
-    }
-    return m_transport_density_profile.Interpolate(ProfileAltitudeMslAtZ(z_m))
-        / reference;
+    return {m_transport_density_profile.View(), m_transport_density_ratio,
+            TransportReferenceDensityKgM3(), m_profile_altitude_msl_at_z0_m,
+            m_transport_density_profile_enabled};
 }
 
-amrex::Real RreaWarpXCoupling::MobilityDensityRatioAtZ(amrex::Real z_m) const
+amrex::Real RreaWarpXCoupling::MobilityDensityRatio(amrex::Real transport_ratio) const
 {
     // A reduced mobility is defined at Loschmidt, so re-express the transport
     // ratio against that instead of the table density.  Without tables there is
     // no reference to re-express against and the scalar ratio is the only
     // density statement the deck makes; that is the table-free smoke path.
-    amrex::Real const transport_ratio = TransportDensityRatioAtZ(z_m);
     amrex::Real const reference = TransportReferenceDensityKgM3();
     if (!(reference > amrex::Real(0.0))) {
         return transport_ratio;
     }
-    return transport_ratio * reference / kReducedMobilityReferenceDensityKgM3;
+    return transport_ratio * reference / amrex::Real(rrea::rho_loschmidt_kg_m3);
 }
 
 void RreaWarpXCoupling::EnsurePreviousPositionComponents(WarpX& warpx)
@@ -171,15 +151,6 @@ void RreaWarpXCoupling::EnsurePreviousPositionComponents(WarpX& warpx)
     auto add_for_species = [&](std::string const& species_name) {
         auto& species =
             warpx.GetPartContainer().GetParticleContainerFromName(species_name);
-        int do_resampling = 0;
-        amrex::ParmParse species_pp(species_name);
-        species_pp.query("do_resampling", do_resampling);
-        if (do_resampling != 0) {
-            amrex::Abort(
-                "WarpX resampling is unsupported for RREA-managed species; "
-                "use rrea.population_ceiling_policy (strict_abort_v1 or "
-                "adaptive_resample_v1)");
-        }
         ensure(species, "rrea_prev_r");
         ensure(species, "rrea_prev_z");
         ensure(species, "rrea_prev_theta");
@@ -286,12 +257,12 @@ void RreaWarpXCoupling::AfterParticlePushBeforeBoundaries(
                 "actual_continuity_fixture", step);
         } else {
             m_air_interaction->Apply(
-                warpx, *this, InteractionTables(), step, time_s, dt_s);
+                warpx, *this, m_interaction_tables, step, time_s, dt_s);
         }
-        // adaptive_resample_v1 population control runs on the committed
-        // post-transport population, before BeforeFieldSolve deposits
-        // charge; its null-space moves conserve that deposited charge in
-        // every realization.
+        // adaptive_resample_v1 thinning already ran inside the secondary
+        // transaction; this tail only split-refills the committed population,
+        // before BeforeFieldSolve deposits charge. Both conserve that
+        // deposited charge in every realization.
         ApplyAdaptivePopulationControl(warpx, step);
     }
     m_transport_completed_for_step = true;
@@ -303,12 +274,7 @@ void RreaWarpXCoupling::BuildBindings(WarpX& warpx)
     using ablastr::fields::Direction;
     using ::warpx::fields::FieldType;
 
-    if (warpx.finestLevel() > 0) {
-        amrex::Abort("RREA coupling currently requires amr.max_level = 0");
-    }
-
     auto& fields = warpx.GetMultiFabRegister();
-    m_level_bindings.clear();
     if (!fields.has(FieldType::rho_fp, 0)
         || !fields.has(FieldType::Efield_fp, Direction{0}, 0)
         || !fields.has(FieldType::Efield_fp, Direction{2}, 0)) {
@@ -341,26 +307,17 @@ void RreaWarpXCoupling::BuildBindings(WarpX& warpx)
         cell_ba, rho->DistributionMap(), 1, 0);
     m_density_ratio_field_refreshed = false;
 
-    m_level_bindings.push_back(RreaAmrexLevelBinding{
+    m_level = RreaAmrexLevelBinding{
         warpx.Geom(0),
         cell_ba,
         rho->DistributionMap(),
         m_rho_adapter.get(),
         m_er_adapter.get(),
         m_ez_adapter.get(),
-        m_density_ratio_field.get()});
-    AuditLevelLayouts(0);
+        m_density_ratio_field.get()};
     RefreshDensityRatioFields();
     if (m_cd_plane_flux.Enabled()) {
-#if (AMREX_SPACEDIM < 2)
-        amrex::Abort("RREA C&D plane diagnostics require an RZ build");
-#else
-        auto const& geom = m_level_bindings.front().geom;
-        if (geom.isPeriodic(1)) {
-            amrex::Abort(
-                "RREA C&D plane diagnostics reject periodic z because wrapped "
-                "plane crossings have ambiguous signed-flux semantics");
-        }
+        auto const& geom = m_level.geom;
         if (m_cd_plane_core_radius_m > geom.ProbHi(0)
             || m_cd_plane_core_radius_m <= geom.ProbLo(0)) {
             amrex::Abort(
@@ -370,10 +327,9 @@ void RreaWarpXCoupling::BuildBindings(WarpX& warpx)
             if (!(plane_z_m > geom.ProbLo(1) && plane_z_m < geom.ProbHi(1))) {
                 amrex::Abort(
                     "every rrea.cd_plane_z_m location must lie strictly inside "
-                    "the non-periodic axial domain");
+                    "the axial domain");
             }
         }
-#endif
     }
 }
 
@@ -386,24 +342,15 @@ void RreaWarpXCoupling::RefreshDensityRatioFields()
     if (m_density_ratio_field_refreshed || !m_density_ratio_field) {
         return;
     }
-    auto const& geom = m_level_bindings.front().geom;
+    auto const& geom = m_level.geom;
     auto const dx = geom.CellSizeArray();
     auto const plo = geom.ProbLoArray();
-#if (AMREX_SPACEDIM >= 2)
     int const jlo = geom.Domain().smallEnd(1);
     int const nj = geom.Domain().length(1);
-#else
-    int const jlo = 0;
-    int const nj = 1;
-#endif
     GpuVector<amrex::Real> density_profile(nj);
     for (int j = 0; j < nj; ++j) {
-#if (AMREX_SPACEDIM >= 2)
         amrex::Real const z_m = plo[1] + (j + amrex::Real(0.5)) * dx[1];
-#else
-        amrex::Real const z_m = 0.0;
-#endif
-        density_profile[j] = MobilityDensityRatioAtZ(z_m);
+        density_profile[j] = MobilityDensityRatio(TransportDensity().RatioAtZ(z_m));
     }
     for (amrex::MFIter mfi(*m_density_ratio_field, amrex::TilingIfNotGPU());
          mfi.isValid(); ++mfi) {
@@ -412,17 +359,6 @@ void RreaWarpXCoupling::RefreshDensityRatioFields()
     }
     GpuSynchronize();
     m_density_ratio_field_refreshed = true;
-}
-
-void RreaWarpXCoupling::AuditLevelLayouts(int lev) const
-{
-    auto const& binding = m_level_bindings.at(lev);
-    AMREX_ALWAYS_ASSERT(binding.rho_c_per_m3 != nullptr);
-    AMREX_ALWAYS_ASSERT(binding.efield_x != nullptr);
-    AMREX_ALWAYS_ASSERT(binding.efield_z != nullptr);
-    AMREX_ALWAYS_ASSERT(binding.rho_c_per_m3->nComp() == 1);
-    AMREX_ALWAYS_ASSERT(binding.efield_x->nComp() == 1);
-    AMREX_ALWAYS_ASSERT(binding.efield_z->nComp() == 1);
 }
 
 void RreaWarpXCoupling::DepositParticleChargeToRreaGrid(WarpX& warpx)
@@ -437,15 +373,15 @@ void RreaWarpXCoupling::DepositParticleChargeToRreaGrid(WarpX& warpx)
         m_rho_adapter->nGrowVect(),
         m_rho_adapter->nGrowVect(),
         WarpX::do_single_precision_comms,
-        m_level_bindings.front().geom.periodicity());
+        m_level.geom.periodicity());
 }
 
 void RreaWarpXCoupling::CopyAdaptersToWarpXFields()
 {
-    // staggering_aware_handoff: cell-center -> native staggering (averaging
+    // Cell-center -> native staggering (averaging
     // along every native NODE dim, one-sided at physical edges), so the field
     // WarpX gathers sits at the location its deposition/gather kernels assume.
-    auto const& geom = m_level_bindings.front().geom;
+    auto const& geom = m_level.geom;
     rrea::InterpolateCellCenteredToNative(*m_er_adapter, *m_native_er, geom);
     rrea::InterpolateCellCenteredToNative(*m_ez_adapter, *m_native_ez, geom);
 }
@@ -469,12 +405,7 @@ void RreaWarpXCoupling::CommitPreparedCdElectronPlaneCrossings(
 void RreaWarpXCoupling::ResetNetChordStep(WarpX& warpx, amrex::Real dt_s)
 {
     auto const& geom = warpx.Geom(0);
-    if (geom.isPeriodic(1)) {
-        amrex::Abort(
-            "RREA net-chord current deposition does not support periodic z: "
-            "a wrapped endpoint pair would deposit a segment nobody flew");
-    }
-    int constexpr pad = 2;
+    int constexpr pad = kNetChordPadCells;
     auto const& domain = geom.Domain();
     m_netchord_physical_nr = domain.length(0);
     m_netchord_physical_nz = domain.length(1);
@@ -496,7 +427,6 @@ void RreaWarpXCoupling::ResetNetChordStep(WarpX& warpx, amrex::Real dt_s)
 }
 
 void RreaWarpXCoupling::AccumulateChargedSegment(
-    int lev,
     amrex::Real r0_m,
     amrex::Real z0_m,
     amrex::Real r1_m,
@@ -504,10 +434,6 @@ void RreaWarpXCoupling::AccumulateChargedSegment(
     amrex::Real charge_e_weight,
     std::uint64_t channels)
 {
-    if (lev != 0) {
-        amrex::Abort(
-            "RREA net-chord deposition is single-level (pinned mode contract)");
-    }
     if (channels & kRreaSegmentChannelCreated) {
         m_netchord_created_charge_e += charge_e_weight;
     }
@@ -536,7 +462,6 @@ void RreaWarpXCoupling::AccumulateChargedSegment(
 }
 
 void RreaWarpXCoupling::AccumulateChargedEscape(
-    int lev,
     amrex::Real trajectory_start_r_m,
     amrex::Real trajectory_start_z_m,
     amrex::Real final_microchord_start_r_m,
@@ -547,10 +472,6 @@ void RreaWarpXCoupling::AccumulateChargedEscape(
     std::uint64_t channels,
     std::uint32_t faces)
 {
-    if (lev != 0) {
-        amrex::Abort(
-            "RREA charged escape deposition is single-level (pinned mode contract)");
-    }
     if ((channels & kRreaSegmentChannelEscaped) == 0U) {
         amrex::Abort(
             "RREA charged escape deposition is missing its escaped channel");
@@ -600,56 +521,6 @@ amrex::Real RreaWarpXCoupling::LowEnergyCutoffEv() const noexcept
     return m_low_energy_cutoff_eV;
 }
 
-RreaInteractionTables const& RreaWarpXCoupling::InteractionTables() const noexcept
-{
-    return m_interaction_tables;
-}
-
-RreaFieldSample RreaWarpXCoupling::GatherFieldRZ(
-    int lev,
-    amrex::Real r_m,
-    amrex::Real z_m) const
-{
-    // The engine owns the total field on the replicated Maxwell vectors, so
-    // the gather is a direct evaluation valid on every rank: no scratch halo,
-    // no rank-local FAB ownership, no post-push redistribution contract.
-    if (m_advance == nullptr) {
-        amrex::Abort("RREA field gather has no bound engine advance");
-    }
-    (void)lev;  // single level: the Maxwell state is one replicated mesh
-    double er = 0.0;
-    double ez = 0.0;
-    double btheta = 0.0;
-    m_advance->GatherTotalFieldRZ(r_m, z_m, er, ez, btheta);
-    return RreaFieldSample{
-        static_cast<amrex::Real>(er),
-        static_cast<amrex::Real>(ez),
-        static_cast<amrex::Real>(btheta)};
-}
-
-bool RreaWarpXCoupling::EventSourcePositionInDomain(
-    int lev,
-    amrex::Real r_m,
-    amrex::Real z_m) const noexcept
-{
-    if (lev < 0 || lev >= static_cast<int>(m_level_bindings.size())) {
-        return false;
-    }
-    auto const prob_lo = m_level_bindings[lev].geom.ProbLoArray();
-    auto const prob_hi = m_level_bindings[lev].geom.ProbHiArray();
-    return RreaRzPositionInHalfOpenDomain(
-        r_m, z_m,
-        prob_lo[0], prob_hi[0], prob_lo[1], prob_hi[1]);
-}
-
-bool RreaWarpXCoupling::SecondaryGroupPositionInDomain(
-    int lev,
-    amrex::Real r_m,
-    amrex::Real z_m) const noexcept
-{
-    return EventSourcePositionInDomain(lev, r_m, z_m);
-}
-
 void RreaWarpXCoupling::RefreshNativeParticleCounts(WarpX& warpx)
 {
     if (!m_enabled) {
@@ -682,28 +553,16 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
             "RREA evolution field solve did not follow exactly one completed post-push transport epoch");
     }
 
-    if (!initialization) {
-        ++m_before_field_solve_count;
-        ++m_field_advance_count;
-    }
-
     if (!initialization && dt_s <= amrex::Real(0.0)) {
         amrex::Abort("RREA coupling requires positive dt");
     }
     bool const reduced_diag_due =
         !initialization
-        && !m_debug_disable_diagnostics
         && m_diag_interval > 0
         && step % m_diag_interval == 0;
-    // Log the first confirmation and the reduced-diagnostic cadence.
-    if (m_before_field_solve_count == 1 || reduced_diag_due) {
-        amrex::Print() << "RREA Maxwell field advance: step="
-                       << step
-                       << ", time_s=" << time_s
-                       << ", dt_s=" << dt_s
-                       << ", hook_call_count=" << m_before_field_solve_count
-                       << ", field_advance_count=" << m_field_advance_count
-                       << "\n";
+    if (reduced_diag_due) {
+        amrex::Print() << "RREA Maxwell field advance: step=" << step
+                       << ", time_s=" << time_s << ", dt_s=" << dt_s << "\n";
     }
 
     // A restored initialization keeps the checkpointed rho adapter: the
@@ -725,40 +584,30 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
         // injection, if any, re-primes once more in the pre-push hook.
         m_advance->PrimeMaxwellContinuityReference();
         m_maxwell_continuity_reprime_required = false;
-        if (!m_restored_from_checkpoint && !m_debug_disable_field_copyback) {
+        if (!m_restored_from_checkpoint) {
             // The run starts on the analytic ambient (scattered field zero)
             // and seed charge builds its field dynamically at finite speed.
             CopyAdaptersToWarpXFields();
         }
-        if (!m_debug_disable_field_copyback) {
-            // Refresh physical field guards on both fresh initialization and
-            // restored native state so the first gather is independent of
-            // checkpointed ghost bytes.
-            warpx.ApplyEfieldBoundary(0, PatchType::fine, time_s);
-        }
+        // Refresh physical field guards on both fresh initialization and
+        // restored native state so the first gather is independent of
+        // checkpointed ghost bytes.
+        warpx.ApplyEfieldBoundary(0, PatchType::fine, time_s);
         return true;
     }
 
     {
         ABLASTR_PROFILE("RreaWarpXCoupling::EventSync");
-        m_events->NormalizeAndSync(
-            0,
-            dt_s,
-            /*normalize_diagnostic_fields=*/reduced_diag_due,
-            /*fill_boundaries=*/true);
-        auto& fluid = m_advance->Fluid(0);
+        m_events->NormalizeAndSync(dt_s);
+        auto& fluid = m_advance->Fluid();
         amrex::MultiFab::Copy(
             fluid.LowElectronSourceRate(),
-            m_events->LowElectronSourceRate(0), 0, 0, 1, 0);
+            m_events->LowElectronSourceRate(), 0, 0, 1, 0);
         amrex::MultiFab::Copy(
             fluid.PositiveIonSourceRate(),
-            m_events->PositiveIonSourceRate(0), 0, 0, 1, 0);
-        amrex::MultiFab::Copy(
-            fluid.DirectNegativeIonSourceRate(),
-            m_events->DirectNegativeIonSourceRate(0), 0, 0, 1, 0);
+            m_events->PositiveIonSourceRate(), 0, 0, 1, 0);
     }
 
-    m_advance_config.collect_ion_drift_center_diagnostics = reduced_diag_due;
     // Sampled after this step's transport and population control, so a macro
     // the resample just boosted anchors the gate that is about to judge it.
     m_advance_config.maximum_represented_charge_e = static_cast<double>(
@@ -767,25 +616,24 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
              m_positron_species_name}));
     m_advance->BindKineticCurrent(
         &m_netchord_grid.jr, &m_netchord_grid.jz,
-        /*pad_cells=*/2, /*charge_per_index_flux_c=*/rrea::qe);
+        kNetChordPadCells, /*charge_per_index_flux_c=*/rrea::qe);
     m_advance->SetMaxwellBoundaryRecordDir(m_output_dir);
     {
         ABLASTR_PROFILE("RreaWarpXCoupling::FluidAndMaxwell");
         m_advance->AdvanceOneStep(dt_s, m_advance_config);
     }
-    m_advance->AppendMaxwellBoundaryRecord(
-        static_cast<double>(time_s), static_cast<double>(dt_s));
+    m_advance->AppendMaxwellBoundaryRecord(static_cast<double>(time_s));
     if (m_debug_actual_continuity_fixture) {
         VerifyActualContinuityFixtureAfterAdvance(warpx, step);
     }
 
-    if (!m_debug_disable_field_copyback) {
+    {
         ABLASTR_PROFILE("RreaWarpXCoupling::FieldCopyback");
         CopyAdaptersToWarpXFields();
-        // The RREA hook returns before WarpX's electrostatic solver can run its
-        // normal boundary path.  Apply the configured physical E-field boundary
-        // conditions after the valid nodal/Yee values have been synchronized
-        // and the interior/periodic guards filled.
+        // The RREA hook returns before WarpX's electrostatic solver can run
+        // its normal boundary path.  Apply the configured physical E-field
+        // boundary conditions after the valid nodal/Yee values have been
+        // synchronized and the interior guards filled.
         warpx.ApplyEfieldBoundary(0, PatchType::fine, time_s);
     }
 
@@ -808,12 +656,12 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
         // point, which is exactly why the count is re-read here rather than
         // cached per spawn: the refresh sees the committed post-resample
         // population, and the reduced CSV's macro-count telemetry sawtooths
-        // with the roulette by design (weight sums do not).
+        // with the resample by design (weight sums do not).
         RefreshNativeParticleCounts(warpx);
         WriteDiagnostics(m_output_dir, step, time_s);
     }
 
-    m_events->Reset(0);
+    m_events->Reset();
     return true;
 }
 

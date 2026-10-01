@@ -34,19 +34,16 @@ struct Particles {
 struct AdvanceLive {
     ChargedSoAView soa;long long* ids;int species;
     RREA_HOST_DEVICE void operator()(KineticStep const& k,long i,
-                                     DeviceTransportSideEffects& fx)const {
-        if(species==0)k.Electron(fx,soa,i,TestId{ids+i},0);
-        else if(species==1)k.Positron(fx,soa,i,TestId{ids+i},0);
-        else k.Photon(fx,soa,i,TestId{ids+i},0);
+                                     TransportSideEffects& fx)const {
+        if(species==2)k.Photon(fx,soa,i,TestId{ids+i},0);
+        else k.Charged(fx,soa,i,TestId{ids+i},0,species==1);
     }
 };
 struct AdvanceNewborn {
     RreaSecondaryParticle* payload;int* survive;
     RREA_HOST_DEVICE void operator()(KineticStep const& k,long i,
-                                     DeviceTransportSideEffects& fx)const {
-        auto& p=payload[i];
-        survive[i]=p.species==RreaSecondarySpecies::Photon
-            ?k.AdvancePhotonNewborn(p,fx):k.AdvanceChargedNewborn(p,fx);
+                                     TransportSideEffects& fx)const {
+        survive[i]=k.AdvanceNewborn(payload[i],fx);
     }
 };
 std::array<std::size_t,13> processes{};
@@ -75,7 +72,7 @@ void CheckLog(KineticStep const& k,TransportSideEffects const& fx) {
     Compare(MakeDigest(restored),MakeDigest(fx));
     for(auto const& group:restored.groups) {
         auto errors=ValidateKineticGroup(k,group);
-        for(int j=0;j<5;++j)require(errors[j]==0,"group validation category "+std::to_string(j)+
+        for(int j=0;j<4;++j)require(errors[j]==0,"group validation category "+std::to_string(j)+
             " process "+std::to_string(static_cast<int>(group.process)));
         ++processes[static_cast<int>(group.process)];
     }
@@ -95,16 +92,16 @@ void Fill(Particles& p,KineticStep const& k,int species) {
         p.ids[i]=static_cast<long long>(10000+species*10000+i);
         p.a[0][i]=p.a[7][i]=r;p.a[1][i]=p.a[8][i]=z;
         p.a[6][i]=p.a[9][i]=theta;p.a[2][i]=1.0+0.125*(i%5);
-        double const gamma=1+e/kRreaElectronRestEnergyEv;
-        double const magnitude=species==2?e:kRreaSpeedOfLightMPerS*std::sqrt(gamma*gamma-1);
+        double const gamma=1+e/rrea::me_c2_eV;
+        double const magnitude=species==2?e:rrea::c_m_per_s*std::sqrt(gamma*gamma-1);
         p.a[3][i]=p.a[10][i]=magnitude*dx;
         p.a[4][i]=p.a[11][i]=magnitude*dy;
         p.a[5][i]=p.a[12][i]=magnitude*dz;
         if(species==2) {
-            double const x=r*std::cos(theta)+kRreaSpeedOfLightMPerS*k.dt_s*dx;
-            double const y=r*std::sin(theta)+kRreaSpeedOfLightMPerS*k.dt_s*dy;
+            double const x=r*std::cos(theta)+rrea::c_m_per_s*k.dt_s*dx;
+            double const y=r*std::sin(theta)+rrea::c_m_per_s*k.dt_s*dy;
             p.a[0][i]=std::hypot(x,y);p.a[6][i]=std::atan2(y,x);
-            p.a[1][i]=z+kRreaSpeedOfLightMPerS*k.dt_s*dz;
+            p.a[1][i]=z+rrea::c_m_per_s*k.dt_s*dz;
         }
     }
 }
@@ -195,6 +192,66 @@ void CheckNewborns(KineticStep const& k) {
             "device survivor validator did not count invalid payloads");
 #endif
 }
+// Physical pins of the one charged history, independent of the random draws.
+std::array<std::size_t,13> Processes(TransportSideEffects const& fx) {
+    std::array<std::size_t,13> n{};
+    for(auto const& g:fx.groups)++n[static_cast<int>(g.process)];
+    return n;
+}
+struct LiveAndNewborn {TransportSideEffects live,newborn;};
+// The same state advanced as a live parent and as a birth-fraction-0 newborn.
+LiveAndNewborn RunBoth(KineticStep const& k,RreaSecondarySpecies species,double r,double theta,
+                       double z,double kinetic_eV,double dx,double dy,double dz) {
+    double const gamma=1+kinetic_eV/rrea::me_c2_eV;
+    double const u=rrea::c_m_per_s*std::sqrt(gamma*gamma-1)/std::sqrt(dx*dx+dy*dy+dz*dz);
+    Particles live(1);
+    live.ids[0]=7;live.a[2][0]=1.0;live.a[7][0]=r;live.a[8][0]=z;live.a[9][0]=theta;
+    live.a[10][0]=u*dx;live.a[11][0]=u*dy;live.a[12][0]=u*dz;
+    LiveAndNewborn out{TransportSideEffects(k.coupling.low_cutoff),
+                       TransportSideEffects(k.coupling.low_cutoff)};
+    k.Charged(out.live,live.view(),0,TestId{live.ids.data()},0,
+              species==RreaSecondarySpecies::Positron);
+    RreaSecondaryParticle p;
+    p.species=p.root_species=species;p.weight=1.0;
+    p.x_m=r*std::cos(theta);p.y_m=r*std::sin(theta);p.z_m=z;
+    p.dir_x=u*dx;p.dir_y=u*dy;p.dir_z=u*dz;
+    p.kinetic_or_photon_energy_eV=RreaKineticEnergyEvFromProperVelocity(p.dir_x,p.dir_y,p.dir_z);
+    p.birth_elapsed_step_fraction=0;p.root_rng_particle_id=7;p.transient_lineage=1;
+    k.AdvanceNewborn(p,out.newborn);
+    CheckLog(k,out.live);CheckLog(k,out.newborn);
+    return out;
+}
+void CheckHistoryPins(KineticStep k) {
+    // Origin changes neither the physics nor the numerics: the same 5 MeV state
+    // is sized to the same substep count (optical-depth, GS and impulse
+    // drivers alike) as a live parent and as a newborn owed the whole step.
+    for(auto species:{RreaSecondarySpecies::Electron,RreaSecondarySpecies::Positron}) {
+        auto const bulk=RunBoth(k,species,250,0.35,0,5e6,0.2,0.3,std::sqrt(0.87));
+        require(bulk.live.tally.max_transport_subcycles>1
+                && bulk.live.tally.max_transport_subcycles
+                    ==bulk.newborn.tally.max_transport_subcycles,
+                "live and newborn histories in one state must take the same substeps");
+    }
+    // Tracked cutoff 10 keV, T_cut 50 keV (Moller needs K > 100 keV), photon
+    // cutoff 60 keV (brems needs K > 60 keV): no discrete channel is open.  A
+    // 50.2 keV electron 0.5 mm below z_hi moving +z reaches the face on its
+    // first microchord having lost ~0.4 keV, so it leaves below T_cut in a
+    // weak field -- a state the demotion gate would thermalize.  An observed
+    // exit outranks that end-state policy: live or newborn, it escapes.
+    k.coupling.low_cutoff=1e4;k.coupling.moller_cutoff=5e4;k.coupling.photon_cutoff=6e4;
+    auto const face=RunBoth(k,RreaSecondarySpecies::Electron,250,0,k.geom.ProbHi(1)-5e-4,
+                            5.02e4,0,0,1);
+    for(auto const* fx:{&face.live,&face.newborn}) {
+        auto const n=Processes(*fx);
+        require(n[static_cast<int>(RreaSecondaryProcess::ParticleEscape)]==1
+                && n[static_cast<int>(RreaSecondaryProcess::LowEnergyDemotion)]==0,
+                "an electron leaving on its first microchord must escape, not demote");
+        for(auto const& g:fx->groups)
+            if(g.process==RreaSecondaryProcess::ParticleEscape)
+                require(g.conservation.parent_energy_before_eV<k.coupling.moller_cutoff,
+                        "the face pin must end in a demotable state to test the ordering");
+    }
+}
 }
 int main(int argc,char** argv) {
     rrea::smoke::GpuSession session;
@@ -247,10 +304,11 @@ int main(int argc,char** argv) {
         k.coupling.field.ambient=std::as_const(ambient).view();
         k.coupling.field.prob_lo_z=-800;k.coupling.field.hi[0]=7;k.coupling.field.hi[1]=15;
         rrea::GpuVector<double> planes{-1,0,1};k.coupling.planes={planes.data(),planes.size()};k.coupling.planes_enabled=true;
-        CheckLives(k);CheckNewborns(k);
+        CheckLives(k);CheckNewborns(k);CheckHistoryPins(k);
         require(total_groups>0 && total_payloads>0 && total_ops>0,"transport test produced no transactions");
         std::cout<<"kinetic histories: 540 live + 120 newborn; groups="<<total_groups
-                 <<" payloads="<<total_payloads<<" operations="<<total_ops<<"\nprocess counts:";
+                 <<" payloads="<<total_payloads<<" operations="<<total_ops
+                 <<"\nhistory pins passed (substep parity, exit before demotion)\nprocess counts:";
         for(std::size_t i=0;i<processes.size();++i)std::cout<<' '<<i<<':'<<processes[i];
 #ifdef RREA_USE_CUDA
         std::cout<<"\nreal CUDA history/pack/validation parity passed\n";

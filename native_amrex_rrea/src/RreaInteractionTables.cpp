@@ -1,19 +1,17 @@
 #include "rrea/RreaInteractionTables.H"
+#include "rrea/RreaJsonTextUtil.H"
 #include "rrea/RreaCsvTextUtil.H"
 #include "rrea/RreaTableContainer.H"
 #include "rrea/RreaConstants.H"
-#include "rrea/RreaUniformStream.H"
 #include "rrea/RreaDebugOptions.H"
 
 #include <AMReX.H>
-#include <AMReX_BLassert.H>
 
 #include <algorithm>
 #include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iterator>
@@ -28,7 +26,6 @@
 
 namespace rrea {
 
-
 namespace {
 using namespace kinetic_tables;
 
@@ -37,30 +34,9 @@ constexpr char kOption4GsModel[] = "G4GoudsmitSaundersonMscModel";
 constexpr char kOption4WentzelBranch[] = "wentzel_vi_option4";
 constexpr char kOption4WentzelModel[] = "G4WentzelVIModel";
 
-
-
-
-
-
-
-
-
-
-
+using rrea::csv_text::parse_number;
 using rrea::csv_text::split_csv_line;
 using rrea::csv_text::trim;
-
-template <typename T>
-T parse_number(std::string const& text, std::string const& column)
-{
-    std::istringstream stream(text);
-    T value{};
-    stream >> value;
-    if (!stream || !stream.eof()) {
-        throw std::runtime_error("Invalid numeric value in " + column + ": " + text);
-    }
-    return value;
-}
 
 std::string file_text(std::string const& path)
 {
@@ -75,36 +51,7 @@ std::string file_text(std::string const& path)
 
 std::string json_string(std::string const& object, std::string const& key)
 {
-    std::string const quoted_key = "\"" + key + "\"";
-    std::size_t pos = object.find(quoted_key);
-    if (pos == std::string::npos) {
-        throw std::runtime_error("Missing transport configuration string key: " + key);
-    }
-    pos = object.find(':', pos + quoted_key.size());
-    if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed transport configuration string key: " + key);
-    }
-    pos = object.find('"', pos);
-    if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed transport configuration string value: " + key);
-    }
-    ++pos;
-    std::string value;
-    bool escaped = false;
-    for (; pos < object.size(); ++pos) {
-        char const c = object[pos];
-        if (escaped) {
-            value.push_back(c);
-            escaped = false;
-        } else if (c == '\\') {
-            escaped = true;
-        } else if (c == '"') {
-            return value;
-        } else {
-            value.push_back(c);
-        }
-    }
-    throw std::runtime_error("Unterminated transport configuration string value: " + key);
+    return rrea::json_text::value(object, key, "transport configuration");
 }
 
 std::string json_string_or_empty(std::string const& object, std::string const& key)
@@ -116,59 +63,32 @@ std::string json_string_or_empty(std::string const& object, std::string const& k
     }
 }
 
+constexpr char kConfigContext[] = "transport configuration";
+
 std::string json_string_or_number(std::string const& object, std::string const& key)
 {
-    std::string const quoted_key = "\"" + key + "\"";
-    std::size_t pos = object.find(quoted_key);
+    std::size_t const pos = rrea::json_text::after_key(object, key, kConfigContext);
     if (pos == std::string::npos) {
         throw std::runtime_error("Missing transport configuration key: " + key);
     }
-    pos = object.find(':', pos + quoted_key.size());
-    if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed transport configuration key: " + key);
-    }
-    ++pos;
-    while (pos < object.size() && std::isspace(static_cast<unsigned char>(object[pos])) != 0) {
-        ++pos;
-    }
-    if (pos < object.size() && object[pos] == '"') {
-        --pos;
+    if (object[pos] == '"') {
         return json_string(object, key);
     }
-    std::size_t end = pos;
-    while (end < object.size()) {
-        char const c = object[end];
-        if ((c >= '0' && c <= '9') || c == '-' || c == '+'
-            || c == '.' || c == 'e' || c == 'E') {
-            ++end;
-        } else {
-            break;
-        }
-    }
+    std::size_t const end = object.find_first_not_of("0123456789+-.eE", pos);
     if (end == pos) {
         throw std::runtime_error("Malformed transport configuration numeric value: " + key);
     }
-    return trim(object.substr(pos, end - pos));
+    return object.substr(pos, end - pos);
 }
-
 
 bool json_bool_or_default(
     std::string const& object,
     std::string const& key,
     bool default_value)
 {
-    std::string const quoted_key = "\"" + key + "\"";
-    std::size_t pos = object.find(quoted_key);
+    std::size_t const pos = rrea::json_text::after_key(object, key, kConfigContext);
     if (pos == std::string::npos) {
         return default_value;
-    }
-    pos = object.find(':', pos + quoted_key.size());
-    if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed transport configuration boolean key: " + key);
-    }
-    ++pos;
-    while (pos < object.size() && std::isspace(static_cast<unsigned char>(object[pos])) != 0) {
-        ++pos;
     }
     if (object.compare(pos, 4, "true") == 0) {
         return true;
@@ -184,47 +104,17 @@ amrex::Real json_number_or_default(
     std::string const& key,
     amrex::Real default_value)
 {
-    std::string const quoted_key = "\"" + key + "\"";
-    std::size_t pos = object.find(quoted_key);
-    if (pos == std::string::npos) {
-        return default_value;
-    }
-    pos = object.find(':', pos + quoted_key.size());
-    if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed transport configuration numeric key: " + key);
-    }
-    ++pos;
-    while (pos < object.size() && std::isspace(static_cast<unsigned char>(object[pos])) != 0) {
-        ++pos;
-    }
-    std::size_t end = pos;
-    while (end < object.size()) {
-        char const c = object[end];
-        if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.'
-            || c == 'e' || c == 'E') {
-            ++end;
-        } else {
-            break;
-        }
-    }
-    if (end == pos) {
-        throw std::runtime_error("Malformed transport configuration numeric value: " + key);
-    }
-    return parse_number<amrex::Real>(object.substr(pos, end - pos), key);
+    return static_cast<amrex::Real>(
+        rrea::json_text::number_or(object, key, default_value, kConfigContext));
 }
 
 std::array<amrex::Real, 2> json_number_pair(
     std::string const& object,
     std::string const& key)
 {
-    std::string const quoted_key = "\"" + key + "\"";
-    std::size_t pos = object.find(quoted_key);
+    std::size_t const pos = rrea::json_text::after_key(object, key, kConfigContext);
     if (pos == std::string::npos) {
         throw std::runtime_error("Missing transport configuration numeric-pair key: " + key);
-    }
-    pos = object.find(':', pos + quoted_key.size());
-    if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed transport configuration numeric-pair key: " + key);
     }
     std::size_t const begin = object.find('[', pos);
     std::size_t const end = begin == std::string::npos
@@ -252,140 +142,44 @@ std::array<amrex::Real, 2> json_number_pair(
 
 std::string json_object_or_empty(std::string const& object, std::string const& key)
 {
-    std::string const quoted_key = "\"" + key + "\"";
-    std::size_t pos = object.find(quoted_key);
+    std::size_t pos = rrea::json_text::after_key(object, key, kConfigContext);
     if (pos == std::string::npos) {
         return {};
     }
-    pos = object.find(':', pos + quoted_key.size());
-    if (pos == std::string::npos) {
-        throw std::runtime_error("Malformed transport configuration object key: " + key);
-    }
     pos = object.find('{', pos);
-    if (pos == std::string::npos) {
+    std::size_t const end = pos == std::string::npos
+        ? pos : rrea::json_text::matching_close(object, pos);
+    if (end == std::string::npos) {
         throw std::runtime_error("Malformed transport configuration object value: " + key);
     }
-
-    int depth = 0;
-    bool in_quotes = false;
-    bool escaped = false;
-    for (std::size_t i = pos; i < object.size(); ++i) {
-        char const c = object[i];
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (c == '\\' && in_quotes) {
-            escaped = true;
-            continue;
-        }
-        if (c == '"') {
-            in_quotes = !in_quotes;
-            continue;
-        }
-        if (in_quotes) {
-            continue;
-        }
-        if (c == '{') {
-            ++depth;
-        } else if (c == '}') {
-            --depth;
-            if (depth == 0) {
-                return object.substr(pos, i - pos + 1);
-            }
-        }
-        if (depth < 0) {
-            throw std::runtime_error("Malformed transport configuration object braces: " + key);
-        }
-    }
-    throw std::runtime_error("Unterminated transport configuration object value: " + key);
+    return object.substr(pos, end - pos + 1);
 }
 
+// The objects of the array "key", each as its own text.
 amrex::Vector<std::string> json_array_objects(
     std::string const& text, std::string const& key, bool require_nonempty = true)
 {
-    auto const tables_pos = text.find("\"" + key + "\"");
-    if (tables_pos == std::string::npos) {
+    auto const key_pos = text.find("\"" + key + "\"");
+    if (key_pos == std::string::npos) {
         throw std::runtime_error("JSON object missing " + key + " array");
     }
-    auto const array_begin = text.find('[', tables_pos);
-    if (array_begin == std::string::npos) {
-        throw std::runtime_error("JSON object has malformed " + key + " array");
-    }
-    std::size_t array_end = std::string::npos;
-    int bracket_depth = 0;
-    bool in_quotes = false;
-    bool escaped = false;
-    for (std::size_t i = array_begin; i < text.size(); ++i) {
-        char const c = text[i];
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (c == '\\' && in_quotes) {
-            escaped = true;
-            continue;
-        }
-        if (c == '"') {
-            in_quotes = !in_quotes;
-            continue;
-        }
-        if (in_quotes) {
-            continue;
-        }
-        if (c == '[') {
-            ++bracket_depth;
-        } else if (c == ']') {
-            --bracket_depth;
-            if (bracket_depth == 0) {
-                array_end = i;
-                break;
-            }
-        }
-    }
+    auto const array_begin = text.find('[', key_pos);
+    auto const array_end = array_begin == std::string::npos
+        ? array_begin : rrea::json_text::matching_close(text, array_begin);
     if (array_end == std::string::npos) {
         throw std::runtime_error("JSON object has malformed " + key + " array");
     }
-    std::string const array_text = text.substr(array_begin + 1, array_end - array_begin - 1);
     amrex::Vector<std::string> objects;
-    int depth = 0;
-    std::size_t start = std::string::npos;
-    in_quotes = false;
-    escaped = false;
-    for (std::size_t i = 0; i < array_text.size(); ++i) {
-        char const c = array_text[i];
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (c == '\\' && in_quotes) {
-            escaped = true;
-            continue;
-        }
-        if (c == '"') {
-            in_quotes = !in_quotes;
-            continue;
-        }
-        if (in_quotes) {
-            continue;
-        }
-        if (c == '{') {
-            if (depth == 0) {
-                start = i;
-            }
-            ++depth;
-        } else if (c == '}') {
-            --depth;
-            if (depth == 0 && start != std::string::npos) {
-                objects.push_back(array_text.substr(start, i - start + 1));
-                start = std::string::npos;
-            }
-        }
-        if (depth < 0) {
+    for (std::size_t open = text.find('{', array_begin);
+         open != std::string::npos && open < array_end;) {
+        std::size_t const close = rrea::json_text::matching_close(text, open);
+        if (close == std::string::npos || close > array_end) {
             throw std::runtime_error("JSON object has malformed " + key + " object braces");
         }
+        objects.push_back(text.substr(open, close - open + 1));
+        open = text.find('{', close + 1);
     }
-    if (depth != 0 || (require_nonempty && objects.empty())) {
+    if (require_nonempty && objects.empty()) {
         throw std::runtime_error("JSON object has no complete " + key + " objects");
     }
     return objects;
@@ -408,26 +202,19 @@ RreaInteractionTable load_table(
     RreaInteractionTable table;
     table.name = json_string(object, "name");
     table.path = (config_dir / json_string(object, "path")).string();
-    table.value_column = json_string_or_empty(object, "value_column");
-    if (table.value_column.empty()) {
-        table.value_column = json_string(object, "primary_value_column");
-    }
-    table.units = json_string(object, "units");
+    table.value_column = json_string(object, "value_column");
     table.interpolation = json_string_or_empty(object, "interpolation");
     if (table.interpolation.empty()) {
         table.interpolation = "loglog_linear";
     }
-    table.extrapolation = json_string_or_empty(object, "extrapolation");
-    if (table.extrapolation.empty()) {
-        table.extrapolation = "forbidden";
-    }
-    if (table.extrapolation != "forbidden") {
+    // The engine never extrapolates; a table declaring otherwise is misread.
+    if (auto const extrapolation = json_string_or_empty(object, "extrapolation");
+        !extrapolation.empty() && extrapolation != "forbidden") {
         throw std::runtime_error(
             "Interaction table extrapolation must be 'forbidden': " + table.name);
     }
     bool const allow_duplicate_energy =
-        table.name == "photon_interaction_mfp_air"
-        || json_bool_or_default(object, "allow_duplicate_x", false);
+        json_bool_or_default(object, "allow_duplicate_x", false);
     if (json_bool_or_default(object, "allow_duplicate_x", false)
         && json_string_or_empty(object, "duplicate_x_exact_policy")
             != "low_side_at_exact_edge_high_side_immediately_above") {
@@ -488,55 +275,22 @@ amrex::Vector<RreaConditionalCdfGroup> load_conditional_cdf(
             "Conditional CDF columns differ in length: " + path.string());
     }
 
+    // Rows group by primary energy; ValidateRreaConditionalCdfGroups owns
+    // every check on the grouped nodes (ordering, endpoints, monotonicity).
     amrex::Vector<RreaConditionalCdfGroup> groups;
     for (std::size_t row_index = 0; row_index < primaries.size(); ++row_index) {
-        amrex::Real const primary = primaries[row_index];
-        amrex::Real const cdf = cdfs[row_index];
-        amrex::Real const value = values[row_index];
-        if (!std::isfinite(static_cast<double>(primary))
-            || !(primary > amrex::Real(0.0))) {
-            throw std::runtime_error(
-                "Conditional CDF primary energies must be finite and positive: "
-                + path.string());
-        }
-        if (!std::isfinite(static_cast<double>(cdf))
-            || cdf < amrex::Real(0.0) || cdf > amrex::Real(1.0)) {
-            throw std::runtime_error(
-                "Conditional CDF probability nodes must be finite and in [0,1]: "
-                + path.string());
-        }
-        if (!std::isfinite(static_cast<double>(value))
-            || value < amrex::Real(0.0)) {
-            throw std::runtime_error(
-                "Conditional inverse-CDF sampled values must be finite and nonnegative: "
-                + path.string());
-        }
-        if (groups.empty() || groups.back().primary_energy_eV != primary) {
-            if (!groups.empty() && primary <= groups.back().primary_energy_eV) {
-                throw std::runtime_error(
-                    "Conditional CDF primary-energy groups must be strictly increasing: "
-                    + path.string());
-            }
+        if (groups.empty() || groups.back().primary_energy_eV != primaries[row_index]) {
             groups.push_back(RreaConditionalCdfGroup{});
-            groups.back().primary_energy_eV = primary;
+            groups.back().primary_energy_eV = primaries[row_index];
         }
-        auto& group = groups.back();
-        if (!group.cdf_u.empty() && cdf <= group.cdf_u.back()) {
-            throw std::runtime_error(
-                "Conditional CDF grid must be strictly increasing within a primary group: "
-                + path.string());
-        }
-        group.cdf_u.push_back(cdf);
-        group.values.push_back(value);
+        groups.back().cdf_u.push_back(cdfs[row_index]);
+        groups.back().values.push_back(values[row_index]);
     }
     ValidateRreaConditionalCdfGroups(groups, path.string());
     return groups;
 }
 
 // --- GS / Wentzel elastic table loaders and samplers -------------------------
-
-// Strict semi-log-x interpolation for the elastic MFP tables.
-
 
 RreaElasticMfpTable load_elastic_mfp_table(
     std::filesystem::path const& config_dir, std::string const& object)
@@ -694,7 +448,6 @@ void require_scattering_table_contract(
     }
 }
 
-
 amrex::Vector<RreaPhotoelectricSubshellCdfGroup> load_photoelectric_subshell_cdf(
     std::filesystem::path const& config_dir,
     std::string const& object)
@@ -759,13 +512,9 @@ amrex::Vector<RreaPhotoelectricSubshellCdfGroup> load_photoelectric_subshell_cdf
             groups.push_back(RreaPhotoelectricSubshellCdfGroup{});
             groups.back().primary_energy_eV = primary;
         }
-        auto& group = groups.back();
-        if (!group.rows.empty() && entry.cdf_u <= group.rows.back().cdf_u) {
-            throw std::runtime_error(
-                "Photoelectric subshell CDF grid must be strictly increasing within a group: "
-                + path.string());
-        }
-        group.rows.push_back(std::move(entry));
+        // A non-increasing node starts a new group (the duplicated shell-edge
+        // energy), so every group's cdf_u is strictly increasing.
+        groups.back().rows.push_back(std::move(entry));
     }
     if (groups.size() < 2) {
         throw std::runtime_error("Photoelectric subshell CDF table needs at least two primary-energy groups");
@@ -776,13 +525,8 @@ amrex::Vector<RreaPhotoelectricSubshellCdfGroup> load_photoelectric_subshell_cdf
                 "Photoelectric subshell CDF group must end at cdf_u=1: " + path.string());
         }
         amrex::Real prob_sum = amrex::Real(0.0);
-        amrex::Real previous_cdf = amrex::Real(0.0);
         for (auto const& row : group.rows) {
             prob_sum += row.subshell_probability;
-            if (row.cdf_u < previous_cdf) {
-                throw std::runtime_error("Photoelectric subshell CDF is not monotone: " + path.string());
-            }
-            previous_cdf = row.cdf_u;
         }
         if (std::abs(prob_sum - amrex::Real(1.0)) > amrex::Real(1.0e-10)) {
             throw std::runtime_error("Photoelectric subshell probabilities must sum to one: " + path.string());
@@ -790,16 +534,6 @@ amrex::Vector<RreaPhotoelectricSubshellCdfGroup> load_photoelectric_subshell_cdf
     }
     return groups;
 }
-
-// Shared inverse-CDF primitive under the brems-quantile, Moller and Bhabha
-// samplers.  CONVENTION THAT MUST NOT BE CONFUSED WITH GS: here the u = 0 and
-// u = 1 nodes ARE data: empirical brems extrema, or the analytic Moller/Bhabha
-// kinematic limits. They are interpolated like any interior node. The GS angle table is
-// the opposite (its endpoints are BOUNDS, clamped, never interpolated;
-// see sample_gs_angle_cos).
-
-
-
 
 RreaPhotonChannel parse_pair_channel(std::string const& value)
 {
@@ -821,8 +555,7 @@ void validate_pair_empirical_record_contract(
 {
     int const expected_count =
         expected_channel == RreaPhotonChannel::PairTriplet ? 3 : 2;
-    if ((record.target_Z != 6 && record.target_Z != 7
-         && record.target_Z != 8 && record.target_Z != 18)
+    if (record.target_Z < 1 || record.target_Z > 100
         || (flags & 1U) == 0U || (flags & ~3U) != 0U
         || record.channel != expected_channel || record.lepton_count != expected_count
         || !std::isfinite(static_cast<double>(record.primary_energy_eV))
@@ -878,7 +611,8 @@ void validate_pair_empirical_record_contract(
 
 amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
     std::filesystem::path const& binary_path,
-    std::filesystem::path const& index_path)
+    std::filesystem::path const& index_path,
+    amrex::Real photon_max_eV)
 {
     // The 144-byte record is stored as twenty named columns; the field names
     // are the container header, not offset arithmetic repeated on both sides.
@@ -1054,18 +788,15 @@ amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
             last_energy = block.primary_energy_eV;
             ++count;
         }
-        if (count < 2U || last_energy < amrex::Real(1.0e11)) {
-            throw std::runtime_error("pair final-state training blocks do not cover 100 GeV");
+        if (count < 2U || last_energy < photon_max_eV) {
+            throw std::runtime_error(
+                "pair final-state training blocks do not reach the photon certified maximum");
         }
     }
     return blocks;
 }
 
 }  // namespace
-
-
-
-
 
 void ValidateRreaConditionalCdfGroups(
     amrex::Vector<RreaConditionalCdfGroup> const& groups,
@@ -1137,17 +868,10 @@ void RreaInteractionTable::Finalize()
         mode = RreaInterpolationMode::LogLogLinear;
     } else if (interpolation == "loglog_positive_with_zero_threshold") {
         mode = RreaInterpolationMode::LogLogPositiveWithZeroThreshold;
-    } else if (interpolation == "logx_linear") {
-        mode = RreaInterpolationMode::LogXLinear;
-    } else if (interpolation == "linear") {
-        mode = RreaInterpolationMode::Linear;
     } else {
         throw std::runtime_error(
             "Unsupported RREA interaction interpolation '" + interpolation
             + "' for table '" + name + "'");
-    }
-    if (mode == RreaInterpolationMode::Linear) {
-        return;
     }
     log_energy.resize(energy_eV.size());
     log_values.resize(values.size());
@@ -1172,6 +896,14 @@ void RreaInteractionTables::Load(std::string const& config_path)
             "Unsupported interaction transport configuration schema_version: " + schema
             + " (only production schema 6 is supported)");
     }
+    // The transport configuration owns the certified windows.  json_number_pair already
+    // rejects a non-finite, non-positive, or non-increasing pair, and
+    // the coverage checks below prove the shipped CSV grids actually span what is
+    // declared -- the cross-file half of this check.
+    auto const charged_range = json_number_pair(text, "charged_energy_range_eV");
+    auto const photon_range = json_number_pair(text, "photon_energy_range_eV");
+    m_charged_certified_range = {charged_range[0], charged_range[1]};
+    m_photon_certified_range = {photon_range[0], photon_range[1]};
     amrex::Real gs_wentzel_transition_energy_eV = amrex::Real(0.0);
     amrex::Real schema6_gs_few_collision_threshold = amrex::Real(0.0);
     amrex::Real schema6_gs_isotropic_above_n = amrex::Real(0.0);
@@ -1200,7 +932,6 @@ void RreaInteractionTables::Load(std::string const& config_path)
     }
 
     std::map<std::string, RreaInteractionTable> tables;
-    amrex::Vector<RreaMollerCdfGroup> moller_cdf;
     std::map<std::string, amrex::Vector<RreaConditionalCdfGroup>> conditional_cdfs;
     std::map<std::string, std::string> conditional_active_rate_tables;
     amrex::Vector<RreaPhotoelectricSubshellCdfGroup> photoelectric_subshell_cdf;
@@ -1229,7 +960,7 @@ void RreaInteractionTables::Load(std::string const& config_path)
                 }
                 require_scattering_table_contract(
                     object, kOption4GsBranch, kOption4GsModel,
-                    amrex::Real(1.0e3), gs_wentzel_transition_energy_eV);
+                    m_charged_certified_range.min_eV, gs_wentzel_transition_energy_eV);
                 electron_gs_angle = std::move(angle);
             } else if (table_name == "positron_gs_angle_cdf_air") {
                 if (table_kind != "gs_angle_cdf_2d") {
@@ -1238,25 +969,25 @@ void RreaInteractionTables::Load(std::string const& config_path)
                 }
                 require_scattering_table_contract(
                     object, kOption4GsBranch, kOption4GsModel,
-                    amrex::Real(1.0e3), gs_wentzel_transition_energy_eV);
+                    m_charged_certified_range.min_eV, gs_wentzel_transition_energy_eV);
                 positron_gs_angle = std::move(angle);
             } else if (table_name == "electron_wentzel_vi_angle_cdf_air") {
                 if (table_kind != "wentzel_vi_angle_cdf_2d") {
                     throw std::runtime_error(
-                        "WentzelVI angle tables are valid only for production schema 6");
+                        "WentzelVI angle tables need table_kind wentzel_vi_angle_cdf_2d");
                 }
                 require_scattering_table_contract(
                     object, kOption4WentzelBranch, kOption4WentzelModel,
-                    gs_wentzel_transition_energy_eV, amrex::Real(1.0e10));
+                    gs_wentzel_transition_energy_eV, m_charged_certified_range.max_eV);
                 electron_wentzel_angle = std::move(angle);
             } else if (table_name == "positron_wentzel_vi_angle_cdf_air") {
                 if (table_kind != "wentzel_vi_angle_cdf_2d") {
                     throw std::runtime_error(
-                        "WentzelVI angle tables are valid only for production schema 6");
+                        "WentzelVI angle tables need table_kind wentzel_vi_angle_cdf_2d");
                 }
                 require_scattering_table_contract(
                     object, kOption4WentzelBranch, kOption4WentzelModel,
-                    gs_wentzel_transition_energy_eV, amrex::Real(1.0e10));
+                    gs_wentzel_transition_energy_eV, m_charged_certified_range.max_eV);
                 positron_wentzel_angle = std::move(angle);
             } else {
                 throw std::runtime_error(
@@ -1274,31 +1005,16 @@ void RreaInteractionTables::Load(std::string const& config_path)
             continue;
         }
         if (table_kind == "conditional_cdf") {
-            std::string value_column = json_string_or_empty(object, "value_column");
-            if (value_column.empty()) {
-                value_column = json_string(object, "primary_value_column");
-            }
             auto groups = load_conditional_cdf(
                 config_dir,
                 object,
                 "primary_energy_eV",
-                value_column);
+                json_string(object, "value_column"));
             conditional_cdfs.emplace(table_name, std::move(groups));
             std::string const active_rate_table =
                 json_string_or_empty(object, "active_rate_table");
             if (!active_rate_table.empty()) {
                 conditional_active_rate_tables.emplace(table_name, active_rate_table);
-            }
-            if (table_name == "electron_moller_secondary_cdf_air") {
-                // Populate the electron-specific view consumed by the Moller sampler.
-                auto const& generic = conditional_cdfs.at(table_name);
-                for (auto const& group : generic) {
-                    RreaMollerCdfGroup converted;
-                    converted.primary_energy_eV = group.primary_energy_eV;
-                    converted.cdf_u = group.cdf_u;
-                    converted.secondary_energy_eV = group.values;
-                    moller_cdf.push_back(std::move(converted));
-                }
             }
             continue;
         }
@@ -1321,29 +1037,26 @@ void RreaInteractionTables::Load(std::string const& config_path)
         }
     }
 
-    for (auto const& required : {
-             "photon_compton_inverse_length_air",
-             "photon_photoelectric_inverse_length_air",
-             "photon_pair_nuclear_inverse_length_air",
-             "photon_pair_triplet_inverse_length_air",
-             "electron_collision_stopping_air",
-             "electron_soft_radiative_stopping_air",
-             "electron_hard_moller_inverse_length_air",
-             "electron_tracked_brems_inverse_length_air",
-             "electron_elastic_transport_inverse_length_air",
-             "positron_collision_stopping_air",
-             "positron_soft_radiative_stopping_air",
-             "positron_hard_bhabha_inverse_length_air",
-             "positron_tracked_brems_inverse_length_air",
-             "positron_elastic_transport_inverse_length_air",
-             "positron_annihilation_inverse_length_air",
-         }) {
-        if (tables.find(required) == tables.end()) {
-            throw std::runtime_error(
-                std::string("Missing required production schema-6 process column: ")
-                + required);
+    // Every process table is present and spans its certified range exactly
+    // (RREA_HOT_TABLES owns the list), so the view never needs its own range
+    // or presence checks.
+    auto require_process_table = [&](char const* name) {
+        auto const& range = std::string(name).rfind("photon_", 0) == 0
+            ? m_photon_certified_range : m_charged_certified_range;
+        auto const it = tables.find(name);
+        if (it == tables.end() || it->second.energy_eV.empty()
+            || it->second.energy_eV.front() != range.min_eV
+            || it->second.energy_eV.back() != range.max_eV) {
+            std::ostringstream message;
+            message << "schema-6 process table '" << name
+                    << "' is missing or does not cover the certified inclusive range ["
+                    << range.min_eV << ", " << range.max_eV << "] eV";
+            throw std::runtime_error(message.str());
         }
-    }
+    };
+#define RREA_REQUIRE_PROCESS_TABLE(id, name) require_process_table(name);
+    RREA_HOT_TABLES(RREA_REQUIRE_PROCESS_TABLE)
+#undef RREA_REQUIRE_PROCESS_TABLE
     std::map<std::string, std::string> const expected_active_rates{
         {"electron_moller_secondary_cdf_air",
          "electron_hard_moller_inverse_length_air"},
@@ -1354,37 +1067,11 @@ void RreaInteractionTables::Load(std::string const& config_path)
         {"positron_brems_photon_energy_cdf_air",
          "positron_tracked_brems_inverse_length_air"},
     };
+    // Only conditional CDFs carry an active_rate_table, so this equality also
+    // requires all four of them.
     if (conditional_active_rate_tables != expected_active_rates) {
         throw std::runtime_error(
             "schema-6 conditional CDF active_rate_table mapping is missing or invalid");
-    }
-    // Both pinned option4 branches are mandatory.
-    if (electron_elastic_mfp.energy_eV.empty() || positron_elastic_mfp.energy_eV.empty()) {
-        throw std::runtime_error(
-            "Missing required RREA elastic parameter table: "
-            "{electron,positron}_elastic_mfp_air");
-    }
-    if (electron_gs_angle.energy_eV.empty() || positron_gs_angle.energy_eV.empty()) {
-        throw std::runtime_error(
-            "Missing required RREA GS angle table: "
-            "{electron,positron}_gs_angle_cdf_air");
-    }
-    if (electron_wentzel_angle.energy_eV.empty()
-        || positron_wentzel_angle.energy_eV.empty()) {
-        throw std::runtime_error(
-            "Missing required schema-6 WentzelVI angle table: "
-            "{electron,positron}_wentzel_vi_angle_cdf_air");
-    }
-    for (auto const& required : {
-             "electron_moller_secondary_cdf_air",
-             "brems_photon_energy_cdf_air",
-             "positron_hard_bhabha_secondary_cdf_air",
-         }) {
-        if (conditional_cdfs.find(required) == conditional_cdfs.end()) {
-            throw std::runtime_error(
-                std::string("Missing required schema-6 conditional CDF table: ")
-                + required);
-        }
     }
     for (char const* relative : {
              "final_state/pair_final_state_samples_air.bin.rtb",
@@ -1397,17 +1084,8 @@ void RreaInteractionTables::Load(std::string const& config_path)
     }
     pair_empirical_blocks = load_pair_empirical_blocks(
         config_dir / "final_state/pair_final_state_samples_air.bin.rtb",
-        config_dir / "final_state/pair_final_state_samples_air.index.json");
-    // Geant4-measured positron photon-energy CDF.
-    if (conditional_cdfs.find("positron_brems_photon_energy_cdf_air") == conditional_cdfs.end()) {
-        throw std::runtime_error(
-            "Missing required schema-6 CDF table: "
-            "positron_brems_photon_energy_cdf_air");
-    }
-    if (photoelectric_subshell_cdf.empty()) {
-        throw std::runtime_error(
-            "Missing required schema-6 table: photoelectric_subshell_cdf_air");
-    }
+        config_dir / "final_state/pair_final_state_samples_air.index.json",
+        m_photon_certified_range.max_eV);
 
     m_table_class = json_string_or_empty(text, "table_class");
     m_transport_model = json_string_or_empty(text, "transport_model");
@@ -1415,11 +1093,6 @@ void RreaInteractionTables::Load(std::string const& config_path)
         throw std::runtime_error(
             "schema-6 transport_model must be "
             "rrea_mc_pic_v6_geant4_10_7_4p04, got '" + m_transport_model + "'");
-    }
-    if (!json_bool_or_default(text, "photon_feedback_enabled", false)
-        || !json_bool_or_default(text, "positron_transport_enabled", false)) {
-        throw std::runtime_error(
-            "schema-6 transport configuration must explicitly enable photon feedback and positron transport");
     }
     m_hard_moller_secondary_threshold_eV =
         json_number_or_default(text, "hard_moller_secondary_threshold_eV", amrex::Real(0.0));
@@ -1438,19 +1111,16 @@ void RreaInteractionTables::Load(std::string const& config_path)
             "schema-6 transport configuration must declare a finite positive "
             "reference_density_kg_m3");
     }
-    // The transport configuration owns both cuts; the engine requires only that they are
-    // usable, never given values.  Both are flat energies -- there is no
-    // parent-dependent fraction -- so there is nothing else to validate.
-    if (!(m_hard_moller_secondary_threshold_eV > amrex::Real(0.0))
-        || !std::isfinite(static_cast<double>(m_hard_moller_secondary_threshold_eV))
-        || !(m_brems_absolute_cutoff_eV > amrex::Real(0.0))
-        || !std::isfinite(static_cast<double>(m_brems_absolute_cutoff_eV))) {
+    // The transport configuration owns both cuts.  Both are flat energies (no
+    // parent-dependent fraction), and each must lie inside its species'
+    // certified range, where every interpolation is strict.
+    if (!m_charged_certified_range.Contains(m_hard_moller_secondary_threshold_eV)
+        || !m_photon_certified_range.Contains(m_brems_absolute_cutoff_eV)) {
         throw std::runtime_error(
-            "schema-6 hard-secondary threshold and tracked-brems cutoff must be "
-            "finite and positive");
+            "schema-6 hard-secondary threshold and tracked-brems cutoff must lie "
+            "in the charged and photon certified ranges");
     }
     m_tables = std::move(tables);
-    m_moller_cdf = std::move(moller_cdf);
     m_conditional_cdfs = std::move(conditional_cdfs);
     m_photoelectric_subshell_cdf = std::move(photoelectric_subshell_cdf);
     m_electron_elastic_mfp = std::move(electron_elastic_mfp);
@@ -1470,53 +1140,6 @@ void RreaInteractionTables::Load(std::string const& config_path)
         throw std::runtime_error(
             "elastic scattering path thresholds must be finite, positive, and increasing");
     }
-    // The transport configuration owns the certified windows.  json_number_pair already
-    // rejects a non-finite, non-positive, or non-increasing pair, and
-    // require_coverage below proves the shipped CSV grids actually span what is
-    // declared -- the cross-file half of this check.
-    auto const charged_range = json_number_pair(text, "charged_energy_range_eV");
-    auto const photon_range = json_number_pair(text, "photon_energy_range_eV");
-    m_charged_certified_range = {charged_range[0], charged_range[1]};
-    m_photon_certified_range = {photon_range[0], photon_range[1]};
-        auto require_coverage = [this](
-            char const* table_name,
-            RreaCertifiedEnergyRange const& range,
-            char const* species) {
-            auto const& table = Require(table_name);
-            if (table.energy_eV.empty()
-                || table.energy_eV.front() != range.min_eV
-                || table.energy_eV.back() != range.max_eV) {
-                std::ostringstream message;
-                message << "schema-6 " << species << " table '" << table_name
-                        << "' does not cover the certified inclusive range ["
-                        << range.min_eV << ", " << range.max_eV << "] eV";
-                throw std::runtime_error(message.str());
-            }
-        };
-        for (char const* name : {
-                 "electron_collision_stopping_air",
-                 "electron_soft_radiative_stopping_air",
-                 "electron_hard_moller_inverse_length_air",
-                 "electron_tracked_brems_inverse_length_air",
-                 "electron_elastic_transport_inverse_length_air"}) {
-            require_coverage(name, m_charged_certified_range, "electron");
-        }
-        for (char const* name : {
-                 "positron_collision_stopping_air",
-                 "positron_soft_radiative_stopping_air",
-                 "positron_hard_bhabha_inverse_length_air",
-                 "positron_tracked_brems_inverse_length_air",
-                 "positron_elastic_transport_inverse_length_air",
-                 "positron_annihilation_inverse_length_air"}) {
-            require_coverage(name, m_charged_certified_range, "positron");
-        }
-        for (char const* name : {
-                 "photon_compton_inverse_length_air",
-                 "photon_photoelectric_inverse_length_air",
-                 "photon_pair_nuclear_inverse_length_air",
-                 "photon_pair_triplet_inverse_length_air"}) {
-            require_coverage(name, m_photon_certified_range, "photon");
-        }
         auto require_group_coverage = [this, &conditional_active_rate_tables](
             char const* name, RreaCertifiedEnergyRange const& range) {
             auto const it = m_conditional_cdfs.find(name);
@@ -1562,10 +1185,10 @@ void RreaInteractionTables::Load(std::string const& config_path)
                  "positron_brems_photon_energy_cdf_air"}) {
             require_group_coverage(name, m_charged_certified_range);
         }
-        auto require_elastic_coverage = [](RreaElasticMfpTable const& table) {
+        auto require_elastic_coverage = [this](RreaElasticMfpTable const& table) {
             return !table.energy_eV.empty()
-                && table.energy_eV.front() == amrex::Real(1.0e3)
-                && table.energy_eV.back() == amrex::Real(1.0e10);
+                && table.energy_eV.front() == m_charged_certified_range.min_eV
+                && table.energy_eV.back() == m_charged_certified_range.max_eV;
         };
         auto require_angle_coverage = [this](
             RreaGsAngleTable const& table,
@@ -1581,7 +1204,7 @@ void RreaInteractionTables::Load(std::string const& config_path)
         if (!require_elastic_coverage(m_electron_elastic_mfp)
             || !require_elastic_coverage(m_positron_elastic_mfp)) {
             throw std::runtime_error(
-                "schema-6 elastic parameter tables must cover 1 keV through 10 GeV");
+                "schema-6 elastic parameter tables must cover the certified charged range");
         }
         auto require_transport_anchor_consistency = [this](
             RreaElasticMfpTable const& parameters,
@@ -1618,8 +1241,8 @@ void RreaInteractionTables::Load(std::string const& config_path)
                 m_charged_certified_range.min_eV,
                 m_gs_wentzel_transition_energy_eV)) {
             throw std::runtime_error(
-                "schema-6 option4 GS angle tables must exactly cover 1 keV "
-                "through the inclusive 100 MeV transition and the certified path range");
+                "schema-6 option4 GS angle tables must exactly cover the charged "
+                "certified minimum through the GS/WentzelVI transition and the path range");
         }
         if (!require_angle_coverage(
                 m_electron_wentzel_angle,
@@ -1631,7 +1254,7 @@ void RreaInteractionTables::Load(std::string const& config_path)
                 m_charged_certified_range.max_eV)) {
             throw std::runtime_error(
                 "schema-6 option4 WentzelVI angle tables must exactly cover the "
-                "100 MeV transition through 10 GeV and the certified path range");
+                "GS/WentzelVI transition through the charged certified maximum");
         }
     if (m_photoelectric_subshell_cdf.empty()
         || m_photoelectric_subshell_cdf.front().primary_energy_eV
@@ -1639,46 +1262,7 @@ void RreaInteractionTables::Load(std::string const& config_path)
         || m_photoelectric_subshell_cdf.back().primary_energy_eV
             != m_photon_certified_range.max_eV) {
         throw std::runtime_error(
-            "schema-6 photoelectric subshell CDF must cover 1 keV through 100 GeV");
-    }
-    BuildKineticStorage();
-    // Mean energy carried off per discrete hard-Moller event, tabulated once on
-    // the hard-Moller rate grid.  ElectronHardMollerEnergyLoss turns it into a
-    // drag; doing the quadrature here keeps that accessor allocation-free in
-    // the per-particle path.
-    {
-        auto const& rate = Require("electron_hard_moller_inverse_length_air");
-        m_hard_moller_mean_secondary_eV.assign(rate.energy_eV.size(), amrex::Real(0.0));
-        int const samples = 4096;
-        for (std::size_t i = 0; i < rate.energy_eV.size(); ++i) {
-            amrex::Real const energy_eV = rate.energy_eV[i];
-            // A node with no hard-Moller rate carries no events, so a zero mean
-            // is the right answer there.  Key on the rate itself rather than on
-            // twice the secondary threshold: that 2x kinematic factor is already
-            // owned by the rate table's own onset, and restating it here differs
-            // from the CDF's bisected onset node by ULPs.
-            if (!(rate.values[i] > amrex::Real(0.0))) {
-                continue;
-            }
-            // A node that HAS rate must lie inside the CDF's tabulated range --
-            // require_group_coverage guarantees it.  Falling through to a zero
-            // mean instead would silently delete the hard-Moller drag.
-            if (m_moller_cdf.empty()
-                || energy_eV < m_moller_cdf.front().primary_energy_eV
-                || energy_eV > m_moller_cdf.back().primary_energy_eV) {
-                throw std::runtime_error(
-                    "electron_hard_moller_inverse_length_air has a positive rate "
-                    "outside the tabulated Moller secondary CDF primary range");
-            }
-            double mean = 0.0;
-            for (int s = 0; s < samples; ++s) {
-                mean += static_cast<double>(SampleMollerSecondaryEnergy(
-                    energy_eV,
-                    amrex::Real((static_cast<double>(s) + 0.5) / samples)));
-            }
-            m_hard_moller_mean_secondary_eV[i] =
-                amrex::Real(mean / static_cast<double>(samples));
-        }
+            "schema-6 photoelectric subshell CDF must cover the photon certified range");
     }
     // Explicit validation sensitivities warp the loaded tables ONCE, here, after
     // every certification check has run on the pristine data, so the
@@ -1715,24 +1299,6 @@ void RreaInteractionTables::Load(std::string const& config_path)
             mfp *= sensitivity.electron_wentzel_mfp;
         }
     }
-    // Bind the per-particle accessors to their tables once.  This is the only
-    // "table not loaded" check the hot path needs: after it, Require(RreaTable)
-    // is an array index.
-    static constexpr std::array<
-        char const*, static_cast<std::size_t>(RreaTable::Count)> hot_table_names{
-#define RREA_TABLE_NAME(id, table_name) table_name,
-        RREA_HOT_TABLES(RREA_TABLE_NAME)
-#undef RREA_TABLE_NAME
-    };
-    for (std::size_t i = 0; i < hot_table_names.size(); ++i) {
-        auto const it = m_tables.find(hot_table_names[i]);
-        if (it == m_tables.end()) {
-            throw std::runtime_error(
-                std::string("schema-6 bundle is missing the required transport table: ")
-                + hot_table_names[i]);
-        }
-        m_hot[i] = &it->second;
-    }
     m_loaded = true;
     BuildKineticStorage();
 }
@@ -1746,187 +1312,10 @@ RreaInteractionTable const& RreaInteractionTables::Require(std::string const& na
     return it->second;
 }
 
-void RreaInteractionTables::RequireSchema6SamplerEnergy(
-    char const* sampler,
-    char const* species,
-    RreaCertifiedEnergyRange const& certified_range,
-    amrex::Real energy_eV,
-    bool allow_exact_zero) const
-{
-    return View().RequireSchema6SamplerEnergy(sampler, species, certified_range, energy_eV, allow_exact_zero);
-}
-
 amrex::Real RreaInteractionTables::ProbeTableValue(
     std::string const& name, amrex::Real energy_eV) const
 {
     return Require(name).Interpolate(energy_eV);
-}
-
-RreaPhotonProcessInverseLengths RreaInteractionTables::PhotonProcessInverseLengths(
-    amrex::Real energy_eV, amrex::Real density_ratio) const
-{
-    return View().PhotonProcessInverseLengths(energy_eV, density_ratio);
-}
-
-RreaElectronTransportCoefficients RreaInteractionTables::ElectronTransportCoefficients(
-    amrex::Real energy_eV, amrex::Real density_ratio) const
-{
-    return View().ElectronTransportCoefficients(energy_eV, density_ratio);
-}
-
-RreaPositronTransportCoefficients RreaInteractionTables::PositronTransportCoefficients(
-    amrex::Real energy_eV, amrex::Real density_ratio) const
-{
-    return View().PositronTransportCoefficients(energy_eV, density_ratio);
-}
-
-bool RreaInteractionTables::MinTableValueInRange(
-    std::string const& name,
-    amrex::Real lo_eV,
-    amrex::Real hi_eV,
-    amrex::Real& min_value) const noexcept
-{
-    auto const it = m_tables.find(name);
-    if (it == m_tables.end() || it->second.energy_eV.empty() || !(lo_eV <= hi_eV)) {
-        return false;
-    }
-    auto const& table = it->second;
-    if (lo_eV < table.energy_eV.front() || hi_eV > table.energy_eV.back()) {
-        return false;
-    }
-    amrex::Real const lo = lo_eV;
-    amrex::Real const hi = hi_eV;
-    amrex::Real best = std::min(table.Interpolate(lo), table.Interpolate(hi));
-    for (std::size_t i = 0; i < table.energy_eV.size(); ++i) {
-        if (table.energy_eV[i] >= lo && table.energy_eV[i] <= hi) {
-            best = std::min(best, table.values[i]);
-        }
-    }
-    min_value = best;
-    return true;
-}
-
-amrex::Real RreaInteractionTables::ElectronCollisionLoss(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    return View().ElectronCollisionLoss(energy_eV, density_ratio);
-}
-
-amrex::Real RreaInteractionTables::ElectronHardMollerMeanFreePath(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    return View().ElectronHardMollerMeanFreePath(energy_eV, density_ratio);
-}
-
-amrex::Real RreaInteractionTables::ElectronHardMollerEnergyLoss(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    return View().ElectronHardMollerEnergyLoss(energy_eV, density_ratio);
-}
-
-amrex::Real RreaInteractionTables::ElectronElasticTransportMeanFreePath(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    return View().ElectronElasticTransportMeanFreePath(energy_eV, density_ratio);
-}
-
-// --- GS / Wentzel elastic runtime accessors ----------------------------------
-
-amrex::Real RreaInteractionTables::ElasticMeanFreePath(
-    bool is_positron, amrex::Real energy_eV, amrex::Real density_ratio) const
-{
-    return View().ElasticMeanFreePath(is_positron, energy_eV, density_ratio);
-}
-
-amrex::Real RreaInteractionTables::ScreeningEta(bool is_positron, amrex::Real energy_eV) const
-{
-    return View().ScreeningEta(is_positron, energy_eV);
-}
-
-amrex::Real RreaInteractionTables::SampleGsCosTheta(
-    bool is_positron, amrex::Real energy_eV, amrex::Real path_n, amrex::Real cdf_u) const
-{
-    return View().SampleGsCosTheta(is_positron, energy_eV, path_n, cdf_u);
-}
-
-amrex::Real RreaInteractionTables::SampleSingleElasticCosTheta(
-    bool is_positron, amrex::Real energy_eV, amrex::Real cdf_u) const
-{
-    return View().SampleSingleElasticCosTheta(is_positron, energy_eV, cdf_u);
-}
-
-amrex::Real RreaInteractionTables::SamplePositronBremsstrahlungPhotonEnergy(
-    amrex::Real primary_energy_eV, amrex::Real cdf_u) const
-{
-    return View().SamplePositronBremsstrahlungPhotonEnergy(primary_energy_eV, cdf_u);
-}
-
-amrex::Real RreaInteractionTables::SampleMollerSecondaryEnergy(
-    amrex::Real primary_energy_eV,
-    amrex::Real cdf_u) const
-{
-    return View().SampleMollerSecondaryEnergy(primary_energy_eV, cdf_u);
-}
-
-amrex::Real RreaInteractionTables::ElectronSoftRadiativeDrag(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    return View().ElectronSoftRadiativeDrag(energy_eV, density_ratio);
-}
-
-amrex::Real RreaInteractionTables::ElectronBremsstrahlungMeanFreePath(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    return View().ElectronBremsstrahlungMeanFreePath(energy_eV, density_ratio);
-}
-
-amrex::Real RreaInteractionTables::ElectronTrackedBremsEnergyLoss(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    return View().ElectronTrackedBremsEnergyLoss(energy_eV, density_ratio);
-}
-
-amrex::Real RreaInteractionTables::SampleBremsstrahlungPhotonEnergy(
-    amrex::Real primary_energy_eV,
-    amrex::Real cdf_u) const
-{
-    return View().SampleBremsstrahlungPhotonEnergy(primary_energy_eV, cdf_u);
-}
-
-amrex::Real RreaInteractionTables::SampleBremsstrahlungCosTheta(
-    amrex::Real primary_energy_eV,
-    amrex::Real cdf_u) const
-{
-    return View().SampleBremsstrahlungCosTheta(primary_energy_eV, cdf_u);
-}
-
-amrex::Real RreaInteractionTables::PhotonFeedbackMeanFreePath(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    return View().PhotonFeedbackMeanFreePath(energy_eV, density_ratio);
-}
-
-RreaPhotonChannel RreaInteractionTables::SamplePhotonChannel(
-    amrex::Real energy_eV,
-    amrex::Real cdf_u) const
-{
-    return View().SamplePhotonChannel(energy_eV, cdf_u);
-}
-
-RreaComptonFinalState RreaInteractionTables::SampleComptonKleinNishinaFinalState(
-    amrex::Real primary_energy_eV,
-    amrex::Real draw_mu,
-    amrex::Real draw_accept) const
-{
-    return View().SampleComptonKleinNishinaFinalState(primary_energy_eV, draw_mu, draw_accept);
 }
 
 RreaPhotoelectricFinalState RreaInteractionTables::SamplePhotoelectricFinalState(
@@ -1939,95 +1328,10 @@ RreaPhotoelectricFinalState RreaInteractionTables::SamplePhotoelectricFinalState
             value.element_Z,row.element_symbol,row.shell_id};
 }
 
-amrex::Real RreaInteractionTables::PhotoelectricElectronEnergy(
-    amrex::Real photon_energy_eV) const
-{
-    return View().PhotoelectricElectronEnergy(photon_energy_eV);
-}
-
-amrex::Real RreaInteractionTables::SamplePhotoelectronCosTheta(
-    amrex::Real photoelectron_energy_eV,
-    amrex::Real draw_polar) const
-{
-    return View().SamplePhotoelectronCosTheta(photoelectron_energy_eV, draw_polar);
-}
-
-RreaPairFinalState RreaInteractionTables::SamplePairFinalState(
-    amrex::Real photon_energy_eV,
-    RreaPhotonChannel channel,
-    amrex::Real draw_invariant,
-    amrex::Real draw_pair_polar,
-    amrex::Real draw_pair_azimuth,
-    amrex::Real draw_lepton_polar,
-    amrex::Real draw_lepton_azimuth) const
-{
-    return View().SamplePairFinalState(photon_energy_eV, channel, draw_invariant, draw_pair_polar, draw_pair_azimuth, draw_lepton_polar, draw_lepton_azimuth);
-}
-
-amrex::Real RreaInteractionTables::PositronCollisionLoss(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    return View().PositronCollisionLoss(energy_eV, density_ratio);
-}
-
-amrex::Real RreaInteractionTables::PositronSoftRadiativeDrag(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    return View().PositronSoftRadiativeDrag(energy_eV, density_ratio);
-}
-
-amrex::Real RreaInteractionTables::PositronBremsstrahlungMeanFreePath(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    return View().PositronBremsstrahlungMeanFreePath(energy_eV, density_ratio);
-}
-
-amrex::Real RreaInteractionTables::PositronHardBhabhaMeanFreePath(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    return View().PositronHardBhabhaMeanFreePath(energy_eV, density_ratio);
-}
-
-amrex::Real RreaInteractionTables::SamplePositronBhabhaSecondaryEnergy(
-    amrex::Real primary_energy_eV,
-    amrex::Real cdf_u) const
-{
-    return View().SamplePositronBhabhaSecondaryEnergy(primary_energy_eV, cdf_u);
-}
-
-amrex::Real RreaInteractionTables::PositronAnnihilationMeanFreePath(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    return View().PositronAnnihilationMeanFreePath(energy_eV, density_ratio);
-}
-
-RreaPositronAnnihilationFinalState RreaInteractionTables::SamplePositronAnnihilationFinalState(
-    amrex::Real positron_kinetic_energy_eV,
-    amrex::Real draw_energy,
-    amrex::Real draw_azimuth) const
-{
-    return View().SamplePositronAnnihilationFinalState(positron_kinetic_energy_eV, draw_energy, draw_azimuth);
-}
-
-amrex::Real RreaInteractionTables::PositronElasticTransportMeanFreePath(
-    amrex::Real energy_eV,
-    amrex::Real density_ratio) const
-{
-    return View().PositronElasticTransportMeanFreePath(energy_eV, density_ratio);
-}
-
 LowEnergyElectronClosure LowEnergyElectronClosure::Load(
     std::string const& table_path)
 {
     LowEnergyElectronClosure closure;
-    closure.m_model_id = "dry_air_swarm_hybrid_v3_flux_attachment_diffusion";
-    closure.m_interpolation_id =
-        "piecewise_log_linear_positive_with_nonnegative_onset";
 
     constexpr char const* expected_header =
         "en_td,flux_drift_velocity_m_per_s,"
@@ -2185,7 +1489,6 @@ RreaElectronClosureCoefficients LowEnergyElectronClosure::EvaluateHost(
     return out;
 }
 
-
 void RreaInteractionTables::BuildKineticStorage()
 {
     m_kinetic_storage=RreaInteractionTableStorage{};
@@ -2200,44 +1503,28 @@ void RreaInteractionTables::BuildKineticStorage()
     v.m_gs_isotropic_above_n=m_gs_isotropic_above_n;
     v.m_gs_wentzel_transition_energy_eV=m_gs_wentzel_transition_energy_eV;
     v.m_debug=DebugTransportSensitivityOptions();
-    v.m_hard_moller_mean_secondary_eV=s.Keep(m_hard_moller_mean_secondary_eV);
     std::size_t hot_index=0;
-#define RREA_BUILD_VIEW(id,name) v.m_hot[hot_index++] = s.KeepTable(Require(name));
+#define RREA_BUILD_VIEW(id,name) { auto const& t=Require(name); v.m_hot[hot_index++]={t.mode,s.Keep(t.energy_eV),s.Keep(t.values),s.Keep(t.log_energy),s.Keep(t.log_values)}; }
     RREA_HOT_TABLES(RREA_BUILD_VIEW)
 #undef RREA_BUILD_VIEW
-    s.moller.reserve(m_moller_cdf.size());
-    for(auto const& g:m_moller_cdf) s.moller.push_back({g.primary_energy_eV,s.Keep(g.cdf_u),s.Keep(g.secondary_energy_eV)});
-    v.m_moller_cdf={s.moller.data(),s.moller.size()};
-    if(auto it=m_conditional_cdfs.find("brems_photon_energy_cdf_air");it!=m_conditional_cdfs.end()) {
-        for(auto const& g:it->second) s.conditional[0].push_back({g.primary_energy_eV,s.Keep(g.cdf_u),s.Keep(g.values)});
+    // Slot order is RreaConditionalCdf.
+    char const* const conditional_names[] = {
+        "brems_photon_energy_cdf_air", "positron_brems_photon_energy_cdf_air",
+        "positron_hard_bhabha_secondary_cdf_air", "electron_moller_secondary_cdf_air"};
+    for (std::size_t slot = 0; slot < s.conditional.size(); ++slot) {
+        if (auto it = m_conditional_cdfs.find(conditional_names[slot]); it != m_conditional_cdfs.end()) {
+            for (auto const& g : it->second) {
+                s.conditional[slot].push_back({g.primary_energy_eV, s.Keep(g.cdf_u), s.Keep(g.values)});
+            }
+        }
+        v.m_conditional_cdfs[slot] = {s.conditional[slot].data(), s.conditional[slot].size()};
     }
-    v.m_conditional_cdfs[0]={s.conditional[0].data(),s.conditional[0].size()};
-    if(auto it=m_conditional_cdfs.find("positron_brems_photon_energy_cdf_air");it!=m_conditional_cdfs.end()) {
-        for(auto const& g:it->second) s.conditional[1].push_back({g.primary_energy_eV,s.Keep(g.cdf_u),s.Keep(g.values)});
-    }
-    v.m_conditional_cdfs[1]={s.conditional[1].data(),s.conditional[1].size()};
-    if(auto it=m_conditional_cdfs.find("positron_hard_bhabha_secondary_cdf_air");it!=m_conditional_cdfs.end()) {
-        for(auto const& g:it->second) s.conditional[2].push_back({g.primary_energy_eV,s.Keep(g.cdf_u),s.Keep(g.values)});
-    }
-    v.m_conditional_cdfs[2]={s.conditional[2].data(),s.conditional[2].size()};
-    v.m_electron_elastic_mfp={s.Keep(m_electron_elastic_mfp.energy_eV),s.Keep(m_electron_elastic_mfp.elastic_mfp_m_stp),s.Keep(m_electron_elastic_mfp.screening_eta),s.Keep(m_electron_elastic_mfp.transport_mfp_m_stp)};
-    v.m_positron_elastic_mfp={s.Keep(m_positron_elastic_mfp.energy_eV),s.Keep(m_positron_elastic_mfp.elastic_mfp_m_stp),s.Keep(m_positron_elastic_mfp.screening_eta),s.Keep(m_positron_elastic_mfp.transport_mfp_m_stp)};
-    auto keep_logs = [&](amrex::Vector<amrex::Real> values) {
-        for (auto& value : values) value = std::log(value);
-        return s.Keep(values);
-    };
-    auto angle_view = [&](RreaGsAngleTable const& table) {
-        amrex::Vector<amrex::Real> log_ratios(table.cdf_u.size(), 0.0);
-        for (std::size_t i = 1; i + 1 < log_ratios.size(); ++i)
-            log_ratios[i] = std::log(table.cdf_u[i+1] / table.cdf_u[i]);
-        return RreaGsAngleTableView{s.Keep(table.energy_eV), s.Keep(table.path_n),
-            s.Keep(table.cdf_u), keep_logs(table.one_minus_cos),
-            keep_logs(table.energy_eV), keep_logs(table.path_n), s.Keep(log_ratios)};
-    };
-    v.m_electron_gs_angle = angle_view(m_electron_gs_angle);
-    v.m_positron_gs_angle = angle_view(m_positron_gs_angle);
-    v.m_electron_wentzel_angle = angle_view(m_electron_wentzel_angle);
-    v.m_positron_wentzel_angle = angle_view(m_positron_wentzel_angle);
+    v.m_electron_elastic_mfp={s.Keep(m_electron_elastic_mfp.energy_eV),s.Keep(m_electron_elastic_mfp.elastic_mfp_m_stp),s.Keep(m_electron_elastic_mfp.screening_eta)};
+    v.m_positron_elastic_mfp={s.Keep(m_positron_elastic_mfp.energy_eV),s.Keep(m_positron_elastic_mfp.elastic_mfp_m_stp),s.Keep(m_positron_elastic_mfp.screening_eta)};
+    v.m_electron_gs_angle={s.Keep(m_electron_gs_angle.energy_eV),s.Keep(m_electron_gs_angle.path_n),s.Keep(m_electron_gs_angle.cdf_u),s.Keep(m_electron_gs_angle.one_minus_cos)};
+    v.m_positron_gs_angle={s.Keep(m_positron_gs_angle.energy_eV),s.Keep(m_positron_gs_angle.path_n),s.Keep(m_positron_gs_angle.cdf_u),s.Keep(m_positron_gs_angle.one_minus_cos)};
+    v.m_electron_wentzel_angle={s.Keep(m_electron_wentzel_angle.energy_eV),s.Keep(m_electron_wentzel_angle.path_n),s.Keep(m_electron_wentzel_angle.cdf_u),s.Keep(m_electron_wentzel_angle.one_minus_cos)};
+    v.m_positron_wentzel_angle={s.Keep(m_positron_wentzel_angle.energy_eV),s.Keep(m_positron_wentzel_angle.path_n),s.Keep(m_positron_wentzel_angle.cdf_u),s.Keep(m_positron_wentzel_angle.one_minus_cos)};
     for(auto const& g:m_photoelectric_subshell_cdf) {
         s.photo_rows.emplace_back(); auto& rows=s.photo_rows.back();
         for(auto const& r:g.rows) rows.push_back({r.cdf_u,r.subshell_probability,r.element_Z,r.binding_energy_eV,r.relaxation_energy_eV});

@@ -87,8 +87,8 @@ using rrea::smoke::require;
 void exercise_proper_velocity_conversion()
 {
     using rrea::RreaElectronProperVelocityFromKineticEv;
-    constexpr double rest_eV = 510998.95;
-    constexpr double c = 299792458.0;
+    constexpr double rest_eV = rrea::me_c2_eV;
+    constexpr double c = rrea::c_m_per_s;
     require(
         RreaElectronProperVelocityFromKineticEv(rest_eV / 4.0) == 0.75 * c,
         "u(rest/4) must be exactly 3c/4");
@@ -121,7 +121,7 @@ void exercise_seed_momentum_dispatch()
 {
     using rrea::RreaNormalizeSeedMomentum;
     using rrea::RreaSeedDirectionHintMaxMPerS;
-    constexpr double c = 299792458.0;
+    constexpr double c = rrea::c_m_per_s;
     double const u_1mev =
         rrea::RreaElectronProperVelocityFromKineticEv(1.0e6);
     // Direction hint (production path): magnitude replaced, direction
@@ -184,8 +184,8 @@ int main()
         exercise_seed_event_window();
         auto const path = std::filesystem::temp_directory_path()
             / "rrea_seed_schedule_smoke.csv";
-        constexpr double rest_eV = 510998.95;
-        constexpr double c = 299792458.0;
+        constexpr double rest_eV = rrea::me_c2_eV;
+        constexpr double c = rrea::c_m_per_s;
         double const proper_1MeV = c * std::sqrt(
             std::pow(1.0 + 1.0e6 / rest_eV, 2) - 1.0);
         write_file(

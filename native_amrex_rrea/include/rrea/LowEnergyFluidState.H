@@ -14,6 +14,21 @@
 #include <memory>
 #include <string>
 
+// The model is axisymmetric RZ only; there are no 1D or 3D code paths.
+static_assert(AMREX_SPACEDIM == 2, "RREA requires the 2D (RZ) AMReX build");
+
+// Low-energy carrier fluid on the RZ mesh: electrons n_e, positive ions n_+
+// and negative ions n_- (m^-3), per material step
+//   dn_e/dt = S_e - nu_att n_e - a_ei n_e n_+ + nu_det n_- - div(G_e)
+//   dn_+/dt = S_+ - a_ei n_e n_+ - a_ii n_+ n_-            - div(G_+)
+//   dn_-/dt = nu_att n_e - a_ii n_+ n_- - nu_det n_-        - div(G_-)
+// with sources S from the kinetic events, drift fluxes G = q mu E n (plus
+// electron diffusion) and conductivity sigma = e sum mu n.  Reactions are
+// integrated exactly per channel (LowEnergyFluidState.cpp); transport is
+// donor-upwind finite volume with a positivity limiter
+// (LowEnergyFluidFaceTransport.cpp).  Coefficients are constants or the
+// en_table closure (RreaElectronClosure.H; sources in the architecture guide).
+
 namespace rrea {
 
 class LowEnergyElectronClosure;
@@ -22,10 +37,8 @@ class LowEnergyElectronClosure;
 // and the face-flux drift:
 //   "reduced_stp_density_scaled":  mu = mu_reduced / max(n/n_L, floor)
 //   "absolute" (anything else):    mu = mu_absolute
-// A REDUCED mobility is defined at Loschmidt (dry air, 0 C, 1 atm), so the
-// density_ratio argument must be the Loschmidt-relative one
-// (RreaWarpXCoupling::MobilityDensityRatioAtZ), never the transport ratio the
-// Monte Carlo uses -- they differ by 7 percent.  The floor bounds the drift
+// density_ratio is the Loschmidt-relative ratio
+// (RreaWarpXCoupling::MobilityDensityRatio).  The floor bounds the drift
 // speed where the profile density goes to zero.  Resolve once per call,
 // outside the innermost loops.
 struct MobilityLaw {
@@ -184,40 +197,18 @@ struct LowEnergyCarrierDriftDiagnostics {
     double min_outflow_scale = 1.0;
     double limited_outflow_fraction = 0.0;
     double limited_electron_number_fraction = 0.0;
-    double positive_ion_center_r_m = 0.0;
-    double positive_ion_center_z_m = 0.0;
-    double positive_ion_initial_center_z_m = 0.0;
-    double positive_ion_drift_z_m = 0.0;
-    double negative_ion_center_r_m = 0.0;
-    double negative_ion_center_z_m = 0.0;
-    double density_ratio_at_positive_ion_center = 1.0;
-    double mu_pos_at_positive_ion_center_m2_per_vs = 0.0;
 };
 
 // A density below this value is transported as vacuum, but remains stored in
 // the conservative carrier and charge state.  Even if the entire canonical
-// 10-km-radius by 7-km domain were filled at this density, it would contain
-// only 2.2e-18 carriers.  This is a numerical representation rule, not a
+// 10 km x 10 km domain were filled at this density, it would contain
+// only 3.1e-18 carriers.  This is a numerical representation rule, not a
 // configurable physical model parameter.
 inline constexpr double carrier_transport_vacuum_density_m3 = 1.0e-30;
 
 struct LowEnergyFaceTransportDiagnostics {
     double max_face_conductivity_siemens_per_m = 0.0;
     double max_explicit_diffusion_number = 0.0;
-};
-
-// Optional audit of independently written nodal-face copies immediately
-// before OverrideSync. Production leaves this disabled; decomposition tests
-// use it to prove that synchronization is canonicalization, not a hidden
-// physics selection between disagreeing copies.
-struct LowEnergyFaceSyncDiagnostics {
-    double max_pre_sync_duplicate_difference = 0.0;
-};
-
-struct LowEnergyFluidHistoricalState {
-    LowEnergyCarrierDriftDiagnostics last_carrier_drift;
-    bool positive_ion_initial_center_set = false;
-    double positive_ion_initial_center_z_m = 0.0;
 };
 
 class LowEnergyFluidState {
@@ -232,18 +223,14 @@ public:
     amrex::MultiFab& NegativeIonDensity() noexcept { return *m_n_neg; }
     amrex::MultiFab& LowElectronSourceRate() noexcept { return *m_s_low_electron; }
     amrex::MultiFab& PositiveIonSourceRate() noexcept { return *m_s_positive_ion; }
-    amrex::MultiFab& DirectNegativeIonSourceRate() noexcept { return *m_s_direct_negative_ion; }
     amrex::MultiFab& Conductivity() noexcept { return *m_sigma; }
-    amrex::MultiFab& MaxwellTime() noexcept { return *m_tau_m; }
     amrex::MultiFab& FluidChargeDensity() noexcept { return *m_rho_fluid; }
     amrex::MultiFab const& LowElectronDensity() const noexcept { return *m_ne_low; }
     amrex::MultiFab const& PositiveIonDensity() const noexcept { return *m_n_pos; }
     amrex::MultiFab const& NegativeIonDensity() const noexcept { return *m_n_neg; }
     amrex::MultiFab const& LowElectronSourceRate() const noexcept { return *m_s_low_electron; }
     amrex::MultiFab const& PositiveIonSourceRate() const noexcept { return *m_s_positive_ion; }
-    amrex::MultiFab const& DirectNegativeIonSourceRate() const noexcept { return *m_s_direct_negative_ion; }
     amrex::MultiFab const& Conductivity() const noexcept { return *m_sigma; }
-    amrex::MultiFab const& MaxwellTime() const noexcept { return *m_tau_m; }
     amrex::MultiFab const& FluidChargeDensity() const noexcept { return *m_rho_fluid; }
 
     void SetVal(double value);
@@ -256,6 +243,7 @@ public:
     void UpdateFromIonizationSource(
         double dt,
         LowEnergyFluidConfig const& config,
+        amrex::MultiFab const* density_ratio = nullptr,
         amrex::MultiFab const* attachment_frequency_cell = nullptr,
         bool clear_sources = true);
     // Spectral-rate bound for the local reaction Jacobian,
@@ -270,10 +258,6 @@ public:
     // ComputeFluidChargeDensity once before the next chemistry/production
     // advance.  Chemistry and drift then update charge from their exact
     // source/current balance instead of reconstructing a near-cancellation.
-    // collect_center_diagnostics gates the
-    // post-drift center-of-mass sweep (a pure-diagnostic full-mesh pass with
-    // global reductions, consumed only by the reduced CSV on diag steps).
-    // The initial-center latch runs until it captures the first-step value.
     // Freeze the post-chemistry state used by the explicit conservative
     // carrier flux and its identical Maxwell current.
     void PrepareExplicitCarrierTransport(
@@ -307,10 +291,8 @@ public:
         amrex::Geometry const& geom,
         amrex::Array<amrex::MultiFab*, AMREX_SPACEDIM> const& face_number_flux,
         LowEnergyFluidConfig const& config,
-        amrex::MultiFab const* density_ratio = nullptr,
-        bool collect_center_diagnostics = true,
-        LowEnergyFaceSyncDiagnostics* face_sync_diagnostics = nullptr);
-    // Cell sigma/tau_m stay diagnostic.  The en_table_flux_v1 model passes the
+        amrex::MultiFab const* density_ratio = nullptr);
+    // Cell sigma stays diagnostic.  The en_table_flux_v1 model passes the
     // same evaluated cell mobility here as the face flux uses.
     void ComputeConductivity(
         LowEnergyFluidConfig const& config,
@@ -325,42 +307,24 @@ public:
     {
         return m_last_reaction_charge_residual;
     }
-    [[nodiscard]] LowEnergyFluidHistoricalState SnapshotHistoricalState() const noexcept
-    {
-        return LowEnergyFluidHistoricalState{
-            m_last_carrier_drift,
-            m_positive_ion_initial_center_set,
-            m_positive_ion_initial_center_z_m};
-    }
-    void RestoreHistoricalState(LowEnergyFluidHistoricalState const& state) noexcept
-    {
-        m_last_carrier_drift = state.last_carrier_drift;
-        m_positive_ion_initial_center_set = state.positive_ion_initial_center_set;
-        m_positive_ion_initial_center_z_m = state.positive_ion_initial_center_z_m;
-    }
 
 private:
     static void ValidateCarrierTransportConfig(
         LowEnergyFluidConfig const& config,
         bool require_drift_cfl);
-    void CollectCarrierDriftCenterDiagnostics(
-        amrex::Geometry const& geom,
-        LowEnergyFluidConfig const& config,
-        amrex::MultiFab const* density_ratio,
-        bool collect_center_diagnostics);
     std::unique_ptr<amrex::MultiFab> m_ne_low;
     std::unique_ptr<amrex::MultiFab> m_n_pos;
     std::unique_ptr<amrex::MultiFab> m_n_neg;
     std::unique_ptr<amrex::MultiFab> m_s_low_electron;
     std::unique_ptr<amrex::MultiFab> m_s_positive_ion;
-    std::unique_ptr<amrex::MultiFab> m_s_direct_negative_ion;
     std::unique_ptr<amrex::MultiFab> m_sigma;
-    std::unique_ptr<amrex::MultiFab> m_tau_m;
     std::unique_ptr<amrex::MultiFab> m_rho_fluid;
+    // Cell scratch for the reaction charge audit and MaxReactionFrequency's
+    // rate field; the authoritative conservative rho field is never
+    // overwritten.
+    std::unique_ptr<amrex::MultiFab> m_charge_residual;
     LowEnergyCarrierDriftDiagnostics m_last_carrier_drift;
     double m_last_reaction_charge_residual = 0.0;
-    bool m_positive_ion_initial_center_set = false;
-    double m_positive_ion_initial_center_z_m = 0.0;
     // Frozen post-chemistry state for one explicit face-transport update.
     std::unique_ptr<amrex::MultiFab> m_transport_old_pos;
     std::unique_ptr<amrex::MultiFab> m_transport_old_neg;

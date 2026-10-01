@@ -5,7 +5,7 @@
 
 #include "RreaCouplingDetail.H"
 
-#include "rrea/RreaFieldGatherStencil.H"
+#include "rrea/RreaFieldGatherScalar.H"
 #include "rrea/RreaFieldInitializer.H"
 
 #include <AMReX_MFIter.H>
@@ -36,15 +36,7 @@ void RreaWarpXCoupling::MaybeWriteCdPlaneFlux(
     if (!m_cd_plane_flux.Due(step, time_s, force)) {
         return;
     }
-#if (AMREX_SPACEDIM < 2)
-    amrex::Abort("RREA C&D plane diagnostics require an RZ build");
-#else
-    if (m_level_bindings.size() != 1U
-        || m_level_bindings.front().efield_z == nullptr) {
-        amrex::Abort(
-            "RREA C&D plane diagnostics require one initialized cell-centered field level");
-    }
-    auto const& binding = m_level_bindings.front();
+    auto const& binding = m_level;
     auto const& geom = binding.geom;
     auto const& ez = *binding.efield_z;
     auto const& planes = m_cd_plane_flux.PlaneZ();
@@ -75,15 +67,10 @@ void RreaWarpXCoupling::MaybeWriteCdPlaneFlux(
         auto const arr = ez.const_array(mfi);
         int const i_begin = std::max(radial_lo, box.smallEnd(0));
         int const i_end = std::min(radial_hi, box.bigEnd(0));
-#if (AMREX_SPACEDIM == 3)
-        int const k_begin = box.smallEnd(2);
-        int const k_end = box.bigEnd(2);
-#else
         // Array4 retains a k index in an RZ/2-D build, but IntVect/Box does
         // not have a third spatial component.  The sole logical plane is k=0.
         int constexpr k_begin = 0;
         int constexpr k_end = 0;
-#endif
         for (std::size_t p = 0; p < plane_count; ++p) {
             auto const sample_row = [&](int j, amrex::Real coefficient) {
                 if (!(coefficient > amrex::Real(0.0))
@@ -203,7 +190,6 @@ void RreaWarpXCoupling::MaybeWriteCdPlaneFlux(
         }
     }
     m_cd_plane_flux.MarkWritten(step, time_s);
-#endif
 }
 
 }  // namespace rrea::warpx

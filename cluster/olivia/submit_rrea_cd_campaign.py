@@ -4,14 +4,13 @@
 This file is orchestration only.  Every case invokes the one canonical
 ``slurm_rrea_profiled_video_capture.sbatch`` launcher; it never constructs a
 WarpX command or implements a second simulation path.  Planning is the default
-and has no cluster side effects. Submission uses ``--submit`` and performs the
-required quota checks first.
+and has no cluster side effects; ``--submit`` submits it (check
+``olivia.py quota`` first).
 """
 
 from __future__ import annotations
 
 import argparse
-import functools
 import json
 import math
 import os
@@ -44,25 +43,10 @@ from rrea_cd_physics import (  # noqa: E402
     CD_ESCALATED_SEED_COUNT,
     CD_INITIAL_SEED_COUNT,
     CD_GLOBAL_OMP_THREADS, CD_OLIVIA_CPUS_PER_RANK, CD_OLIVIA_MPI_RANKS,
-    CD_POISSON_MAX_BOTTOM_ITERATIONS,
-    CD_PRODUCTION_TAPER_GEOMETRY,
     CD_RESOURCE_LIMITED_E0_KV_PER_M,
-    cd_population_ceilings,
     cd_seed_design,
-    cd_transport_rng_seed,
 )
-from rrea_run_support import (  # noqa: E402
-    CAPTURE_DEFAULTS,
-    DEFAULT_POPULATION_CONTROL_INTERVAL,
-)
-from rrea_profiled_atmosphere import (  # noqa: E402
-    DEFAULT_DENSITY_PROFILE,
-    DEFAULT_FIELD_PROFILE,
-    coleman_dwyer_profile_reference,
-    load_density_ratio_profile,
-    load_field_profile,
-    load_threshold_profile,
-)
+from rrea_profiled_atmosphere import write_json  # noqa: E402
 
 CANONICAL_SBATCH = ROOT / "cluster/olivia/slurm_rrea_profiled_video_capture.sbatch"
 DEFAULT_REMOTE_ROOT = Path(
@@ -80,12 +64,6 @@ STAGE_DEFAULT_COHORT = {
     "e0-scan": CD_COHORT_CONFIRMATORY_100K,
     "stats-escalation": CD_COHORT_CONFIRMATORY_200K,
 }
-STAGE_ALLOWED_COHORTS = {
-    "dt-matrix": frozenset({CD_COHORT_ENGINEERING}),
-    "e0-scan": frozenset({CD_COHORT_CONFIRMATORY_100K}),
-    "stats-escalation": frozenset({CD_COHORT_CONFIRMATORY_200K}),
-}
-LOCAL_TRANSPORT_CONFIG = ROOT / "rrea_transport_tables/schema6/production/transport_physics.json"
 
 
 @dataclass(frozen=True)
@@ -103,10 +81,6 @@ class CampaignCase:
     dt_ns: float
     realization_id: int
     seed_count: int
-    domain_radius_m: float = CD_PRODUCTION_TAPER_GEOMETRY[0]
-    n_cell_r: int = CD_PRODUCTION_TAPER_GEOMETRY[1]
-    field_taper_r_start_m: float | None = CD_PRODUCTION_TAPER_GEOMETRY[2]
-    field_taper_r_end_m: float | None = CD_PRODUCTION_TAPER_GEOMETRY[3]
     restart_checkpoint: str | None = None
     output_case_id: str | None = None
     seed_escalation_reason: str | None = None
@@ -164,11 +138,6 @@ def _execution_inputs_from_args(
     warpx_exe = _resolve_existing_remote_file(args.warpx_exe, option="--warpx-exe")
     transport_config = _resolve_existing_remote_file(
         args.transport_config, option="--transport-config")
-    if not LOCAL_TRANSPORT_CONFIG.is_file():
-        raise ValueError(f"schema-6 transport configuration is missing: {LOCAL_TRANSPORT_CONFIG}")
-    load_field_profile(DEFAULT_FIELD_PROFILE)
-    load_density_ratio_profile(DEFAULT_DENSITY_PROFILE)
-    load_threshold_profile(DEFAULT_DENSITY_PROFILE)
     return CampaignExecutionInputs(
         repo_root=repo_root,
         warpx_exe=warpx_exe,
@@ -206,10 +175,6 @@ def _case(
     dt_ns: float,
     realization_id: int,
     seed_count: int = CD_INITIAL_SEED_COUNT,
-    domain_radius_m: float = CD_PRODUCTION_TAPER_GEOMETRY[0],
-    n_cell_r: int = CD_PRODUCTION_TAPER_GEOMETRY[1],
-    field_taper_r_start_m: float | None = CD_PRODUCTION_TAPER_GEOMETRY[2],
-    field_taper_r_end_m: float | None = CD_PRODUCTION_TAPER_GEOMETRY[3],
     restart_checkpoint: str | None = None,
     output_case_id: str | None = None,
     seed_escalation_reason: str | None = None,
@@ -222,43 +187,30 @@ def _case(
         "stats-escalation": "stats",
         "restart-resume": "restart",
     }[stage]
-    source_tag = "cd"
-    geometry_tag = f"_r{_number_label(domain_radius_m)}" + (
-        f"_taper{_number_label(field_taper_r_start_m)}to{_number_label(field_taper_r_end_m)}"
-        if field_taper_r_start_m is not None
-        else ""
-    )
     case_id = (
-        f"{prefix}_{source_tag}_e{_number_label(e0_kv_per_m)}_"
-        f"dt{_number_label(dt_ns)}ns{geometry_tag}_"
+        f"{prefix}_cd_e{_number_label(e0_kv_per_m)}_"
+        f"dt{_number_label(dt_ns)}ns_"
         f"seed{seed_count}_"
         f"r{realization_id:02d}"
     )
-    case = CampaignCase(
+    return CampaignCase(
         case_id=case_id,
         stage=stage,
         e0_kv_per_m=e0_kv_per_m,
         dt_ns=dt_ns,
         realization_id=realization_id,
         seed_count=seed_count,
-        domain_radius_m=domain_radius_m,
-        n_cell_r=n_cell_r,
-        field_taper_r_start_m=field_taper_r_start_m,
-        field_taper_r_end_m=field_taper_r_end_m,
         restart_checkpoint=restart_checkpoint,
         output_case_id=output_case_id,
         seed_escalation_reason=seed_escalation_reason,
         scratch_out=scratch_out,
         attempt_history=attempt_history,
     )
-    return case
 
 
 def build_cases(
     stage: str,
     *,
-    realization_ids: tuple[int, ...] | None = None,
-    cohort: str | None = None,
     accepted_dt_ns: float | None = None,
     dt_rungs_ns: tuple[float, ...] | None = None,
     target_e0_kv_per_m: float | None = None,
@@ -267,23 +219,8 @@ def build_cases(
     """Return one explicit campaign stage; this function never submits it."""
     if stage not in STAGE_DEFAULT_COHORT:
         raise ValueError(f"unknown campaign stage {stage!r}")
-    selected_cohort = cohort or STAGE_DEFAULT_COHORT[stage]
-    if selected_cohort not in COHORT_REALIZATION_IDS:
-        raise ValueError(f"unknown campaign cohort {selected_cohort!r}")
-    if selected_cohort not in STAGE_ALLOWED_COHORTS[stage]:
-        allowed = ", ".join(sorted(STAGE_ALLOWED_COHORTS[stage]))
-        raise ValueError(
-            f"{stage} does not permit cohort {selected_cohort!r}; allowed cohort(s): {allowed}"
-        )
-    cohort_ids = COHORT_REALIZATION_IDS[selected_cohort]
-    if realization_ids is None:
-        realization_ids = cohort_ids
-    if not realization_ids or len(set(realization_ids)) != len(realization_ids):
-        raise ValueError("realization ids must be a non-empty unique sequence")
-    if not set(realization_ids).issubset(cohort_ids):
-        raise ValueError(
-            f"realization ids for {selected_cohort} must be selected from {list(cohort_ids)}"
-        )
+    selected_cohort = STAGE_DEFAULT_COHORT[stage]
+    realization_ids = COHORT_REALIZATION_IDS[selected_cohort]
     seed_count = (
         CD_ESCALATED_SEED_COUNT
         if selected_cohort == CD_COHORT_CONFIRMATORY_200K
@@ -339,8 +276,6 @@ def build_cases(
                     seed_escalation_reason=seed_escalation_reason,
                 )
             )
-    if len({case.case_id for case in cases}) != len(cases):
-        raise AssertionError("campaign case ids are not unique")
     return cases
 
 
@@ -349,15 +284,11 @@ def build_restart_resume_cases(
     *,
     selected_case_ids: tuple[str, ...],
 ) -> list[CampaignCase]:
-    if not isinstance(resume_document, dict):
-        raise ValueError("restart source plan must be a JSON object")
     records = {
         record["case_id"]: record
         for record in resume_document.get("cases", [])
         if isinstance(record, dict) and isinstance(record.get("case_id"), str)
     }
-    if not selected_case_ids:
-        raise ValueError("restart-resume requires at least one --resume-case-id")
     if len(set(selected_case_ids)) != len(selected_case_ids):
         raise ValueError("--resume-case-id values must be unique")
     missing = sorted(set(selected_case_ids) - set(records))
@@ -373,14 +304,6 @@ def build_restart_resume_cases(
         if not isinstance(scratch_out, str):
             raise ValueError(f"{source_id}: source plan lacks exact scratch output")
         scratch_path = _validate_remote_root(Path(scratch_out))
-        previous_stop_s = float(source_environment.get("PROFILED_VIDEO_STOP_TIME_S", 0.0))
-        if not math.isclose(
-            previous_stop_s,
-            CD_ALL_PHYSICS_10US_STOP_TIME_S,
-            rel_tol=0.0,
-            abs_tol=1.0e-18,
-        ):
-            raise ValueError(f"{source_id}: restart source did not target exactly 10 us")
         prior_history = record.get("attempt_history", [])
         if not isinstance(prior_history, (list, tuple)) or any(
             not isinstance(item, str) or not item
@@ -394,18 +317,6 @@ def build_restart_resume_cases(
                 dt_ns=float(record["dt_ns"]),
                 realization_id=int(record["realization_id"]),
                 seed_count=int(record.get("seed_count", CD_INITIAL_SEED_COUNT)),
-                domain_radius_m=float(
-                    record.get("domain_radius_m", CD_PRODUCTION_TAPER_GEOMETRY[0])
-                ),
-                n_cell_r=int(
-                    record.get("n_cell_r", CD_PRODUCTION_TAPER_GEOMETRY[1])
-                ),
-                field_taper_r_start_m=record.get(
-                    "field_taper_r_start_m", CD_PRODUCTION_TAPER_GEOMETRY[2]
-                ),
-                field_taper_r_end_m=record.get(
-                    "field_taper_r_end_m", CD_PRODUCTION_TAPER_GEOMETRY[3]
-                ),
                 restart_checkpoint="auto",
                 output_case_id=str(record.get("output_case_id") or source_id),
                 seed_escalation_reason=record.get("seed_escalation_reason"),
@@ -423,31 +334,11 @@ def case_environment(
     remote_root: Path,
     execution_inputs: CampaignExecutionInputs | None = None,
 ) -> dict[str, str]:
+    """The sbatch's own environment: where it runs and where the case lives."""
     remote_root_posix = _validate_remote_root(remote_root)
-    dt_s = case.dt_ns * 1.0e-9
-    checkpoint_interval = max(1, round(CD_ALL_PHYSICS_10US_STOP_TIME_S / (2.0 * dt_s)))
     output_case_id = case.output_case_id or case.case_id
     environment = {
         "REMOTE_ROOT": str(remote_root_posix),
-        "PROFILED_VIDEO_E0_KV_PER_M": f"{case.e0_kv_per_m:.17g}",
-        "PROFILED_VIDEO_DT_S": f"{dt_s:.17g}",
-        "PROFILED_VIDEO_STOP_TIME_S": f"{CD_ALL_PHYSICS_10US_STOP_TIME_S:.17g}",
-        "PROFILED_VIDEO_CAPTURE_FINAL_TIME_S": f"{CD_ALL_PHYSICS_10US_STOP_TIME_S:.17g}",
-        "PROFILED_VIDEO_SEED_SOURCE_MODEL": "coleman_dwyer_7p2mev",
-        "PROFILED_VIDEO_SEED_REALIZATION_ID": str(case.realization_id),
-        "PROFILED_VIDEO_CHANNEL_RADIUS_M": str(CAPTURE_DEFAULTS["channel_radius_m"]),
-        "PROFILED_VIDEO_TRANSPORT_RNG_SEED": str(cd_transport_rng_seed(case.realization_id)),
-        "PROFILED_VIDEO_POPULATION_TARGET": "0",
-        "PROFILED_VIDEO_CHECKPOINT_INT": str(checkpoint_interval),
-        "PROFILED_VIDEO_FRAME_INTERVAL_S": f"{CD_ALL_PHYSICS_10US_VIDEO_FRAME_INTERVAL_S:.17g}",
-        "PROFILED_VIDEO_NR": str(CD_ALL_PHYSICS_10US_VIDEO_NR),
-        "PROFILED_VIDEO_NZ": str(CD_ALL_PHYSICS_10US_VIDEO_NZ),
-        "PROFILED_VIDEO_OMP_THREADS": str(CD_GLOBAL_OMP_THREADS),
-        "PROFILED_VIDEO_TRANSPORT_OMP_THREADS": str(CD_OLIVIA_CPUS_PER_RANK),
-        "PROFILED_VIDEO_MAX_GRID_SIZE": str(CAPTURE_DEFAULTS["max_grid_size"]),
-        "PROFILED_VIDEO_DOMAIN_RADIUS_M": f"{case.domain_radius_m:.17g}",
-        "PROFILED_VIDEO_N_CELL_R": str(case.n_cell_r),
-        "PROFILED_VIDEO_N_CELL_Z": str(CAPTURE_DEFAULTS["n_cell_z"]),
         "PROFILED_VIDEO_SCRATCH_OUT": (
             case.scratch_out
             if case.scratch_out is not None
@@ -456,75 +347,41 @@ def case_environment(
             )
         ),
     }
-    ceilings = _case_population_ceilings(case)
-    environment.update(
-        {
-            "PROFILED_VIDEO_MAX_ELECTRON_MACROS": str(ceilings["electron"]),
-            "PROFILED_VIDEO_MAX_PHOTON_MACROS": str(ceilings["photon"]),
-            "PROFILED_VIDEO_MAX_POSITRON_MACROS": str(ceilings["positron"]),
-        }
-    )
     if execution_inputs is not None:
-        environment.update(
-            {
-                "REPO_ROOT": str(execution_inputs.repo_root),
-                "RREA_WARPX_EXE": str(execution_inputs.warpx_exe),
-                "PROFILED_TRANSPORT_CONFIG": str(execution_inputs.transport_config),
-                # Explicit exports prevent inherited state altering the case.
-                "OMP_DYNAMIC": "false",
-                "OMP_PLACES": "cores",
-                "OMP_PROC_BIND": "close",
-                # The selected table bundle owns the absent transport cutoffs.
-                "PROFILED_VIDEO_DIAG_INTERVAL": str(CAPTURE_DEFAULTS["diag_interval"]),
-                "PROFILED_VIDEO_SEED_TIME_WINDOW_S": str(CAPTURE_DEFAULTS["seed_time_window_s"]),
-                "PROFILED_ION_MOBILITY_MODEL": str(CAPTURE_DEFAULTS["ion_mobility_model"]),
-                "PROFILED_POS_ION_K0": str(CAPTURE_DEFAULTS["positive_ion_reduced_mobility_stp_m2_per_vs"]),
-                "PROFILED_NEG_ION_K0": str(CAPTURE_DEFAULTS["negative_ion_reduced_mobility_stp_m2_per_vs"]),
-                "PROFILED_ION_DENSITY_RATIO_FLOOR": str(CAPTURE_DEFAULTS["ion_mobility_density_ratio_floor"]),
-                "PROFILED_ION_DRIFT_CFL": str(CAPTURE_DEFAULTS["ion_drift_cfl"]),
-                "PROFILED_VIDEO_POISSON_MAX_BOTTOM_ITERATIONS": str(CD_POISSON_MAX_BOTTOM_ITERATIONS),
-                "PROFILED_VIDEO_POPULATION_INTERVAL": str(DEFAULT_POPULATION_CONTROL_INTERVAL),
-            }
-        )
-    if case.seed_count == CD_ESCALATED_SEED_COUNT:
-        environment["PROFILED_VIDEO_CD_SEED_ESCALATION_200K"] = "1"
-        environment["PROFILED_VIDEO_CD_SEED_ESCALATION_REASON"] = str(case.seed_escalation_reason)
-    if case.field_taper_r_start_m is not None:
-        environment["TAPER_R_START_M"] = f"{case.field_taper_r_start_m:.17g}"
-        environment["TAPER_R_END_M"] = f"{case.field_taper_r_end_m:.17g}"
-    if case.restart_checkpoint is not None:
-        environment["PROFILED_VIDEO_RESTART_FROM"] = case.restart_checkpoint
+        environment["REPO_ROOT"] = str(execution_inputs.repo_root)
     return environment
 
 
-@functools.lru_cache(maxsize=1)
-def _canonical_profiles() -> tuple[object, object, object]:
-    return (
-        load_field_profile(DEFAULT_FIELD_PROFILE),
-        load_density_ratio_profile(DEFAULT_DENSITY_PROFILE),
-        load_threshold_profile(DEFAULT_DENSITY_PROFILE),
-    )
-
-
-@functools.lru_cache(maxsize=None)
-def _population_ceilings(e0_kv_per_m: float, seed_count: int) -> dict[str, int]:
-    field, density, threshold = _canonical_profiles()
-    reference = coleman_dwyer_profile_reference(
-        field=field,
-        density_ratio=density,
-        threshold_profile=threshold,
-        e0_peak_v_per_m=e0_kv_per_m * 1000.0,
-    )
-    if reference is None:
-        raise ValueError(f"E0={e0_kv_per_m:g}: no 276-defined avalanche region")
-    multiplication_276 = reference["curves"]["276"]["predicted_multiplication"]
-    if multiplication_276 is None:
-        raise ValueError(f"E0={e0_kv_per_m:g}: non-finite 276 multiplier")
-    return cd_population_ceilings(seed_count, float(multiplication_276))
-
-
-def _case_population_ceilings(case: CampaignCase) -> dict[str, int]:
-    return _population_ceilings(case.e0_kv_per_m, case.seed_count)
+def case_driver_args(
+    case: CampaignCase, execution_inputs: CampaignExecutionInputs
+) -> list[str]:
+    """Driver flags for one case; the driver derives and checks the rest."""
+    dt_s = case.dt_ns * 1.0e-9
+    checkpoint_interval = max(1, round(CD_ALL_PHYSICS_10US_STOP_TIME_S / (2.0 * dt_s)))
+    args = [
+        "--warpx-exe", str(execution_inputs.warpx_exe),
+        "--transport-config", str(execution_inputs.transport_config),
+        "--e0-peak-kv-per-m", f"{case.e0_kv_per_m:.17g}",
+        "--dt-s", f"{dt_s:.17g}",
+        "--stop-time-s", f"{CD_ALL_PHYSICS_10US_STOP_TIME_S:.17g}",
+        "--video-capture-final-time-s", f"{CD_ALL_PHYSICS_10US_STOP_TIME_S:.17g}",
+        "--video-frame-interval-s", f"{CD_ALL_PHYSICS_10US_VIDEO_FRAME_INTERVAL_S:.17g}",
+        "--video-nr", str(CD_ALL_PHYSICS_10US_VIDEO_NR),
+        "--video-nz", str(CD_ALL_PHYSICS_10US_VIDEO_NZ),
+        "--seed-source-model", "coleman_dwyer_7p2mev",
+        "--seed-realization-id", str(case.realization_id),
+        "--cd-plane-diagnostics",
+        "--checkpoint-interval", str(checkpoint_interval),
+        "--omp-threads", str(CD_GLOBAL_OMP_THREADS),
+        "--transport-omp-threads", str(CD_OLIVIA_CPUS_PER_RANK),
+    ]
+    if case.seed_count == CD_ESCALATED_SEED_COUNT:
+        args.append("--cd-seed-escalation-200k")
+    if case.seed_escalation_reason:
+        args += ["--cd-seed-escalation-reason", case.seed_escalation_reason]
+    if case.restart_checkpoint is not None:
+        args += ["--restart-checkpoint", case.restart_checkpoint]
+    return args
 
 
 def sbatch_command(
@@ -533,19 +390,15 @@ def sbatch_command(
     campaign_id: str,
     remote_root: Path,
     execution_inputs: CampaignExecutionInputs,
-    canonical_sbatch: Path = CANONICAL_SBATCH,
 ) -> list[str]:
-    if canonical_sbatch.resolve() != CANONICAL_SBATCH.resolve():
-        raise ValueError("C&D campaigns may use only the canonical capture sbatch")
     environment = case_environment(
         case,
         campaign_id=campaign_id,
         remote_root=remote_root,
         execution_inputs=execution_inputs,
     )
-    # An explicit export list prevents an unrelated login-shell PROFILED_*,
-    # RREA_*, OMP_*, or AMReX control from silently changing a planned
-    # campaign case.
+    # An explicit export list prevents an unrelated login-shell RREA_*, OMP_*,
+    # or AMReX control from silently changing a planned campaign case.
     export_text = ",".join(
         f"{key}={_validate_export_value(key, value)}" for key, value in sorted(environment.items())
     )
@@ -560,7 +413,8 @@ def sbatch_command(
         "--time=48:00:00",
         f"--job-name={job_name}",
         f"--export={export_text}",
-        str(canonical_sbatch),
+        str(CANONICAL_SBATCH),
+        *case_driver_args(case, execution_inputs),
     ]
 
 
@@ -570,7 +424,6 @@ def _campaign_case_record(
     campaign_id: str,
     remote_root: Path,
     execution_inputs: CampaignExecutionInputs,
-    canonical_sbatch: Path,
 ) -> dict:
     case_fields = asdict(case)
     case_fields["attempt_history"] = list(case.attempt_history)
@@ -579,7 +432,6 @@ def _campaign_case_record(
         campaign_id=campaign_id,
         remote_root=remote_root,
         execution_inputs=execution_inputs,
-        canonical_sbatch=canonical_sbatch,
     )
     return {
         **case_fields,
@@ -592,39 +444,6 @@ def _campaign_case_record(
         "sbatch_command": command,
         "sbatch_command_shell": shlex.join(command),
     }
-
-
-def _run_quota_checks() -> dict[str, str]:
-    evidence: dict[str, str] = {}
-    cost = subprocess.run(["cost"], text=True, capture_output=True, check=False)
-    if cost.returncode != 0:
-        raise SystemExit(f"cost check failed before submission: {cost.stderr.strip()}")
-    evidence["cost"] = cost.stdout
-    dusage = subprocess.run(["dusage"], text=True, capture_output=True, check=False)
-    if dusage.returncode != 0:
-        clean_env = os.environ.copy()
-        for key in (
-            "PYTHONPATH",
-            "PYTHONHOME",
-            "CONDA_PREFIX",
-            "CONDA_DEFAULT_ENV",
-            "VIRTUAL_ENV",
-        ):
-            clean_env.pop(key, None)
-        dusage = subprocess.run(
-            ["dusage"], env=clean_env, text=True, capture_output=True, check=False
-        )
-    if dusage.returncode != 0:
-        raise SystemExit(f"dusage check failed before submission: {dusage.stderr.strip()}")
-    evidence["dusage"] = dusage.stdout
-    print(cost.stdout, end="")
-    print(dusage.stdout, end="")
-    return evidence
-
-
-def _write_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -651,11 +470,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--resume-plan", type=Path)
     parser.add_argument("--resume-case-id", action="append")
     parser.add_argument("--realization-id", action="append", type=int)
-    parser.add_argument(
-        "--cohort",
-        choices=sorted(COHORT_REALIZATION_IDS),
-        help="Fixed realization cohort; defaults by stage.",
-    )
     parser.add_argument(
         "--case-id",
         action="append",
@@ -733,7 +547,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.stage == "restart-resume" and any(
         value is not None
         for value in (
-            args.cohort,
             args.realization_id,
             args.e0_kv_per_m,
             args.case_id,
@@ -741,49 +554,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         )
     ):
         parser.error("restart-resume selects cases only through --resume-case-id")
-    if args.stage != "restart-resume":
-        args.cohort = args.cohort or STAGE_DEFAULT_COHORT[args.stage]
-        if args.output_json is None and args.stage == "stats-escalation":
-            parser.error(
-                "stats-escalation requires an explicit unique --output-json"
-            )
-    try:
-        if args.stage != "restart-resume":
-            seed_count = (
-                CD_ESCALATED_SEED_COUNT
-                if args.cohort == CD_COHORT_CONFIRMATORY_200K
-                else CD_INITIAL_SEED_COUNT
-            )
-            cd_seed_design(seed_count, args.seed_escalation_reason)
-        if args.dt_rung_ns is not None:
-            _validate_dt_rungs(tuple(args.dt_rung_ns))
-    except ValueError as exc:
-        parser.error(str(exc))
-    try:
-        _validate_remote_root(args.remote_root)
-    except ValueError as exc:
-        parser.error(str(exc))
-    args.canonical_sbatch = CANONICAL_SBATCH
+    if args.output_json is None and args.stage == "stats-escalation":
+        parser.error("stats-escalation requires an explicit unique --output-json")
     if args.output_json is None:
         args.output_json = (
             ROOT / "runs_rrea/campaign_plans" / f"{args.campaign_id}_{args.stage}.json"
         )
-    immutable_parent_paths = [
-        path
-        for path in (
-            args.resume_plan,
-        )
-        if path is not None
-    ]
-    if any(args.output_json.resolve() == path.resolve() for path in immutable_parent_paths):
-        parser.error("--output-json must differ from every immutable parent plan")
+    if args.resume_plan is not None and args.output_json.resolve() == args.resume_plan.resolve():
+        parser.error("--output-json must differ from the --resume-plan it resumes")
     return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if not CANONICAL_SBATCH.is_file():
-        raise SystemExit(f"canonical sbatch not found: {CANONICAL_SBATCH}")
     try:
         execution_inputs = _execution_inputs_from_args(args)
     except (OSError, ValueError) as exc:
@@ -803,25 +586,12 @@ def main(argv: list[str] | None = None) -> int:
         if (
             resume_document.get("format") != CAMPAIGN_PLAN_FORMAT
             or resume_document.get("campaign_scope") != CD_ALL_PHYSICS_10US_SCOPE
-            or Path(resume_document.get("canonical_simulation_path", "")).resolve()
-            != CANONICAL_SBATCH.resolve()
         ):
             raise SystemExit("restart source plan is not a C&D campaign plan")
-        source_records = {
-            record.get("case_id"): record
-            for record in resume_document.get("cases", [])
-            if isinstance(record, dict)
-        }
-        for source_id in args.resume_case_id:
-            source_record = source_records.get(source_id)
-            if not isinstance(source_record, dict):
-                raise SystemExit(f"{source_id}: restart source case is missing")
     realization_ids = tuple(args.realization_id) if args.realization_id is not None else None
     resource_limited_e0 = set(args.resource_limited_e0)
     try:
         if args.stage == "restart-resume":
-            if resume_document is None:
-                raise AssertionError("restart plan was not retained")
             cases = build_restart_resume_cases(
                 resume_document,
                 selected_case_ids=tuple(args.resume_case_id),
@@ -829,8 +599,6 @@ def main(argv: list[str] | None = None) -> int:
         else:
             cases = build_cases(
                 args.stage,
-                realization_ids=None,
-                cohort=args.cohort,
                 accepted_dt_ns=args.accepted_dt_ns,
                 dt_rungs_ns=(tuple(args.dt_rung_ns) if args.dt_rung_ns is not None else None),
                 target_e0_kv_per_m=args.target_e0_kv_per_m,
@@ -877,7 +645,6 @@ def main(argv: list[str] | None = None) -> int:
             campaign_id=args.campaign_id,
             remote_root=args.remote_root,
             execution_inputs=execution_inputs,
-            canonical_sbatch=args.canonical_sbatch,
         )
         for case in cases
     ]
@@ -891,7 +658,7 @@ def main(argv: list[str] | None = None) -> int:
         "observation_label": CD_ALL_PHYSICS_10US_LABEL,
         "campaign_id": args.campaign_id,
         "stage": args.stage,
-        "cohort": args.cohort,
+        "cohort": STAGE_DEFAULT_COHORT.get(args.stage),
         "dt_rungs_ns": planned_dt_rungs_ns,
         "accepted_dt_ns": args.accepted_dt_ns,
         "max_in_flight": args.max_in_flight,
@@ -911,12 +678,11 @@ def main(argv: list[str] | None = None) -> int:
             "warpx_exe": str(execution_inputs.warpx_exe),
             "transport_config": str(execution_inputs.transport_config),
         },
-        "required_inherited_environment": [],
         "case_count": len(cases),
         "cases": case_records,
         "submitted": False,
     }
-    _write_json(args.output_json, payload)
+    write_json(args.output_json, payload)
     if not args.submit:
         print(
             json.dumps(
@@ -931,12 +697,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
-    for required in payload["required_inherited_environment"]:
-        if not os.environ.get(required):
-            raise SystemExit(f"submission requires inherited environment {required}")
-    if not args.canonical_sbatch.is_file():
-        raise SystemExit(f"canonical sbatch not found: {args.canonical_sbatch}")
-    payload["quota_check_output"] = _run_quota_checks()
     submissions = []
     try:
         for index, (case, command) in enumerate(zip(cases, commands, strict=True)):
@@ -944,7 +704,7 @@ def main(argv: list[str] | None = None) -> int:
             dependency_job_id = None
             if index >= args.max_in_flight:
                 dependency_job_id = submissions[index - args.max_in_flight]["job_id"]
-                submission_command.insert(-1, f"--dependency=afterany:{dependency_job_id}")
+                submission_command.insert(1, f"--dependency=afterany:{dependency_job_id}")
             result = subprocess.run(submission_command, text=True, capture_output=True, check=False)
             job_id = result.stdout.strip().split(";", maxsplit=1)[0]
             if result.returncode != 0 or not re.fullmatch(r"[0-9]+", job_id):
@@ -961,11 +721,11 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
             payload["submissions"] = submissions
-            _write_json(args.output_json, payload)
+            write_json(args.output_json, payload)
     finally:
         payload["submissions"] = submissions
         payload["submitted"] = len(submissions) == len(cases)
-        _write_json(args.output_json, payload)
+        write_json(args.output_json, payload)
     print(
         json.dumps(
             {

@@ -12,7 +12,6 @@ from pathlib import Path
 
 import pytest
 
-from rrea_cd_physics import CD_PLANE_FLUX_V1_HEADER
 from rrea_profiled_atmosphere import (
     coleman_dwyer_profile_reference,
     conditioned_exponential_seed_energies,
@@ -62,10 +61,6 @@ def test_material_accuracy_controls_resolve_and_reach_engine(
     assert "rrea.material_min_substeps=2" in overrides
     assert "rrea.material_max_substeps=64" in overrides
     assert args.population_controller_rng_salt == 7
-    # Sorting must stay pinned off on every backend. WarpX sorts every four
-    # steps on GPU and never on CPU, and this overlay derives a newborn's RNG
-    # stream from the native ID it is handed at insertion, so a sort silently
-    # reassigns streams and the two backends stop being comparable.
     assert "warpx.sort_intervals=-1" in overrides
 
 
@@ -217,28 +212,22 @@ def _plane_row(write: int, step: int, plane: int, altitude: float) -> list[objec
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, 0]
 
 
-def test_restart_trim_drops_torn_tail_and_rejects_corrupt_state(tmp_path: Path) -> None:
+def test_restart_trim_keeps_the_checkpointed_blocks(tmp_path: Path) -> None:
     path = tmp_path / "flux.csv"
     altitudes = [10_000.0, 10_050.0]
     with path.open("w", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(CD_PLANE_FLUX_V1_HEADER)
+        writer.writerow(["format_version", "write_index", "step", "time_s",
+                         "plane_index", "altitude_m", *range(13)])
         for write, step in enumerate((10, 20)):
             for plane, altitude in enumerate(altitudes):
                 writer.writerow(_plane_row(write, step, plane, altitude))
         writer.writerow(_plane_row(2, 30, 0, altitudes[0]))
     _, kept, dropped = plan_cd_plane_flux_trim(
-        path, checkpoint_step=20, checkpoint_write_count=2,
-        expected_altitudes_m=altitudes)
+        path, checkpoint_write_count=2, plane_count=len(altitudes))
     assert len(kept) == 4 and dropped == 1
-    rows = list(csv.reader(path.open()))
-    rows[1][5] = "12345.0"
-    with path.open("w", newline="") as stream:
-        csv.writer(stream).writerows(rows)
     with pytest.raises(SystemExit):
-        plan_cd_plane_flux_trim(
-            path, checkpoint_step=20, checkpoint_write_count=2,
-            expected_altitudes_m=altitudes)
+        plan_cd_plane_flux_trim(path, checkpoint_write_count=3, plane_count=len(altitudes))
 
 
 def test_frame_schedule_extension_is_append_only(tmp_path: Path) -> None:
@@ -258,6 +247,40 @@ def test_frame_schedule_extension_is_append_only(tmp_path: Path) -> None:
     assert require_compatible_schedule(new, old, "frame schedule", allow_append=True)
 
 
+def test_restart_changes_only_future_snapshot_spacing(tmp_path: Path) -> None:
+    base, _ = build_frame_schedule(
+        dt_s=2.5e-9, frame_interval_s=1.19e-7, final_time_s=500e-6)
+    old = tmp_path / "old.csv"
+    write_capture_schedule(old, base)
+    with old.open() as handle:
+        retained = list(csv.DictReader(handle))
+    grown, render_map = build_frame_schedule(
+        dt_s=2.5e-9, frame_interval_s=1e-6, final_time_s=5e-3,
+        retained_rows=retained,
+        append_after_step=200000)
+    new = tmp_path / "new.csv"
+    write_capture_schedule(new, grown)
+    assert require_compatible_schedule(new, old, "frame schedule", allow_append=True)
+    assert len(render_map["frames"]) == 5001
+    assert all(math.isclose(f["target_time_s"], i * 1e-6)
+               for i, f in enumerate(render_map["frames"]))
+    assert render_map["frames"][500]["step"] == base[-1]["step"]
+    assert render_map["frames"][500]["captured_time_s"] < 500e-6
+    assert len(grown) == len(base) + 4500
+    assert grown[len(base)]["step"] == 200400
+    assert grown[-1]["step"] == 2000000
+    assert all(b["step"] - a["step"] == 400
+               for a, b in zip(grown[len(base):], grown[len(base) + 1:]))
+    repeated, repeated_map = build_frame_schedule(
+        dt_s=2.5e-9, frame_interval_s=1e-6, final_time_s=5e-3,
+        retained_rows=grown,
+        append_after_step=300000)
+    assert repeated == grown and repeated_map == render_map
+    with pytest.raises(SystemExit):
+        build_frame_schedule(dt_s=2.5e-9, frame_interval_s=1e-6, final_time_s=400e-6,
+                             retained_rows=retained)
+
+
 def test_olivia_totp_uses_public_rfc_hotp_vector() -> None:
     path = Path(__file__).with_name("olivia_askpass.py")
     spec = importlib.util.spec_from_file_location("olivia_askpass_tested", path)
@@ -267,20 +290,18 @@ def test_olivia_totp_uses_public_rfc_hotp_vector() -> None:
     assert helper._hotp(b"12345678901234567890", 1, 8, hashlib.sha1) == "94287082"
 
 
-def test_video_v4_codec_is_exactly_invertible() -> None:
-    """The shuffle is a permutation and the frame codec is lossless in float32.
+def test_video_v4_decoder_inverts_the_engine_codec() -> None:
+    """The reader inverts the engine's shuffle-then-deflate bit for bit.
 
-    A frame that does not decode bit-for-bit would silently corrupt every panel
+    A frame that does not decode exactly would silently corrupt every panel
     drawn from it, so this is pinned rather than assumed.
     """
+    import zlib
+
     import numpy as np
 
-    from rrea_video_contract import (
-        byte_shuffle,
-        byte_unshuffle,
-        decode_v4_frame,
-        encode_v4_frame,
-    )
+    from rrea_table_pack import byte_unshuffle
+    from rrea_video_stream import decode_v4_frame
 
     rng = np.random.default_rng(20260824)
     # Spans the real payload's character: exact zeros, a huge dynamic range,
@@ -291,18 +312,13 @@ def test_video_v4_codec_is_exactly_invertible() -> None:
         np.linspace(0.0, 180.0, 4096, dtype="<f4"),
     ])
     payload = values.tobytes()
-
-    shuffled = byte_shuffle(payload, 4)
-    assert byte_unshuffle(shuffled, 4) == payload
-    # Literal byte layout also catches two mutually wrong inverse functions.
-    assert byte_shuffle(bytes(range(8)), 4) == bytes([0, 4, 1, 5, 2, 6, 3, 7])
-
-    blob = encode_v4_frame(payload)
-    decoded = decode_v4_frame(blob, expected_bytes=len(payload))
-    assert decoded == payload
+    # The engine's layout (RreaVideoFrameCodec.H): out[j*N + i] = in[i*S + j].
+    assert byte_unshuffle(bytes([0, 4, 1, 5, 2, 6, 3, 7]), 4) == bytes(range(8))
+    shuffled = np.frombuffer(payload, dtype=np.uint8).reshape(-1, 4).T.tobytes()
+    blob = zlib.compress(shuffled, 1)
+    assert decode_v4_frame(blob, expected_bytes=len(payload)) == payload
     with pytest.raises(SystemExit, match="expected"):
         decode_v4_frame(blob, expected_bytes=len(payload) + 4)
-    import zlib
     with pytest.raises(zlib.error):
         decode_v4_frame(blob[:-1], expected_bytes=len(payload))
 

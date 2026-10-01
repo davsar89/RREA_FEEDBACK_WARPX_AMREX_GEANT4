@@ -32,17 +32,13 @@ inline void Add(Digest& d,RreaSecondaryParticle const& p) {
 }
 inline void Add(Digest& d,RreaMaterialSource const& p) {
     d.Add(p.kind);
-    d.Add(p.level);
     d.Add(p.r_m);
     d.Add(p.z_m);
     d.Add(p.event_weight);
     d.Add(p.secondary_energy_eV);
-    d.Add(p.energy_loss_eV);
 }
 inline void Add(Digest& d,RreaLedgerEntry const& p) {
     d.Add(p.kind);
-    d.Add(p.lev);
-    d.Add(p.electron_total_competing_tau);
     d.Add(p.u0);
     d.Add(p.u1);
     d.Add(p.b0);
@@ -61,81 +57,11 @@ inline void Add(Digest& d,RreaInteractionConservationClosure const& p) {
 }
 inline void Add(Digest& d,RreaEventLedger const& p) {
     d.Add(p.low_energy_cutoff_eV);
-    d.Add(p.photon_interaction_count);
-    d.Add(p.electron_brems_photon_count);
-    d.Add(p.total_brems_photon_count);
-    d.Add(p.photon_interaction_weight);
-    d.Add(p.electron_brems_photon_weight);
-    d.Add(p.electron_brems_photon_energy_eV);
-    d.Add(p.total_brems_photon_weight);
-    d.Add(p.total_brems_photon_energy_eV);
-    d.Add(p.photon_continuous_soft_brems_energy_eV);
-    d.Add(p.compton_interaction_count);
-    d.Add(p.photoelectric_interaction_count);
-    d.Add(p.pair_production_count);
-    d.Add(p.pair_nuclear_count);
-    d.Add(p.pair_triplet_count);
-    d.Add(p.compton_interaction_weight);
-    d.Add(p.photoelectric_interaction_weight);
-    d.Add(p.pair_production_weight);
-    d.Add(p.pair_nuclear_weight);
-    d.Add(p.pair_triplet_weight);
-    d.Add(p.pair_recoil_electron_energy_eV);
-    d.Add(p.pair_local_deposit_energy_eV);
-    d.Add(p.photon_seeded_electron_weight);
-    d.Add(p.photon_seeded_positron_weight);
-    d.Add(p.photon_seeded_kinetic_electron_weight);
-    d.Add(p.photon_seeded_low_electron_weight);
-    d.Add(p.photon_seeded_kinetic_positron_weight);
-    d.Add(p.photon_seeded_below_cutoff_positron_weight);
-    d.Add(p.compton_kinetic_electron_weight);
-    d.Add(p.compton_low_electron_weight);
-    d.Add(p.photoelectric_kinetic_electron_weight);
-    d.Add(p.photoelectric_low_electron_weight);
-    d.Add(p.pair_kinetic_electron_weight);
-    d.Add(p.pair_low_electron_weight);
-    d.Add(p.pair_kinetic_positron_weight);
-    d.Add(p.pair_below_cutoff_positron_weight);
-    d.Add(p.pair_triplet_recoil_kinetic_electron_weight);
-    d.Add(p.pair_triplet_recoil_low_electron_weight);
-    d.Add(p.photon_absorbed_energy_eV);
-    d.Add(p.photon_escaped_energy_eV);
-    d.Add(p.photon_to_charged_energy_eV);
-    d.Add(p.photon_local_deposit_energy_eV);
-    d.Add(p.positron_transport_energy_loss_eV);
-    d.Add(p.positron_thermalized_count);
-    d.Add(p.positron_bhabha_event_count);
-    d.Add(p.positron_bhabha_event_weight);
-    d.Add(p.positron_bhabha_secondary_energy_eV);
-    d.Add(p.positron_bhabha_kinetic_secondary_weight);
-    d.Add(p.positron_brems_event_count);
-    d.Add(p.positron_brems_event_weight);
-    d.Add(p.positron_brems_photon_energy_eV);
-    d.Add(p.transport_ionization_weight);
-    d.Add(p.transport_low_secondary_weight);
-    d.Add(p.transport_kinetic_secondary_weight);
-    d.Add(p.transport_energy_loss_eV);
-    d.Add(p.hard_moller_event_count);
-    d.Add(p.hard_moller_event_weight);
-    d.Add(p.direct_hard_moller_electron_weight);
-    d.Add(p.hard_moller_expected_event_weight);
-    d.Add(p.hard_moller_secondary_energy_weighted_sum_eV);
-    d.Add(p.hard_moller_secondary_energy_weight_sum);
-    d.Add(p.hard_moller_secondary_energy_max_eV);
-    d.Add(p.parent_drag_loss_eV);
-    d.Add(p.ion_pair_source_loss_eV);
-    d.Add(p.restricted_collision_loss_eV);
-    d.Add(p.explicit_hard_moller_energy_loss_eV);
-    d.Add(p.max_transport_hard_moller_tau);
-    d.Add(p.max_transport_brems_tau);
-    d.Add(p.max_transport_electron_total_competing_tau);
-    d.Add(p.max_transport_photon_tau);
-    d.Add(p.max_transport_positron_tau);
+#define RREA_DIGEST_LEDGER(f) d.Add(p.f);
+    RREA_LEDGER_COUNTS(RREA_DIGEST_LEDGER)
+    RREA_LEDGER_REALS(RREA_DIGEST_LEDGER)
+#undef RREA_DIGEST_LEDGER
     d.Add(p.max_transport_subcycles);
-    d.Add(p.transport_optical_depth_violation_count);
-    d.Add(p.max_transport_electron_energy_eV);
-    d.Add(p.max_transport_photon_energy_seen_eV);
-    d.Add(p.max_transport_positron_energy_eV);
 }
 inline void Add(Digest& d,RreaPlaneFluxCrossing const& p) {
     d.Add(p.plane_index);

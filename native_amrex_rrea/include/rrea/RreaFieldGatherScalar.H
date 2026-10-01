@@ -6,17 +6,12 @@
 namespace rrea {
 
 
-// Host-side description of the fixed cell-centered bilinear stencil used by
-// the RZ material-transport field gather.  Keeping the coverage predicate in
-// this small WarpX-independent header lets the native MPI smoke exercise the
-// exact valid-box versus ghost-box ownership rule.
+// The fixed cell-centered bilinear stencil of the RZ field gather.
 struct RreaFieldGatherStencil2D {
     int i0 = 0;
     int i1 = 0;
     int j0 = 0;
     int j1 = 0;
-    int anchor_i = 0;
-    int anchor_j = 0;
 };
 
 RREA_HOST_DEVICE inline amrex::Real RreaCellCenteredGatherIndexCoordinate(
@@ -49,12 +44,8 @@ RREA_HOST_DEVICE inline amrex::Real RreaCellCenteredGatherIndexCoordinate(
 
 
 // Complete stencil build for one cell-centered bilinear gather: floor the
-// fractional index coordinates, clamp radially (the RZ axis and outer
-// edge are never periodic), and axially either wrap into the one-cell
-// FillBoundary ghost (periodic -- the ghost carries the opposite-side
-// value) or clamp one-sided (nonperiodic physical edge).  The anchor is
-// the nearest in-domain cell in both directions; it also gates the Er
-// read upstream, so it lives here to keep the two from diverging.
+// fractional index coordinates and clamp both directions one-sided at the
+// physical edges (the RZ axis, the outer radius and both absorbing z faces).
 struct RreaFieldGatherStencilBuild {
     RreaFieldGatherStencil2D stencil;
     amrex::Real tx = amrex::Real(0.0);
@@ -64,8 +55,7 @@ struct RreaFieldGatherStencilBuild {
 [[nodiscard]] RREA_HOST_DEVICE inline RreaFieldGatherStencilBuild RreaFieldGatherStencilFor(
     amrex::Real fx, amrex::Real fz,
     int radial_lo, int radial_hi,
-    int axial_lo, int axial_hi,
-    bool periodic_z) noexcept
+    int axial_lo, int axial_hi) noexcept
 {
     int const ir0 = static_cast<int>(std::floor(static_cast<double>(fx)));
     int const iz0 = static_cast<int>(std::floor(static_cast<double>(fz)));
@@ -74,14 +64,8 @@ struct RreaFieldGatherStencilBuild {
     build.tz = fz - static_cast<amrex::Real>(iz0);
     build.stencil.i0 = rrea::kinetic::max(radial_lo, rrea::kinetic::min(radial_hi, ir0));
     build.stencil.i1 = rrea::kinetic::max(radial_lo, rrea::kinetic::min(radial_hi, ir0 + 1));
-    build.stencil.j0 = periodic_z
-        ? iz0
-        : rrea::kinetic::max(axial_lo, rrea::kinetic::min(axial_hi, iz0));
-    build.stencil.j1 = periodic_z
-        ? iz0 + 1
-        : rrea::kinetic::max(axial_lo, rrea::kinetic::min(axial_hi, iz0 + 1));
-    build.stencil.anchor_i = rrea::kinetic::max(radial_lo, rrea::kinetic::min(radial_hi, ir0));
-    build.stencil.anchor_j = rrea::kinetic::max(axial_lo, rrea::kinetic::min(axial_hi, iz0));
+    build.stencil.j0 = rrea::kinetic::max(axial_lo, rrea::kinetic::min(axial_hi, iz0));
+    build.stencil.j1 = rrea::kinetic::max(axial_lo, rrea::kinetic::min(axial_hi, iz0 + 1));
     return build;
 }
 

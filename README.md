@@ -1,41 +1,88 @@
 # RREA with WarpX and AMReX
 
-This repository models relativistic runaway electron avalanches in a realistic
-altitude-dependent thunderstorm field. WarpX transports energetic electrons,
-photons, and positrons; AMReX evolves the low-energy carrier fluid and
-self-consistent electric field. The PARMA seed source provides a continuous
-cosmic-ray electron/positron column plus its stationary population at t = 0,
-both derived from the vendored model
-(`scripts/rrea_parma_source.py`); a mono-1-MeV pulse and the Coleman--Dwyer
-cohort remain selectable.
+The central idea of this project is to combine WarpX and AMReX with particle
+transport data extracted from Geant4 in one self-consistent Relativistic
+Runaway Electron Avalanche (RREA) model, including relativistic feedback from
+X-rays, gamma rays, and positrons. WarpX owns the entire kinetic part of the
+model: it transports electrons, positrons, and photons using the Geant4-derived
+cross sections and final-state data for their interactions.
+AMReX evolves the low-energy carrier fluid and electric field. The vendored
+JAEA PARMA model adds realistic cosmic-ray secondary electron/positron seeding.
 
-The repository keeps one schema-6 profiled-atmosphere production path. Its
-run geometry, schedule, population policy and OLIVIA layout are owned by
+The goal is to reproduce the observed range of high-energy thunderstorm
+phenomena, including terrestrial gamma-ray flashes (TGFs), flickering gamma-ray
+flashes (FGFs), and gamma-ray glows, in a realistic altitude-dependent
+atmosphere with self-consistent electric-field evolution and full relativistic
+feedback from X-rays, gamma rays, and positrons.
+
+<p align="center">
+  <img src="docs/media/e130_parma_peak_activity.gif"
+       alt="Six-panel PARMA-seeded RREA simulation near peak activity"
+       width="1000">
+</p>
+<p align="center"><em>E130: PARMA-seeded 200 us simulation through field quenching and peak activity (12.5 s excerpt; earlier 9–16 km domain and seed-rate model).</em></p>
+
+This is primarily a scientific proof of concept rather than a production
+software project. It tests whether these established components can be
+combined into a physically credible end-to-end RREA model; it is not intended
+to be a polished, portable, user-supported simulation package.
+
+## Philosophy: vibe coding
+
+This project is intentionally developed and operated through vibe coding. Code
+changes, simulations, and repository maintenance are delegated to AI agents
+instead of being performed manually. The model scope is fixed: agents operate
+and improve the two production scenarios defined below and the RREA
+Coleman--Dwyer multiplication test; they do not reshape the model around
+arbitrary physics questions.
+Results are evaluated after each run using governing equations, physical
+consistency checks, and committed tests. The goal is never to edit a line of
+code by hand.
+
+## Production scenarios
+
+`seed_source_model` in `config/rrea_defaults.json` selects one of two production
+scenarios:
+
+- `parma_continuous_column` (default): a continuous cosmic-ray secondary
+  electron/positron column plus its stationary background at t = 0, derived
+  from PARMA (`scripts/rrea_parma_source.py`). This is the realistic
+  thunderstorm seeding environment and the default production mode.
+- `production_mono_1mev`: a mono-energetic 1 MeV pulse injected in a narrow
+  source region, representing the intense secondary burst of a very high
+  energy cosmic-ray shower.
+
+The separate `coleman_dwyer_7p2mev` mode is not a production scenario. It uses
+the RREA Coleman--Dwyer seed cohort to test pure RREA multiplication in
+isolation.
+
+## Production path and HPC targets
+
+The repository keeps one schema-6 profiled-atmosphere production path. Its run
+geometry, schedule, population policy and CPU-node layout are owned by
 `config/rrea_defaults.json`; Git history holds superseded implementations.
+`submit_profiled_video.sh` and the Coleman-Dwyer planner target Olivia (project
+nn9526k) CPU nodes; `submit_gpu.sh` targets its GH200 nodes, whose retained
+layout is the explicit command in `docs/OLIVIA_GPU.md`.
 
 ## Experimental CUDA backend
 
-The experimental CUDA source backend now includes custom field/fluid kernels,
-energetic electron/positron/photon histories, secondary newborn transport and
-constrained population kernels. The full MPI+CUDA build, native tests, and production continuations have run
-on Olivia GH200; the measured fastest configuration uses host kinetics with
-GPU field/fluid updates. MPI/routing, ordered deposition/ledger replay and
-insertion orchestration still include host work. See
-[`docs/GPU_PORT.md`](docs/GPU_PORT.md) for building and acceptance, and
-[`docs/GPU_KINETICS.md`](docs/GPU_KINETICS.md) for kinetic scope, ownership,
-runtime controls and reproducible CPU checks.
+The experimental CUDA backend has field/fluid kernels, energetic
+electron/positron/photon histories, secondary newborn transport and
+population kernels; MPI routing, ordered deposition/ledger replay and
+insertion stay on the host. See
+[`docs/GPU_PORT.md`](docs/GPU_PORT.md) for kinetic scope, ownership, runtime
+controls, building, acceptance and reproducible CPU checks.
 
 ## Project contract
 
-[`CLAUDE.md`](CLAUDE.md) is the single policy source. The tracked kinetic
+The tracked kinetic
 bundle lives in `rrea_transport_tables/schema6/production/` as RREATBL
 containers; the low-energy table lives in `rrea_fluid_closure/`.
 The C++ loaders enforce runtime semantics; focused tests and the fluid-source
 scripts check the shipped physical data.
-`scripts/rrea_table_pack.py --help` is the reference: `dump` reads a table
-without unpacking, `unpack` restores the original files beside their
-containers, and `pack` is for a
-replacement table set only -- it deletes each source file it packs.
+`scripts/rrea_table_pack.py --help` is the reference for reading, unpacking
+and repacking the tables.
 
 ## Layout
 
@@ -46,17 +93,19 @@ rrea_parma_upstream/   vendored PARMA cosmic-ray model code and data (JAEA)
 upstream/             exact WarpX/AMReX/Geant4 gitlinks to the davsar89 forks
 cases/rrea/            canonical production input
 EFIELD_profile/        altitude-dependent field and density profiles
-cluster/olivia/        current Slurm launchers and campaign planner
+cluster/olivia/        Olivia Slurm launchers and C&D campaign planner
 scripts/               production runner, analysis, validation, and rendering
-docs/                  live architecture, rerun, and OLIVIA guides
+docs/                  live architecture, rerun, and HPC guides
 ```
 
 Start with:
 
-- [`CLAUDE.md`](CLAUDE.md) for repository policy.
+- [`AGENTS.md`](AGENTS.md) for repository policy.
 - [`docs/RREA_RERUN_GUIDE.md`](docs/RREA_RERUN_GUIDE.md) for local runs,
   restarts, products, and the all-physics campaign.
-- [`docs/RREA_WARPX_AMREX_ARCHITECTURE_GUIDE.tex`](docs/RREA_WARPX_AMREX_ARCHITECTURE_GUIDE.tex)
+- [`Architecture guide (PDF)`](docs/RREA_WARPX_AMREX_ARCHITECTURE_GUIDE.pdf)
   for architecture and physics ownership.
+- [`PIC explainer (PDF)`](docs/rrea_pic_explainer.pdf) for a shorter narrative
+  introduction to the hybrid kinetic/fluid model and diagnostics.
 - [`docs/README.md`](docs/README.md) for the live documentation index and active
   caveats.

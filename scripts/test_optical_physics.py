@@ -23,22 +23,12 @@ def test_photon_energies_are_hc_over_lambda() -> None:
     assert E_PHOTON_777_J == pytest.approx(h * c / 777.4e-9, rel=1e-3)
 
 
-def test_fy337_quench_follows_the_airfly_t086_law() -> None:
-    # FY = Y0 / (1 + P/P'(T)) with P'(T) ~ T^0.86 (AIRFLY alpha = -0.36).
-    # Recover P'(T) from two pressures at fixed T (1/FY is linear in P),
-    # then pin the exponent from two temperatures -- a shape test using only
-    # the public function, no transcribed internals.
-    def p_prime(temp_k: float) -> float:
-        p1, p2 = 200.0, 800.0
-        inv1 = 1.0 / fy337_ph_per_mev(np.array([p1]), np.array([temp_k]))[0]
-        inv2 = 1.0 / fy337_ph_per_mev(np.array([p2]), np.array([temp_k]))[0]
-        slope = (inv2 - inv1) / (p2 - p1)
-        intercept = inv1 - slope * p1
-        return intercept / slope
-
-    t1, t2 = 220.0, 290.0
-    assert p_prime(t2) / p_prime(t1) == pytest.approx(
-        (t2 / t1) ** 0.86, rel=1e-9)
+def test_fy337_matches_the_airfly_absolute_yield() -> None:
+    # AIRFLY final absolute 337 nm yield in dry air: 5.61 +/- 0.06 (stat)
+    # +/- 0.21 (syst) photons/MeV at 1013 hPa, 293 K (Ave et al., Astropart.
+    # Phys. 42 (2013) 90) -- independent of the 800 hPa anchor the code uses.
+    assert fy337_ph_per_mev(np.array([1013.25]), np.array([293.0]))[0] == (
+        pytest.approx(5.61, abs=0.22))
     # More pressure quenches harder, monotonically.
     yields = fy337_ph_per_mev(
         np.array([100.0, 400.0, 1013.25]), np.full(3, 260.0))
@@ -48,7 +38,7 @@ def test_fy337_quench_follows_the_airfly_t086_law() -> None:
 def test_xu_enhancement_is_not_extrapolated_below_16_td() -> None:
     values = enhancement_337(np.array([0.0, 10.0, 15.999, 16.0, 46.5]))
     np.testing.assert_array_equal(values[:3], np.ones(3))
-    assert values[3] > 1.0
+    assert values[3] == 1.0  # Xu's 16 Td point is the deposition baseline
     assert values[4] > values[3]
 
 
@@ -96,7 +86,7 @@ def test_cloudscat_boundary_preserves_timeline_geometry_and_normalization(
         "read_timeline",
         lambda out_dir: (expected_arrival.copy(), np.array([3.0, 4.0])),
     )
-    returned_t, flux, captured = cloud.scattered_flux(
+    returned_t, flux = cloud.scattered_flux(
         emission_t,
         np.array([1.0e12, 2.0e12]),
         altitude_m,
@@ -110,4 +100,3 @@ def test_cloudscat_boundary_preserves_timeline_geometry_and_normalization(
     assert returned_t[1] - emission_t[1] != returned_t[0] - emission_t[0]
     # Trapezoidal emitted photons = (1e12 + 2e12) * 10 us / 2.
     np.testing.assert_allclose(flux, np.array([3.0, 4.0]) * 1.5e7)
-    assert captured == 1.0

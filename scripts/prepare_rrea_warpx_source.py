@@ -101,7 +101,6 @@ if(RREA_AMREX_OVERLAY)
     if(RREA_AMREX_BUILD_TESTS)
         enable_testing()
     endif()
-    set(RREA_AMREX_INSTALL OFF CACHE BOOL "Install standalone RREA package" FORCE)
     add_subdirectory(${{RREA_AMREX_OVERLAY}} ${{CMAKE_BINARY_DIR}}/rrea_amrex_overlay)
 endif()
 {END_MARKER}
@@ -110,21 +109,6 @@ endif()
     if BEGIN_MARKER not in text:
         needle = "add_subdirectory(Source/ablastr)\n"
         replace_once(cmake_path, needle, overlay_block + needle)
-
-    # enable_testing() in a subdirectory alone leaves root ctest reporting
-    # zero tests, so expose native tests at the WarpX top level.
-    text = cmake_path.read_text(encoding="utf-8")
-    old_overlay_start = """if(RREA_AMREX_OVERLAY)
-    set(RREA_AMREX_INSTALL OFF CACHE BOOL "Install standalone RREA package" FORCE)
-"""
-    new_overlay_start = """if(RREA_AMREX_OVERLAY)
-    if(RREA_AMREX_BUILD_TESTS)
-        enable_testing()
-    endif()
-    set(RREA_AMREX_INSTALL OFF CACHE BOOL "Install standalone RREA package" FORCE)
-"""
-    if old_overlay_start in text:
-        replace_once(cmake_path, old_overlay_start, new_overlay_start)
 
     text = cmake_path.read_text(encoding="utf-8")
     source_block = f"""    {BEGIN_MARKER}

@@ -36,10 +36,7 @@ RREA_HOST_DEVICE inline bool PopulationPlanAcceptable(
 // A failed rank/moment/progress check is re-evaluated by the original host
 // arithmetic, or rejected when gpu_population_cpu_fallback=0. No partial
 // device plan is consumed. The fallback is explicit and reported.
-// Named functor rather than an extended __device__ lambda: the enclosing
-// template's Consume argument is a caller lambda, and nvcc forbids a
-// function-local type among the template arguments of a function that
-// contains an extended lambda. The device body is unchanged.
+// Named functor: nvcc extended-lambda restriction (see RreaKineticGpu.H).
 struct PopulationPlanLaunch {
     std::size_t const* indices;
     PopulationSupportRequest const* desc;
@@ -47,7 +44,6 @@ struct PopulationPlanLaunch {
     PopulationPlanResult* result;
     rrea::RreaGlobalCicUpdate* out;
     std::size_t begin;
-    int ranks;
     std::uint64_t stream_key;
     PopulationRandomStream rng;
     AMREX_GPU_DEVICE void operator()(int i) const noexcept {
@@ -59,7 +55,7 @@ struct PopulationPlanLaunch {
         rrea::KineticVector<rrea::RreaGlobalCicParticle> support(
             particles+r.begin,particles+r.end);
         auto const plan=rrea::RreaPlanGlobalCicThinning<amrex::ParticleReal>(
-            support,support.size()-r.request,ranks,stream_key,rng);
+            support,support.size()-r.request,stream_key,rng);
         PopulationPlanResult const summary{plan.status,plan.capacity,
             plan.geometric_floor,plan.removed,plan.updates.size()};
         result[index]=summary;
@@ -73,14 +69,14 @@ template<class Consume>
 void ExecutePopulationSupportPlans(
     std::vector<rrea::RreaGlobalCicParticle> const& owned,
     std::vector<PopulationSupportRequest> const& requests,
-    int ranks,std::uint64_t stream_key,PopulationRandomStream rng,
+    std::uint64_t stream_key,PopulationRandomStream rng,
     Consume consume) {
     auto cpu_plan=[&](PopulationSupportRequest const& r) {
         std::vector<rrea::RreaGlobalCicParticle> input(
             owned.begin()+static_cast<std::ptrdiff_t>(r.begin),
             owned.begin()+static_cast<std::ptrdiff_t>(r.end));
         auto const plan=rrea::RreaPlanGlobalCicThinning<amrex::ParticleReal>(
-            input,input.size()-r.request,ranks,stream_key,rng);
+            input,input.size()-r.request,stream_key,rng);
         PopulationPlanResult const result{plan.status,plan.capacity,
             plan.geometric_floor,plan.removed,plan.updates.size()};
         if(!PopulationPlanAcceptable(r,result))
@@ -124,7 +120,7 @@ void ExecutePopulationSupportPlans(
                 particles_in_batch+=size;++n;
             }
             amrex::ParallelFor<64>(n,PopulationPlanLaunch{
-                indices,desc,particles,result,out,begin,ranks,stream_key,rng});
+                indices,desc,particles,result,out,begin,stream_key,rng});
             rrea::GpuSynchronize();
             for(int i=0;i<n;++i) {
                 auto const index=active[begin+static_cast<std::size_t>(i)];

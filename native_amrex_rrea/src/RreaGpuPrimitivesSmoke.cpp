@@ -133,7 +133,7 @@ void material_continuity()
         for (int i = 0; i < nr; ++i) {
             double const old = 100*rrea::qe / layout.CellVolume(i);
             double const now = old - dt*(2*a+b);
-            charges[j*nr+i] = {old, now, 0.3*now, 0.7*now, 0, 0, 0};
+            charges[j*nr+i] = {old, now, 0.3*now, 0.7*now, 0, 0};
         }
     }
     rrea::GpuVector<rrea::MaterialContinuitySample> samples(nr*nz);

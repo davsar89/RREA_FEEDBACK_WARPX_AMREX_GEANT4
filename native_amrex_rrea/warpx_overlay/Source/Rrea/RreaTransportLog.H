@@ -8,10 +8,8 @@
 //
 // Two kinds of side effect live here, and they are kept apart on purpose.
 //   * ORDERED operations (mesh sources, charged segment/escape deposits, and
-//     the three photon-interaction records the transaction validator reads)
-//     stay as replayed ledger entries: their targets are grid cells or the
-//     validator's expected-flow contract, so the deterministic chunk-order
-//     replay is part of their definition.
+//     the Compton/photoelectric/pair/annihilation records) stay as replayed
+//     ledger entries in deterministic chunk order.
 //   * SCALAR sums (rates, weights, energies and running maxima) go straight
 //     into `tally`, a per-chunk RreaEventLedger.  Addition and max are
 //     associative, so folding chunk tallies in chunk order and the step tally
@@ -39,91 +37,18 @@
 
 namespace rrea::warpx {
 
-// Fold one scalar tally into another.  RreaEventLedger holds nothing but
-// order-independent sums apart from the ten running maxima below;
+// Fold one scalar tally into another: every ledger count and real is an
+// order-independent sum, max_transport_subcycles a running maximum;
 // low_energy_cutoff_eV is configuration, not state, and is never folded.
 RREA_HOST_DEVICE inline void RreaFoldEventLedger(
     rrea::RreaEventLedger& into, rrea::RreaEventLedger const& from)
 {
 #define RREA_FOLD_SUM(f) into.f += from.f;
-#define RREA_FOLD_MAX(f) into.f = rrea::kinetic::max(into.f, from.f);
-    RREA_FOLD_SUM(photon_interaction_count)
-    RREA_FOLD_SUM(electron_brems_photon_count)
-    RREA_FOLD_SUM(total_brems_photon_count)
-    RREA_FOLD_SUM(photon_interaction_weight)
-    RREA_FOLD_SUM(electron_brems_photon_weight)
-    RREA_FOLD_SUM(electron_brems_photon_energy_eV)
-    RREA_FOLD_SUM(total_brems_photon_weight)
-    RREA_FOLD_SUM(total_brems_photon_energy_eV)
-    RREA_FOLD_SUM(photon_continuous_soft_brems_energy_eV)
-    RREA_FOLD_SUM(compton_interaction_count)
-    RREA_FOLD_SUM(photoelectric_interaction_count)
-    RREA_FOLD_SUM(pair_production_count)
-    RREA_FOLD_SUM(pair_nuclear_count)
-    RREA_FOLD_SUM(pair_triplet_count)
-    RREA_FOLD_SUM(compton_interaction_weight)
-    RREA_FOLD_SUM(photoelectric_interaction_weight)
-    RREA_FOLD_SUM(pair_production_weight)
-    RREA_FOLD_SUM(pair_nuclear_weight)
-    RREA_FOLD_SUM(pair_triplet_weight)
-    RREA_FOLD_SUM(pair_recoil_electron_energy_eV)
-    RREA_FOLD_SUM(pair_local_deposit_energy_eV)
-    RREA_FOLD_SUM(photon_seeded_electron_weight)
-    RREA_FOLD_SUM(photon_seeded_positron_weight)
-    RREA_FOLD_SUM(photon_seeded_kinetic_electron_weight)
-    RREA_FOLD_SUM(photon_seeded_low_electron_weight)
-    RREA_FOLD_SUM(photon_seeded_kinetic_positron_weight)
-    RREA_FOLD_SUM(photon_seeded_below_cutoff_positron_weight)
-    RREA_FOLD_SUM(compton_kinetic_electron_weight)
-    RREA_FOLD_SUM(compton_low_electron_weight)
-    RREA_FOLD_SUM(photoelectric_kinetic_electron_weight)
-    RREA_FOLD_SUM(photoelectric_low_electron_weight)
-    RREA_FOLD_SUM(pair_kinetic_electron_weight)
-    RREA_FOLD_SUM(pair_low_electron_weight)
-    RREA_FOLD_SUM(pair_kinetic_positron_weight)
-    RREA_FOLD_SUM(pair_below_cutoff_positron_weight)
-    RREA_FOLD_SUM(pair_triplet_recoil_kinetic_electron_weight)
-    RREA_FOLD_SUM(pair_triplet_recoil_low_electron_weight)
-    RREA_FOLD_SUM(photon_absorbed_energy_eV)
-    RREA_FOLD_SUM(photon_escaped_energy_eV)
-    RREA_FOLD_SUM(photon_to_charged_energy_eV)
-    RREA_FOLD_SUM(photon_local_deposit_energy_eV)
-    RREA_FOLD_SUM(positron_transport_energy_loss_eV)
-    RREA_FOLD_SUM(positron_thermalized_count)
-    RREA_FOLD_SUM(positron_bhabha_event_count)
-    RREA_FOLD_SUM(positron_bhabha_event_weight)
-    RREA_FOLD_SUM(positron_bhabha_secondary_energy_eV)
-    RREA_FOLD_SUM(positron_bhabha_kinetic_secondary_weight)
-    RREA_FOLD_SUM(positron_brems_event_count)
-    RREA_FOLD_SUM(positron_brems_event_weight)
-    RREA_FOLD_SUM(positron_brems_photon_energy_eV)
-    RREA_FOLD_SUM(transport_ionization_weight)
-    RREA_FOLD_SUM(transport_low_secondary_weight)
-    RREA_FOLD_SUM(transport_kinetic_secondary_weight)
-    RREA_FOLD_SUM(transport_energy_loss_eV)
-    RREA_FOLD_SUM(hard_moller_event_count)
-    RREA_FOLD_SUM(hard_moller_event_weight)
-    RREA_FOLD_SUM(direct_hard_moller_electron_weight)
-    RREA_FOLD_SUM(hard_moller_expected_event_weight)
-    RREA_FOLD_SUM(hard_moller_secondary_energy_weighted_sum_eV)
-    RREA_FOLD_SUM(hard_moller_secondary_energy_weight_sum)
-    RREA_FOLD_SUM(parent_drag_loss_eV)
-    RREA_FOLD_SUM(ion_pair_source_loss_eV)
-    RREA_FOLD_SUM(restricted_collision_loss_eV)
-    RREA_FOLD_SUM(explicit_hard_moller_energy_loss_eV)
-    RREA_FOLD_SUM(transport_optical_depth_violation_count)
-    RREA_FOLD_MAX(hard_moller_secondary_energy_max_eV)
-    RREA_FOLD_MAX(max_transport_hard_moller_tau)
-    RREA_FOLD_MAX(max_transport_brems_tau)
-    RREA_FOLD_MAX(max_transport_electron_total_competing_tau)
-    RREA_FOLD_MAX(max_transport_photon_tau)
-    RREA_FOLD_MAX(max_transport_positron_tau)
-    RREA_FOLD_MAX(max_transport_subcycles)
-    RREA_FOLD_MAX(max_transport_electron_energy_eV)
-    RREA_FOLD_MAX(max_transport_photon_energy_seen_eV)
-    RREA_FOLD_MAX(max_transport_positron_energy_eV)
+    RREA_LEDGER_COUNTS(RREA_FOLD_SUM)
+    RREA_LEDGER_REALS(RREA_FOLD_SUM)
 #undef RREA_FOLD_SUM
-#undef RREA_FOLD_MAX
+    into.max_transport_subcycles =
+        rrea::kinetic::max(into.max_transport_subcycles, from.max_transport_subcycles);
 }
 
 // Every spawn carries the elapsed outer-step fraction of its creating event
@@ -172,18 +97,14 @@ struct BasicTransportSideEffects {
     // any physical commit, then installed by a no-fail swap after replay.
     Sequence<DeferredCdElectronPlaneCrossing> cd_electron_plane_crossings;
 
-    // RNG lineage is stamped onto every charged/photon spawn so
-    // the newborn residual-advance pass can draw from the parent's streams.
-    // parent_key doubles as the parent rng_particle_id (they are the same
-    // (id,cpu)-folded value at every transport call site).  The lineage is a
-    // per-parent per-step counter over every charged and photon product.
+    // RNG lineage is stamped onto every charged/photon spawn so a newborn
+    // draws on its root ancestor's stream within its own lineage; the
+    // lineage is a per-parent per-step counter over every product.
     std::uint64_t spawn_transient_lineage = 0;
 
     // Scalar tally of this chunk's order-independent ledger sums.  Every rate,
     // weight, energy and running maximum a transport event contributes lands
-    // here in place instead of in a replayed ledger entry, so one particle-step
-    // adds ONE tally contribution rather than five or more heap-allocated
-    // operations per substep.  Chunk tallies fold into the step log in chunk
+    // here in place instead of in a replayed ledger entry.  Chunk tallies fold into the step log in chunk
     // order; the step log folds into the coupling ledger once, at replay.
     rrea::RreaEventLedger tally;
 
@@ -252,15 +173,6 @@ struct BasicTransportSideEffects {
         current_group = Group{};
         BindGroup(current_group);
         group_open = false;
-    }
-
-    RREA_HOST_DEVICE [[nodiscard]] bool CurrentGroupRemovesParent() const
-    {
-        if (!group_open) {
-            rrea::KineticFail(
-                "RREA secondary transaction queried removal without an open group");
-        }
-        return current_group.remove_parent;
     }
 
     RREA_HOST_DEVICE void SetInteractionConservationClosure(
@@ -409,8 +321,7 @@ struct BasicTransportSideEffects {
         // per transport substep.  Keep adjacent operations for one parent in
         // one transaction group instead of allocating an empty heap-backed
         // group for every operation.  An explicit interaction group, parent
-        // change, or transient/native boundary starts a new group, so replay
-        // and newborn ordering remain exactly the same.
+        // change, or transient/native boundary starts a new group.
         if (!groups.empty()
             && continuous_group_index == groups.size() - 1U
             && continuous_group_epoch == parent_context_epoch) {
@@ -460,45 +371,40 @@ struct BasicTransportSideEffects {
     }
 
     RREA_HOST_DEVICE void AccumulateIonizationEvent(
-        int lev, amrex::Real r_m, amrex::Real z_m, amrex::Real event_weight,
-        amrex::Real secondary_energy_eV, amrex::Real energy_loss_eV)
+        amrex::Real r_m, amrex::Real z_m, amrex::Real event_weight,
+        amrex::Real secondary_energy_eV)
     {
         Op op;
         op.kind = OpKind::AccumulateIonizationEvent;
-        op.lev = lev;
-        op.a = {r_m, z_m, event_weight, secondary_energy_eV, energy_loss_eV,
-                amrex::Real(0.0), amrex::Real(0.0)};
+        op.a = {r_m, z_m, event_weight, secondary_energy_eV,
+                amrex::Real(0.0), amrex::Real(0.0), amrex::Real(0.0)};
         AppendMaterialSource(
             RreaMaterialSource{RreaMaterialSourceKind::IonizationEvent,
-                lev, r_m, z_m, event_weight, secondary_energy_eV, energy_loss_eV},
+                r_m, z_m, event_weight, secondary_energy_eV},
             std::move(op));
     }
     RREA_HOST_DEVICE void AccumulateLowEnergyElectron(
-        int lev, amrex::Real r_m, amrex::Real z_m, amrex::Real electron_weight,
-        amrex::Real energy_loss_eV)
+        amrex::Real r_m, amrex::Real z_m, amrex::Real electron_weight)
     {
         Op op;
         op.kind = OpKind::AccumulateLowEnergyElectron;
-        op.lev = lev;
-        op.a = {r_m, z_m, electron_weight, energy_loss_eV,
+        op.a = {r_m, z_m, electron_weight, amrex::Real(0.0),
                 amrex::Real(0.0), amrex::Real(0.0), amrex::Real(0.0)};
         AppendMaterialSource(
             RreaMaterialSource{RreaMaterialSourceKind::LowEnergyElectron,
-                lev, r_m, z_m, electron_weight, amrex::Real(0.0), energy_loss_eV},
+                r_m, z_m, electron_weight},
             std::move(op));
     }
     RREA_HOST_DEVICE void AccumulatePositiveIonSourceOnly(
-        int lev, amrex::Real r_m, amrex::Real z_m, amrex::Real ion_weight,
-        amrex::Real energy_loss_eV)
+        amrex::Real r_m, amrex::Real z_m, amrex::Real ion_weight)
     {
         Op op;
         op.kind = OpKind::AccumulatePositiveIonSourceOnly;
-        op.lev = lev;
-        op.a = {r_m, z_m, ion_weight, energy_loss_eV,
+        op.a = {r_m, z_m, ion_weight, amrex::Real(0.0),
                 amrex::Real(0.0), amrex::Real(0.0), amrex::Real(0.0)};
         AppendMaterialSource(
             RreaMaterialSource{RreaMaterialSourceKind::PositiveIon,
-                lev, r_m, z_m, ion_weight, amrex::Real(0.0), energy_loss_eV},
+                r_m, z_m, ion_weight},
             std::move(op));
     }
     RREA_HOST_DEVICE void RecordComptonInteraction(
@@ -567,13 +473,12 @@ struct BasicTransportSideEffects {
     // chunk-order merge as every other side effect.  charge_e_weight is the
     // signed charge in elementary charges times the macro weight.
     RREA_HOST_DEVICE void AccumulateChargedSegment(
-        int lev, amrex::Real r0_m, amrex::Real z0_m,
+        amrex::Real r0_m, amrex::Real z0_m,
         amrex::Real r1_m, amrex::Real z1_m,
         amrex::Real charge_e_weight, std::uint64_t channels)
     {
         Op op;
         op.kind = OpKind::AccumulateChargedSegment;
-        op.lev = lev;
         op.a = {r0_m, z0_m, r1_m, z1_m, charge_e_weight,
                 amrex::Real(0.0), amrex::Real(0.0)};
         op.u0 = channels;
@@ -584,7 +489,6 @@ struct BasicTransportSideEffects {
     // microchord's start, that microchord reaches the exact clipped face, and
     // the boundary-cloud closure removes its remaining valid-cell CIC support.
     RREA_HOST_DEVICE void AccumulateChargedEscape(
-        int lev,
         amrex::Real trajectory_start_r_m,
         amrex::Real trajectory_start_z_m,
         RreaChargedBoundaryCrossing const& crossing,
@@ -597,7 +501,6 @@ struct BasicTransportSideEffects {
         }
         Op op;
         op.kind = OpKind::AccumulateChargedEscape;
-        op.lev = lev;
         op.a = {
             trajectory_start_r_m,
             trajectory_start_z_m,
@@ -622,15 +525,13 @@ struct BasicTransportSideEffects {
             switch (op.kind) {
             case OpKind::AccumulateIonizationEvent:
                 coupling.AccumulateIonizationEvent(
-                    op.lev, op.a[0], op.a[1], op.a[2], op.a[3], op.a[4]);
+                    op.a[0], op.a[1], op.a[2], op.a[3]);
                 break;
             case OpKind::AccumulateLowEnergyElectron:
-                coupling.AccumulateLowEnergyElectron(
-                    op.lev, op.a[0], op.a[1], op.a[2], op.a[3]);
+                coupling.AccumulateLowEnergyElectron(op.a[0], op.a[1], op.a[2]);
                 break;
             case OpKind::AccumulatePositiveIonSourceOnly:
-                coupling.AccumulatePositiveIonSourceOnly(
-                    op.lev, op.a[0], op.a[1], op.a[2], op.a[3]);
+                coupling.AccumulatePositiveIonSourceOnly(op.a[0], op.a[1], op.a[2]);
                 break;
             case OpKind::RecordComptonInteraction:
                 coupling.Ledger().RecordComptonInteraction(
@@ -651,12 +552,10 @@ struct BasicTransportSideEffects {
                 break;
             case OpKind::AccumulateChargedSegment:
                 coupling.AccumulateChargedSegment(
-                    op.lev, op.a[0], op.a[1], op.a[2], op.a[3], op.a[4],
-                    op.u0);
+                    op.a[0], op.a[1], op.a[2], op.a[3], op.a[4], op.u0);
                 break;
             case OpKind::AccumulateChargedEscape:
                 coupling.AccumulateChargedEscape(
-                    op.lev,
                     op.a[0], op.a[1], op.a[2], op.a[3],
                     op.a[4], op.a[5], op.a[6],
                     op.u0, static_cast<std::uint32_t>(op.u1));
@@ -668,7 +567,6 @@ struct BasicTransportSideEffects {
 };
 
 using TransportSideEffects=BasicTransportSideEffects<RreaSecondaryGroup, rrea::KineticVector>;
-using DeviceTransportSideEffects = TransportSideEffects;
 
 }  // namespace rrea::warpx
 

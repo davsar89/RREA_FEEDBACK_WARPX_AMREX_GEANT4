@@ -78,10 +78,13 @@ ALOFT_CLOUD = {
 }
 DOMAIN_TOP_M = 60000.0
 BAND_WAVELENGTH_M = {"337": 337.1e-9, "777": 777.4e-9}
-# The project's standing observer: the ER-2 aircraft at 20 km MSL.  Single
-# owner -- every figure/render default imports this rather than repeating the
-# literal.
+# The project's standing observer: the ER-2 aircraft at 20 km MSL, the
+# figure and render default.
 OBSERVER_ALTITUDE_M_MSL = 20000.0
+# Its detector: an ASIM/MMIA-class photometer, square field of view with an
+# 80 deg FULL diagonal.  cloudscat's `fov` is the HALF-diagonal angle, so 40.
+# (A FEGS 337 nm head, side half-angle 9.46 deg, would be 13.3.)
+OBSERVER_FOV_HALF_DIAGONAL_DEG = 40.0
 
 
 def _wsl_path(path: Path) -> str:
@@ -143,9 +146,9 @@ def _trapezoid_node_weights(t: np.ndarray) -> np.ndarray:
 def emission_weighted_altitude(alt_m, weights) -> float:
     """Emission-rate-weighted source altitude [m MSL].
 
-    Single owner: compute_rrea_optical_emissions.observer_geometry and
-    scattered_flux both use this, so "how high is the source" cannot
-    drift between the optical, EFCM and cloud-transport paths.
+    Single owner, through compute_rrea_optical_emissions.observer_geometry,
+    of the source altitude for the optical, EFCM, LIP and ground geometries;
+    cloud transport keeps each bin's own altitude.
     """
     w = np.clip(np.asarray(weights, dtype=float), 0.0, None)
     alt = np.asarray(alt_m, dtype=float)
@@ -187,9 +190,7 @@ def build_config(
         raise ValueError("rate_ph_per_s must be finite")
 
     # Photons per sample: trapezoid node weights, so sum(Q) is the integral
-    # of the rate.  (np.gradient matched the trapezoid rule only in the
-    # interior; its one-sided endpoints doubled the first/last weights,
-    # overcounting sum(Q) by 1/(N-1) on a uniform grid.)
+    # of the rate.
     if not np.all(np.isfinite(alt)):
         raise SystemExit("alt_m is not finite; nothing to transport")
     weights = _trapezoid_node_weights(t_s)
@@ -243,7 +244,7 @@ def build_config(
             "position": [0.0, 0.0, float(observer_alt_m)],
             "tsample": float(tsample_s),
             "nsamples": int(nsamples),
-            "fov": 80,
+            "fov": OBSERVER_FOV_HALF_DIAGONAL_DEG,
             "pixels": 8,
         }],
         "depth": False,
@@ -308,20 +309,19 @@ def scattered_flux(
     *,
     band: str,
     **kwargs,
-) -> tuple[np.ndarray, np.ndarray, float]:
+) -> tuple[np.ndarray, np.ndarray]:
     """Observed photon flux [ph m^-2 s^-1] at the observer, with transport.
 
-    Returns (absolute_arrival_time_s, flux, captured).  `captured` is one
-    because the native CloudScat observer grid is returned without truncating
-    or shifting it.  Every source point keeps its own emission altitude and
-    therefore its own light-travel time.
+    Returns (absolute_arrival_time_s, flux) on CloudScat's native observer
+    grid.  Every source point keeps its own emission altitude and therefore
+    its own light-travel time.
     """
     config, total_photons = build_config(
         t_s, rate_ph_per_s, alt_m, band=band, **kwargs)
     out_dir = run_cached(config)
     t_obs, flux_per_photon = read_timeline(out_dir)
     flux = flux_per_photon * total_photons
-    return t_obs, flux, 1.0
+    return t_obs, flux
 
 
 def self_test() -> int:
@@ -354,7 +354,7 @@ def self_test() -> int:
     if rel_q >= 1e-12:
         failures.append("trapezoid quadrature")
 
-    t_obs, flux, _ = scattered_flux(
+    t_obs, flux = scattered_flux(
         t, rate, alt, band="337",
         n_photons=20000, tsample_s=1e-6, nsamples=200,
         cloud={"droplet_n_cm3": 0.0}, rayleigh=False)
@@ -384,7 +384,7 @@ def self_test() -> int:
     # inequality between this and the clear-air fluence -- scattering redirects
     # photons that would otherwise have missed the observer entirely, so the
     # cloudy fluence legitimately exceeds the bare line-of-sight value.
-    t_cl, flux_cl, _ = scattered_flux(
+    t_cl, flux_cl = scattered_flux(
         t, rate, alt, band="337",
         n_photons=20000, tsample_s=1e-6, nsamples=2000)
     dt_cl = t_cl[1] - t_cl[0]
@@ -403,7 +403,7 @@ def self_test() -> int:
     # The sum(Q) scaling must be exactly linear in the source rate: the
     # sampling probabilities are normalised, so scaling every Q by 10 leaves
     # cloudscat's per-photon timeline identical and only moves our factor.
-    _, flux_x10, _ = scattered_flux(
+    _, flux_x10 = scattered_flux(
         t, rate * 10.0, alt, band="337",
         n_photons=20000, tsample_s=1e-6, nsamples=2000)
     ratio = float(np.max(flux_x10) / np.max(flux_cl))

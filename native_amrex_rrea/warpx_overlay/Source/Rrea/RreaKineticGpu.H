@@ -15,8 +15,9 @@
 #include <cuda_runtime.h>
 #endif
 namespace rrea::warpx {
-// Both backends are supported. The production deck and GH200 launcher select
-// CPU kinetics; rrea.kinetic_backend=gpu remains an explicit option.
+// Both backends are supported. A CUDA build defaults to GPU kinetics; the
+// production GH200 layout sets rrea.kinetic_backend=cpu (host kinetics, GPU
+// fluid/Maxwell).
 inline bool KineticGpuEnabled() {
 #ifdef RREA_USE_CUDA
     std::string backend="gpu";
@@ -81,21 +82,21 @@ template<class T> struct KineticTransferBuffer {
             device.begin(),device.end(),host.begin());
     }
 };
-inline void DestroyDeviceLogs(DeviceTransportSideEffects* p,int n) {
+inline void DestroyDeviceLogs(TransportSideEffects* p,int n) {
     amrex::ParallelFor(n,[=] AMREX_GPU_DEVICE(int i) noexcept {
-        p[i].~DeviceTransportSideEffects();
+        p[i].~TransportSideEffects();
     });
     rrea::GpuSynchronize();
 }
 // Normally construction is fused with advance, destruction with packing.
 // Retain device-side cleanup if host allocation/prefixing throws in between.
 class KineticDeviceLogBatch {
-    DeviceTransportSideEffects* p_=nullptr;
+    TransportSideEffects* p_=nullptr;
     int live_=0;
 public:
     explicit KineticDeviceLogBatch(int capacity) {
-        p_=static_cast<DeviceTransportSideEffects*>(amrex::The_Device_Arena()->alloc(
-            static_cast<std::size_t>(capacity)*sizeof(DeviceTransportSideEffects)));
+        p_=static_cast<TransportSideEffects*>(amrex::The_Device_Arena()->alloc(
+            static_cast<std::size_t>(capacity)*sizeof(TransportSideEffects)));
     }
     KineticDeviceLogBatch(KineticDeviceLogBatch const&)=delete;
     KineticDeviceLogBatch& operator=(KineticDeviceLogBatch const&)=delete;
@@ -104,7 +105,7 @@ public:
         amrex::The_Device_Arena()->free(p_);
     }
     void live(int n) noexcept { live_=n; }
-    DeviceTransportSideEffects* data()const{return p_;}
+    TransportSideEffects* data()const{return p_;}
 };
 // nvcc rejects an extended __device__ lambda inside a function whose template
 // arguments include a function-local type, and both the advance kernel and the
@@ -113,7 +114,7 @@ public:
 template<class Advance>
 struct KineticAdvanceLaunch {
     KineticStep const* ctx;
-    DeviceTransportSideEffects* effects;
+    TransportSideEffects* effects;
     KineticRecordCounts* counts;
     KineticHistorySummary* info;
     long begin;
@@ -130,7 +131,7 @@ struct KineticAdvanceLaunch {
         rrea::KineticResource resource{&arena};
         auto local=*ctx;
         local.coupling.allocation=resource;
-        new (effects+i) DeviceTransportSideEffects(
+        new (effects+i) TransportSideEffects(
             ctx->coupling.LowEnergyCutoffEv(),resource);
         advance(local,begin+i,effects[i]);
         counts[i]=CountKineticRecords(effects[i]);
@@ -140,12 +141,12 @@ struct KineticAdvanceLaunch {
     }
 };
 struct KineticPackLaunch {
-    DeviceTransportSideEffects* effects;
+    TransportSideEffects* effects;
     KineticRecordCounts const* offsets;
     PackedKineticBuffers packed;
     AMREX_GPU_DEVICE void operator()(int i) const noexcept {
         PackKineticRecords(effects[i],offsets[i],packed);
-        effects[i].~DeviceTransportSideEffects();
+        effects[i].~TransportSideEffects();
     }
 };
 // Physics executes once; two launches per nonempty batch. Only flat
@@ -260,9 +261,9 @@ inline amrex::Long ValidateKineticSurvivors(
     for(auto const& p:survivors)if(!KineticFinalSurvivorValid(context,p))++errors;
     return errors;
 }
-inline std::array<amrex::Long,5> ValidateKineticGroups(
+inline std::array<amrex::Long,4> ValidateKineticGroups(
     KineticStep const& context,TransportSideEffects const& fx) {
-    std::array<amrex::Long,5> result{0,0,0,0,0};
+    std::array<amrex::Long,4> result{0,0,0,0};
 #ifdef RREA_USE_CUDA
     if(KineticGpuEnabled() && !fx.groups.empty()) {
         auto const total=CountKineticRecords(fx);
@@ -277,24 +278,24 @@ inline std::array<amrex::Long,5> ValidateKineticGroups(
         auto const* k=state.data();auto const* g=groups.data();
         using Long=amrex::Long;
         amrex::ReduceOps<amrex::ReduceOpSum,amrex::ReduceOpSum,amrex::ReduceOpSum,
-                         amrex::ReduceOpSum,amrex::ReduceOpSum> ops;
-        amrex::ReduceData<Long,Long,Long,Long,Long> data(ops);
+                         amrex::ReduceOpSum> ops;
+        amrex::ReduceData<Long,Long,Long,Long> data(ops);
         using Tuple=typename decltype(data)::Type;
         ops.eval(static_cast<Long>(total.groups),data,
             [=] AMREX_GPU_DEVICE(Long i) noexcept -> Tuple {
                 auto const e=ValidateKineticGroup(*k,g[i]);
-                return {e[0],e[1],e[2],e[3],e[4]};
+                return {e[0],e[1],e[2],e[3]};
             });
         auto const sums=data.value();
         result={amrex::get<0>(sums),amrex::get<1>(sums),amrex::get<2>(sums),
-                amrex::get<3>(sums),amrex::get<4>(sums)};
+                amrex::get<3>(sums)};
         rrea::GpuSynchronize();
         return result;
     }
 #endif
     for(auto const& g:fx.groups) {
         auto const e=ValidateKineticGroup(context,g);
-        for(int j=0;j<5;++j) {
+        for(int j=0;j<4;++j) {
             if(e[j]>std::numeric_limits<amrex::Long>::max()-result[j])
                 amrex::Abort("kinetic validation counter overflow");
             result[j]+=e[j];

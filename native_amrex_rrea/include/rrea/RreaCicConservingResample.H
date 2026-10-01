@@ -377,13 +377,6 @@ RREA_HOST_DEVICE RreaCicResampleResult RreaThinCicWeights(
     return result;
 }
 
-// Global support plan for survivors and still-staged candidates.  The caller
-// allgathers these compact records, calls this pure function on every rank,
-// preflights all species/physical ledgers, and only then applies the returned
-// stored weights.  source_rank and candidate route an update back to live or
-// staged storage; neither enters the physics, so the plan is decomposition
-// invariant.  Event/source/current ledgers retain the original physical
-// weight owned by their transaction and are intentionally absent here.
 template<class Particle,typename UniformDraw>
 RREA_HOST_DEVICE RreaCicResampleResult RreaThinCicWeights(
     rrea::KineticVector<Particle>& particles,std::size_t request,UniformDraw&& draw) noexcept {
@@ -418,18 +411,9 @@ struct RreaGlobalCicUpdate {
     std::uint64_t stable_id_high = 0;
 };
 
-struct RreaGlobalCicSupportPlan {
-    int support_r = 0;
-    int support_z = 0;
-    int owner_rank = 0;
-    std::size_t capacity = 0;
-    std::size_t geometric_floor = 0;
-};
-
 enum class RreaGlobalCicPlanStatus {
     Ready,
     InvalidInput,
-    DuplicateStableId,
     InvalidStoredMoment,
     InvalidReduction
 };
@@ -441,7 +425,6 @@ struct BasicGlobalCicPlan {
     std::size_t geometric_floor = 0;
     std::size_t requested = 0;
     std::size_t removed = 0;
-    Sequence<RreaGlobalCicSupportPlan> supports;
     Sequence<RreaGlobalCicUpdate> updates;
 
     [[nodiscard]] RREA_HOST_DEVICE bool valid() const noexcept
@@ -453,21 +436,13 @@ using RreaGlobalCicPlan=BasicGlobalCicPlan<std::vector>;
 using RreaDeviceGlobalCicPlan=BasicGlobalCicPlan<rrea::KineticVector>;
 
 
-RREA_HOST_DEVICE inline std::uint64_t RreaCicMix64(std::uint64_t value) noexcept
-{
-    value += 0x9e3779b97f4a7c15ULL;
-    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
-    return value ^ (value >> 31);
-}
-
 RREA_HOST_DEVICE inline std::uint64_t RreaGlobalCicSupportKey(
     int support_r, int support_z, std::uint64_t stream_key = 0) noexcept
 {
     std::uint64_t const cells =
         (static_cast<std::uint64_t>(static_cast<std::uint32_t>(support_r)) << 32)
         | static_cast<std::uint32_t>(support_z);
-    return RreaCicMix64(cells ^ RreaCicMix64(stream_key));
+    return rrea::splitmix64(cells ^ rrea::splitmix64(stream_key));
 }
 
 RREA_HOST_DEVICE inline int RreaGlobalCicSupportOwner(
@@ -539,27 +514,24 @@ inline bool RreaRoundAndVerifyCicWeights(
     return valid;
 }
 
-// One deterministic plan over globally gathered survivors + candidates.
-// draw(group_id, reduction_index) returns a uniform in (0,1).  All mutations
-// stay in local temporaries until every support has passed StoredReal rounding
-// and its four deposited moments have been rechecked.
+// One support's thinning plan.  Every input particle shares one four-cell
+// support: the owner rank groups survivors and staged candidates by support
+// (RreaCouplingPopulation) and routes the updates back by source_rank, which
+// never enters the physics.  Ordering by (phase, candidate, stable id) makes
+// the plan independent of the MPI decomposition.  draw(group_id,
+// reduction_index) returns a uniform in (0,1).  All mutations stay in local
+// temporaries until the StoredReal rounding and the four deposited moments
+// have been rechecked.
 template <typename StoredReal,typename UniformDraw>
 RREA_HOST_DEVICE RreaDeviceGlobalCicPlan RreaPlanGlobalCicThinning(
     rrea::KineticVector<RreaGlobalCicParticle> const& input,
     std::size_t target_count,
-    int ranks,
     std::uint64_t stream_key,
     UniformDraw&& draw) noexcept
 {
     RreaDeviceGlobalCicPlan plan;
-    if (ranks <= 0) {
-        plan.status = RreaGlobalCicPlanStatus::InvalidInput;
-        return plan;
-    }
-    auto particles = input;
-    for (auto const& particle : particles) {
-        if (particle.source_rank < 0 || particle.source_rank >= ranks
-            || !std::isfinite(particle.fraction_r)
+    for (auto const& particle : input) {
+        if (!std::isfinite(particle.fraction_r)
             || !std::isfinite(particle.fraction_z)
             || particle.fraction_r < 0.0 || particle.fraction_r > 1.0
             || particle.fraction_z < 0.0 || particle.fraction_z > 1.0
@@ -568,22 +540,10 @@ RREA_HOST_DEVICE RreaDeviceGlobalCicPlan RreaPlanGlobalCicThinning(
             return plan;
         }
     }
-    rrea::KineticVector<std::array<std::uint64_t, 3>> ids;
-    ids.reserve(particles.size());
-    for (auto const& particle : particles) {
-        ids.push_back({static_cast<std::uint64_t>(particle.candidate),
-                       particle.stable_id_high, particle.stable_id});
-    }
-    rrea::kinetic::sort(ids.begin(), ids.end());
-    if (rrea::kinetic::adjacent_find(ids.begin(), ids.end()) != ids.end()) {
-        plan.status = RreaGlobalCicPlanStatus::DuplicateStableId;
-        return plan;
-    }
+    auto particles = input;
     rrea::kinetic::sort(
         particles.begin(), particles.end(),
         [](auto const& lhs, auto const& rhs) {
-            if (lhs.support_r != rhs.support_r) return lhs.support_r < rhs.support_r;
-            if (lhs.support_z != rhs.support_z) return lhs.support_z < rhs.support_z;
             if (lhs.phase != rhs.phase) return lhs.phase < rhs.phase;
             if (lhs.candidate != rhs.candidate) return lhs.candidate < rhs.candidate;
             if (lhs.stable_id_high != rhs.stable_id_high) {
@@ -591,94 +551,44 @@ RREA_HOST_DEVICE RreaDeviceGlobalCicPlan RreaPlanGlobalCicThinning(
             }
             return lhs.stable_id < rhs.stable_id;
         });
-    struct Group {
-        std::size_t begin = 0;
-        std::size_t end = 0;
-        std::size_t capacity = 0;
-        std::uint64_t id = 0;
-    };
-    rrea::KineticVector<Group> groups;
-    for (std::size_t begin = 0; begin < particles.size();) {
-        std::size_t end = begin + 1;
-        while (end < particles.size()
-               && particles[end].support_r == particles[begin].support_r
-               && particles[end].support_z == particles[begin].support_z) {
-            ++end;
-        }
-        rrea::KineticVector<RreaCicResampleParticle> group;
-        group.reserve(end - begin);
-        for (std::size_t i = begin; i < end; ++i) {
-            group.push_back({particles[i].fraction_r, particles[i].fraction_z,
-                             particles[i].weight});
-        }
-        std::size_t const capacity = RreaCicResampleRemovalCapacity(group);
-        std::size_t const floor = end - begin - capacity;
-        std::uint64_t const support_key = RreaGlobalCicSupportKey(
-            particles[begin].support_r, particles[begin].support_z, stream_key);
-        groups.push_back(Group{
-            begin, end, capacity,
-            RreaCicMix64(support_key
-                ^ RreaCicMix64(particles[begin].stable_id_high)
-                ^ RreaCicMix64(particles[begin].stable_id)
-                ^ static_cast<std::uint64_t>(particles[begin].candidate))});
-        plan.capacity += capacity;
-        plan.geometric_floor += floor;
-        plan.supports.push_back(RreaGlobalCicSupportPlan{
-            particles[begin].support_r,
-            particles[begin].support_z,
-            RreaGlobalCicSupportOwner(
-                particles[begin].support_r, particles[begin].support_z,
-                ranks, stream_key),
-            capacity, floor});
-        begin = end;
+    rrea::KineticVector<RreaCicResampleParticle> before;
+    before.reserve(particles.size());
+    for (auto const& particle : particles) {
+        before.push_back({particle.fraction_r, particle.fraction_z, particle.weight});
     }
+    plan.capacity = RreaCicResampleRemovalCapacity(before);
+    plan.geometric_floor = particles.size() - plan.capacity;
     plan.requested = rrea::kinetic::min(
-        input.size() > target_count ? input.size() - target_count : 0U,
+        particles.size() > target_count ? particles.size() - target_count : 0U,
         plan.capacity);
     if (plan.requested == 0) {
         return plan;
     }
-
-    rrea::KineticVector<double> staged_weights(particles.size());
-    for (std::size_t i = 0; i < particles.size(); ++i) {
-        staged_weights[i] = particles[i].weight;
+    auto const& first = particles[0];
+    std::uint64_t const group_id = rrea::splitmix64(
+        RreaGlobalCicSupportKey(first.support_r, first.support_z, stream_key)
+        ^ rrea::splitmix64(first.stable_id_high)
+        ^ rrea::splitmix64(first.stable_id)
+        ^ static_cast<std::uint64_t>(first.candidate));
+    auto planned = before;
+    auto const result = RreaThinCicWeights(
+        planned, plan.requested,
+        [&](std::size_t reduction) { return draw(group_id, reduction); });
+    if (!result.valid || result.removed == 0) {
+        plan.status = RreaGlobalCicPlanStatus::InvalidReduction;
+        return plan;
     }
-    for (auto const& descriptor : groups) {
-        if (plan.removed >= plan.requested) break;
-        rrea::KineticVector<RreaCicResampleParticle> before;
-        before.reserve(descriptor.end - descriptor.begin);
-        for (std::size_t i = descriptor.begin; i < descriptor.end; ++i) {
-            before.push_back({particles[i].fraction_r, particles[i].fraction_z,
-                              particles[i].weight});
-        }
-        auto planned = before;
-        std::size_t const remaining = plan.requested - plan.removed;
-        std::size_t const group_request = rrea::kinetic::min(descriptor.capacity, remaining);
-        if (group_request == 0) continue;
-        auto const result = RreaThinCicWeights(
-            planned, group_request,
-            [&](std::size_t reduction) { return draw(descriptor.id, reduction); });
-        if (!result.valid || result.removed == 0) {
-            plan.status = RreaGlobalCicPlanStatus::InvalidReduction;
-            plan.updates.clear();
-            return plan;
-        }
-        rrea::KineticVector<StoredReal> stored;
-        if (!RreaRoundAndVerifyCicWeights(before, planned, stored)) {
-            plan.status = RreaGlobalCicPlanStatus::InvalidStoredMoment;
-            plan.updates.clear();
-            return plan;
-        }
-        for (std::size_t i = 0; i < stored.size(); ++i) {
-            staged_weights[descriptor.begin + i] = static_cast<double>(stored[i]);
-        }
-        plan.removed += result.removed;
+    rrea::KineticVector<StoredReal> stored;
+    if (!RreaRoundAndVerifyCicWeights(before, planned, stored)) {
+        plan.status = RreaGlobalCicPlanStatus::InvalidStoredMoment;
+        return plan;
     }
+    plan.removed = result.removed;
     plan.updates.reserve(particles.size());
     for (std::size_t i = 0; i < particles.size(); ++i) {
         plan.updates.push_back(RreaGlobalCicUpdate{
             particles[i].source_rank, particles[i].stable_id,
-            staged_weights[i], particles[i].candidate,
+            static_cast<double>(stored[i]), particles[i].candidate,
             particles[i].stable_id_high});
     }
     return plan;
@@ -689,15 +599,14 @@ RREA_HOST_DEVICE RreaDeviceGlobalCicPlan RreaPlanGlobalCicThinning(
 template<typename StoredReal,typename UniformDraw>
 RreaGlobalCicPlan RreaPlanGlobalCicThinning(
     std::vector<RreaGlobalCicParticle> const& input,std::size_t target_count,
-    int ranks,std::uint64_t stream_key,UniformDraw&& draw) noexcept {
+    std::uint64_t stream_key,UniformDraw&& draw) noexcept {
     rrea::KineticVector<RreaGlobalCicParticle> particles(input.begin(),input.end());
-    auto const numeric=RreaPlanGlobalCicThinning<StoredReal>(particles,target_count,ranks,
+    auto const numeric=RreaPlanGlobalCicThinning<StoredReal>(particles,target_count,
         stream_key,static_cast<UniformDraw&&>(draw));
     RreaGlobalCicPlan result;
     result.status=numeric.status;result.capacity=numeric.capacity;
     result.geometric_floor=numeric.geometric_floor;result.requested=numeric.requested;
     result.removed=numeric.removed;
-    if(!numeric.supports.empty())result.supports.assign(numeric.supports.begin(),numeric.supports.end());
     if(!numeric.updates.empty())result.updates.assign(numeric.updates.begin(),numeric.updates.end());
     return result;
 }

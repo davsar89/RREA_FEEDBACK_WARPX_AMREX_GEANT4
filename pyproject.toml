@@ -1,4 +1,4 @@
-# Repo tooling config (NOT a build/package definition — no [project] table, so
+# Repo tooling config (NOT a build/package definition: no [project] table, so
 # nothing here makes the repo pip-installable; it only configures pytest + ruff).
 # Source modules live in a few flat directories and are imported by sibling
 # tests. Pinning `pythonpath` keeps `pytest` and `python -m pytest` collection
@@ -9,10 +9,8 @@
 # packages; "scripts" covers the sibling imports (`import rrea_run_support`)
 # the test files use.
 pythonpath = [".", "scripts"]
-# Generated WarpX trees and local run artifacts live under tmp/ and are not
-# repository tests.  Some are Windows links to WSL paths, which pytest cannot
-# traverse reliably from the host.
-norecursedirs = ["tmp"]
+# Repository tests live only in scripts/ (not tmp/ or docs/papers/ code).
+testpaths = ["scripts"]
 
 [tool.ruff]
 target-version = "py312"

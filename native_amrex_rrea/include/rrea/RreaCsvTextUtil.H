@@ -9,9 +9,26 @@
 
 #include <algorithm>
 #include <cctype>
+#include <map>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 
 namespace rrea::csv_text {
+
+// The whole cell as one number of type T; anything else (empty, trailing
+// text, overflow) throws with the column named.
+template <typename T>
+T parse_number(std::string const& text, std::string const& column)
+{
+    std::istringstream stream(text);
+    T value{};
+    stream >> value;
+    if (!stream || !stream.eof()) {
+        throw std::runtime_error("Invalid numeric value in column " + column + ": " + text);
+    }
+    return value;
+}
 
 inline std::string trim(std::string value)
 {
@@ -50,6 +67,20 @@ inline amrex::Vector<std::string> split_csv_line(std::string const& line)
     }
     cells.push_back(trim(cell));
     return cells;
+}
+
+// Column name -> index for a header line; a repeated name is an error.
+inline std::map<std::string, int> column_indices(
+    std::string const& header_line, std::string const& source)
+{
+    auto const headers = split_csv_line(header_line);
+    std::map<std::string, int> columns;
+    for (std::size_t i = 0; i < headers.size(); ++i) {
+        if (!columns.emplace(headers[i], static_cast<int>(i)).second) {
+            throw std::runtime_error("Duplicate " + source + " column: " + headers[i]);
+        }
+    }
+    return columns;
 }
 
 }  // namespace rrea::csv_text

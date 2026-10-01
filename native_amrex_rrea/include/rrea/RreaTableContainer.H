@@ -9,7 +9,7 @@
 //   16   4  header_bytes                u32 le
 //   20   4  reserved, must be 0
 //   24   8  payload_bytes               u64 le
-//   32  32  reserved, must be zero
+//   32  32  reserved (written as zero)
 //   64   N  header: UTF-8 JSON, every value a string
 //       ..  payload: one deflate stream of the columns, in header order
 //
@@ -257,15 +257,6 @@ inline void unshuffle(
         start = stop + 1U;
     }
     return out;
-}
-
-/*! The undecoded payload of an opaque container. */
-[[nodiscard]] inline std::string const& Opaque(Container const& container)
-{
-    if (rrea::json_text::value(container.header, "kind", "RREATBL") != "opaque") {
-        throw std::runtime_error("RREATBL: not an opaque container: " + container.path);
-    }
-    return container.payload;
 }
 
 }  // namespace rrea::table_container

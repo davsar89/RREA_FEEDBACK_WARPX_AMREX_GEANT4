@@ -23,17 +23,11 @@ case "$mode" in
             bash scripts/build_rrea_cuda.sh
         ;;
     run)
-        # Measured GH200 configuration: CPU transport, GPU fluid and Maxwell.
         python3 scripts/run_rrea_profiled_video_capture.py \
             --warpx-exe "$GPU_WORK/build/bin/warpx.rz.MPI.CUDA.DP.PDP.EB" \
-            --transport-config "$REPO_ROOT/rrea_transport_tables/schema6/production/transport_physics.json" \
-            --launcher srun --ranks "$GPUS" --cpus-per-rank "${SLURM_CPUS_PER_TASK:-48}" --omp-threads 1 \
-            --transport-omp-threads "${SLURM_CPUS_PER_TASK:-48}" \
+            --launcher srun --ranks "$GPUS" --cpus-per-rank "${SLURM_CPUS_PER_TASK:-12}" --omp-threads 1 \
             --extra-warpx-arg amrex.the_arena_is_managed=1 \
-            --extra-warpx-arg amrex.the_arena_init_size=0 \
-            --extra-warpx-arg rrea.kinetic_backend=cpu \
-            --extra-warpx-arg rrea.gpu_fluid=1 \
-            --extra-warpx-arg rrea.gpu_maxwell=1 "$@"
+            --extra-warpx-arg amrex.the_arena_init_size=0 "$@"
         ;;
     # One controller on the batch node; custom MPI commands launch with srun.
     exec) "$@" ;;

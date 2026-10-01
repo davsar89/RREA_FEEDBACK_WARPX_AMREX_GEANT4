@@ -1,9 +1,9 @@
 // Video-frame capture for RreaWarpXCoupling: the frame schedule, the per-frame
-// species/ion/field grids and moments, and the video-v4 stream writer.
+// species/ion/field grids, the energetic-electron spatial moments, and the
+// video-v4 stream writer.
 
 #include "RreaWarpXCoupling.H"
 
-#include "RreaCheckpointJson.H"
 #include "RreaCouplingDetail.H"
 #include "RreaParticleSweep.H"
 #include "RreaVideoFrameCodec.H"
@@ -37,31 +37,13 @@ namespace rrea::warpx {
 
 using detail::collective_create_dir_all;
 using detail::global_count_sum;
-using detail::global_real_min;
-using detail::global_vector_max;
 using detail::global_vector_sum;
 using detail::join_path;
 
 namespace {
 
 using rrea::cell_index_origin;
-using rrea::cell_volume_rz;
 using rrea::csv_text::split_csv_line;
-
-// Index of a named schedule column, or the documented positional fallback.
-int column_index(
-    std::vector<std::string> const& columns,
-    std::string const& name,
-    int fallback)
-{
-    for (int i = 0; i < static_cast<int>(columns.size()); ++i) {
-        if (columns[i] == name) {
-            return i;
-        }
-    }
-    return fallback;
-}
-
 
 struct VideoParticleMoments {
     std::uint64_t macro_count = 0;
@@ -70,29 +52,8 @@ struct VideoParticleMoments {
     amrex::Real r2_sum = amrex::Real(0.0);
     amrex::Real z_sum = amrex::Real(0.0);
     amrex::Real z2_sum = amrex::Real(0.0);
-    amrex::Real kinetic_sum_eV = amrex::Real(0.0);
-    amrex::Real uz_over_u_sum = amrex::Real(0.0);
-    amrex::Real radial_over_u_sum = amrex::Real(0.0);
-    amrex::Real abs_ur_over_abs_uz_sum = amrex::Real(0.0);
-    amrex::Real positive_uz_weight = amrex::Real(0.0);
-    amrex::Real negative_uz_weight = amrex::Real(0.0);
-    amrex::Real min_r = std::numeric_limits<amrex::Real>::infinity();
-    amrex::Real max_r = amrex::Real(0.0);
     amrex::Real min_z = std::numeric_limits<amrex::Real>::infinity();
     amrex::Real max_z = -std::numeric_limits<amrex::Real>::infinity();
-};
-
-
-struct VideoFieldDirectionMoments {
-    amrex::Real volume = amrex::Real(0.0);
-    amrex::Real abs_er_volume_sum = amrex::Real(0.0);
-    amrex::Real abs_ez_volume_sum = amrex::Real(0.0);
-    amrex::Real abs_e_volume_sum = amrex::Real(0.0);
-    amrex::Real er_over_ez_volume_sum = amrex::Real(0.0);
-    amrex::Real max_abs_er = amrex::Real(0.0);
-    amrex::Real max_abs_ez = amrex::Real(0.0);
-    amrex::Real max_abs_e = amrex::Real(0.0);
-    amrex::Real max_er_over_ez = amrex::Real(0.0);
 };
 
 
@@ -138,52 +99,41 @@ void RreaWarpXCoupling::LoadVideoFrameSchedule()
         m_video_schedule_loaded = true;
         return;
     }
-    if (!amrex::FileExists(m_video_diag_frame_schedule_path)) {
-        amrex::Abort(
-            "RREA video frame schedule file not found: "
-            + m_video_diag_frame_schedule_path);
-    }
-
     std::ifstream input(m_video_diag_frame_schedule_path);
     if (!input) {
         amrex::FileOpenFailed(m_video_diag_frame_schedule_path);
     }
     std::string header;
-    if (!std::getline(input, header)) {
-        amrex::Abort("RREA video frame schedule is empty: " + m_video_diag_frame_schedule_path);
-    }
+    std::getline(input, header);
     auto const columns = split_csv_line(header);
-    int const capture_index_col = column_index(columns, "capture_index", 0);
-    int const step_col = column_index(columns, "step", 1);
-    int const time_col = column_index(columns, "target_time_s", 2);
-    if (step_col < 0 || step_col >= static_cast<int>(columns.size())) {
-        amrex::Abort("RREA video frame schedule requires a step column");
-    }
+    auto column = [&](char const* name) {
+        auto const found = std::find(columns.begin(), columns.end(), name);
+        if (found == columns.end()) {
+            amrex::Abort(std::string("RREA video frame schedule lacks column ")
+                         + name + ": " + m_video_diag_frame_schedule_path);
+        }
+        return static_cast<std::size_t>(found - columns.begin());
+    };
+    std::size_t const capture_index_col = column("capture_index");
+    std::size_t const step_col = column("step");
+    std::size_t const time_col = column("target_time_s");
 
     m_video_frames.clear();
     std::string line;
-    int row = 1;
     while (std::getline(input, line)) {
-        ++row;
-        if (line.empty()) {
+        if (rrea::csv_text::trim(line).empty()) {
             continue;
         }
         auto const fields = split_csv_line(line);
-        if (step_col >= static_cast<int>(fields.size())) {
-            amrex::Abort(
-                "RREA video frame schedule row has too few columns: row "
-                + std::to_string(row));
+        if (fields.size() != columns.size()) {
+            amrex::Abort("RREA video frame schedule row does not match its header: "
+                         + line);
         }
         RreaVideoFrameRequest request;
-        request.capture_index =
-            capture_index_col < static_cast<int>(fields.size())
-            ? std::stoi(fields[capture_index_col])
-            : static_cast<int>(m_video_frames.size());
+        request.capture_index = std::stoi(fields[capture_index_col]);
         request.step = std::stoi(fields[step_col]);
         request.target_time_s =
-            time_col < static_cast<int>(fields.size())
-            ? static_cast<amrex::Real>(std::stod(fields[time_col]))
-            : amrex::Real(0.0);
+            static_cast<amrex::Real>(std::stod(fields[time_col]));
         if (request.step < 0) {
             amrex::Abort("RREA video frame schedule contains a negative step");
         }
@@ -212,7 +162,7 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     int step,
     amrex::Real time_s)
 {
-    if (!m_video_diag_enable || !m_initialized || m_level_bindings.empty()) {
+    if (!m_video_diag_enable || !m_initialized) {
         return;
     }
     LoadVideoFrameSchedule();
@@ -225,18 +175,13 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
         return;
     }
 
-    auto const& binding = m_level_bindings[0];
+    auto const& binding = m_level;
     auto const prob_lo = binding.geom.ProbLoArray();
     auto const prob_hi = binding.geom.ProbHiArray();
     amrex::Real const domain_r_min_m = prob_lo[0];
     amrex::Real const domain_r_max_m = prob_hi[0];
-#if (AMREX_SPACEDIM >= 2)
     amrex::Real const domain_z_min_m = prob_lo[1];
     amrex::Real const domain_z_max_m = prob_hi[1];
-#else
-    amrex::Real const domain_z_min_m = amrex::Real(0.0);
-    amrex::Real const domain_z_max_m = amrex::Real(1.0);
-#endif
     amrex::Real const r_min_m =
         std::isfinite(static_cast<double>(m_video_diag_r_min_m))
         ? amrex::max(domain_r_min_m, m_video_diag_r_min_m)
@@ -275,17 +220,8 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     std::vector<amrex::Real> photon_weight_grid(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> positron_weight_grid(cell_count, amrex::Real(0.0));
     VideoParticleMoments particle_moments;
-    VideoFieldDirectionMoments field_moments;
     amrex::Real const video_dr = (r_max_m - r_min_m) / static_cast<amrex::Real>(nr);
     amrex::Real const video_dz = (z_max_m - z_min_m) / static_cast<amrex::Real>(nz);
-    amrex::Real const active_z_min =
-        std::isfinite(static_cast<double>(m_profile_active_z_min_m))
-        ? m_profile_active_z_min_m
-        : z_min_m;
-    amrex::Real const active_z_max =
-        std::isfinite(static_cast<double>(m_profile_active_z_max_m))
-        ? m_profile_active_z_max_m
-        : z_max_m;
 
     // Frame bin of a position inside the [r_min, r_max) x [z_min, z_max)
     // window; the caller has already rejected positions outside it.
@@ -325,37 +261,16 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                 || p.z < z_min_m || p.z >= z_max_m) {
                 return;
             }
-            amrex::Real const kinetic_eV = p.KineticEnergyEv();
-            if (kinetic_eV < m_video_diag_energy_threshold_eV) {
+            if (p.KineticEnergyEv() < m_video_diag_energy_threshold_eV) {
                 return;
             }
             amrex::Real const particle_weight = p.weight;
-            amrex::Real const u_norm =
-                std::sqrt(p.ux * p.ux + p.uy * p.uy + p.uz * p.uz);
-            amrex::Real const dir_z =
-                u_norm > amrex::Real(0.0) ? p.uz / u_norm : amrex::Real(1.0);
-            amrex::Real const radial_dir = u_norm > amrex::Real(0.0)
-                ? (p.ux * std::cos(p.theta) + p.uy * std::sin(p.theta)) / u_norm
-                : amrex::Real(0.0);
             ++particle_moments.macro_count;
             particle_moments.weight += particle_weight;
             particle_moments.r_sum += particle_weight * p.r;
             particle_moments.r2_sum += particle_weight * p.r * p.r;
             particle_moments.z_sum += particle_weight * p.z;
             particle_moments.z2_sum += particle_weight * p.z * p.z;
-            particle_moments.kinetic_sum_eV += particle_weight * kinetic_eV;
-            particle_moments.uz_over_u_sum += particle_weight * dir_z;
-            particle_moments.radial_over_u_sum += particle_weight * radial_dir;
-            particle_moments.abs_ur_over_abs_uz_sum +=
-                particle_weight * std::abs(radial_dir)
-                / amrex::max(std::abs(dir_z), amrex::Real(1.0e-12));
-            if (dir_z > amrex::Real(0.0)) {
-                particle_moments.positive_uz_weight += particle_weight;
-            } else if (dir_z < amrex::Real(0.0)) {
-                particle_moments.negative_uz_weight += particle_weight;
-            }
-            particle_moments.min_r = amrex::min(particle_moments.min_r, p.r);
-            particle_moments.max_r = amrex::max(particle_moments.max_r, p.r);
             particle_moments.min_z = amrex::min(particle_moments.min_z, p.z);
             particle_moments.max_z = amrex::max(particle_moments.max_z, p.z);
             electron_weight[frame_bin(p.r, p.z)] += particle_weight;
@@ -368,16 +283,9 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     auto const dx = binding.geom.CellSizeArray();
     auto const plo = cell_index_origin(binding.geom);
     auto const cell_center = [&](int i, int j) {
-#if (AMREX_SPACEDIM >= 2)
         return std::make_pair(
             plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0],
             plo[1] + (static_cast<amrex::Real>(j) + amrex::Real(0.5)) * dx[1]);
-#else
-        amrex::ignore_unused(j);
-        return std::make_pair(
-            plo[0] + (static_cast<amrex::Real>(i) + amrex::Real(0.5)) * dx[0],
-            amrex::Real(0.0));
-#endif
     };
     // Area-exact rebin of one mesh cell onto the frame grid: every video bin
     // the cell overlaps receives value * V_overlap plus the overlap volume, so
@@ -390,13 +298,8 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
         auto const [r, z] = cell_center(i, j);
         amrex::Real const cell_r_lo = r - amrex::Real(0.5) * dx[0];
         amrex::Real const cell_r_hi = r + amrex::Real(0.5) * dx[0];
-#if (AMREX_SPACEDIM >= 2)
         amrex::Real const cell_z_lo = z - amrex::Real(0.5) * dx[1];
         amrex::Real const cell_z_hi = z + amrex::Real(0.5) * dx[1];
-#else
-        amrex::Real const cell_z_lo = z_min_m;
-        amrex::Real const cell_z_hi = z_max_m;
-#endif
         if (cell_r_hi <= r_min_m || cell_r_lo >= r_max_m
             || cell_z_hi <= z_min_m || cell_z_lo >= z_max_m) {
             return;
@@ -442,10 +345,10 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
         }
     };
 
-    auto const& positive_ion_mf = m_advance->Fluid(0).PositiveIonDensity();
+    auto const& positive_ion_mf = m_advance->Fluid().PositiveIonDensity();
     for (amrex::MFIter mfi(positive_ion_mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const npos_arr = positive_ion_mf.const_array(mfi);
-        amrex::LoopOnCpu(mfi.tilebox(), [&](int i, int j, int k) noexcept {
+        amrex::LoopOnCpu(mfi.validbox(), [&](int i, int j, int k) noexcept {
             rebin_cell(i, j, npos_arr(i, j, k),
                        positive_ion_density_volume_sum, positive_ion_volume);
         });
@@ -456,32 +359,10 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     for (amrex::MFIter mfi(ez_mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const ez_arr = ez_mf.const_array(mfi);
         auto const er_arr = er_mf.const_array(mfi);
-        amrex::LoopOnCpu(mfi.tilebox(), [&](int i, int j, int k) noexcept {
-            amrex::IntVect const iv(AMREX_D_DECL(i, j, k));
-            amrex::Real const er = er_mf.boxArray()[mfi.index()].contains(iv)
-                ? er_arr(i, j, k)
-                : amrex::Real(0.0);
+        amrex::LoopOnCpu(mfi.validbox(), [&](int i, int j, int k) noexcept {
+            amrex::Real const er = er_arr(i, j, k);
             amrex::Real const ez = ez_arr(i, j, k);
-            amrex::Real const abs_e = std::sqrt(er * er + ez * ez);
-            auto const [r, z] = cell_center(i, j);
-            if (r >= r_min_m && r <= r_max_m && z >= active_z_min && z <= active_z_max) {
-                amrex::Real const volume = cell_volume_rz(binding.geom, i, j);
-                amrex::Real const abs_er = std::abs(er);
-                amrex::Real const abs_ez = std::abs(ez);
-                amrex::Real const er_over_ez =
-                    abs_er / amrex::max(abs_ez, amrex::Real(1.0e-30));
-                field_moments.volume += volume;
-                field_moments.abs_er_volume_sum += volume * abs_er;
-                field_moments.abs_ez_volume_sum += volume * abs_ez;
-                field_moments.abs_e_volume_sum += volume * abs_e;
-                field_moments.er_over_ez_volume_sum += volume * er_over_ez;
-                field_moments.max_abs_er = amrex::max(field_moments.max_abs_er, abs_er);
-                field_moments.max_abs_ez = amrex::max(field_moments.max_abs_ez, abs_ez);
-                field_moments.max_abs_e = amrex::max(field_moments.max_abs_e, abs_e);
-                field_moments.max_er_over_ez =
-                    amrex::max(field_moments.max_er_over_ez, er_over_ez);
-            }
-            rebin_cell(i, j, abs_e / amrex::Real(1000.0),
+            rebin_cell(i, j, std::sqrt(er * er + ez * ez) / amrex::Real(1000.0),
                        field_volume_sum, field_volume);
         });
     }
@@ -493,8 +374,6 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     global_vector_sum(positive_ion_volume);
     global_vector_sum(field_volume_sum);
     global_vector_sum(field_volume);
-    // Batch the frame moment scalars into one
-    // array allreduce per op type instead of ~28 scalar allreduces per frame.
     particle_moments.macro_count = global_count_sum(particle_moments.macro_count);
     {
         std::vector<amrex::Real> moment_sums = {
@@ -502,56 +381,17 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
             particle_moments.r_sum,
             particle_moments.r2_sum,
             particle_moments.z_sum,
-            particle_moments.z2_sum,
-            particle_moments.kinetic_sum_eV,
-            particle_moments.uz_over_u_sum,
-            particle_moments.radial_over_u_sum,
-            particle_moments.abs_ur_over_abs_uz_sum,
-            particle_moments.positive_uz_weight,
-            particle_moments.negative_uz_weight,
-            field_moments.volume,
-            field_moments.abs_er_volume_sum,
-            field_moments.abs_ez_volume_sum,
-            field_moments.abs_e_volume_sum,
-            field_moments.er_over_ez_volume_sum};
+            particle_moments.z2_sum};
         global_vector_sum(moment_sums);
-        std::size_t moment_index = 0;
-        particle_moments.weight = moment_sums[moment_index++];
-        particle_moments.r_sum = moment_sums[moment_index++];
-        particle_moments.r2_sum = moment_sums[moment_index++];
-        particle_moments.z_sum = moment_sums[moment_index++];
-        particle_moments.z2_sum = moment_sums[moment_index++];
-        particle_moments.kinetic_sum_eV = moment_sums[moment_index++];
-        particle_moments.uz_over_u_sum = moment_sums[moment_index++];
-        particle_moments.radial_over_u_sum = moment_sums[moment_index++];
-        particle_moments.abs_ur_over_abs_uz_sum = moment_sums[moment_index++];
-        particle_moments.positive_uz_weight = moment_sums[moment_index++];
-        particle_moments.negative_uz_weight = moment_sums[moment_index++];
-        field_moments.volume = moment_sums[moment_index++];
-        field_moments.abs_er_volume_sum = moment_sums[moment_index++];
-        field_moments.abs_ez_volume_sum = moment_sums[moment_index++];
-        field_moments.abs_e_volume_sum = moment_sums[moment_index++];
-        field_moments.er_over_ez_volume_sum = moment_sums[moment_index++];
-        std::vector<amrex::Real> moment_maxes = {
-            particle_moments.max_r,
-            particle_moments.max_z,
-            field_moments.max_abs_er,
-            field_moments.max_abs_ez,
-            field_moments.max_abs_e,
-            field_moments.max_er_over_ez};
-        global_vector_max(moment_maxes);
-        particle_moments.max_r = moment_maxes[0];
-        particle_moments.max_z = moment_maxes[1];
-        field_moments.max_abs_er = moment_maxes[2];
-        field_moments.max_abs_ez = moment_maxes[3];
-        field_moments.max_abs_e = moment_maxes[4];
-        field_moments.max_er_over_ez = moment_maxes[5];
+        particle_moments.weight = moment_sums[0];
+        particle_moments.r_sum = moment_sums[1];
+        particle_moments.r2_sum = moment_sums[2];
+        particle_moments.z_sum = moment_sums[3];
+        particle_moments.z2_sum = moment_sums[4];
     }
-    particle_moments.min_r = global_real_min(particle_moments.min_r);
-    particle_moments.min_z = global_real_min(particle_moments.min_z);
+    amrex::ParallelDescriptor::ReduceRealMin(particle_moments.min_z);
+    amrex::ParallelDescriptor::ReduceRealMax(particle_moments.max_z);
     if (particle_moments.weight <= amrex::Real(0.0)) {
-        particle_moments.min_r = amrex::Real(0.0);
-        particle_moments.max_r = amrex::Real(0.0);
         particle_moments.min_z = amrex::Real(0.0);
         particle_moments.max_z = amrex::Real(0.0);
     }
@@ -562,14 +402,6 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     std::vector<amrex::Real> positive_ion_density(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> abs_e_kvpm(cell_count, amrex::Real(0.0));
     amrex::Real total_energetic_weight = amrex::Real(0.0);
-    amrex::Real total_photon_weight = amrex::Real(0.0);
-    amrex::Real total_positron_weight = amrex::Real(0.0);
-    amrex::Real max_density = amrex::Real(0.0);
-    amrex::Real max_photon_density = amrex::Real(0.0);
-    amrex::Real max_positron_density = amrex::Real(0.0);
-    amrex::Real max_positive_ion_density = amrex::Real(0.0);
-    amrex::Real min_abs_e = std::numeric_limits<amrex::Real>::infinity();
-    amrex::Real max_abs_e = amrex::Real(0.0);
     for (int iz = 0; iz < nz; ++iz) {
         for (int ir = 0; ir < nr; ++ir) {
             std::size_t const index = static_cast<std::size_t>(iz) * nr + ir;
@@ -589,23 +421,7 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                 abs_e_kvpm[index] = field_volume_sum[index] / field_volume[index];
             }
             total_energetic_weight += electron_weight[index];
-            total_photon_weight += photon_weight_grid[index];
-            total_positron_weight += positron_weight_grid[index];
-            max_density = amrex::max(max_density, electron_density[index]);
-            max_photon_density =
-                amrex::max(max_photon_density, photon_density[index]);
-            max_positron_density =
-                amrex::max(max_positron_density, positron_density[index]);
-            max_positive_ion_density =
-                amrex::max(max_positive_ion_density, positive_ion_density[index]);
-            if (abs_e_kvpm[index] > amrex::Real(0.0)) {
-                min_abs_e = amrex::min(min_abs_e, abs_e_kvpm[index]);
-                max_abs_e = amrex::max(max_abs_e, abs_e_kvpm[index]);
-            }
         }
-    }
-    if (!std::isfinite(static_cast<double>(min_abs_e))) {
-        min_abs_e = amrex::Real(0.0);
     }
 
     while (m_next_video_frame < m_video_frames.size()
@@ -652,15 +468,8 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                             join_path(m_video_diag_output_dir, "video_frame_metadata.csv"));
                     }
                     metadata
-                        << "write_index,capture_index,step,time_s,target_time_s,nr,nz,"
-                        << "r_min_m,r_max_m,z_min_m,z_max_m,altitude_msl_at_z0_m,"
-                        << "energy_threshold_eV,total_energetic_weight,"
-                        << "max_energetic_density_m3,max_positive_ion_density_m3,"
-                        << "min_abs_E_kVpm,max_abs_E_kVpm,"
-                        << "total_photon_ge_threshold_weight,"
-                        << "max_photon_ge_threshold_density_m3,"
-                        << "total_positron_ge_threshold_weight,"
-                        << "max_positron_ge_threshold_density_m3,"
+                        << "write_index,capture_index,step,time_s,target_time_s,"
+                        << "total_energetic_weight,"
                         // video-v4 frames are variable length, so these two
                         // columns ARE the frame index: the reader seeks here
                         // and the restart trim truncates to
@@ -678,27 +487,7 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                     particles
                         << "write_index,capture_index,step,time_s,target_time_s,"
                         << "energetic_macro_count,energetic_weight,"
-                        << "mean_r_m,rms_r_m,min_r_m,max_r_m,"
-                        << "mean_z_m,rms_z_m,min_z_m,max_z_m,"
-                        << "mean_kinetic_energy_eV,mean_uz_over_u,"
-                        << "mean_radial_u_over_u,mean_abs_radial_over_abs_z,"
-                        << "fraction_uz_positive,fraction_uz_negative\n";
-                }
-                {
-                    std::ofstream fields(
-                        join_path(m_video_diag_output_dir, "field_direction_moments.csv"),
-                        std::ios::trunc);
-                    if (!fields) {
-                        amrex::FileOpenFailed(
-                            join_path(m_video_diag_output_dir, "field_direction_moments.csv"));
-                    }
-                    fields
-                        << "write_index,capture_index,step,time_s,target_time_s,"
-                        << "active_z_min_m,active_z_max_m,volume_m3,"
-                        << "mean_abs_Er_kVpm,mean_abs_Ez_kVpm,mean_abs_E_kVpm,"
-                        << "mean_abs_Er_over_abs_Ez,max_abs_Er_kVpm,"
-                        << "max_abs_Ez_kVpm,max_abs_E_kVpm,max_abs_Er_over_abs_Ez,"
-                        << "max_abs_E_over_E0_peak\n";
+                        << "mean_r_m,rms_r_m,mean_z_m,rms_z_m,min_z_m,max_z_m\n";
                 }
                 {
                     std::ofstream summary(
@@ -711,57 +500,14 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                     summary << std::setprecision(17)
                             << "{\n"
                             << "  \"format\": \"rrea_video_frames_binary_v4\",\n"
-                            << "  \"array_order\": \"z_major_r_minor\",\n"
-                            // Photon/positron
-                            // population grids appended (append-only order so
-                            // name-based readers of the v2 arrays are
-                            // unaffected; the renderer derives its frame
-                            // stride from this list).
                             << "  \"arrays_per_frame\": [\"n_energetic_e_ge_threshold_m3\", \"n_positive_ion_m3\", \"abs_E_kVpm\", \"n_photon_ge_threshold_m3\", \"n_positron_ge_threshold_m3\"],\n"
-                            // The frame payload is float32 regardless of the
-                            // build's amrex::Real: v4 narrows on write.
-                            << "  \"real_size_bytes\": "
-                            << rrea::video::frame_codec_itemsize << ",\n"
                             << "  \"nr\": " << nr << ",\n"
                             << "  \"nz\": " << nz << ",\n"
                             << "  \"r_min_m\": " << r_min_m << ",\n"
                             << "  \"r_max_m\": " << r_max_m << ",\n"
                             << "  \"z_min_m\": " << z_min_m << ",\n"
                             << "  \"z_max_m\": " << z_max_m << ",\n"
-                            << "  \"altitude_msl_at_z0_m\": " << m_profile_altitude_msl_at_z0_m << ",\n"
-                            << "  \"field_taper_r_start_m\": "
-                            << m_advance_config.field_initializer.taper_r_start_m << ",\n"
-                            << "  \"field_taper_r_end_m\": "
-                            << m_advance_config.field_initializer.taper_r_end_m << ",\n"
-                            << "  \"energy_threshold_eV\": " << m_video_diag_energy_threshold_eV << ",\n"
-                            << "  \"density_profile_path\": \""
-                            << json_escape(m_density_profile_path) << "\",\n"
-                            << "  \"transport_density_profile_enabled\": "
-                            << (m_transport_density_profile_enabled ? 1 : 0) << ",\n"
-                            << "  \"transport_density_ratio\": "
-                            << m_transport_density_ratio << ",\n"
-                            << "  \"ion_drift_enable\": "
-                            << (m_advance_config.fluid.ion_drift_enable ? 1 : 0) << ",\n"
-                            << "  \"ion_mobility_model_input\": \""
-                            << json_escape(m_ion_mobility_model) << "\",\n"
-                            << "  \"cxx_low_energy_mobility_model_effective\": \""
-                            << json_escape(m_advance_config.fluid.ion_mobility_model)
-                            << "\",\n"
-                            << "  \"positive_ion_mobility_m2_per_vs\": "
-                            << m_advance_config.fluid.positive_ion_mobility_m2_per_vs << ",\n"
-                            << "  \"negative_ion_mobility_m2_per_vs\": "
-                            << m_advance_config.fluid.negative_ion_mobility_m2_per_vs << ",\n"
-                            << "  \"positive_ion_reduced_mobility_stp_m2_per_vs\": "
-                            << m_advance_config.fluid.positive_ion_reduced_mobility_stp_m2_per_vs << ",\n"
-                            << "  \"negative_ion_reduced_mobility_stp_m2_per_vs\": "
-                            << m_advance_config.fluid.negative_ion_reduced_mobility_stp_m2_per_vs << ",\n"
-                            << "  \"ion_mobility_density_ratio_floor\": "
-                            << m_advance_config.fluid.ion_mobility_density_ratio_floor << ",\n"
-                            << "  \"ion_drift_cfl\": "
-                            << m_advance_config.fluid.ion_drift_cfl << ",\n"
-                            << "  \"frame_schedule_file\": \""
-                            << json_escape(m_video_diag_frame_schedule_path) << "\",\n"
-                            << "  \"case_id\": \"" << json_escape(m_case_id) << "\"\n"
+                            << "  \"altitude_msl_at_z0_m\": " << m_profile_altitude_msl_at_z0_m << "\n"
                             << "}\n";
                 }
             }
@@ -817,23 +563,7 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                          << step << ","
                          << time_s << ","
                          << request.target_time_s << ","
-                         << nr << ","
-                         << nz << ","
-                         << r_min_m << ","
-                         << r_max_m << ","
-                         << z_min_m << ","
-                         << z_max_m << ","
-                         << m_profile_altitude_msl_at_z0_m << ","
-                         << m_video_diag_energy_threshold_eV << ","
                          << total_energetic_weight << ","
-                         << max_density << ","
-                         << max_positive_ion_density << ","
-                         << min_abs_e << ","
-                         << max_abs_e << ","
-                         << total_photon_weight << ","
-                         << max_photon_density << ","
-                         << total_positron_weight << ","
-                         << max_positron_density << ","
                          << frame_byte_offset << ","
                          << frame_byte_length << "\n";
             }
@@ -850,10 +580,11 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                         particle_moments.r2_sum * inv_weight,
                         amrex::Real(0.0)))
                     : amrex::Real(0.0);
+                // Axial spread about the centroid; the radial rms is about the axis.
                 amrex::Real const rms_z =
                     particle_moments.weight > amrex::Real(0.0)
                     ? std::sqrt(amrex::max(
-                        particle_moments.z2_sum * inv_weight,
+                        particle_moments.z2_sum * inv_weight - mean_z * mean_z,
                         amrex::Real(0.0)))
                     : amrex::Real(0.0);
                 std::ofstream particles(
@@ -873,54 +604,10 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                           << particle_moments.weight << ","
                           << mean_r << ","
                           << rms_r << ","
-                          << particle_moments.min_r << ","
-                          << particle_moments.max_r << ","
                           << mean_z << ","
                           << rms_z << ","
                           << particle_moments.min_z << ","
-                          << particle_moments.max_z << ","
-                          << particle_moments.kinetic_sum_eV * inv_weight << ","
-                          << particle_moments.uz_over_u_sum * inv_weight << ","
-                          << particle_moments.radial_over_u_sum * inv_weight << ","
-                          << particle_moments.abs_ur_over_abs_uz_sum * inv_weight << ","
-                          << particle_moments.positive_uz_weight * inv_weight << ","
-                          << particle_moments.negative_uz_weight * inv_weight << "\n";
-            }
-            {
-                amrex::Real const inv_volume =
-                    field_moments.volume > amrex::Real(0.0)
-                    ? amrex::Real(1.0) / field_moments.volume
-                    : amrex::Real(0.0);
-                amrex::Real const e0_peak =
-                    std::abs(m_advance_config.field_initializer.ez_acceleration_v_per_m);
-                std::ofstream fields(
-                    join_path(m_video_diag_output_dir, "field_direction_moments.csv"),
-                    std::ios::app);
-                if (!fields) {
-                    amrex::FileOpenFailed(
-                        join_path(m_video_diag_output_dir, "field_direction_moments.csv"));
-                }
-                fields << std::setprecision(17)
-                       << m_video_frame_write_count << ","
-                       << request.capture_index << ","
-                       << step << ","
-                       << time_s << ","
-                       << request.target_time_s << ","
-                       << active_z_min << ","
-                       << active_z_max << ","
-                       << field_moments.volume << ","
-                       << field_moments.abs_er_volume_sum * inv_volume / amrex::Real(1000.0) << ","
-                       << field_moments.abs_ez_volume_sum * inv_volume / amrex::Real(1000.0) << ","
-                       << field_moments.abs_e_volume_sum * inv_volume / amrex::Real(1000.0) << ","
-                       << field_moments.er_over_ez_volume_sum * inv_volume << ","
-                       << field_moments.max_abs_er / amrex::Real(1000.0) << ","
-                       << field_moments.max_abs_ez / amrex::Real(1000.0) << ","
-                       << field_moments.max_abs_e / amrex::Real(1000.0) << ","
-                       << field_moments.max_er_over_ez << ","
-                       << (e0_peak > amrex::Real(0.0)
-                           ? field_moments.max_abs_e / e0_peak
-                           : amrex::Real(0.0))
-                       << "\n";
+                          << particle_moments.max_z << "\n";
             }
         }
         ++m_video_frame_write_count;

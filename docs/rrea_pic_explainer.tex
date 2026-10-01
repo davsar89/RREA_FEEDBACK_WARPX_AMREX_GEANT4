@@ -67,8 +67,8 @@ A thundercloud region above the RREA threshold multiplies runaway electrons;
 bremsstrahlung photons and pair-produced positrons can travel back upstream and
 seed fresh avalanches; if each avalanche seeds on average more than one
 successor, the process becomes self-sustaining. What such an event would look
-like to an instrument --- in shape and timing; absolute amplitudes follow the
-assumed seed --- is what this model exists to predict.
+like to an instrument, in shape and timing (absolute amplitudes follow the
+assumed seed), is what this model exists to predict.
 
 The model solves that whole system at once: everything in
 Figure~\ref{fig:loop} is computed in one run, each element reacting to the
@@ -154,14 +154,16 @@ number plus one field solve, which is what makes the problem tractable at all.
 
 The field and particle updates form a coupled loop. Consistency still requires
 compatible charge/current deposition, source injection and boundary conditions;
-PIC alone does not establish it. Here the material-continuity check excludes
-seed injection, so Gauss-law consistency is a separate open check.
+PIC alone does not establish it. Here seeds are injected without a current, so
+the field is that of neutral pairs created in place; the Gauss monitor measures
+the counter-charge they leave behind.
 
 Two constraints come with the method and set the run cost. The mesh must resolve
 the structures of interest, since anything smaller is invisible to the field
 solve; its scale must be compared with the characteristic avalanche length.
 The outer time step
-must likewise keep $c\Delta t$ below the mesh spacing, and quantitative claims
+must likewise satisfy the two-dimensional Yee condition
+$c\Delta t\sqrt{\Delta r^{-2}+\Delta z^{-2}}<1$, and quantitative claims
 still require spatial and temporal convergence.
 Section~\ref{sec:macro} returns to what that sampling choice costs.
 
@@ -308,9 +310,8 @@ advanced on a staggered Yee mesh by an explicit leapfrog:
 Three practical points. The solver advances the \emph{scattered} field over
 the static thundercloud background. The outer boundaries are
 first-order Silver--M\"uller absorbers, which reduce but do not eliminate
-reflections. Gauss's law is monitored, not enforced: each current-free seed
-injection can add a defect that the subsequent material-continuity check does
-not test. See \path{docs/RREA_RADIO_LIMITATIONS.md}.
+reflections. Gauss's law is monitored, not enforced; see
+\path{docs/RREA_RADIO_LIMITATIONS.md}.
 
 \textbf{A standing rule about profiles.} Scientific production and campaign
 captures use the altitude-dependent field and NRLMSISE-00 density profiles,
@@ -373,8 +374,8 @@ not treated as an independent deposition estimator.
 by the local field excite N$_2$ directly. It is a \emph{scenario, not a bound},
 and the reason is worth stating: the published table anchoring it barely
 overlaps the reduced fields this simulation actually operates at. Rather than
-invent an anchor below the table, the code switches the enhancement off there
---- below the table's lowest point the factor is exactly one, with no
+invent an anchor below the table, the code switches the enhancement off there:
+below the table's lowest point the factor is exactly one, with no
 extrapolation. Where it does apply, the error runs both ways:
 averaging a steeply rising function over a mixture of fields understates it,
 while a sharp turn-on near threshold would make it an overestimate. The
@@ -403,7 +404,7 @@ otherwise have missed the observer.
 dimensions, conservation, causality, limiting cases and production-path
 wiring. Transport samplers are compared with analytic distributions and
 independent Geant4 holdouts not used to fit the runtime tables. The low-energy
-closure checks primary-source dry-air rows from Milloy, Hegerberg--Reid,
+closure checks primary-source dry-air rows from Milloy, Shimamori--Hatano, Hegerberg--Reid,
 Morrow--Lowke, Dutton and de~Urquijo, including the thermal limit, tensor
 diffusion and the exclusion of humid attachment values.
 
@@ -427,7 +428,7 @@ external anchors.
     seeding; the optical CloudScat transfer is separate and does include it.
   \item Cold-cloud and humidity corrections to the room-temperature dry-air
     electron closure, and species-resolved ion chemistry; the dry-air closure
-    table stops at 100~Td, where the fluid has no field-ionisation channel.
+    table stops at 60~Td, since the fluid has no impact-ionisation channel.
   \item Charged transport is first order in the outer step; quantitative
     claims need timestep and population ladders (Section~\ref{sec:macro}).
   \item A leading zero in a sparsely sampled population lightcurve cannot by itself

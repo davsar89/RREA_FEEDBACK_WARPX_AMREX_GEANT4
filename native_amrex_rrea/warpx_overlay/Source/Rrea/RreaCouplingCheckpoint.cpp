@@ -35,9 +35,9 @@
 namespace rrea::warpx {
 
 using detail::checkpoint_complete_marker;
-using detail::checkpoint_reduced_diagnostic_schema_version;
 using detail::collective_create_dir_all;
 using detail::join_path;
+using detail::read_binary_file;
 
 namespace {
 
@@ -47,38 +47,15 @@ int constexpr checkpoint_state_version = 3;
 
 int constexpr checkpoint_em_pic_integrator_version = 3;
 
-int constexpr checkpoint_rank_state_version = 8;
+int constexpr checkpoint_rank_state_version = 9;
 
 char constexpr checkpoint_field_handoff_version[] =
     "synchronized_order1_event_deposition_v2";
 
-template <typename T>
-T json_number_value(std::string const& text, std::string const& key, T fallback)
+int json_int_value(std::string const& text, std::string const& key)
 {
-    std::string const quoted_key = "\"" + key + "\"";
-    std::size_t pos = text.find(quoted_key);
-    if (pos == std::string::npos) {
-        return fallback;
-    }
-    pos = text.find(':', pos + quoted_key.size());
-    if (pos == std::string::npos) {
-        return fallback;
-    }
-    ++pos;
-    while (pos < text.size() && std::isspace(static_cast<unsigned char>(text[pos])) != 0) {
-        ++pos;
-    }
-    std::size_t end = pos;
-    while (end < text.size()
-           && text[end] != ','
-           && text[end] != '}'
-           && text[end] != '\n') {
-        ++end;
-    }
-    std::istringstream stream(text.substr(pos, end - pos));
-    T value = fallback;
-    stream >> value;
-    return stream ? value : fallback;
+    return static_cast<int>(
+        rrea::json_text::number_or(text, key, -1.0, "RREA checkpoint metadata"));
 }
 
 void write_binary_file(std::string const& path, std::string const& contents)
@@ -101,8 +78,8 @@ void write_binary_file(std::string const& path, std::string const& contents)
 // never drift apart.  Classification rule: anything produced by (or after) an
 // MPI collective is Replicated -- summing it across a rank-count fold would
 // double-count a global; rank-local partial tallies are Sum; rank-local
-// running watermarks are Max. WriteRankState verifies that Replicated rows are
-// exactly equal across ranks.
+// running watermarks are Max. A rank-count fold (RreaFoldRankStateRow)
+// verifies that Replicated rows are exactly equal across ranks.
 template <typename Visit>
 void RreaWarpXCoupling::VisitRankIntegerState(Visit&& visit) const
 {
@@ -114,52 +91,24 @@ void RreaWarpXCoupling::VisitRankIntegerState(Visit&& visit) const
     visit(m_native_seed_particle_count, Fold::Replicated);
     visit(m_kinetic_secondary_electron_count, Fold::Sum);
     visit(m_photon_created_count, Fold::Sum);
-    visit(m_ledger.photon_interaction_count, Fold::Sum);
-    visit(m_ledger.electron_brems_photon_count, Fold::Sum);
-    visit(m_ledger.total_brems_photon_count, Fold::Sum);
     visit(m_positron_created_count, Fold::Sum);
-    visit(m_ledger.compton_interaction_count, Fold::Sum);
-    visit(m_ledger.photoelectric_interaction_count, Fold::Sum);
-    visit(m_ledger.pair_production_count, Fold::Sum);
-    visit(m_ledger.pair_nuclear_count, Fold::Sum);
-    visit(m_ledger.pair_triplet_count, Fold::Sum);
-    visit(m_ledger.positron_thermalized_count, Fold::Sum);
-    visit(m_ledger.positron_bhabha_event_count, Fold::Sum);
-    visit(m_ledger.positron_brems_event_count, Fold::Sum);
     visit(m_positron_annihilation_count, Fold::Sum);
     visit(m_positron_annihilation_at_rest_count, Fold::Sum);
     visit(m_positron_annihilation_in_flight_count, Fold::Sum);
-    visit(m_ledger.hard_moller_event_count, Fold::Sum);
+#define RREA_VISIT_LEDGER_SUM(f) visit(m_ledger.f, Fold::Sum);
+    RREA_LEDGER_COUNTS(RREA_VISIT_LEDGER_SUM)
     visit(m_ledger.max_transport_subcycles, Fold::Max);
-    visit(m_ledger.transport_optical_depth_violation_count, Fold::Sum);
     visit(m_events ? m_events->OffrankGhostDepositCount() : 0, Fold::Sum);
     visit(m_events ? m_events->OffrankClampCount() : 0, Fold::Sum);
-    // Hook/output counters bump in collective paths, in lockstep everywhere.
-    visit(m_injection_hook_count, Fold::Replicated);
-    visit(m_before_field_solve_count, Fold::Replicated);
-    visit(m_field_advance_count, Fold::Replicated);
-    visit(m_diagnostics_write_count, Fold::Replicated);
+    // The frame counter bumps in a collective path, in lockstep everywhere.
     visit(m_video_frame_write_count, Fold::Replicated);
-    visit(m_checkpoint_write_count, Fold::Replicated);
-    visit(m_checkpoint_read_count, Fold::Replicated);
     visit(static_cast<std::uint64_t>(m_next_video_frame), Fold::Replicated);
-    // Retired rho_pic_old flag: the slot stays so rank_state.bin keeps its
-    // layout and every existing checkpoint remains movable.
-    visit(1U, Fold::Replicated);
     // adaptive_resample_v1: appended in order; restarts
     // must continue these cumulative tallies.  Thin rounds loop on a global
     // count, so that one is Replicated.
     visit(m_resample_killed_count, Fold::Sum);
     visit(m_resample_split_count, Fold::Sum);
     visit(m_resample_thin_rounds, Fold::Replicated);
-    if (m_advance) {
-        auto const diagnostics = m_advance->Fluid(0).SnapshotHistoricalState();
-        visit(diagnostics.positive_ion_initial_center_set ? 1U : 0U,
-            Fold::Replicated);
-        visit(static_cast<std::uint64_t>(
-                  std::max(diagnostics.last_carrier_drift.substeps, 0)),
-            Fold::Replicated);
-    }
     if (m_cd_plane_flux.Enabled()) {
         visit(m_cd_plane_flux.WriteCount(), Fold::Replicated);
         int const last_write_step = m_cd_plane_flux.LastWriteStep();
@@ -205,113 +154,23 @@ void RreaWarpXCoupling::VisitRankRealState(Visit&& visit) const
     visit(m_injected_physical_weight, Fold::Replicated);
     visit(m_kinetic_secondary_weight, Fold::Sum);
     visit(m_photon_created_weight, Fold::Sum);
-    visit(m_ledger.photon_interaction_weight, Fold::Sum);
-    visit(m_ledger.electron_brems_photon_weight, Fold::Sum);
-    visit(m_ledger.electron_brems_photon_energy_eV, Fold::Sum);
-    visit(m_ledger.total_brems_photon_weight, Fold::Sum);
-    visit(m_ledger.total_brems_photon_energy_eV, Fold::Sum);
-    visit(m_ledger.photon_continuous_soft_brems_energy_eV, Fold::Sum);
     visit(m_positron_created_weight, Fold::Sum);
-    visit(m_ledger.compton_interaction_weight, Fold::Sum);
-    visit(m_ledger.photoelectric_interaction_weight, Fold::Sum);
-    visit(m_ledger.pair_production_weight, Fold::Sum);
-    visit(m_ledger.pair_nuclear_weight, Fold::Sum);
-    visit(m_ledger.pair_triplet_weight, Fold::Sum);
-    visit(m_ledger.pair_recoil_electron_energy_eV, Fold::Sum);
-    visit(m_ledger.pair_local_deposit_energy_eV, Fold::Sum);
-    visit(m_ledger.photon_seeded_electron_weight, Fold::Sum);
-    visit(m_ledger.photon_seeded_positron_weight, Fold::Sum);
-    visit(m_ledger.photon_seeded_kinetic_electron_weight, Fold::Sum);
-    visit(m_ledger.photon_seeded_low_electron_weight, Fold::Sum);
-    visit(m_ledger.photon_seeded_kinetic_positron_weight, Fold::Sum);
-    visit(m_ledger.photon_seeded_below_cutoff_positron_weight, Fold::Sum);
-    visit(m_ledger.compton_kinetic_electron_weight, Fold::Sum);
-    visit(m_ledger.compton_low_electron_weight, Fold::Sum);
-    visit(m_ledger.photoelectric_kinetic_electron_weight, Fold::Sum);
-    visit(m_ledger.photoelectric_low_electron_weight, Fold::Sum);
-    visit(m_ledger.pair_kinetic_electron_weight, Fold::Sum);
-    visit(m_ledger.pair_low_electron_weight, Fold::Sum);
-    visit(m_ledger.pair_kinetic_positron_weight, Fold::Sum);
-    visit(m_ledger.pair_below_cutoff_positron_weight, Fold::Sum);
-    visit(m_ledger.pair_triplet_recoil_kinetic_electron_weight, Fold::Sum);
-    visit(m_ledger.pair_triplet_recoil_low_electron_weight, Fold::Sum);
-    visit(m_ledger.photon_absorbed_energy_eV, Fold::Sum);
     // ReduceRealSum product, identical everywhere; it enters the photon-ledger
     // closure gate raw, so a Sum fold here would silently corrupt the ledger.
     visit(m_initial_photon_alive_energy_eV, Fold::Replicated);
-    visit(m_ledger.photon_escaped_energy_eV, Fold::Sum);
-    visit(m_ledger.photon_to_charged_energy_eV, Fold::Sum);
-    visit(m_ledger.photon_local_deposit_energy_eV, Fold::Sum);
-    visit(m_ledger.positron_transport_energy_loss_eV, Fold::Sum);
-    visit(m_ledger.positron_bhabha_event_weight, Fold::Sum);
-    visit(m_ledger.positron_bhabha_secondary_energy_eV, Fold::Sum);
-    visit(m_ledger.positron_bhabha_kinetic_secondary_weight, Fold::Sum);
-    visit(m_ledger.positron_brems_event_weight, Fold::Sum);
-    visit(m_ledger.positron_brems_photon_energy_eV, Fold::Sum);
     visit(m_positron_annihilation_weight, Fold::Sum);
     visit(m_positron_annihilation_photon_energy_eV, Fold::Sum);
     visit(m_positron_annihilation_local_deposit_eV, Fold::Sum);
-    visit(m_ledger.transport_ionization_weight, Fold::Sum);
     visit(m_ion_pair_source_weight, Fold::Sum);
     visit(m_ion_pair_source_z_weighted_m, Fold::Sum);
-    visit(m_ledger.transport_low_secondary_weight, Fold::Sum);
-    visit(m_ledger.transport_kinetic_secondary_weight, Fold::Sum);
-    visit(m_ledger.transport_energy_loss_eV, Fold::Sum);
-    visit(m_ledger.hard_moller_event_weight, Fold::Sum);
-    visit(m_ledger.direct_hard_moller_electron_weight, Fold::Sum);
-    visit(m_ledger.hard_moller_expected_event_weight, Fold::Sum);
-    visit(m_ledger.hard_moller_secondary_energy_weighted_sum_eV, Fold::Sum);
-    visit(m_ledger.hard_moller_secondary_energy_weight_sum, Fold::Sum);
-    visit(m_ledger.hard_moller_secondary_energy_max_eV, Fold::Max);
-    visit(m_ledger.parent_drag_loss_eV, Fold::Sum);
-    visit(m_ledger.ion_pair_source_loss_eV, Fold::Sum);
-    visit(m_ledger.restricted_collision_loss_eV, Fold::Sum);
-    visit(m_ledger.explicit_hard_moller_energy_loss_eV, Fold::Sum);
-    visit(m_ledger.max_transport_hard_moller_tau, Fold::Max);
-    visit(m_ledger.max_transport_brems_tau, Fold::Max);
-    visit(m_ledger.max_transport_electron_total_competing_tau, Fold::Max);
-    visit(m_ledger.max_transport_photon_tau, Fold::Max);
-    visit(m_ledger.max_transport_positron_tau, Fold::Max);
-    visit(m_ledger.max_transport_electron_energy_eV, Fold::Max);
-    visit(m_ledger.max_transport_photon_energy_seen_eV, Fold::Max);
-    visit(m_ledger.max_transport_positron_energy_eV, Fold::Max);
-    visit(amrex::Real(0.0), Fold::Max);  // retired table-guard slot
-    visit(amrex::Real(0.0), Fold::Replicated);  // retired dt slot
+    RREA_LEDGER_REALS(RREA_VISIT_LEDGER_SUM)
+#undef RREA_VISIT_LEDGER_SUM
     // adaptive_resample_v1 cumulative state, kept in registry order.
     visit(m_resample_killed_weight, Fold::Sum);
     visit(m_resample_boost_weight, Fold::Sum);
-    visit(m_resample_orphan_weight, Fold::Sum);
     visit(m_resample_split_weight, Fold::Sum);
     visit(m_resample_killed_energy_eV, Fold::Sum);
     visit(m_resample_boost_energy_eV, Fold::Sum);
-    if (m_advance) {
-        auto const diagnostics = m_advance->Fluid(0).SnapshotHistoricalState();
-        auto const& drift = diagnostics.last_carrier_drift;
-        visit(static_cast<amrex::Real>(drift.max_drift_speed_m_per_s),
-            Fold::Replicated);
-        visit(static_cast<amrex::Real>(drift.cfl_dt_s), Fold::Replicated);
-        visit(static_cast<amrex::Real>(drift.positive_ion_center_r_m),
-            Fold::Replicated);
-        visit(static_cast<amrex::Real>(drift.positive_ion_center_z_m),
-            Fold::Replicated);
-        visit(static_cast<amrex::Real>(drift.positive_ion_initial_center_z_m),
-            Fold::Replicated);
-        visit(static_cast<amrex::Real>(drift.positive_ion_drift_z_m),
-            Fold::Replicated);
-        visit(static_cast<amrex::Real>(drift.negative_ion_center_r_m),
-            Fold::Replicated);
-        visit(static_cast<amrex::Real>(drift.negative_ion_center_z_m),
-            Fold::Replicated);
-        visit(static_cast<amrex::Real>(
-                  drift.density_ratio_at_positive_ion_center),
-            Fold::Replicated);
-        visit(static_cast<amrex::Real>(
-                  drift.mu_pos_at_positive_ion_center_m2_per_vs),
-            Fold::Replicated);
-        visit(static_cast<amrex::Real>(
-                  diagnostics.positive_ion_initial_center_z_m),
-            Fold::Replicated);
-    }
     if (m_cd_plane_flux.Enabled()) {
         visit(m_cd_plane_flux.NextOutputTimeS(), Fold::Replicated);
         visit(m_cd_plane_flux.LastWriteStep() >= 0
@@ -378,50 +237,21 @@ void RreaWarpXCoupling::RestoreRankState(
     m_native_seed_particle_count = next_i();
     m_kinetic_secondary_electron_count = next_i();
     m_photon_created_count = next_i();
-    m_ledger.photon_interaction_count = next_i();
-    m_ledger.electron_brems_photon_count = next_i();
-    m_ledger.total_brems_photon_count = next_i();
     m_positron_created_count = next_i();
-    m_ledger.compton_interaction_count = next_i();
-    m_ledger.photoelectric_interaction_count = next_i();
-    m_ledger.pair_production_count = next_i();
-    m_ledger.pair_nuclear_count = next_i();
-    m_ledger.pair_triplet_count = next_i();
-    m_ledger.positron_thermalized_count = next_i();
-    m_ledger.positron_bhabha_event_count = next_i();
-    m_ledger.positron_brems_event_count = next_i();
     m_positron_annihilation_count = next_i();
     m_positron_annihilation_at_rest_count = next_i();
     m_positron_annihilation_in_flight_count = next_i();
-    m_ledger.hard_moller_event_count = next_i();
+#define RREA_RESTORE_LEDGER_COUNT(f) m_ledger.f = next_i();
+    RREA_LEDGER_COUNTS(RREA_RESTORE_LEDGER_COUNT)
+#undef RREA_RESTORE_LEDGER_COUNT
     m_ledger.max_transport_subcycles = next_i();
-    m_ledger.transport_optical_depth_violation_count = next_i();
     std::uint64_t const offrank_ghost = next_i();
     std::uint64_t const offrank_clamp = next_i();
-    m_injection_hook_count = next_i();
-    m_before_field_solve_count = next_i();
-    m_field_advance_count = next_i();
-    m_diagnostics_write_count = next_i();
     m_video_frame_write_count = next_i();
-    m_checkpoint_write_count = next_i();
-    m_checkpoint_read_count = next_i();
     m_next_video_frame = static_cast<std::size_t>(next_i());
-    (void)next_i();  // retired rho_pic_old flag slot
     m_resample_killed_count = next_i();
     m_resample_split_count = next_i();
     m_resample_thin_rounds = next_i();
-    std::vector<LowEnergyFluidHistoricalState> fluid_diagnostics;
-    if (m_advance) {
-        fluid_diagnostics.resize(static_cast<std::size_t>(m_advance->FinestLevel() + 1));
-        for (auto& diagnostics : fluid_diagnostics) {
-            diagnostics.positive_ion_initial_center_set = next_i() != 0;
-            std::uint64_t const substeps = next_i();
-            if (substeps > static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
-                amrex::Abort("RREA checkpoint carrier-drift substep count overflows int");
-            }
-            diagnostics.last_carrier_drift.substeps = static_cast<int>(substeps);
-        }
-    }
     std::uint64_t cd_plane_write_count = 0;
     int cd_plane_last_write_step = -1;
     if (m_cd_plane_flux.Enabled()) {
@@ -436,25 +266,21 @@ void RreaWarpXCoupling::RestoreRankState(
             ? -1
             : static_cast<int>(encoded_step - 1U);
     }
-    if (integers.size() - i == 4U) {
-        for (auto& value : m_resample_exact_capacity) {
-            std::uint64_t const saved = next_i();
-            if (saved > static_cast<std::uint64_t>(
-                    std::numeric_limits<amrex::Long>::max())) {
-                amrex::Abort("RREA checkpoint CIC capacity overflows Long");
-            }
-            value = static_cast<amrex::Long>(saved);
+    for (auto& value : m_resample_exact_capacity) {
+        std::uint64_t const saved = next_i();
+        if (saved > static_cast<std::uint64_t>(
+                std::numeric_limits<amrex::Long>::max())) {
+            amrex::Abort("RREA checkpoint CIC capacity overflows Long");
         }
-        for (auto& value : m_resample_geometric_floor) {
-            std::uint64_t const saved = next_i();
-            if (saved > static_cast<std::uint64_t>(
-                    std::numeric_limits<amrex::Long>::max())) {
-                amrex::Abort("RREA checkpoint CIC geometric floor overflows Long");
-            }
-            value = static_cast<amrex::Long>(saved);
+        value = static_cast<amrex::Long>(saved);
+    }
+    for (auto& value : m_resample_geometric_floor) {
+        std::uint64_t const saved = next_i();
+        if (saved > static_cast<std::uint64_t>(
+                std::numeric_limits<amrex::Long>::max())) {
+            amrex::Abort("RREA checkpoint CIC geometric floor overflows Long");
         }
-    } else if (integers.size() != i) {
-        amrex::Abort("RREA checkpoint integer registry size mismatch");
+        value = static_cast<amrex::Long>(saved);
     }
     if (i != integers.size()) {
         amrex::Abort("RREA checkpoint integer registry size mismatch");
@@ -473,96 +299,21 @@ void RreaWarpXCoupling::RestoreRankState(
     m_injected_physical_weight = next_r();
     m_kinetic_secondary_weight = next_r();
     m_photon_created_weight = next_r();
-    m_ledger.photon_interaction_weight = next_r();
-    m_ledger.electron_brems_photon_weight = next_r();
-    m_ledger.electron_brems_photon_energy_eV = next_r();
-    m_ledger.total_brems_photon_weight = next_r();
-    m_ledger.total_brems_photon_energy_eV = next_r();
-    m_ledger.photon_continuous_soft_brems_energy_eV = next_r();
     m_positron_created_weight = next_r();
-    m_ledger.compton_interaction_weight = next_r();
-    m_ledger.photoelectric_interaction_weight = next_r();
-    m_ledger.pair_production_weight = next_r();
-    m_ledger.pair_nuclear_weight = next_r();
-    m_ledger.pair_triplet_weight = next_r();
-    m_ledger.pair_recoil_electron_energy_eV = next_r();
-    m_ledger.pair_local_deposit_energy_eV = next_r();
-    m_ledger.photon_seeded_electron_weight = next_r();
-    m_ledger.photon_seeded_positron_weight = next_r();
-    m_ledger.photon_seeded_kinetic_electron_weight = next_r();
-    m_ledger.photon_seeded_low_electron_weight = next_r();
-    m_ledger.photon_seeded_kinetic_positron_weight = next_r();
-    m_ledger.photon_seeded_below_cutoff_positron_weight = next_r();
-    m_ledger.compton_kinetic_electron_weight = next_r();
-    m_ledger.compton_low_electron_weight = next_r();
-    m_ledger.photoelectric_kinetic_electron_weight = next_r();
-    m_ledger.photoelectric_low_electron_weight = next_r();
-    m_ledger.pair_kinetic_electron_weight = next_r();
-    m_ledger.pair_low_electron_weight = next_r();
-    m_ledger.pair_kinetic_positron_weight = next_r();
-    m_ledger.pair_below_cutoff_positron_weight = next_r();
-    m_ledger.pair_triplet_recoil_kinetic_electron_weight = next_r();
-    m_ledger.pair_triplet_recoil_low_electron_weight = next_r();
-    m_ledger.photon_absorbed_energy_eV = next_r();
     m_initial_photon_alive_energy_eV = next_r();
-    m_ledger.photon_escaped_energy_eV = next_r();
-    m_ledger.photon_to_charged_energy_eV = next_r();
-    m_ledger.photon_local_deposit_energy_eV = next_r();
-    m_ledger.positron_transport_energy_loss_eV = next_r();
-    m_ledger.positron_bhabha_event_weight = next_r();
-    m_ledger.positron_bhabha_secondary_energy_eV = next_r();
-    m_ledger.positron_bhabha_kinetic_secondary_weight = next_r();
-    m_ledger.positron_brems_event_weight = next_r();
-    m_ledger.positron_brems_photon_energy_eV = next_r();
     m_positron_annihilation_weight = next_r();
     m_positron_annihilation_photon_energy_eV = next_r();
     m_positron_annihilation_local_deposit_eV = next_r();
-    m_ledger.transport_ionization_weight = next_r();
     m_ion_pair_source_weight = next_r();
     m_ion_pair_source_z_weighted_m = next_r();
-    m_ledger.transport_low_secondary_weight = next_r();
-    m_ledger.transport_kinetic_secondary_weight = next_r();
-    m_ledger.transport_energy_loss_eV = next_r();
-    m_ledger.hard_moller_event_weight = next_r();
-    m_ledger.direct_hard_moller_electron_weight = next_r();
-    m_ledger.hard_moller_expected_event_weight = next_r();
-    m_ledger.hard_moller_secondary_energy_weighted_sum_eV = next_r();
-    m_ledger.hard_moller_secondary_energy_weight_sum = next_r();
-    m_ledger.hard_moller_secondary_energy_max_eV = next_r();
-    m_ledger.parent_drag_loss_eV = next_r();
-    m_ledger.ion_pair_source_loss_eV = next_r();
-    m_ledger.restricted_collision_loss_eV = next_r();
-    m_ledger.explicit_hard_moller_energy_loss_eV = next_r();
-    m_ledger.max_transport_hard_moller_tau = next_r();
-    m_ledger.max_transport_brems_tau = next_r();
-    m_ledger.max_transport_electron_total_competing_tau = next_r();
-    m_ledger.max_transport_photon_tau = next_r();
-    m_ledger.max_transport_positron_tau = next_r();
-    m_ledger.max_transport_electron_energy_eV = next_r();
-    m_ledger.max_transport_photon_energy_seen_eV = next_r();
-    m_ledger.max_transport_positron_energy_eV = next_r();
-    (void)next_r();  // retired table-guard slot
-    (void)next_r();  // retired dt slot
+#define RREA_RESTORE_LEDGER_REAL(f) m_ledger.f = next_r();
+    RREA_LEDGER_REALS(RREA_RESTORE_LEDGER_REAL)
+#undef RREA_RESTORE_LEDGER_REAL
     m_resample_killed_weight = next_r();
     m_resample_boost_weight = next_r();
-    m_resample_orphan_weight = next_r();
     m_resample_split_weight = next_r();
     m_resample_killed_energy_eV = next_r();
     m_resample_boost_energy_eV = next_r();
-    for (auto& diagnostics : fluid_diagnostics) {
-        auto& drift = diagnostics.last_carrier_drift;
-        drift.max_drift_speed_m_per_s = static_cast<double>(next_r());
-        drift.cfl_dt_s = static_cast<double>(next_r());
-        drift.positive_ion_center_r_m = static_cast<double>(next_r());
-        drift.positive_ion_center_z_m = static_cast<double>(next_r());
-        drift.positive_ion_initial_center_z_m = static_cast<double>(next_r());
-        drift.positive_ion_drift_z_m = static_cast<double>(next_r());
-        drift.negative_ion_center_r_m = static_cast<double>(next_r());
-        drift.negative_ion_center_z_m = static_cast<double>(next_r());
-        drift.density_ratio_at_positive_ion_center = static_cast<double>(next_r());
-        drift.mu_pos_at_positive_ion_center_m2_per_vs = static_cast<double>(next_r());
-        diagnostics.positive_ion_initial_center_z_m = static_cast<double>(next_r());
-    }
     if (m_cd_plane_flux.Enabled()) {
         amrex::Real const next_output_time_s = next_r();
         amrex::Real const last_write_time_s = next_r();
@@ -593,9 +344,6 @@ void RreaWarpXCoupling::RestoreRankState(
     }
     if (r != reals.size()) {
         amrex::Abort("RREA checkpoint real registry size mismatch");
-    }
-    if (m_advance) {
-        m_advance->Fluid(0).RestoreHistoricalState(fluid_diagnostics[0]);
     }
 }
 
@@ -698,8 +446,7 @@ void RreaWarpXCoupling::ReadRankState(std::string const& dir)
         }
         char const expected_magic[8] = {'R','R','E','A','C','K','2','\0'};
         if (std::memcmp(magic, expected_magic, sizeof(magic)) != 0
-            || (version != 5U
-                && version != checkpoint_rank_state_binary_version)
+            || version != checkpoint_rank_state_binary_version
             || endian != 0x01020304U
             || real_size != sizeof(amrex::Real)) {
             amrex::Abort("RREA checkpoint rank_state.bin header is incompatible");
@@ -777,11 +524,8 @@ void RreaWarpXCoupling::ReadRankState(std::string const& dir)
             all_r.begin() + static_cast<std::ptrdiff_t>(rank * nr),
             all_r.begin() + static_cast<std::ptrdiff_t>((rank + 1) * nr));
     } else {
-        auto int_rules = RankIntegerFoldRules();
+        auto const int_rules = RankIntegerFoldRules();
         auto const real_rules = RankRealFoldRules();
-        if (int_rules.size() == static_cast<std::size_t>(ni) + 4U) {
-            int_rules.resize(static_cast<std::size_t>(ni));
-        }
         local_i.resize(static_cast<std::size_t>(ni));
         local_r.resize(static_cast<std::size_t>(nr));
         auto const int_status = RreaFoldRankStateRow(
@@ -814,7 +558,7 @@ void RreaWarpXCoupling::WriteMeshFields(std::string const& dir) const
         return;
     }
     collective_create_dir_all(dir);
-    auto const& fluid = m_advance->Fluid(0);
+    auto const& fluid = m_advance->Fluid();
     std::string const level_dir = join_path(dir, "Level_0");
     collective_create_dir_all(level_dir);
     amrex::VisMF::Write(fluid.LowElectronDensity(), join_path(level_dir, "ne_low"));
@@ -822,27 +566,15 @@ void RreaWarpXCoupling::WriteMeshFields(std::string const& dir) const
     amrex::VisMF::Write(fluid.NegativeIonDensity(), join_path(level_dir, "n_neg"));
     amrex::VisMF::Write(fluid.FluidChargeDensity(), join_path(level_dir, "rho_fluid"));
     amrex::VisMF::Write(fluid.Conductivity(), join_path(level_dir, "sigma"));
-    amrex::VisMF::Write(fluid.MaxwellTime(), join_path(level_dir, "tau_m"));
     amrex::VisMF::Write(
-        *m_level_bindings.front().rho_c_per_m3,
+        *m_level.rho_c_per_m3,
         join_path(level_dir, "rho_adapter"));
     m_advance->WriteMaxwellState(dir);
 }
 
-void RreaWarpXCoupling::ReadMeshFields(std::string const& dir)
+// root is the resolved checkpoint directory (LoadPendingCheckpointIfAny).
+void RreaWarpXCoupling::ReadMeshFields(std::string const& root)
 {
-    if (!m_initialized || !m_advance) {
-        m_pending_checkpoint_dir = dir;
-        return;
-    }
-    std::string const metadata = join_path(join_path(dir, "rrea_checkpoint"), "metadata.json");
-    std::string const root = amrex::FileExists(metadata)
-        ? join_path(dir, "rrea_checkpoint")
-        : dir;
-    if (!amrex::FileExists(join_path(root, "Level_0/ne_low_H"))
-        && !amrex::FileExists(join_path(root, "Level_0/ne_low/Header"))) {
-        amrex::Abort("RREA checkpoint v2 is missing required mesh fields");
-    }
     // AMReX's own BoxArray check inside VisMF::Read is assert-only (compiled
     // out in Release), so a structural mismatch could become a silent misread.
     // This hard guard keeps epoch relayout limited to rank-to-box mapping
@@ -857,14 +589,13 @@ void RreaWarpXCoupling::ReadMeshFields(std::string const& dir)
         }
         amrex::VisMF::Read(mf, name);
     };
-    auto& fluid = m_advance->Fluid(0);
+    auto& fluid = m_advance->Fluid();
     std::string const level_dir = join_path(root, "Level_0");
     checked_read(fluid.LowElectronDensity(), join_path(level_dir, "ne_low"));
     checked_read(fluid.PositiveIonDensity(), join_path(level_dir, "n_pos"));
     checked_read(fluid.NegativeIonDensity(), join_path(level_dir, "n_neg"));
     checked_read(fluid.FluidChargeDensity(), join_path(level_dir, "rho_fluid"));
     checked_read(fluid.Conductivity(), join_path(level_dir, "sigma"));
-    checked_read(fluid.MaxwellTime(), join_path(level_dir, "tau_m"));
     checked_read(*m_rho_adapter, join_path(level_dir, "rho_adapter"));
     // Replicated scattered Er/Ez/Btheta; every rank reads the identical
     // state. Missing/mismatched state aborts inside.
@@ -890,8 +621,6 @@ void RreaWarpXCoupling::WriteMetadata(std::string const& dir) const
     output << "  \"state_version\": " << checkpoint_state_version << ",\n";
     output << "  \"em_pic_integrator_version\": "
            << checkpoint_em_pic_integrator_version << ",\n";
-    output << "  \"reduced_diagnostic_schema_version\": "
-           << checkpoint_reduced_diagnostic_schema_version << ",\n";
     output << "  \"field_handoff_version\": \""
            << checkpoint_field_handoff_version << "\",\n";
     output << "  \"counter_semantics\": \"rank_local_v1\",\n";
@@ -911,7 +640,8 @@ void RreaWarpXCoupling::WriteMetadata(std::string const& dir) const
            << m_population_control_interval << ",\n";
     output << "  \"population_split_min_weight\": "
            << m_population_split_min_weight << ",\n";
-    output << "  \"transport_model\": \"" << json_escape(m_transport_model) << "\",\n";
+    output << "  \"transport_model\": \""
+           << json_escape(m_interaction_tables.TransportModel()) << "\",\n";
     output << "  \"case_id\": \"" << json_escape(m_case_id) << "\",\n";
     output << "  \"interaction_table_class\": \""
            << json_escape(m_interaction_tables.TableClass()) << "\",\n";
@@ -920,9 +650,10 @@ void RreaWarpXCoupling::WriteMetadata(std::string const& dir) const
     output << "  \"population_controller_rng_salt\": "
            << m_population_controller_rng_salt << ",\n";
     output << "  \"low_energy_cutoff_eV\": " << m_low_energy_cutoff_eV << ",\n";
-    output << "  \"photon_cutoff_eV\": " << m_photon_cutoff_eV << ",\n";
+    output << "  \"photon_cutoff_eV\": "
+           << m_interaction_tables.BremsAbsoluteCutoffEv() << ",\n";
     output << "  \"hard_moller_secondary_threshold_eV\": "
-           << m_hard_moller_secondary_threshold_eV << ",\n";
+           << m_interaction_tables.HardMollerSecondaryThresholdEv() << ",\n";
     output << "  \"video_frame_write_count\": " << m_video_frame_write_count << ",\n";
     output << "  \"cd_plane_write_count\": "
            << (m_cd_plane_flux.Enabled() ? m_cd_plane_flux.WriteCount() : 0U);
@@ -944,66 +675,34 @@ void RreaWarpXCoupling::WriteMetadata(std::string const& dir) const
     output << "}\n";
 }
 
-void RreaWarpXCoupling::ReadMetadata(std::string const& dir)
+void RreaWarpXCoupling::ReadMetadata(std::string const& root)
 {
-    std::string const checkpoint_dir = join_path(dir, "rrea_checkpoint");
-    std::string const metadata = amrex::FileExists(join_path(checkpoint_dir, "metadata.json"))
-        ? join_path(checkpoint_dir, "metadata.json")
-        : join_path(dir, "metadata.json");
+    std::string const metadata = join_path(root, "metadata.json");
     if (!amrex::FileExists(metadata)) {
         amrex::Abort("RREA restart requires checkpoint-v2 metadata.json");
     }
-    std::ifstream input(metadata);
-    std::string text(
-        (std::istreambuf_iterator<char>(input)),
-        std::istreambuf_iterator<char>());
-    std::vector<char const*> const required_metadata_fields = {
-        "schema",
-        "state_version",
-        "em_pic_integrator_version",
-        "reduced_diagnostic_schema_version",
-        "field_handoff_version",
-        "counter_semantics",
-        "rank_state_version",
-        "writer_nprocs",
-        "video_frame_write_count",
-        "cd_plane_write_count"};
-    for (char const* key : required_metadata_fields) {
-        if (!json_has_key(text, key)) {
-            amrex::Abort(
-                std::string("RREA checkpoint v2 metadata is missing required field ")
-                + key);
-        }
-    }
+    // A missing field reads as empty/-1 and fails the comparisons below.
+    std::string const text = read_binary_file(metadata);
     if (json_string_value(text, "schema") != "rrea_checkpoint_v2") {
-        amrex::Abort("RREA restart rejects checkpoint v1 or unknown checkpoint schemas");
+        amrex::Abort("RREA restart rejects an unknown checkpoint schema");
     }
-    int const writer_nprocs = json_number_value<int>(text, "writer_nprocs", -1);
+    int const writer_nprocs = json_int_value(text, "writer_nprocs");
     if (writer_nprocs != amrex::ParallelDescriptor::NProcs()) {
         amrex::Print() << "RREA restart relayout: writer ranks="
                        << writer_nprocs << ", reader ranks="
                        << amrex::ParallelDescriptor::NProcs() << "\n";
     }
-    int const saved_reduced_schema = json_number_value<int>(
-        text, "reduced_diagnostic_schema_version", -1);
-    if (json_number_value<int>(text, "state_version", -1)
+    if (json_int_value(text, "state_version")
             != checkpoint_state_version
-        || json_number_value<int>(text, "em_pic_integrator_version", -1)
+        || json_int_value(text, "em_pic_integrator_version")
             != checkpoint_em_pic_integrator_version
-        || (json_number_value<int>(text, "rank_state_version", -1) != 7
-            && json_number_value<int>(text, "rank_state_version", -1)
-                != checkpoint_rank_state_version)
+        || json_int_value(text, "rank_state_version")
+            != checkpoint_rank_state_version
         || json_string_value(text, "field_handoff_version")
             != checkpoint_field_handoff_version
         || json_string_value(text, "counter_semantics") != "rank_local_v1") {
         amrex::Abort(
             "RREA checkpoint-v2 state/integrator/layout contract is incompatible");
-    }
-    if (saved_reduced_schema != checkpoint_reduced_diagnostic_schema_version) {
-        ToleratedRestartEpochDeviationOrAbort(
-            "RREA reduced-diagnostic schema changed from "
-            + std::to_string(saved_reduced_schema) + " to "
-            + std::to_string(checkpoint_reduced_diagnostic_schema_version));
     }
 }
 
@@ -1034,7 +733,6 @@ void RreaWarpXCoupling::WriteCheckpoint(std::string const& dir)
     }
     amrex::ParallelDescriptor::Barrier();
     WriteMeshFields(checkpoint_root);
-    ++m_checkpoint_write_count;
     WriteRankState(checkpoint_root);
     WriteMetadata(checkpoint_root);
     amrex::ParallelDescriptor::Barrier();

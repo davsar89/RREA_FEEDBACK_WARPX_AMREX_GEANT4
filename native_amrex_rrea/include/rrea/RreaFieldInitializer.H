@@ -17,7 +17,7 @@ struct FieldInitializerConfig {
     // Radial taper of the background field: full strength for r <= start,
     // quintic-smoothstep to zero at r >= end.  Applied at the potential
     // level (phi_bg(r,z) = phi_ref + f(r)*(phi_z(z) - phi_ref)) so the
-    // background stays curl-free and L(phi_bg) == rho_ext keeps holding.
+    // background stays curl-free.
     // Taper is active iff 0 <= start < end; the -1 defaults disable it.
     double taper_r_start_m = -1.0;
     double taper_r_end_m = -1.0;

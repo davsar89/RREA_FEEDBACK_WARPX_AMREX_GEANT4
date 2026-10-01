@@ -5,9 +5,6 @@
 //   LIGHT CONE   a compact Jz ring pulse at the center reaches a probe at
 //                distance d no earlier than d/c and has clearly arrived by
 //                d/c + pulse width (front speed = c on the grid);
-//   RELAXATION   with uniform sigma and a uniform initial Ez, the field
-//                decays as exp(-sigma t / eps0) -- the semi-implicit update
-//                must track the analytic curve to < 0.5% over 3 tau;
 //   ABSORBER     after the pulse leaves, residual field energy is a small
 //                fraction of peak (first-order Silver-Mueller, measured);
 //   ENERGY       in a closed domain the leapfrog conserves the mixed-time
@@ -109,7 +106,7 @@ void fused_boundary_updates()
         Noise noise;
         for (auto& x : initial.er) { x = noise(); }
         for (auto& x : initial.ez) { x = noise(); }
-        for (auto& x : initial.btheta) { x = noise() / rrea::kMaxwellC; }
+        for (auto& x : initial.btheta) { x = noise() / rrea::c_m_per_s; }
         for (double dt : {0.0, 1.0e-9, -1.0e-9}) {
             auto separate = initial;
             auto fused = initial;
@@ -146,7 +143,7 @@ void light_cone_and_absorber()
     int const ip = 100;
     double const src_w = 3.0 * f.dr;
     double const d = ip * f.dr - 6.0 * src_w;
-    double const t_front = d / rrea::kMaxwellC;
+    double const t_front = d / rrea::c_m_per_s;
 
     rrea::GpuVector<double> jz(f.ez.size(), 0.0);
     double peak_energy = 0.0;
@@ -166,8 +163,8 @@ void light_cone_and_absorber()
                     * std::exp(-0.5 * std::pow(z / (4.0 * f.dz), 2));
             }
         }
-        rrea::MaxwellStep(f, dt, nullptr, nullptr, nullptr, &jz,
-                          nullptr, nullptr);
+        rrea::MaxwellAdvanceB(f, dt, true);
+        rrea::MaxwellAdvanceE(f, dt, nullptr, &jz);
         double const e_probe = std::fabs(f.Ez(ip, jc));
         if (t < 0.95 * t_front) {
             early_max = std::fmax(early_max, e_probe);
@@ -184,38 +181,6 @@ void light_cone_and_absorber()
     std::printf("light cone: early %.3e vs late %.3e; absorber residual "
                 "%.2f%% of peak\n", early_max, late_max, 100.0 * residual);
     check(residual < 0.05, "Silver-Mueller absorbs (< 5% residual energy)");
-}
-
-void conductive_relaxation()
-{
-    auto f = make_mesh(24, 48, 5.0, 5.0);
-    double const sigma0 = 5.0e-6;             // S/m, collapse-peak scale
-    double const tau = rrea::kMaxwellEps0 / sigma0;   // ~1.77 us
-    double const dt = 2.5e-9;                 // a = sigma dt/2eps0 ~ 7e-4
-    rrea::GpuVector<double> sigma_r(f.er.size(), sigma0);
-    rrea::GpuVector<double> sigma_z(f.ez.size(), sigma0);
-
-    // Uniform initial Ez; no curl develops from a uniform interior, so with
-    // closed boundaries (no Silver-Mueller -- an OPEN uniform field also
-    // drains radiatively, which is physics but not what this isolates) the
-    // evolution is the pure semi-implicit conductive decay.
-    for (double& value : f.ez) { value = 1.0e5; }
-    int const ic = f.nr / 2;
-    int const jc = f.nz / 2;
-    double worst = 0.0;
-    int const n_steps = 2400;                 // ~3.4 tau
-    for (int n = 1; n <= n_steps; ++n) {
-        rrea::MaxwellAdvanceB(f, dt);
-        rrea::MaxwellAdvanceE(f, dt, &sigma_r, &sigma_z, nullptr, nullptr,
-                              nullptr, nullptr);
-        double const analytic = 1.0e5 * std::exp(-n * dt / tau);
-        double const rel =
-            std::fabs(f.Ez(ic, jc) - analytic) / std::fmax(analytic, 1.0);
-        worst = std::fmax(worst, rel);
-    }
-    std::printf("relaxation: worst relative error vs exp(-t/tau) over "
-                "3.4 tau = %.3e\n", worst);
-    check(worst < 5.0e-3, "semi-implicit decay tracks eps0/sigma to <0.5%");
 }
 
 void compatible_gradient_has_zero_curl()
@@ -248,8 +213,7 @@ void divergence_of_curl_is_zero()
         f.Bt(0, j) = 0.0;
     }
     double const dt = 2.5e-9;
-    rrea::MaxwellAdvanceE(
-        f, dt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+    rrea::MaxwellAdvanceE(f, dt, nullptr, nullptr);
     double worst = 0.0;
     double scale = 0.0;
     for (int j = 0; j < f.nz; ++j) {
@@ -276,9 +240,8 @@ void axis_radial_curl_limit()
         }
     }
     double const dt = 2.5e-9;
-    rrea::MaxwellAdvanceE(
-        f, dt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
-    double const expected = dt / (rrea::kMaxwellEps0 * rrea::kMaxwellMu0)
+    rrea::MaxwellAdvanceE(f, dt, nullptr, nullptr);
+    double const expected = dt / (rrea::eps0 * rrea::mu0)
         * 2.0 * slope;
     double worst = 0.0;
     for (double const value : f.ez) {
@@ -304,14 +267,13 @@ void gauss_constraint_follows_continuity_current()
         }
     }
     double const dt = 2.5e-9;
-    rrea::MaxwellAdvanceE(
-        f, dt, nullptr, nullptr, &jr, &jz, nullptr, nullptr);
+    rrea::MaxwellAdvanceE(f, dt, &jr, &jz);
     double worst = 0.0;
     double scale = 0.0;
     for (int j = 0; j < f.nz; ++j) {
         for (int i = 0; i < f.nr; ++i) {
             double const rho_new = -dt * f.DivergenceRZ(jr, jz, i, j);
-            double const residual = rrea::kMaxwellEps0
+            double const residual = rrea::eps0
                 * f.DivergenceRZ(f.er, f.ez, i, j) - rho_new;
             worst = std::max(worst, std::abs(residual));
             scale = std::max(scale, std::abs(rho_new));
@@ -323,10 +285,6 @@ void gauss_constraint_follows_continuity_current()
 
 void huygens_surface_is_inset_from_the_absorber()
 {
-    // The recorded surface must sit strictly inside the domain: on the
-    // boundary Silver-Mueller makes Btheta an algebraic copy of the
-    // tangential E (no independent magnetic information), which the
-    // charge-vs-current cancellation in the radio integral then amplifies.
     check(rrea::kRreaEmSurfaceMarginCells >= 2,
           "EM Huygens surface is inset from the absorbing boundary");
 
@@ -356,7 +314,6 @@ void ambient_relative_energy_includes_cross_term()
         ambient.ez[i] = -1.0e5;
         scattered.ez[i] = -0.57 * ambient.ez[i];
     }
-    scattered.Bt(3,2) = 2.0e-5;
     auto total = scattered;
     for (std::size_t i = 0; i < total.er.size(); ++i) {
         total.er[i] += ambient.er[i];
@@ -370,20 +327,6 @@ void ambient_relative_energy_includes_cross_term()
     check(std::abs(got - reference)
               <= 2.0e-13 * std::max(std::abs(reference), 1.0),
           "ambient-relative energy equals U(total)-U(ambient)");
-    auto const metrics = rrea::MaxwellFieldDiagnostics(scattered, &ambient);
-    double const volume = rrea::pi * 25.0*25.0 * 49.0;
-    double const magnetic = (2e-5*2e-5) * (6.0*rrea::pi*25.0*7.0) / (2.0*rrea::kMaxwellMu0);
-    double const scattered_energy = 0.5*rrea::eps0*0.57*0.57*(2e4*2e4 + 1e5*1e5)*volume + magnetic;
-    check(std::abs(metrics.scattered_energy_j-scattered_energy) < 2e-13*scattered_energy
-        && std::abs(metrics.relative_energy_j-reference) < 2e-13*std::abs(reference)
-        && metrics.max_btheta_t == 2e-5, "fused energy and B maximum match analytic dual volumes");
-    rrea::GpuVector<double> jr(scattered.er.size(), 3.0), jz(scattered.ez.size(), 2.0);
-    double moment = 7.0;
-    double const power = rrea::MaxwellJoulePower(scattered, &ambient, jr, jz, &moment);
-    double const expected_power = volume * (3.0*0.43*2e4 - 2.0*0.43*1e5);
-    check(std::abs(moment-(7.0+2.0*volume)) < 2e-13*volume
-        && std::abs(power-expected_power) < 2e-13*std::abs(expected_power),
-        "fused Joule power and additive axial current moment");
     check(got < 0.0,
           "screening lowers physical energy despite positive scattered energy");
 }
@@ -414,8 +357,7 @@ void closed_domain_energy_is_conserved()
             + rrea::MaxwellMixedMagneticEnergy(f, b_previous);
         if (n == 0) { reference = energy; }
         worst = std::max(worst, std::abs(energy - reference));
-        rrea::MaxwellAdvanceE(
-            f, dt, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        rrea::MaxwellAdvanceE(f, dt, nullptr, nullptr);
     }
     std::printf("closed domain: mixed-time energy drift %.3e of %.6e J over "
                 "200 steps\n", worst / reference, reference);
@@ -454,7 +396,7 @@ void joule_and_poynting_close_the_open_step()
     double const u_b0 = rrea::MaxwellMixedMagneticEnergy(f, b_before);
     double const p0 = rrea::MaxwellBoundaryPoyntingPower(f, &ambient);
     double const j0 = rrea::MaxwellJoulePower(f, &ambient, jr, jz);
-    rrea::MaxwellAdvanceE(f, dt, nullptr, nullptr, &jr, &jz, nullptr, nullptr);
+    rrea::MaxwellAdvanceE(f, dt, &jr, &jz);
     double const u_e1 = electric_energy(f, &ambient);
     double const p1 = rrea::MaxwellBoundaryPoyntingPower(f, &ambient);
     double const j1 = rrea::MaxwellJoulePower(f, &ambient, jr, jz);
@@ -476,7 +418,7 @@ void joule_and_poynting_close_the_open_step()
           "Ampere substep closes dU_E + dU_B + dt(Joule + Poynting) exactly");
 }
 
-void boundary_record_restart_recovers_complete_history(bool legacy)
+void boundary_record_restart_recovers_complete_history()
 {
     auto field = make_mesh(8, 8, 1.0, 2.0);
     auto const directory = std::filesystem::temp_directory_path()
@@ -484,34 +426,24 @@ void boundary_record_restart_recovers_complete_history(bool legacy)
             std::chrono::steady_clock::now().time_since_epoch().count()));
     std::filesystem::create_directory(directory);
     auto const path = directory / "rrea_em_boundary.bin";
-    double const times[] = {0.0, 1e-8, 4e-8, 1e-8, 3e-8};
+    double const times[] = {0.0, 1e-8, 2e-8, 3e-8, 4e-8};
     for (int index = 0; index < 5; ++index) {
         std::fill(field.er.begin(), field.er.end(), 10.0 * (index + 1));
         rrea::AppendMaxwellBoundaryRecord(
-            field, directory.string(), times[index] + (legacy ? 1e-8 : 0.0), 1e-8);
-    }
-    if (legacy) {
-        std::fstream record(path, std::ios::in | std::ios::out | std::ios::binary);
-        std::int64_t const version = 3;
-        record.seekp(8);
-        record.write(reinterpret_cast<char const*>(&version), sizeof(version));
+            field, directory.string(), times[index]);
     }
     { std::ofstream tail(path, std::ios::binary | std::ios::app); tail.write("bad", 3); }
     bool rejected = false;
-    try { rrea::AppendMaxwellBoundaryRecord(field, directory.string(), 2e-8, 1e-8); }
+    try { rrea::AppendMaxwellBoundaryRecord(field, directory.string(), 2e-8); }
     catch (std::runtime_error const&) { rejected = true; }
     check(rejected, "unaligned EM append requires restart recovery");
     std::fill(field.er.begin(), field.er.end(), 60.0);
-    rrea::AppendMaxwellBoundaryRecord(field, directory.string(), 2e-8, 1e-8, true);
+    rrea::AppendMaxwellBoundaryRecord(field, directory.string(), 2e-8, true);
     std::ifstream record(path, std::ios::binary);
-    std::int64_t version = 0;
-    record.seekg(8);
-    record.read(reinterpret_cast<char*>(&version), sizeof(version));
-    check(version == 4, "EM restart writes the physical E-time convention");
     record.seekg(56);
-    double const expected_times[] = {0.0, 1e-8, 1e-8, 2e-8};
-    double const expected_er[] = {10.0, 20.0, 40.0, 60.0};
-    for (int index = 0; index < 4; ++index) {
+    double const expected_times[] = {0.0, 1e-8, 2e-8};
+    double const expected_er[] = {10.0, 20.0, 60.0};
+    for (int index = 0; index < 3; ++index) {
         double frame[55] = {};
         record.read(reinterpret_cast<char*>(frame), sizeof(frame));
         check(record.good() && frame[0] == expected_times[index]
@@ -519,13 +451,52 @@ void boundary_record_restart_recovers_complete_history(bool legacy)
               "EM recovery preserves complete frames and replacement values");
     }
     record.close();
-    check(std::filesystem::file_size(path) == 56 + 4 * 55 * 8,
+    check(std::filesystem::file_size(path) == 56 + 3 * 55 * 8,
           "EM recovery removes future records and the torn tail");
     field.dr = 2.0;
     rejected = false;
-    try { rrea::AppendMaxwellBoundaryRecord(field, directory.string(), 3e-8, 1e-8, true); }
+    try { rrea::AppendMaxwellBoundaryRecord(field, directory.string(), 3e-8, true); }
     catch (std::runtime_error const&) { rejected = true; }
     check(rejected, "EM restart rejects changed physical surface geometry");
+    std::filesystem::remove(path);
+    std::filesystem::remove(directory);
+}
+
+// A uniform Jz over the whole cylinder has the moment Jz pi R^2 L; the
+// binned profile must sum to it exactly (the dual volumes tile the domain).
+void jz_moment_profile_sums_to_the_moment()
+{
+    auto const f = make_mesh(4, 6, 1.0, 2.0);
+    rrea::GpuVector<double> jz(f.ez.size(), 3.0);
+    auto const bins = rrea::MaxwellJzMomentProfile(f, jz, 4);
+    double const total = bins[0] + bins[1] + bins[2] + bins[3];
+    double const exact = 3.0 * rrea::pi * 16.0 * 12.0;
+    check(std::abs(total - exact) <= 1.0e-12 * exact,
+          "binned Jz moment sums to Jz pi R^2 L");
+}
+
+// The checkpointed scattered state carries the cumulative signed continuity
+// residual; a file written before that field existed still restores.
+void scattered_state_carries_continuity_accumulator()
+{
+    auto field = make_mesh(4, 4, 1.0, 2.0);
+    std::fill(field.ez.begin(), field.ez.end(), 3.0);
+    auto const directory = std::filesystem::temp_directory_path()
+        / ("rrea_maxwell_state_" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directory(directory);
+    rrea::WriteMaxwellState(field, directory.string(), -0.125);
+    auto restored = make_mesh(4, 4, 1.0, 2.0);
+    double accumulator = 0.0;
+    check(rrea::ReadMaxwellState(restored, directory.string(), accumulator)
+              && accumulator == -0.125 && restored.ez[5] == 3.0,
+          "scattered state restores the field and the continuity accumulator");
+    auto const path = directory / "maxwell_tm_state.bin";
+    std::filesystem::resize_file(path, std::filesystem::file_size(path) - 8);
+    double untouched = 7.0;
+    check(!rrea::ReadMaxwellState(restored, directory.string(), untouched)
+              && untouched == 7.0 && restored.ez[5] == 3.0,
+          "a pre-accumulator scattered state still restores");
     std::filesystem::remove(path);
     std::filesystem::remove(directory);
 }
@@ -535,11 +506,11 @@ void boundary_record_restart_recovers_complete_history(bool legacy)
 int main()
 {
     rrea::smoke::GpuSession gpu_runtime;
-    boundary_record_restart_recovers_complete_history(false);
-    boundary_record_restart_recovers_complete_history(true);
+    scattered_state_carries_continuity_accumulator();
+    jz_moment_profile_sums_to_the_moment();
+    boundary_record_restart_recovers_complete_history();
     fused_boundary_updates();
     light_cone_and_absorber();
-    conductive_relaxation();
     compatible_gradient_has_zero_curl();
     divergence_of_curl_is_zero();
     axis_radial_curl_limit();
@@ -554,7 +525,7 @@ int main()
         return 1;
     }
     std::printf("rrea_maxwell_tm_rz_smoke: PASS (light cone, absorber, "
-                "relaxation, Yee identities, axis, Gauss, boundary sampling, "
+                "Yee identities, axis, Gauss, boundary sampling, "
                 "ambient-relative energy, exact energy ledger)\n");
     return 0;
 }

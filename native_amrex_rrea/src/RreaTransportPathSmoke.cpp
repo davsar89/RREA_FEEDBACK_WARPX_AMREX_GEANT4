@@ -13,45 +13,27 @@ namespace {
 
 void close(double actual, double expected, double tolerance, char const* label)
 {
-    if (std::abs(actual - expected) > tolerance) {
+    if (!(std::abs(actual - expected) <= tolerance)) {
         throw std::runtime_error(
             std::string(label) + ": expected " + std::to_string(expected)
             + ", got " + std::to_string(actual));
     }
 }
 
-void check_piece_partition(
-    rrea::RreaTransportPathSegment const& path,
-    std::size_t expected_count,
-    char const* label)
+// The in-domain span: its length is the clipped chord fraction and a lookup
+// at its midpoint lies inside the physical domain.
+void check_span(rrea::RreaTransportPathSegment const& path, char const* label)
 {
-    if (path.in_domain_pieces.size() != expected_count) {
-        throw std::runtime_error(
-            std::string(label) + ": expected " + std::to_string(expected_count)
-            + " pieces, got " + std::to_string(path.in_domain_pieces.size()));
+    close(path.in_domain_length_m,
+          path.full_length_m * (path.in_domain_end_fraction - path.in_domain_begin_fraction),
+          5.0e-14, label);
+    double x = 0.0, y = 0.0, z = 0.0;
+    path.PointAtInDomainFraction(
+        0.5 * (path.in_domain_begin_fraction + path.in_domain_end_fraction), x, y, z);
+    if (z < path.domain_z_lo_m || z > path.domain_z_hi_m
+        || std::hypot(x, y) > path.domain_r_hi_m) {
+        throw std::runtime_error(std::string(label) + ": span midpoint outside the domain");
     }
-    double fraction = path.in_domain_begin_fraction;
-    double length = 0.0;
-    for (auto const& piece : path.in_domain_pieces) {
-        close(piece.begin_fraction, fraction, 2.0e-14, "piece begin continuity");
-        if (!(piece.end_fraction > piece.begin_fraction)) {
-            throw std::runtime_error(std::string(label) + ": nonpositive piece");
-        }
-        double x = 0.0, y = 0.0, z = 0.0;
-        path.PointAtPieceFraction(
-            piece,
-            0.5 * (piece.begin_fraction + piece.end_fraction),
-            x,
-            y,
-            z);
-        if (z < path.domain_z_lo_m || z > path.domain_z_hi_m) {
-            throw std::runtime_error(std::string(label) + ": piece midpoint is unwrapped");
-        }
-        fraction = piece.end_fraction;
-        length += piece.length_m;
-    }
-    close(fraction, path.in_domain_end_fraction, 2.0e-14, "piece end coverage");
-    close(length, path.in_domain_length_m, 5.0e-14, "piece length sum");
 }
 
 }  // namespace
@@ -267,7 +249,7 @@ int main()
             if (path.exits_domain) {
                 throw std::runtime_error("interior path incorrectly marked escaping");
             }
-            check_piece_partition(path, 1, "interior");
+            check_span(path, "interior");
         }
         {
             auto const path = rrea::ClipRzTransportPath(
@@ -278,7 +260,7 @@ int main()
             if (!path.exits_domain) {
                 throw std::runtime_error("axial exit was not detected");
             }
-            check_piece_partition(path, 1, "absorbing axial");
+            check_span(path, "absorbing axial");
         }
         {
             auto const path = rrea::ClipRzTransportPath(
@@ -289,7 +271,7 @@ int main()
             if (!path.exits_domain) {
                 throw std::runtime_error("radial exit was not detected");
             }
-            check_piece_partition(path, 1, "absorbing radial");
+            check_span(path, "absorbing radial");
         }
         {
             double constexpr pi = 3.141592653589793238462643383279502884;
@@ -298,48 +280,7 @@ int main()
                 0.0, 1.0, -1.0, 1.0);
             close(path.full_length_m, 1.0, 1.0e-14, "Cartesian RZ chord length");
             close(path.in_domain_length_m, 1.0, 1.0e-14, "axis-crossing chord length");
-            check_piece_partition(path, 1, "axis crossing");
-        }
-        {
-            auto const path = rrea::ClipRzTransportPath(
-                0.5, 0.0, 0.75, 0.5, 0.0, 3.25,
-                0.0, 1.0, -1.0, 1.0, true);
-            close(path.full_length_m, 2.5, 1.0e-14, "periodic full length");
-            close(path.in_domain_length_m, 2.5, 1.0e-14, "periodic material length");
-            if (path.exits_domain) {
-                throw std::runtime_error("periodic z chord incorrectly marked escaping");
-            }
-            check_piece_partition(path, 3, "periodic forward multiwrap");
-            close(path.in_domain_pieces[0].length_m, 0.25, 1.0e-14, "first seam piece");
-            close(path.in_domain_pieces[1].length_m, 2.0, 1.0e-14, "middle seam piece");
-            close(path.in_domain_pieces[2].length_m, 0.25, 1.0e-14, "last seam piece");
-            double x = 0.0, y = 0.0, z = 0.0;
-            path.PointAtFullPathFraction(1.0, x, y, z);
-            close(z, -0.75, 1.0e-14, "periodic wrapped endpoint");
-        }
-        {
-            auto const path = rrea::ClipRzTransportPath(
-                0.5, 0.0, 0.75, 0.5, 0.0, -5.25,
-                0.0, 1.0, -1.0, 1.0, true);
-            close(path.full_length_m, 6.0, 1.0e-14, "reverse multiwrap length");
-            check_piece_partition(path, 4, "periodic reverse multiwrap");
-            close(path.in_domain_pieces[0].length_m, 1.75, 2.0e-14, "reverse first");
-            close(path.in_domain_pieces[1].length_m, 2.0, 2.0e-14, "reverse second");
-            close(path.in_domain_pieces[2].length_m, 2.0, 2.0e-14, "reverse third");
-            close(path.in_domain_pieces[3].length_m, 0.25, 2.0e-14, "reverse last");
-            double x = 0.0, y = 0.0, z = 0.0;
-            path.PointAtFullPathFraction(1.0, x, y, z);
-            close(z, 0.75, 1.0e-14, "reverse wrapped endpoint");
-        }
-        {
-            auto const path = rrea::ClipRzTransportPath(
-                0.25, 0.0, 0.75, 1.25, 0.0, 5.75,
-                0.0, 1.0, -1.0, 1.0, true);
-            close(path.in_domain_end_fraction, 0.75, 1.0e-14, "periodic radial clip");
-            if (!path.exits_domain) {
-                throw std::runtime_error("periodic radial exit was not detected");
-            }
-            check_piece_partition(path, 3, "periodic radial clipped multiwrap");
+            check_span(path, "axis crossing");
         }
         {
             // A Compton scatter before the incident absorbing-boundary exit gets
@@ -402,21 +343,6 @@ int main()
                 || !exact_radial.OutsideCertifiedDomain(1.0, 0.0)) {
                 throw std::runtime_error(
                     "exact absorbing radial upper face lost half-open ownership");
-            }
-        }
-        {
-            // Ending exactly on a seam must not create a zero-length trailing
-            // image.  The endpoint lookup is canonically wrapped to z_lo.
-            auto const path = rrea::ClipRzTransportPath(
-                0.5, 0.0, 0.0, 0.5, 0.0, 1.0,
-                0.0, 1.0, -1.0, 1.0, true);
-            check_piece_partition(path, 1, "exact periodic seam endpoint");
-            double x = 0.0, y = 0.0, z = 0.0;
-            path.PointAtFullPathFraction(1.0, x, y, z);
-            close(z, -1.0, 1.0e-14, "exact seam wrapping");
-            if (path.OutsideCertifiedDomain(std::hypot(x, y), z)) {
-                throw std::runtime_error(
-                    "periodic exact upper seam was classified as absorbing");
             }
         }
         std::cout << "rrea_transport_path_smoke passed\n";

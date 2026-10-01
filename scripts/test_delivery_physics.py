@@ -23,6 +23,7 @@ from render_rrea_profiled_video import (
     field_profile_x_max,
     shared_strip_time_limits_us,
 )
+from rrea_run_support import C, EPS0
 
 SCRIPT = Path(__file__).resolve().parent / "compute_rrea_em_radio.py"
 
@@ -30,8 +31,6 @@ NR, NZ = 4, 6
 DR = DZ = 100.0
 Z_LO = 0.0
 DT = 1.0e-6
-C = 299792458.0
-EPS0 = 8.8541878128e-12
 FRAME_LEN = 1 + 4 * (NR + 1) + 2 * NR + NZ + 2 * (NZ + 1)
 O_TOP_ER = 1
 O_TOP_EZ = O_TOP_ER + (NR + 1)
@@ -102,6 +101,22 @@ def test_field_profile_scale_covers_late_axis_peak() -> None:
     assert profile_limit == pytest.approx(15.0)
 
 
+def test_empty_population_gets_a_window_not_a_refusal() -> None:
+    # Early in a run there are no photons yet: the panel exists but is empty.
+    frames = np.zeros((2, 5, 2, 3), dtype=float)
+    frames[:, 0] = 1.0  # energetic electrons
+    frames[:, 1] = 1.0  # positive ions
+    frames[:, 2] = 2.0  # |E|
+    frames[:, 4] = 1.0  # positrons; photons (3) stay zero
+    indices = {"electron": 0, "positive_ion": 1, "field": 2,
+               "photon": 3, "positron": 4}
+    _, density_limits, *_ = compute_limits(
+        frames, indices, slice(0, 3),
+        electron_smooth_sigma=0.0, field_smooth_sigma=0.0)
+    assert density_limits["photon"] == (-3.0, 3.0)
+    assert all(np.isfinite(density_limits["positron"]))
+
+
 def test_bottom_strip_time_limits_use_union_of_records() -> None:
     assert shared_strip_time_limits_us(
         np.array([0.0, 40.0, 102.0]),
@@ -119,8 +134,7 @@ def write_capture(
     capture = tmp_path / "capture"
     (capture / "rrea_video").mkdir(parents=True)
     # The real capture layout: z0 lives in the video metadata, which is the
-    # single owner every delivery path reads. A fixture carrying a key no
-    # production capture writes is how the reduction came to fail on one.
+    # single owner every delivery path reads.
     (capture / "rrea_video" / "video_capture_metadata.json").write_text(
         json.dumps({"altitude_msl_at_z0_m": 0.0}), encoding="utf-8")
     with (capture / "rrea_em_boundary.bin").open("wb") as out:
@@ -128,7 +142,7 @@ def write_capture(
         out.write(struct.pack("<3d", DR, DZ, Z_LO))
         for k in range(frame_count):
             frame = [0.0] * FRAME_LEN
-            frame[0] = (k + (version == 3)) * DT
+            frame[0] = k * DT
             mutate(k, frame)
             out.write(struct.pack(f"<{FRAME_LEN}d", *frame))
     return capture
@@ -195,8 +209,8 @@ def test_delivery_call_sites_match_imported_function_signatures(caller_name):
     assert not errors, f"{caller_name} has stale delivery API calls: {errors}"
 
 
-@pytest.mark.parametrize("version", [1, 2])
-def test_legacy_em_boundary_versions_are_rejected(tmp_path, version):
+@pytest.mark.parametrize("version", [3, 5])
+def test_other_em_boundary_versions_are_rejected(tmp_path, version):
     capture = write_capture(tmp_path, lambda _k, _frame: None, version=version)
     result = subprocess.run(
         [sys.executable, str(SCRIPT), str(capture)],
@@ -206,18 +220,17 @@ def test_legacy_em_boundary_versions_are_rejected(tmp_path, version):
     )
     assert result.returncode != 0
     assert (
-        f"unsupported EM boundary record version {version}; expected 3 or 4"
+        f"unsupported EM boundary record version {version}; expected 4"
         in result.stderr
     )
     assert not (capture / "rrea_em_on_axis_longitudinal.csv").exists()
 
 
 @pytest.mark.parametrize("azimuths", [8, 18])
-@pytest.mark.parametrize("version", [3, 4])
-def test_azimuth_check_refines_both_fields(tmp_path, azimuths, version):
+def test_azimuth_check_refines_both_fields(tmp_path, azimuths):
     def current(index, frame):
         frame[O_SIDE_BT] = index * 1e-12
-    capture = write_capture(tmp_path, current, frame_count=20, version=version)
+    capture = write_capture(tmp_path, current, frame_count=20)
     output = capture / "observer.csv"
     subprocess.run([
         sys.executable, str(SCRIPT), str(capture), "--observer-offset-km", "1",
@@ -227,6 +240,7 @@ def test_azimuth_check_refines_both_fields(tmp_path, azimuths, version):
     first_time = np.loadtxt(output, delimiter=",", skiprows=1, max_rows=1)[0]
     assert first_time == pytest.approx((1000 - NR * DR) / C - DT / 2, abs=1e-20)
     assert metadata["azimuth_samples"] == azimuths
+    assert metadata["record_mesh"] == [NR, NZ, DR, DZ]  # the figure's resolved band
     for field in ("e", "b"):
         error = metadata[f"azimuth_convergence_relative_{field}_error"]
         assert math.isfinite(error) and error > 0.0
@@ -312,8 +326,7 @@ def test_static_top_er_has_love_magnetic_current_sign(tmp_path):
     ) < abs(expected) * 1e-9
 
 
-@pytest.mark.parametrize("version", [3, 4])
-def test_side_btheta_pulse_is_causal_on_half_step_time_axis(tmp_path, version):
+def test_side_btheta_pulse_is_causal_on_half_step_time_axis(tmp_path):
     ring_j = 3  # r = 400 m, z = 300 m side ring
     first_nonzero_frame = 20
 
@@ -321,7 +334,7 @@ def test_side_btheta_pulse_is_causal_on_half_step_time_axis(tmp_path, version):
         if first_nonzero_frame <= k <= first_nonzero_frame + 2:
             frame[O_SIDE_BT + ring_j] = 1.0e-9
 
-    rows = run_script(write_capture(tmp_path, mutate, version=version))
+    rows = run_script(write_capture(tmp_path, mutate))
     r_geo = math.hypot(NR * DR, 5000.0 - (Z_LO + ring_j * DZ))
     # Piecewise-linear B begins changing one interval before its first nonzero
     # sample.  Sample k is at (k-1/2)dt, hence the front is (k-3/2)dt.
@@ -414,7 +427,6 @@ def test_observer_series_extends_beyond_source_record_without_extrapolation(
     capture = write_capture(
         tmp_path,
         mutate,
-        version=3,
         frame_count=last_frame + 1,
     )
     rows = run_script(capture)
@@ -465,9 +477,12 @@ def test_optical_strip_units_values_and_time_axis(monkeypatch, tmp_path, cloud_r
 @pytest.mark.parametrize("species,density", [("electron", 2.0), ("photon", 5.0)])
 def test_band_population_uses_annular_volume_and_reports_selected_edges(species, density):
     from extract_rrea_band_series import band_series
-    from rrea_video_contract import VIDEO_ARRAYS_PER_FRAME, VIDEO_V4_FORMAT
+    from rrea_video_stream import VIDEO_V4_FORMAT
 
-    meta = dict(format=VIDEO_V4_FORMAT, arrays_per_frame=list(VIDEO_ARRAYS_PER_FRAME),
+    meta = dict(format=VIDEO_V4_FORMAT,
+                arrays_per_frame=["n_energetic_e_ge_threshold_m3", "n_positive_ion_m3",
+                                  "abs_E_kVpm", "n_photon_ge_threshold_m3",
+                                  "n_positron_ge_threshold_m3"],
                 nr=3, nz=4, r_min_m=0, r_max_m=6, z_min_m=0, z_max_m=40,
                 altitude_msl_at_z0_m=12000)
     frames = np.zeros((1, 5, 4, 3))

@@ -2,104 +2,54 @@
 # Submit one profiled RREA capture job on OLIVIA.
 #
 #   python scripts/olivia.py script cluster/olivia/submit_profiled_video.sh \
-#       RUN_TAG=<tag> \
-#       RREA_WARPX_EXE=/.../warpx.rz.MPI.OMP.DP.PDP.EB \
-#       PROFILED_VIDEO_E0_KV_PER_M=<field> \
-#       RUN_PROFILE=<name from config/rrea_defaults.json>
+#       RUN_TAG=<tag> --warpx-exe /.../warpx.rz.MPI.OMP.DP.PDP.EB \
+#       --e0-peak-kv-per-m <field> [more driver flags]
 #
-# Checkpoints support a later explicit resubmission with the same RUN_TAG and
-# PROFILED_VIDEO_RESTART_FROM=auto. No dependent job chain is created.
+# KEY=VALUE arguments set this submitter (RUN_TAG, WALLTIME, MEMORY, QOS,
+# NTASKS, CPUS_PER_TASK); every other argument goes verbatim to
+# scripts/run_rrea_profiled_video_capture.py. Continue a run with the same
+# RUN_TAG and --restart-checkpoint auto. No dependent job chain is created.
 set -euo pipefail
 
 BASE=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke
 REPO="${BASE}/repo_amrex_latest"
 
-for kv in "$@"; do
-    case "${kv}" in
-        [A-Za-z_]*=*) export "${kv?}" ;;
-        *) echo "arguments must be KEY=VALUE (got: ${kv})" >&2; exit 2 ;;
+DRIVER_ARGS=()
+for arg in "$@"; do
+    case "${arg}" in
+        [A-Z_]*=*) export "${arg?}" ;;
+        *) DRIVER_ARGS+=("${arg}") ;;
     esac
 done
+: "${RUN_TAG:?RUN_TAG=<unique run tag> is required}"
 
-LAYOUT_EXPORTS="$(python3 - "${REPO}/config/rrea_defaults.json" <<'PY'
-import json, os, sys
+# The node layout is owned by config/rrea_defaults.json (olivia_layout).
+eval "$(python3 - "${REPO}/config/rrea_defaults.json" <<'PY'
+import json, sys
 layout = json.load(open(sys.argv[1]))['olivia_layout']
-for key, variable in {
-    'mpi_ranks': 'NTASKS',
-    'cpus_per_rank': 'CPUS_PER_TASK',
-    'transport_omp_threads': 'PROFILED_VIDEO_TRANSPORT_OMP_THREADS',
-}.items():
-    if os.environ.get(variable) is None:
-        print(f'export {variable}="{layout[key]}"')
+print(f"LAYOUT_NTASKS={layout['mpi_ranks']} LAYOUT_CPUS={layout['cpus_per_rank']}"
+      f" LAYOUT_TRANSPORT_THREADS={layout['transport_omp_threads']}")
 PY
 )"
-eval "${LAYOUT_EXPORTS}"
+NTASKS="${NTASKS:-${LAYOUT_NTASKS}}"
+CPUS_PER_TASK="${CPUS_PER_TASK:-${LAYOUT_CPUS}}"
 
-# RUN_PROFILE loads only run physics and checkpoint cadence from the canonical
-# configuration. Explicit environment values win.
-if [[ -n "${RUN_PROFILE:-}" ]]; then
-    PROFILE_EXPORTS="$(python3 - "${RUN_PROFILE}" "${REPO}/config/rrea_defaults.json" <<'PY'
-import json
-import os
-import sys
-
-name, config_path = sys.argv[1], sys.argv[2]
-profiles = json.load(open(config_path))['run_profiles']
-if name not in profiles:
-    sys.exit(f'unknown RUN_PROFILE {name!r}; known: {sorted(profiles)}')
-env_map = {
-    'e0_kv_per_m': 'PROFILED_VIDEO_E0_KV_PER_M',
-    'stop_time_s': 'PROFILED_VIDEO_STOP_TIME_S',
-    'dt_s': 'PROFILED_VIDEO_DT_S',
-    'domain_radius_m': 'PROFILED_VIDEO_DOMAIN_RADIUS_M',
-    'n_cell_r': 'PROFILED_VIDEO_N_CELL_R',
-    'n_cell_z': 'PROFILED_VIDEO_N_CELL_Z',
-    'checkpoint_interval': 'PROFILED_VIDEO_CHECKPOINT_INT',
-}
-for key, value in profiles[name].items():
-    if key.startswith('_'):
-        continue
-    variable = env_map[key]
-    if os.environ.get(variable) is None:
-        print(f'export {variable}="{value}"')
-        print(f'echo "profile {name}: {variable}={value}"')
-PY
-)" || {
-        echo "RUN_PROFILE=${RUN_PROFILE} resolution failed; refusing to submit" >&2
-        exit 2
-    }
-    eval "${PROFILE_EXPORTS}"
-fi
-
-: "${RUN_TAG:?RUN_TAG=<unique run tag> is required}"
-: "${RREA_WARPX_EXE:?RREA_WARPX_EXE must name the accepted engine build}"
-: "${PROFILED_VIDEO_E0_KV_PER_M:?E0 has no production default}"
-
-export PROFILED_TRANSPORT_CONFIG="${PROFILED_TRANSPORT_CONFIG:-${REPO}/rrea_transport_tables/schema6/production/transport_physics.json}"
-WALLTIME="${WALLTIME:-48:00:00}"
-MEMORY="${MEMORY:-64G}"
-
-echo "=== quota before submission ==="
-env -u PYTHONPATH -u PYTHONHOME cost -p nn9526k 2>/dev/null || true
 echo "repo copy at commit: $(cat "${REPO}/CODEX_SOURCE_COMMIT")"
-test -x "${RREA_WARPX_EXE}"
-test -s "${PROFILED_TRANSPORT_CONFIG}"
 
 RUN_DIR="${BASE}/runs/scratch_${RUN_TAG}"
-if [[ -e "${RUN_DIR}" && "${PROFILED_VIDEO_RESTART_FROM:-}" != "auto" ]]; then
+if [[ -e "${RUN_DIR}" && " ${DRIVER_ARGS[*]} " != *" --restart-checkpoint"* ]]; then
     echo "refusing to reuse existing run directory: ${RUN_DIR}" >&2
-    echo "to continue it, pass PROFILED_VIDEO_RESTART_FROM=auto" >&2
+    echo "to continue it, pass --restart-checkpoint auto" >&2
     exit 2
 fi
 export PROFILED_VIDEO_SCRATCH_OUT="${RUN_DIR}"
 
-SBATCH_FILE="${REPO}/cluster/olivia/slurm_rrea_profiled_video_capture.sbatch"
 SBATCH_ARGS=(
     --ntasks="${NTASKS}"
     --cpus-per-task="${CPUS_PER_TASK}"
     --nodes=1
-    --mem="${MEMORY}"
-    --time="${WALLTIME}"
+    --mem="${MEMORY:-64G}"
+    --time="${WALLTIME:-48:00:00}"
     --job-name="${RUN_TAG}"
     --export=ALL
 )
@@ -107,6 +57,8 @@ if [[ -n "${QOS:-}" ]]; then
     SBATCH_ARGS+=(--qos="${QOS}")
 fi
 
-JOB_ID="$(sbatch --parsable "${SBATCH_ARGS[@]}" "${SBATCH_FILE}")"
+JOB_ID="$(sbatch --parsable "${SBATCH_ARGS[@]}" \
+    "${REPO}/cluster/olivia/slurm_rrea_profiled_video_capture.sbatch" \
+    --transport-omp-threads "${LAYOUT_TRANSPORT_THREADS}" "${DRIVER_ARGS[@]}")"
 echo "job=${JOB_ID}"
 squeue -j "${JOB_ID}" --format='%.10i %.24j %.8T %.20E'

@@ -2,22 +2,22 @@
 #define RREA_PHOTON_FINAL_STATES_H
 
 // Discrete final states of a tracked photon: Compton, photoelectric absorption
-// and pair production (nuclear and triplet), one named module each, shared by
-// the live photon loop and the newborn photon residual advance.  Coherent
+// and pair production (nuclear and triplet), one named module each, used by
+// the one photon history (AdvancePhotonHistory) for live and newborn photons.  Coherent
 // (Rayleigh) scattering is deliberately EXCLUDED from this transport; near-cut
 // angular transport and feedback must be read with that scope in mind.
 //
 // Each module books the whole event, and it books the photon's energy flow
 // through the RreaComptonPhotonEnergyFlow / RreaPhotoelectricPhotonEnergyFlow /
 // RreaPairPhotonEnergyFlow splits in RreaParticleInteraction.H.  Those splits
-// stay the ONE owner of the expected flow: the collective transaction
-// validator recomputes them from the recorded payload and refuses the step if
-// the booked particles and the booked flow disagree, which only works while
-// exactly one place decides both.
+// are the one owner of the booked photon flow (the photon_to_charged /
+// photon_local_deposit ledger columns, closed only as a reduced-CSV
+// diagnostic); the transaction validator separately checks each group's
+// charge and energy closure from its particles, sources and closure record.
 //
 // RNG identity stays with the caller: rng_key(channel) -> key, on the photon's
-// own stream in the live loop and on the parent stream at the packed transient
-// index in the newborn advance.  deposit_local(energy_eV) is the caller's
+// own stream when live and on its root ancestor's stream at the packed
+// transient index (its own lineage) when newborn.  deposit_local(energy_eV) is the caller's
 // local ion-pair sink at this site.
 //
 // Pinned by rrea_secondary_group_smoke (group/conservation contracts),
@@ -39,6 +39,36 @@
 #include <sstream>
 
 namespace rrea::warpx {
+
+// One photon-freed electron (Compton recoil or photoelectron).  At or above
+// the charged cutoff it is a tracked secondary with its primary ionization
+// event.  Below it, the primary ionization that freed it is one pair and its
+// kinetic energy thermalizes into E/W_air cascade pairs through
+// deposit_local: the low-energy fluid consumes mesh carriers at face value,
+// so without the cascade the yield would be short by up to E_cutoff/W_air.
+template <class Effects, typename DepositLocal>
+RREA_HOST_DEVICE inline void RreaEmitPhotonFreedElectron(
+    Effects& fx,
+    DepositLocal&& deposit_local,
+    RreaInteractionSite const& site,
+    amrex::Real particle_weight,
+    amrex::Real energy_eV,
+    bool tracked,
+    amrex::Real dir_x,
+    amrex::Real dir_y,
+    amrex::Real dir_z)
+{
+    fx.AccumulateIonizationEvent(site.r_m, site.z_m, particle_weight, energy_eV);
+    if (tracked) {
+        fx.AddSecondary(RreaSecondarySpecies::Electron, Spawn{
+            site.x_m, site.y_m, site.z_m, dir_x, dir_y, dir_z,
+            particle_weight, energy_eV, site.elapsed_step_fraction});
+    } else {
+        deposit_local(energy_eV);
+    }
+    fx.tally.RecordTransportIonization(
+        particle_weight, amrex::Real(0.0), !tracked, tracked);
+}
 
 // Compton scattering off a quasi-free atomic electron.  Klein-Nishina (1929)
 // dsigma/dOmega through the schema-6 final-state sampler: the scattered photon
@@ -92,29 +122,10 @@ template <class Effects, typename RngKeyFn, typename DepositLocal>
     fx.BeginGroup(
         RreaSecondaryProcess::Compton,
         state.scattered_photon_energy_eV < photon_cutoff_eV);
-    if (recoil_tracked) {
-        fx.AddSecondary(RreaSecondarySpecies::Electron, Spawn{
-            site.x_m, site.y_m, site.z_m,
-            recoil_dir_x, recoil_dir_y, recoil_dir_z,
-            particle_weight, state.recoil_electron_energy_eV,
-            site.elapsed_step_fraction});
-        fx.AccumulateIonizationEvent(
-            0, site.r_m, site.z_m, particle_weight,
-            state.recoil_electron_energy_eV,
-            state.recoil_electron_energy_eV);
-    } else {
-        // The primary ionization that freed this sub-cutoff recoil is one pair
-        // (diagnostic energy 0, so it is not double-counted); its kinetic
-        // energy then thermalizes into E/W_air cascade pairs.  The low-energy
-        // fluid consumes mesh carriers at face value, so without the cascade
-        // deposit the yield is short by up to E_cutoff/W_air.
-        fx.AccumulateIonizationEvent(
-            0, site.r_m, site.z_m, particle_weight,
-            state.recoil_electron_energy_eV, amrex::Real(0.0));
-        deposit_local(state.recoil_electron_energy_eV);
-    }
-    fx.tally.RecordTransportIonization(
-        particle_weight, amrex::Real(0.0), !recoil_tracked, recoil_tracked);
+    RreaEmitPhotonFreedElectron(
+        fx, deposit_local, site, particle_weight,
+        state.recoil_electron_energy_eV, recoil_tracked,
+        recoil_dir_x, recoil_dir_y, recoil_dir_z);
     auto const flow = RreaComptonPhotonEnergyFlow(
         state.recoil_electron_energy_eV,
         state.scattered_photon_energy_eV,
@@ -151,10 +162,11 @@ template <class Effects, typename RngKeyFn, typename DepositLocal>
 // subshell and its binding energy come from the schema-6 final state; the
 // photoelectron's polar angle is the forward-boosted Sauter-Gavrila
 // distribution (analytic inverse CDF on one draw) about the incident
-// direction.  The full binding energy is deposited locally: air K-shell edges
-// are below 1 keV -- far below the photon cutoff -- so fluorescence transport
-// is deliberately not modelled and treating the binding energy as local
-// thermalization is exact here.  Depositing binding (rather than the tabulated
+// direction.  The full binding energy is deposited locally: the N and O K
+// edges are below 1 keV and the argon K edge (3.2 keV) is far below the photon
+// cutoff, so fluorescence (at most a few keV, millimetre range) is deliberately
+// not modelled and treating the binding energy as local thermalization is
+// exact at the grid scale.  Depositing binding (rather than the tabulated
 // relaxation) is also what closes the ledger when a subshell row carries
 // relaxation < binding.  Terminal: the parent photon is always removed.
 template <class Effects, typename RngKeyFn, typename DepositLocal>
@@ -179,10 +191,10 @@ RREA_HOST_DEVICE inline void RreaApplyPhotoelectricFinalState(
     bool const photoelectron_tracked =
         electron_energy_eV >= low_energy_cutoff_eV;
     fx.BeginGroup(RreaSecondaryProcess::Photoelectric, true);
+    amrex::Real electron_dir_x = dir_x;
+    amrex::Real electron_dir_y = dir_y;
+    amrex::Real electron_dir_z = dir_z;
     if (photoelectron_tracked) {
-        amrex::Real electron_dir_x = dir_x;
-        amrex::Real electron_dir_y = dir_y;
-        amrex::Real electron_dir_z = dir_z;
         RreaSampleConeDirection(
             dir_x, dir_y, dir_z,
             tables.SamplePhotoelectronCosTheta(
@@ -191,23 +203,11 @@ RREA_HOST_DEVICE inline void RreaApplyPhotoelectricFinalState(
                     rng_key(RreaRngChannel::PhotoelectricAngle))),
             RreaRng::Uniform01(rng_key(RreaRngChannel::PhotoelectricAzimuth)),
             electron_dir_x, electron_dir_y, electron_dir_z);
-        fx.AddSecondary(RreaSecondarySpecies::Electron, Spawn{
-            site.x_m, site.y_m, site.z_m,
-            electron_dir_x, electron_dir_y, electron_dir_z,
-            particle_weight, electron_energy_eV,
-            site.elapsed_step_fraction});
-        fx.AccumulateIonizationEvent(
-            0, site.r_m, site.z_m, particle_weight,
-            electron_energy_eV, electron_energy_eV);
-    } else {
-        fx.AccumulateIonizationEvent(
-            0, site.r_m, site.z_m, particle_weight,
-            electron_energy_eV, amrex::Real(0.0));
-        deposit_local(electron_energy_eV);
     }
-    fx.tally.RecordTransportIonization(
-        particle_weight, amrex::Real(0.0),
-        !photoelectron_tracked, photoelectron_tracked);
+    RreaEmitPhotonFreedElectron(
+        fx, deposit_local, site, particle_weight,
+        electron_energy_eV, photoelectron_tracked,
+        electron_dir_x, electron_dir_y, electron_dir_z);
     if (state.binding_energy_eV > amrex::Real(0.0)) {
         deposit_local(state.binding_energy_eV);
     }
@@ -256,11 +256,9 @@ RREA_HOST_DEVICE inline void RreaApplyPairFinalState(
         photon_energy_eV, channel,
         RreaRng::Uniform01(rng_key(RreaRngChannel::PairInvariant)),
         RreaRng::Uniform01(rng_key(RreaRngChannel::PairAngle)),
-        RreaRng::Uniform01(rng_key(RreaRngChannel::PairAzimuth)),
-        RreaRng::Uniform01(rng_key(RreaRngChannel::PairLeptonPolar)),
-        RreaRng::Uniform01(rng_key(RreaRngChannel::PairLeptonAzimuth)));
+        RreaRng::Uniform01(rng_key(RreaRngChannel::PairAzimuth)));
     if (!pair.valid) {
-        rrea::KineticFail("Schema-6 sampled a pair-production channel without ");
+        rrea::KineticFail("RREA pair-production sampler returned no valid final state");
     }
     if (channel == RreaPhotonChannel::PairTriplet
         && (!pair.has_recoil_electron || !pair.creates_target_ion)) {
@@ -296,8 +294,7 @@ RREA_HOST_DEVICE inline void RreaApplyPairFinalState(
     } else {
         // Mesh diagnostic energy is zero, matching the demotion convention;
         // the kinetic energy thermalizes into E/W_air cascade pairs.
-        fx.AccumulateLowEnergyElectron(
-            0, site.r_m, site.z_m, particle_weight, amrex::Real(0.0));
+        fx.AccumulateLowEnergyElectron(site.r_m, site.z_m, particle_weight);
         deposit_local(pair.electron_energy_eV);
     }
     if (pair.positron_energy_eV >= low_energy_cutoff_eV) {
@@ -332,8 +329,7 @@ RREA_HOST_DEVICE inline void RreaApplyPairFinalState(
         // local positive ion (diagnostic energy zero).  A sub-cutoff recoil
         // has no kinetic macroparticle, so it also thermalizes.
         fx.AccumulateIonizationEvent(
-            0, site.r_m, site.z_m, particle_weight,
-            pair.recoil_electron_energy_eV, amrex::Real(0.0));
+            site.r_m, site.z_m, particle_weight, pair.recoil_electron_energy_eV);
         if (pair.recoil_electron_energy_eV < low_energy_cutoff_eV) {
             deposit_local(pair.recoil_electron_energy_eV);
         }

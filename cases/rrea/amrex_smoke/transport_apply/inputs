@@ -52,9 +52,6 @@ rrea_positrons.injection_style = none
 
 rrea.case_id = "transport_apply"
 rrea.enable = 1
-rrea.transport_model = rrea_mc_pic_v6_geant4_10_7_4p04
-rrea.transport_strict_guards = 1
-rrea.field_model = maxwell_rz_yee_material_coupled
 rrea.population_ceiling_policy = strict_abort_v1
 rrea.max_electron_macros = 100
 rrea.max_photon_macros = 100

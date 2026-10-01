@@ -33,7 +33,8 @@ import numpy as np
 
 from rrea_cloud_scattering import OBSERVER_ALTITUDE_M_MSL
 from extract_rrea_band_series import band_label, load_band_series
-from compute_rrea_em_radio import load_observer_series
+from compute_rrea_em_radio import (
+    load_observer_series, resolved_max_hz)
 from compute_rrea_optical_emissions import (
     E_PHOTON_337_J,
     E_PHOTON_777_J,
@@ -50,7 +51,7 @@ from compute_rrea_radio_waveform import (
     boxcar,
     boxcar_corner_hz,
     boxcar_kernel_taps,
-    butterworth_band_mask,
+    butterworth_filter,
     current_moment_series,
     dipole_field_terms,
     finite_source_fields,
@@ -143,35 +144,6 @@ def last_supported_index(
         return len(t_s) - 1
     inside = np.flatnonzero(t_s <= interval[1])
     return int(inside[-1]) if inside.size else len(t_s) - 1
-
-
-def butterworth_lowpass_mask(freq: np.ndarray, f_ny: float, order: int = 4) -> np.ndarray:
-    """Zero-phase low-pass magnitude mask with h(0) = 1.
-
-    compute_rrea_radio_waveform.butterworth_band_mask zeroes the DC bin
-    (harmless for its band-pass callers, wrong for a low-pass: it would
-    subtract the slow channel's mean), hence this dedicated mask.
-    """
-    return 1.0 / np.sqrt(1.0 + (freq / f_ny) ** (2 * order))
-
-
-def apply_lowpass(x: np.ndarray, f_ny: float, dt_s: float) -> np.ndarray:
-    """Zero-phase Butterworth low-pass at f_ny, edge-padded.
-
-    FFT filtering is circular; the EFCM slow trace ends far from where it
-    starts, so an unpadded filter smears the wrap discontinuity into spikes
-    at both record edges. Constant edge padding of a few filter time
-    constants keeps the ringing inside the cropped pads.
-    """
-    n_pad = max(int(round(4.0 / (f_ny * dt_s))), 8)
-    x_pad = np.concatenate(
-        [np.full(n_pad, x[0]), x, np.full(n_pad, x[-1])]
-    )
-    freq = np.fft.rfftfreq(len(x_pad), dt_s)
-    y_pad = np.fft.irfft(
-        np.fft.rfft(x_pad) * butterworth_lowpass_mask(freq, f_ny), n=len(x_pad)
-    )
-    return y_pad[n_pad:n_pad + len(x)]
 
 
 def lip_vertical_field(
@@ -302,9 +274,6 @@ def draw_band_panel(
     # reach, and a band stays empty while it is in the far tail.  Reading the
     # turn-on as a physical arrival would be wrong -- 1 MeV photons cross the
     # domain ballistically in tens of ns -- so shade it and say so.
-    # Titles stay one line: the population-not-flux caveat and the occupancy
-    # explanation are stated ONCE in the figure caption instead of three times
-    # here, where they overran the canvas and were clipped.
     note = ""
     filled = np.flatnonzero(n_band > 0.0)
     if filled.size and filled[0] > 0:
@@ -347,13 +316,13 @@ def draw_lip_panel(
 
     A rotating-vane mill reads the ABSOLUTE field including DC, so nothing
     here passes through rc_highpass (whose y[0] = 0 deliberately kills
-    steps) or any low-pass: the event is far shorter than one 20 ms sample,
-    so what the 50 S/s record shows is the quasi-static step between the
-    samples bracketing it -- the final static level, drawn as the dotted
-    line.  The raw curve is the summed incident field the mill cannot
-    resolve.  Sign is the physics convention (+z up): a negative moment
-    steps the field down.  `reference`, when given, is the point-dipole
-    E_z overlaid so the finite-source geometry correction is visible.
+    steps) or any low-pass.  A 50 S/s mill reads the SETTLED level; the
+    dotted line is the record-end level and the title its change over the
+    last tenth of the record, since conduction can outlast the burst.  The
+    raw curve is the summed incident field the mill cannot resolve.  Sign is
+    the physics convention (+z up): a negative moment steps the field down.
+    `reference`, when given, is the point-dipole E_z overlaid so the
+    finite-source geometry correction is visible.
     """
     ax.plot(t_us, e_z, lw=1.0, color="#17becf", label="E$_z$ (raw)")
     ax.plot(t_us, e_z_static, lw=0.8, ls="--", color="#1f77b4",
@@ -361,17 +330,19 @@ def draw_lip_panel(
     if reference is not None:
         ax.plot(t_us, reference, lw=0.8, ls="--", color="0.55",
                 label="point dipole")
-    # Read the step at the last finite supported sample; the masked tail is NaN.
+    # Read the level at the last finite supported sample; the masked tail is NaN.
     finite = np.flatnonzero(np.isfinite(e_z_static))
-    step = float(e_z_static[finite[-1]]) if finite.size else float("nan")
-    ax.axhline(step, ls=":", lw=1.0, color="#d62728")
+    end, tail = (finite[-1], finite[-1 - finite.size // 10]) if finite.size else (0, 0)
+    level = float(e_z_static[end])
+    ax.axhline(level, ls=":", lw=1.0, color="#d62728")
     ax.set_ylabel("E$_z$ (V/m)")
     ax.legend(loc="upper left", fontsize=8, ncols=3)
     ax.set_title(
         f"LIP field mills, vertical E$_z$ at nadir: raw peak "
-        f"{np.nanmax(np.abs(e_z)):.2g} V/m; quasi-static step {step:.2g} V/m "
-        f"= what a {LIP_SAMPLE_HZ:.0f} S/s mill records (event << one "
-        f"sample){note}",
+        f"{np.nanmax(np.abs(e_z)):.2g} V/m; record-end level {level:.2g} V/m, "
+        f"{level - float(e_z_static[tail]):+.2g} V/m over the last "
+        f"{t_us[end] - t_us[tail]:.0f} us (a {LIP_SAMPLE_HZ:.0f} S/s mill reads "
+        f"the settled level){note}",
         loc="left",
     )
 
@@ -438,9 +409,9 @@ def main() -> None:
     lip_label = f"ER-2 {lip_label}"
     # Waveforms and spectra come from the Huygens/Love surface integral: the
     # exact retarded field of the finite source, with no compact-source
-    # assumption. The point dipole stays as the dashed reference on the LF
-    # panel, and carries the panels outright for a capture whose host-side
-    # reduction has not been run -- every title names which one is drawn.
+    # assumption. The point dipole stays as the dashed reference on bands
+    # below the radial corner, and carries the panels outright for a capture
+    # whose host-side reduction has not been run; every title names which.
     aircraft_alt_m = args.observer_altitude_km_msl * 1e3
     observers = {
         tag: load_observer_series(args.capture_dir, tag, reference_m,
@@ -450,6 +421,14 @@ def main() -> None:
             ("aircraft", efcm_r_m, args.efcm_offset_km * 1e3, aircraft_alt_m),
             ("nadir", lip_r_m, 0.0, aircraft_alt_m))
     }
+    # Above this the fields are numerical (grid dispersion, azimuthal
+    # quadrature): it caps every "usable to" label and the spectrum axis. The
+    # reduction records the surface mesh, so a pulled capture needs no record.
+    reduced = observers["ground"] or observers["aircraft"]
+    f_resolved = math.inf if reduced is None else resolved_max_hz(
+        reduced["metadata"]["record_mesh"],
+        reduced["metadata"]["dt_source_s"],
+        int(reduced["metadata"]["azimuth_samples"]))
     e_dipole = dipole_field_terms(
         m_smooth, dt, ground_r_m, ground_zenith, 1.0
     )["e_theta"]
@@ -458,15 +437,12 @@ def main() -> None:
         t_ground_us, dt_ground, e_raw = t_us, dt, e_dipole
         ground_note = "point dipole"
     else:
-        # E_theta from the Cartesian field: theta_hat = (cos, 0, -sin) with
-        # theta from +z, the same angle convention the dipole terms use.
         t_ground_us = ground_obs["t_source_s"] * 1e6
         dt_ground = ground_obs["dt_s"]
         e_raw = ground_theta_field(ground_obs, ground_zenith)
         ground_note = "Huygens/Love surface integral"
-    spec_f, spec_a = amplitude_spectrum(e_raw, dt_ground, "hann")
-    _, spec_phi = spectral_energy_density(e_raw, dt_ground, "none")
-    freq = np.fft.rfftfreq(len(e_raw), dt_ground)
+    spec_f, spec_a = amplitude_spectrum(e_raw, dt_ground)
+    _, spec_phi = spectral_energy_density(e_raw, dt_ground)
 
     ground = source_context(series, ground_r_m, ground_zenith)
     aircraft = source_context(series, efcm_r_m, efcm_zenith)
@@ -508,11 +484,6 @@ def main() -> None:
         fontsize=11,
     )
 
-    # All three source lightcurves are band populations, read from the same
-    # CSVs the video's strip draws, so figure and video cannot show different
-    # quantities under the same name.  Each is a POPULATION inside the band,
-    # never a flux through it: the frame stream stores densities with no
-    # direction, so a crossing rate is not recoverable from it.
     electron_band = load_band_series(args.capture_dir, "electron")
     photon_band = load_band_series(args.capture_dir, "photon")
     t_opt_us = optical["t_s"] * 1e6
@@ -617,9 +588,10 @@ def main() -> None:
             profile, offset_m=0.0, retard_ref_m=lip_r_m, **fs_kwargs)
         m_err = float(np.max(np.abs(fs_lip["m_check"] - series["m_moment"])))
         m_ref = float(np.max(np.abs(series["m_moment"])))
-        # 1%, not tighter: the profile and the reduced CSV sit on different
-        # cadences, so interpolation error is legitimate -- a broken bin sum
-        # is not.
+        # 1%, not tighter: the fluid bins are the same face current as M(t),
+        # but the kinetic bins sample particle velocities at the diagnostic
+        # instant while M(t) averages the net chord over the step, and the
+        # grids are interpolated -- a broken bin sum is not legitimate.
         if m_ref > 0.0 and m_err > 0.01 * m_ref:
             raise SystemExit(
                 "current_profile.csv bins do not reproduce the reduced-CSV "
@@ -696,13 +668,13 @@ def main() -> None:
         f"aircraft field model: {efcm_note}; EFCM theta = "
         f"{math.degrees(efcm_zenith):.1f} deg, plate factor sin*cos = "
         f"{math.sin(efcm_zenith) * math.cos(efcm_zenith):.2f} (max 0.5 at "
-        f"45 deg); LIP nadir R = {lip_r_m / 1e3:.1f} km, quasi-static step = "
+        f"45 deg); LIP nadir R = {lip_r_m / 1e3:.1f} km, record-end E_z = "
         f"{float(e_lip_static[lip_last]):.3g} V/m at t = "
         f"{lip_t_s[lip_last] * 1e6:.1f} us"
         + ("" if lip_relaxation is None else
            f" (retarded-derivative kernels are "
            f"{abs(float(lip_relaxation[lip_last])) / max(abs(float(e_lip[lip_last])), 1e-300):.1%}"
-           " of E_z there, so the step is quasi-static only to that much)")
+           " of E_z there, so the level is quasi-static only to that much)")
         + "".join(
             f"; {name} retardation-supported window "
             f"{window[0] * 1e6:.1f}-{window[1] * 1e6:.1f} us"
@@ -724,8 +696,8 @@ def main() -> None:
         # dY/dt is a derived view of it, NOT the incident dE/dt -- recovering
         # that needs dE/dt = dY/dt + Y/tau, and neither is a hardware voltage
         # because gain G = 1 here (uncalibrated, field-equivalent units).
-        y_chan = apply_lowpass(
-            rc_highpass(e_efcm, tau, dt_efcm), f_ny, dt_efcm)
+        y_chan = butterworth_filter(
+            rc_highpass(e_efcm, tau, dt_efcm), dt_efcm, 0.0, f_ny)
         dydt_chan = np.gradient(y_chan, dt_efcm)
         y_plot = mask_unsupported(y_chan, efcm_t_s, efcm_valid)
         dydt_plot = mask_unsupported(dydt_chan, efcm_t_s, efcm_valid)
@@ -743,6 +715,8 @@ def main() -> None:
         if efcm_note != HUYGENS_NOTE:
             # The boxcar lives on M(t); the surface integral never saw it.
             limits.append((f"{smooth_taps}-tap smoothing", smooth_corner_hz))
+        else:
+            limits.append(("grid resolution", f_resolved))
         top_name, f_top = min(limits, key=lambda limit: limit[1])
         if efcm_species:
             # Inside the supported observer window only, and as an rms share: a
@@ -750,8 +724,8 @@ def main() -> None:
             # of a 150 us record is a low-frequency feature whichever channel
             # carries it.  Shares need not sum to 100% -- the components
             # partly cancel, which is itself worth seeing.
-            y_ref = apply_lowpass(
-                rc_highpass(e_efcm_dipole, tau, dt_dipole), f_ny, dt_dipole)
+            y_ref = butterworth_filter(
+                rc_highpass(e_efcm_dipole, tau, dt_dipole), dt_dipole, 0.0, f_ny)
             inside = np.isfinite(mask_unsupported(y_ref, t_s, dipole_valid))
 
             def share(signal: np.ndarray, total: np.ndarray) -> float:
@@ -762,8 +736,8 @@ def main() -> None:
 
             parts = []
             for sp, e_sp in efcm_species.items():
-                y_sp = apply_lowpass(
-                    rc_highpass(e_sp, tau, dt_dipole), f_ny, dt_dipole)
+                y_sp = butterworth_filter(
+                    rc_highpass(e_sp, tau, dt_dipole), dt_dipole, 0.0, f_ny)
                 parts.append(
                     f"{sp} {share(y_sp, y_ref):.0f}%/"
                     f"{share(np.gradient(y_sp, dt_dipole), np.gradient(y_ref, dt_dipole)):.0f}%")
@@ -793,24 +767,21 @@ def main() -> None:
         note=f"; {lip_note}", reference=lip_reference,
         static_label=lip_static_label,
     )
+    corner_hz = ground.get("radial_corner_hz", math.inf)
     for i_band, (label, f_lo, f_hi, color) in enumerate(BANDS):
-        e_band = np.fft.irfft(
-            np.fft.rfft(e_raw) * butterworth_band_mask(freq, f_lo, f_hi), n=len(e_raw)
-        )
+        e_band = butterworth_filter(e_raw, dt_ground, f_lo, f_hi)
         ax = axes[PANEL_RADIO_FIRST + i_band]
         ax.plot(t_ground_us, e_band, lw=0.9, color=color)
         note = ""
-        if ground_obs is not None:
+        if ground_obs is not None and f_lo < corner_hz:
             # Compact-source reference through the same band: a geometry and
-            # time-shift check below the radial corner in the source context
-            # (~20 kHz, inside VLF); above it the gap is physics, not a fault.
-            e_ref = np.fft.irfft(
-                np.fft.rfft(e_dipole)
-                * butterworth_band_mask(np.fft.rfftfreq(len(e_dipole), dt),
-                                        f_lo, f_hi), n=len(e_dipole))
+            # time-shift check, valid only below the radial corner.
+            e_ref = butterworth_filter(e_dipole, dt, f_lo, f_hi)
             ax.plot(t_us, e_ref, lw=0.7, ls="--", color="0.45",
                     label=f"point dipole (|E|_peak = {np.max(np.abs(e_ref)):.2g} V/m)")
             ax.legend(loc="upper right", fontsize=7)
+        elif ground_obs is not None:
+            note += f"  [no point dipole above the {corner_hz / 1e3:.0f} kHz radial corner]"
         if (t_ground_us[-1] - t_ground_us[0]) * 1e-6 < 2.0 / f_lo:
             note += "  [record < 2 periods of band floor]"
         ax.set_title(
@@ -845,14 +816,14 @@ def main() -> None:
     twin.tick_params(colors="#8c564b")
     for _label, f_lo, f_hi, color in BANDS:
         ax.axvspan(f_lo, f_hi, color=color, alpha=0.12)
-    ax.set_xlim(spec_f[valid][0], min(4e6, 0.5 / dt_ground))
+    ax.set_xlim(spec_f[valid][0], min(4e6, 0.5 / dt_ground, f_resolved))
     ax.set_xlabel("frequency (Hz)")
     handles = ax.get_legend_handles_labels()
     twin_handles = twin.get_legend_handles_labels()
     ax.legend(handles[0] + twin_handles[0], handles[1] + twin_handles[1],
               loc="lower left", fontsize=8)
     ax.set_title(
-        "spectra of the ground E_theta: amplitude (Hann) and plane-wave energy "
+        "spectra of the ground E_theta: amplitude and plane-wave energy "
         "estimate; shaded band = the D&C Figs 4/5 model decades (their eq. 32, "
         "free space, as the curves are), scaled 1/R$^2$ to "
         f"{ground_r_m/1e3:.0f} km; {ground_note}",
@@ -863,11 +834,6 @@ def main() -> None:
     # constrained_layout does not know about fig.text or, once a rect is set,
     # about the suptitle: reserve both strips explicitly.
     fig.get_layout_engine().set(rect=(0.0, 0.022, 1.0, 0.982))
-    # The field-model scope belongs on the figure for the same reason the
-    # point-dipole and R/c corners already do: it bounds when M(t) itself is
-    # trustworthy, not merely how it maps onto a receiver.  The ONE scope
-    # object gated at startup backs this caption, the terminal report, and
-    # the sidecar -- never recompute a second status here.
     band_note = (
         " Source lightcurves are the POPULATION above 12 km MSL (the whole "
         "domain there), never a flux through a surface: the frame stream "

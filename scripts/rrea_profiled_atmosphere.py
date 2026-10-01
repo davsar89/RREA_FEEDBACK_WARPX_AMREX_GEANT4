@@ -3,23 +3,21 @@
 
 from __future__ import annotations
 
+import bisect
 import csv
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
-
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_FIELD_PROFILE = ROOT / "EFIELD_profile/digitized_efield_profile.csv"
 DEFAULT_DENSITY_PROFILE = ROOT / "EFIELD_profile/rrea_threshold_NRLMSISE00_gulf_284kVpm.csv"
-# Run geometry/time values come from the single source
-# config/rrea_defaults.json (capture_defaults).  This is a minimal direct
-# read because rrea_run_support imports THIS module (a loader import here
-# would cycle); the strict schema validation still guards every driver
-# and sbatch path through rrea_run_support.
+# Run geometry/time values come from config/rrea_defaults.json
+# (capture_defaults).  This is a minimal direct read because rrea_run_support,
+# which validates the file, imports THIS module.
 _CAPTURE_DEFAULTS = json.loads(
     (ROOT / "config/rrea_defaults.json").read_text(encoding="utf-8")
 )["capture_defaults"]
@@ -29,8 +27,6 @@ DOMAIN_HEIGHT_M = float(_CAPTURE_DEFAULTS["domain_height_m"])
 SOURCE_RADIUS_M = float(_CAPTURE_DEFAULTS["channel_radius_m"])
 SEED_ENERGY_EV = float(_CAPTURE_DEFAULTS["seed_energy_eV"])
 ELECTRON_REST_ENERGY_EV = 510998.95000
-_SEED_GAMMA = 1.0 + SEED_ENERGY_EV / ELECTRON_REST_ENERGY_EV
-SEED_UZ = math.sqrt(_SEED_GAMMA * _SEED_GAMMA - 1.0)
 RREA_AVALANCHE_NUMERATOR_KV = 7300.0
 RREA_THRESHOLD_STP_KV_PER_M = 276.0
 
@@ -40,8 +36,8 @@ RREA_THRESHOLD_STP_KV_PER_M = 276.0
 #
 #   RREA reference E_th = 276 kV/m * rho/RREA_THRESHOLD_REFERENCE_DENSITY_KG_M3
 #   transport rates          rho / (configuration reference_density_kg_m3, 1.20479)
-#   reduced ion mobility     rho / Loschmidt STP  (C++ fluid; see
-#                            LowEnergyFluidFaceTransport)
+#   reduced ion mobility     rho / Loschmidt STP  (C++;
+#                            RreaWarpXCoupling::MobilityDensityRatio)
 #
 # The profile CSV's own `*_ratio_to_sea_level` columns describe this particular
 # Gulf sounding, not a physical reference, so they are deliberately not read:
@@ -55,6 +51,13 @@ RREA_THRESHOLD_REFERENCE_DENSITY_KG_M3 = 1.293
 COLEMAN_DWYER_MEAN_ENERGY_EV = 7.2e6
 SCHEMA6_CHARGED_ENERGY_MIN_EV = 1.0e3
 SCHEMA6_CHARGED_ENERGY_MAX_EV = 1.0e10
+# Columns of the seed schedule the engine injects (pulse and PARMA sources).
+SEED_SCHEDULE_FIELDS = (
+    "case_id", "macro_index", "time_s", "x_m", "y_m", "r_m", "z_m",
+    "phi_rad", "source_radius_m", "kinetic_energy_eV", "ux", "uy", "uz",
+    "weight_real_electrons", "represented_real_electrons", "species_id",
+    "generation_id", "source_region", "direction_model",
+)
 
 
 @dataclass(frozen=True)
@@ -195,6 +198,29 @@ def load_air_density_profile(path: Path = DEFAULT_DENSITY_PROFILE) -> Profile:
     )
 
 
+def atmospheric_depth_g_cm2(altitudes_m: list[float]) -> list[float]:
+    """Vertical column mass above each altitude [g/cm^2] in the run's own
+    atmosphere: trapezoid integral of the density profile to its top, plus the
+    hydrostatic column above it, p_top / g = rho_top R_air T_top / g.  PARMA
+    is evaluated at these depths."""
+    density = load_air_density_profile()
+    temperature_top_k = read_profile(
+        DEFAULT_DENSITY_PROFILE, altitude_column="altitude_km_MSL",
+        value_column="temperature_K", altitude_scale=1000.0,
+        value_scale=1.0).values[-1]
+    z, rho = density.altitude_m, density.values
+    column = [0.0] * len(z)  # kg/m^2 above each node
+    column[-1] = rho[-1] * 287.05 * temperature_top_k / 9.80665
+    for i in range(len(z) - 2, -1, -1):
+        column[i] = column[i + 1] + 0.5 * (rho[i] + rho[i + 1]) * (z[i + 1] - z[i])
+    depths = []
+    for altitude in altitudes_m:
+        k = min(max(bisect.bisect_right(z, altitude) - 1, 0), len(z) - 2)
+        below = 0.5 * (rho[k] + density.interpolate(altitude)) * (altitude - z[k])
+        depths.append(0.1 * (column[k] - below))  # kg/m^2 -> g/cm^2
+    return depths
+
+
 def _rescaled(profile: Profile, factor: float, value_column: str) -> Profile:
     """Derive a profile from another, keeping the source file's identity."""
     return Profile(
@@ -232,7 +258,8 @@ def load_threshold_profile(
     """Onset field in V/m: ``T * rho(z) / rho_STP``.
 
     Derived from absolute density rather than the CSV's sounding-relative
-    ``RREA_Eth_abs_kV_per_m`` column, which is about 8.8 percent higher.
+    ``RREA_Eth_abs_kV_per_m`` column, which is about 11.9 percent higher (8.8
+    percent from its density reference, the rest from its 284 kV/m basis).
     """
     return _rescaled(
         load_density_ratio_profile(path),
@@ -242,54 +269,12 @@ def load_threshold_profile(
     )
 
 
-def validate_density_scaled_threshold_profile(
-    density_ratio: Profile,
-    threshold_profile: Profile,
-    *,
-    threshold_stp_kv_per_m: float = RREA_THRESHOLD_STP_KV_PER_M,
-) -> dict[str, float | str]:
-    """Validate the derived ``T * rho(z) / rho_STP`` reference profile."""
-    if density_ratio.altitude_m != threshold_profile.altitude_m:
-        raise ValueError("density and threshold profiles use different altitude knots")
-    if not density_ratio.values or len(density_ratio.values) != len(
-        threshold_profile.values
-    ):
-        raise ValueError("density and threshold profiles have incompatible lengths")
-    maximum_relative_error = 0.0
-    maximum_absolute_error_v_per_m = 0.0
-    for altitude_m, density, threshold in zip(
-        density_ratio.altitude_m,
-        density_ratio.values,
-        threshold_profile.values,
-        strict=True,
-    ):
-        expected = threshold_stp_kv_per_m * 1000.0 * density
-        absolute_error = abs(threshold - expected)
-        relative_error = absolute_error / expected
-        maximum_absolute_error_v_per_m = max(
-            maximum_absolute_error_v_per_m, absolute_error
-        )
-        maximum_relative_error = max(maximum_relative_error, relative_error)
-        if not math.isclose(threshold, expected, rel_tol=5.0e-13, abs_tol=1.0e-9):
-            raise ValueError(
-                "loaded threshold profile is not the expected "
-                f"{threshold_stp_kv_per_m:g} kV/m * density profile at "
-                f"altitude {altitude_m:g} m"
-            )
-    return {
-        "threshold_stp_kv_per_m": threshold_stp_kv_per_m,
-        "threshold_reference_density_kg_m3": RREA_THRESHOLD_REFERENCE_DENSITY_KG_M3,
-        "maximum_relative_error": maximum_relative_error,
-        "maximum_absolute_error_v_per_m": maximum_absolute_error_v_per_m,
-    }
+def profiled_minus_ez_v_per_m(field: Profile, e0_peak_v_per_m: float, altitude_m: float) -> float:
+    return e0_peak_v_per_m * field.interpolate_zero_outside(altitude_m) / field.max_abs
 
 
 def profiled_abs_field_v_per_m(field: Profile, e0_peak_v_per_m: float, altitude_m: float) -> float:
-    return abs(e0_peak_v_per_m * field.interpolate_zero_outside(altitude_m) / field.max_abs)
-
-
-def profiled_minus_ez_v_per_m(field: Profile, e0_peak_v_per_m: float, altitude_m: float) -> float:
-    return e0_peak_v_per_m * field.interpolate_zero_outside(altitude_m) / field.max_abs
+    return abs(profiled_minus_ez_v_per_m(field, e0_peak_v_per_m, altitude_m))
 
 
 def taper_weight(r_m: float, r_start_m: float, r_end_m: float) -> float:
@@ -317,10 +302,10 @@ def taper_weight_deriv(r_m: float, r_start_m: float, r_end_m: float) -> float:
 # E/N in townsends is PROPORTIONAL to the local field-to-threshold ratio,
 # because threshold and neutral density scale together: E_th(z) =
 # RREA_THRESHOLD_STP_KV_PER_M * rho(z)/1.293 and the runtime closure's
-# chi(z) = rho(z)/1.293 with N(z) = chi * n_Loschmidt (RreaConstants.H
-# n_loschmidt_m3 = 2.6868e25; RreaWarpXCoupling.H
-# kReducedMobilityReferenceDensityKgM3 = 1.293 -- same 1.293 as
-# RREA_THRESHOLD_REFERENCE_DENSITY_KG_M3 above, so the two ratios are one).
+# chi(z) = rho(z)/rho_L with N(z) = chi * n_Loschmidt (RreaConstants.H
+# n_loschmidt_m3 = 2.6868e25 and rho_L = n_L M/N_A = 1.29230 kg/m^3, within
+# 0.05 percent of RREA_THRESHOLD_REFERENCE_DENSITY_KG_M3 above, so the two
+# ratios are one to that accuracy).
 # Hence E/N [Td] = (|E|/E_th,local) * E_th,STP0C/n_Loschmidt = ratio * 10.27 Td.
 N_LOSCHMIDT_M3 = 2.6868e25
 EN_TD_PER_THRESHOLD_RATIO = (
@@ -424,7 +409,7 @@ def audit_ambient_field(
             f, fp = 1.0, 0.0
         for k in range(nz + 1):
             ez = f * e_axial[k]
-            er = fp * (phi[k] - phi_ref)
+            er = -fp * (phi[k] - phi_ref)
             abs_er = abs(er)
             if abs_er > max_fringe_er:
                 max_fringe_er = abs_er
@@ -574,282 +559,43 @@ def estimate_integrated_avalanche_lengths(
     )
 
 
-def _partial_positive_linear_integral(
-    value0: float, value1: float, distance_m: float, fraction_stop: float = 1.0
-) -> float:
-    """Integral of max(linear(value0,value1), 0) over a segment prefix."""
-    fraction_stop = min(max(fraction_stop, 0.0), 1.0)
-    if fraction_stop == 0.0:
-        return 0.0
-    end_value = value0 + fraction_stop * (value1 - value0)
-    segment_distance = distance_m * fraction_stop
-    if value0 >= 0.0 and end_value >= 0.0:
-        return 0.5 * segment_distance * (value0 + end_value)
-    if value0 <= 0.0 and end_value <= 0.0:
-        return 0.0
-    crossing = -value0 / (end_value - value0)
-    if value0 > 0.0:
-        return 0.5 * segment_distance * crossing * value0
-    return 0.5 * segment_distance * (1.0 - crossing) * end_value
-
-
 def coleman_dwyer_profile_reference(
     *,
     field: Profile,
     density_ratio: Profile,
     threshold_profile: Profile,
     e0_peak_v_per_m: float,
-    onset_threshold_stp_kv_per_m: float = 276.0,
-    denominator_thresholds_stp_kv_per_m: tuple[float, ...] = (276.0,),
-    injection_buffer_m: float = 50.0,
 ) -> dict[str, object] | None:
-    """Return C&D curves on one onset-defined physical altitude interval.
+    """C&D 276 kV/m curve on the lowest above-threshold interval.
 
-    The onset threshold chooses the interval exactly once. Denominator
-    thresholds change only the avalanche-length integrand and can therefore be
-    compared without silently changing propagation distance.
+    Steady-state growth is eligible when the interval holds at least 3.5
+    avalanche lengths and five 50 m diagnostic planes.
     """
-    if onset_threshold_stp_kv_per_m != 276.0:
-        raise ValueError("the RREA profile benchmark uses only the 276 kV/m reference")
-    threshold_validation = validate_density_scaled_threshold_profile(
-        density_ratio,
-        threshold_profile,
-        threshold_stp_kv_per_m=onset_threshold_stp_kv_per_m,
-    )
     region = find_lowest_above_threshold_region(
         e0_peak_v_per_m=e0_peak_v_per_m,
         field=field,
         threshold=threshold_profile,
         density_ratio=density_ratio,
-        injection_buffer_m=injection_buffer_m,
+        injection_buffer_m=50.0,
     )
     if region is None:
         return None
-    z0 = region.injection_altitude_m
-    z1 = region.top_altitude_m
-    knots = sorted(
-        {
-            z0,
-            z1,
-            *(z for z in field.altitude_m if z0 < z < z1),
-            *(z for z in density_ratio.altitude_m if z0 < z < z1),
-        }
+    estimate = estimate_integrated_avalanche_lengths(
+        field=field,
+        density_ratio=density_ratio,
+        region=region,
+        e0_peak_v_per_m=e0_peak_v_per_m,
+        runaway_threshold_stp_kv_per_m=276.0,
     )
-    profile_segments: list[
-        tuple[float, float, float, float, float, float, list[float]]
-    ] = []
-    for left, right in zip(knots, knots[1:], strict=False):
-        e_left = profiled_abs_field_v_per_m(field, e0_peak_v_per_m, left) / 1000.0
-        e_right = profiled_abs_field_v_per_m(field, e0_peak_v_per_m, right) / 1000.0
-        n_left = density_ratio.interpolate(left)
-        n_right = density_ratio.interpolate(right)
-        splits = [0.0, 1.0]
-        for reduced_threshold in (286.0, 300.0):
-            a = e_left - reduced_threshold * n_left
-            b = e_right - reduced_threshold * n_right
-            if a * b < 0.0:
-                splits.append(a / (a - b))
-        profile_segments.append(
-            (left, right, e_left, e_right, n_left, n_right, sorted(set(splits)))
-        )
-
-    near_threshold_distance_m = 0.0
-    near_threshold_points: list[tuple[float, float, float]] = []
-    for left, right, e_left, e_right, n_left, n_right, splits in profile_segments:
-        distance = right - left
-        for fa, fb in zip(splits, splits[1:], strict=False):
-            fm = 0.5 * (fa + fb)
-            em = e_left + fm * (e_right - e_left)
-            nm = n_left + fm * (n_right - n_left)
-            reduced = em / nm
-            if not 286.0 <= reduced <= 300.0:
-                continue
-            near_threshold_distance_m += distance * (fb - fa)
-            for fraction in (fa, fb):
-                e_value = e_left + fraction * (e_right - e_left)
-                n_value = n_left + fraction * (n_right - n_left)
-                denominator_value = e_value - 285.0 * n_value
-                if denominator_value > 0.0:
-                    near_threshold_points.append(
-                        (
-                            5100.0 / denominator_value,
-                            left + fraction * distance,
-                            e_value / n_value,
-                        )
-                    )
-
-    if near_threshold_points:
-        shortest_5100 = min(near_threshold_points)
-        longest_5100 = max(near_threshold_points)
-        near_threshold_diagnostic: dict[str, object] = {
-            "applicability": "diagnostic_only_not_an_acceptance_curve",
-            "applicability_reduced_field_min_kv_per_m": 286.0,
-            "applicability_reduced_field_max_kv_per_m": 300.0,
-            "expression": "5100 kV / (E - 285 n kV/m)",
-            "altitude_span_in_applicability_band_m": near_threshold_distance_m,
-            "minimum_local_length_m": shortest_5100[0],
-            "minimum_local_length_altitude_m": shortest_5100[1],
-            "minimum_local_length_reduced_field_kv_per_m": shortest_5100[2],
-            "maximum_local_length_m": longest_5100[0],
-            "maximum_local_length_altitude_m": longest_5100[1],
-            "maximum_local_length_reduced_field_kv_per_m": longest_5100[2],
-        }
-    else:
-        near_threshold_diagnostic = {
-            "applicability": "diagnostic_only_not_an_acceptance_curve",
-            "applicability_reduced_field_min_kv_per_m": 286.0,
-            "applicability_reduced_field_max_kv_per_m": 300.0,
-            "expression": "5100 kV / (E - 285 n kV/m)",
-            "altitude_span_in_applicability_band_m": 0.0,
-            "minimum_local_length_m": None,
-            "minimum_local_length_altitude_m": None,
-            "minimum_local_length_reduced_field_kv_per_m": None,
-            "maximum_local_length_m": None,
-            "maximum_local_length_altitude_m": None,
-            "maximum_local_length_reduced_field_kv_per_m": None,
-        }
-
-    curves: dict[str, object] = {}
-    for denominator in denominator_thresholds_stp_kv_per_m:
-        estimate = estimate_integrated_avalanche_lengths(
-            field=field,
-            density_ratio=density_ratio,
-            region=region,
-            e0_peak_v_per_m=e0_peak_v_per_m,
-            runaway_threshold_stp_kv_per_m=denominator,
-        )
-        total = estimate.predicted_avalanche_lengths
-        high_reduced_integral = 0.0
-        near_threshold_integral = 0.0
-        local_lengths_m: list[float] = []
-        minimum_scale_separation: dict[str, float | None] | None = None
-        for left, right, e_left, e_right, n_left, n_right, splits in profile_segments:
-            distance = right - left
-            margin_left = e_left - denominator * n_left
-            margin_right = e_right - denominator * n_right
-            for fa, fb in zip(splits, splits[1:], strict=False):
-                fm = 0.5 * (fa + fb)
-                em = e_left + fm * (e_right - e_left)
-                nm = n_left + fm * (n_right - n_left)
-                reduced = em / nm
-                ma = margin_left + fa * (margin_right - margin_left)
-                mb = margin_left + fb * (margin_right - margin_left)
-                contribution = (
-                    _partial_positive_linear_integral(ma, mb, distance * (fb - fa))
-                    / RREA_AVALANCHE_NUMERATOR_KV
-                )
-                if reduced >= 300.0:
-                    high_reduced_integral += contribution
-                    slope = (margin_right - margin_left) / distance
-                    for fraction, margin_value in ((fa, ma), (fb, mb)):
-                        if margin_value <= 0.0:
-                            continue
-                        local_length_m = RREA_AVALANCHE_NUMERATOR_KV / margin_value
-                        local_lengths_m.append(local_length_m)
-                        variation_scale_m = (
-                            math.inf if slope == 0.0 else abs(margin_value / slope)
-                        )
-                        scale_to_length = variation_scale_m / local_length_m
-                        if (
-                            minimum_scale_separation is None
-                            or scale_to_length
-                            < float(minimum_scale_separation["scale_to_length_ratio"])
-                        ):
-                            point_e = e_left + fraction * (e_right - e_left)
-                            point_n = n_left + fraction * (n_right - n_left)
-                            minimum_scale_separation = {
-                                "scale_to_length_ratio": scale_to_length,
-                                "local_avalanche_length_m": local_length_m,
-                                "profile_variation_scale_m": variation_scale_m,
-                                "altitude_m": left + fraction * distance,
-                                "reduced_field_kv_per_m": point_e / point_n,
-                            }
-                elif 286.0 <= reduced < 300.0:
-                    near_threshold_integral += contribution
-        minimum_ratio = (
-            minimum_scale_separation["scale_to_length_ratio"]
-            if minimum_scale_separation is not None
-            and math.isfinite(
-                float(minimum_scale_separation["scale_to_length_ratio"])
-            )
-            else None
-        )
-        if minimum_scale_separation is not None:
-            variation_scale = minimum_scale_separation["profile_variation_scale_m"]
-            if variation_scale is not None and not math.isfinite(float(variation_scale)):
-                minimum_scale_separation["profile_variation_scale_m"] = None
-            if minimum_ratio is None:
-                minimum_scale_separation["scale_to_length_ratio"] = None
-        curves[str(int(denominator))] = {
-            **avalanche_estimate_to_dict(estimate),
-            "denominator_threshold_stp_kv_per_m": denominator,
-            "fraction_exponent_at_reduced_field_ge_300": (
-                high_reduced_integral / total if total > 0.0 else 0.0
-            ),
-            "fraction_exponent_in_near_threshold_286_to_300": (
-                near_threshold_integral / total if total > 0.0 else 0.0
-            ),
-            "minimum_profile_variation_scale_to_avalanche_length_ratio_at_reduced_field_ge_300": minimum_ratio,
-            "local_avalanche_length_m_range_at_reduced_field_ge_300": {
-                "minimum_m": min(local_lengths_m) if local_lengths_m else None,
-                "maximum_m": max(local_lengths_m) if local_lengths_m else None,
-            },
-            "minimum_scale_separation_at_reduced_field_ge_300": minimum_scale_separation,
-            "profile_variation_scale_definition": "abs((E - T n) / d(E - T n)/dz), in m",
-            "local_avalanche_length_definition": "7300 kV / (E - T n), in m",
-        }
-    conservative = curves.get("276", {})
-    conservative_lengths = float(conservative.get("predicted_avalanche_lengths", 0.0))
     fit_distance = max(0.0, region.top_altitude_m - region.injection_altitude_m)
-
-    def altitude_at_efolds(target: float) -> float | None:
-        if conservative_lengths < target:
-            return None
-        low = region.injection_altitude_m
-        high = region.top_altitude_m
-        for _ in range(56):
-            mid = 0.5 * (low + high)
-            partial_region = AboveThresholdRegion(
-                bottom_altitude_m=region.bottom_altitude_m,
-                top_altitude_m=mid,
-                injection_altitude_m=region.injection_altitude_m,
-                injection_z_m=region.injection_z_m,
-                width_m=mid - region.bottom_altitude_m,
-                e0_peak_v_per_m=region.e0_peak_v_per_m,
-                field_at_injection_v_per_m=region.field_at_injection_v_per_m,
-                threshold_at_injection_v_per_m=region.threshold_at_injection_v_per_m,
-                density_ratio_at_injection=region.density_ratio_at_injection,
-            )
-            partial = estimate_integrated_avalanche_lengths(
-                field=field,
-                density_ratio=density_ratio,
-                region=partial_region,
-                e0_peak_v_per_m=e0_peak_v_per_m,
-                runaway_threshold_stp_kv_per_m=276.0,
-            ).predicted_avalanche_lengths
-            if partial < target:
-                low = mid
-            else:
-                high = mid
-        return 0.5 * (low + high)
-
     return {
-        "model": "rrea_profile_benchmark_reference_v1",
-        "onset_threshold_stp_kv_per_m": onset_threshold_stp_kv_per_m,
-        "threshold_profile_validation": threshold_validation,
         "interval_start_altitude_m": region.injection_altitude_m,
         "interval_end_altitude_m": region.top_altitude_m,
-        "interval_distance_m": fit_distance,
-        "curves": curves,
+        "curves": {"276": _fields_dict(AvalancheEstimate, estimate)},
         "steady_state_growth_eligible": (
-            conservative_lengths >= 3.5 and math.floor(fit_distance / 50.0) + 1 >= 5
+            estimate.predicted_avalanche_lengths >= 3.5
+            and math.floor(fit_distance / 50.0) + 1 >= 5
         ),
-        "steady_state_equilibration_efolds": 2.5,
-        "steady_state_required_fit_efolds": 1.0,
-        "altitude_at_s276_2p5_m": altitude_at_efolds(2.5),
-        "altitude_at_s276_3p75_m": altitude_at_efolds(3.75),
-        "near_threshold_5100_over_e_minus_285_is_diagnostic_only": True,
-        "near_threshold_5100_over_e_minus_285": near_threshold_diagnostic,
         "above_threshold_region": region_to_dict(region),
     }
 
@@ -887,28 +633,6 @@ def build_cd_plane_z_m(
         ):
             unique.append(value)
     return unique
-
-
-def avalanche_estimate_to_dict(estimate: AvalancheEstimate | None) -> dict[str, float | None]:
-    if estimate is None:
-        return {
-            "predicted_avalanche_lengths": None,
-            "predicted_multiplication": None,
-            "predicted_multiplication_log": None,
-            "integrated_distance_m": None,
-            "max_field_to_threshold_ratio": None,
-            "min_field_to_threshold_ratio": None,
-            "runaway_threshold_stp_kv_per_m": None,
-        }
-    return {
-        "predicted_avalanche_lengths": estimate.predicted_avalanche_lengths,
-        "predicted_multiplication": estimate.predicted_multiplication,
-        "predicted_multiplication_log": estimate.predicted_multiplication_log,
-        "integrated_distance_m": estimate.integrated_distance_m,
-        "max_field_to_threshold_ratio": estimate.max_field_to_threshold_ratio,
-        "min_field_to_threshold_ratio": estimate.min_field_to_threshold_ratio,
-        "runaway_threshold_stp_kv_per_m": estimate.runaway_threshold_stp_kv_per_m,
-    }
 
 
 def find_lowest_above_threshold_region(
@@ -1089,17 +813,10 @@ def conditioned_exponential_seed_energies(
     return energies
 
 
-def proper_velocity_from_kinetic_energy(
-    kinetic_energy_eV: float, *, direction: float = 1.0
-) -> float:
-    """Return signed ``u_z/c = gamma*beta`` for an axial electron seed."""
-    if kinetic_energy_eV < 0.0 or not math.isfinite(kinetic_energy_eV):
-        raise ValueError("kinetic_energy_eV must be finite and non-negative")
-    if not math.isfinite(direction) or direction == 0.0:
-        raise ValueError("direction must be finite and non-zero")
+def proper_velocity_from_kinetic_energy(kinetic_energy_eV: float) -> float:
+    """``u/c = gamma*beta = sqrt((gamma - 1)(gamma + 1))`` for an electron."""
     gamma = 1.0 + kinetic_energy_eV / ELECTRON_REST_ENERGY_EV
-    magnitude = math.sqrt(max((gamma - 1.0) * (gamma + 1.0), 0.0))
-    return math.copysign(magnitude, direction)
+    return math.sqrt((gamma - 1.0) * (gamma + 1.0))
 
 
 def write_seed_schedule(
@@ -1111,62 +828,16 @@ def write_seed_schedule(
     total_weight_real_electrons: float,
     seed_time_window_s: float = 0.0,
     source_radius_m: float = SOURCE_RADIUS_M,
-    kinetic_energy_eV: float = SEED_ENERGY_EV,
     kinetic_energies_eV: list[float] | None = None,
-    uz: float = SEED_UZ,
     fixed_axial_position: bool = False,
     source_region: str = "profiled_bottom_above_threshold_disk",
     direction_model: str = "field_aligned_positive_z",
 ) -> float:
-    if macro_count <= 0:
-        raise ValueError(f"macro_count must be positive, got {macro_count}")
-    if total_weight_real_electrons <= 0.0 or not math.isfinite(total_weight_real_electrons):
-        raise ValueError(
-            "total_weight_real_electrons must be finite and positive, "
-            f"got {total_weight_real_electrons!r}"
-        )
-    if seed_time_window_s < 0.0 or not math.isfinite(seed_time_window_s):
-        raise ValueError(
-            f"seed_time_window_s must be finite and non-negative, got {seed_time_window_s!r}"
-        )
-    if source_radius_m <= 0.0 or not math.isfinite(source_radius_m):
-        raise ValueError(f"source_radius_m must be finite and positive, got {source_radius_m!r}")
-    if kinetic_energy_eV <= 0.0 or not math.isfinite(kinetic_energy_eV):
-        raise ValueError(f"kinetic_energy_eV must be finite and positive, got {kinetic_energy_eV!r}")
-    if kinetic_energies_eV is not None:
-        if len(kinetic_energies_eV) != macro_count:
-            raise ValueError("kinetic_energies_eV length must equal macro_count")
-        if any(value <= 0.0 or not math.isfinite(value) for value in kinetic_energies_eV):
-            raise ValueError("every kinetic_energies_eV value must be finite and positive")
-    if not math.isfinite(injection_z_m):
-        raise ValueError(f"injection_z_m must be finite, got {injection_z_m!r}")
-    if not math.isfinite(uz):
-        raise ValueError(f"uz must be finite, got {uz!r}")
+    """Pulse seeds moving along +z; the driver validates the arguments."""
     path.parent.mkdir(parents=True, exist_ok=True)
     weight = total_weight_real_electrons / macro_count
-    fieldnames = [
-        "case_id",
-        "macro_index",
-        "time_s",
-        "x_m",
-        "y_m",
-        "r_m",
-        "z_m",
-        "phi_rad",
-        "source_radius_m",
-        "kinetic_energy_eV",
-        "ux",
-        "uy",
-        "uz",
-        "weight_real_electrons",
-        "represented_real_electrons",
-        "species_id",
-        "generation_id",
-        "source_region",
-        "direction_model",
-    ]
     with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer = csv.DictWriter(handle, fieldnames=SEED_SCHEDULE_FIELDS)
         writer.writeheader()
         for index in range(macro_count):
             x, y, r, z_offset, phi = deterministic_source_point(index, macro_count, source_radius_m)
@@ -1179,12 +850,7 @@ def write_seed_schedule(
             row_energy_eV = (
                 kinetic_energies_eV[index]
                 if kinetic_energies_eV is not None
-                else kinetic_energy_eV
-            )
-            row_uz = (
-                proper_velocity_from_kinetic_energy(row_energy_eV, direction=uz)
-                if kinetic_energies_eV is not None
-                else uz
+                else SEED_ENERGY_EV
             )
             writer.writerow(
                 {
@@ -1200,7 +866,7 @@ def write_seed_schedule(
                     "kinetic_energy_eV": f"{row_energy_eV:.17e}",
                     "ux": "0.0",
                     "uy": "0.0",
-                    "uz": f"{row_uz:.17e}",
+                    "uz": f"{proper_velocity_from_kinetic_energy(row_energy_eV):.17e}",
                     "weight_real_electrons": f"{weight:.17e}",
                     "represented_real_electrons": f"{weight:.17e}",
                     "species_id": "1",
@@ -1241,13 +907,13 @@ def launcher_prefix(
     raise SystemExit(f"unknown launcher: {kind}")
 
 
-def read_reduced(path: Path) -> list[dict[str, str]]:
+def read_csv_rows(path: Path) -> list[dict[str, str]]:
     if not path.exists():
-        raise SystemExit(f"missing reduced diagnostics: {path}")
+        raise SystemExit(f"missing input file: {path}")
     with path.open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
     if not rows:
-        raise SystemExit(f"empty reduced diagnostics: {path}")
+        raise SystemExit(f"{path} has no data rows")
     return rows
 
 
@@ -1266,30 +932,13 @@ def profile_metadata(field: Profile, density: Profile, threshold: Profile) -> di
     }
 
 
-def region_to_dict(region: AboveThresholdRegion | None) -> dict[str, float | None]:
-    if region is None:
-        return {
-            "bottom_altitude_m": None,
-            "top_altitude_m": None,
-            "injection_altitude_m": None,
-            "injection_z_m": None,
-            "width_m": None,
-            "e0_peak_v_per_m": None,
-            "field_at_injection_v_per_m": None,
-            "threshold_at_injection_v_per_m": None,
-            "density_ratio_at_injection": None,
-        }
-    return {
-        "bottom_altitude_m": region.bottom_altitude_m,
-        "top_altitude_m": region.top_altitude_m,
-        "injection_altitude_m": region.injection_altitude_m,
-        "injection_z_m": region.injection_z_m,
-        "width_m": region.width_m,
-        "e0_peak_v_per_m": region.e0_peak_v_per_m,
-        "field_at_injection_v_per_m": region.field_at_injection_v_per_m,
-        "threshold_at_injection_v_per_m": region.threshold_at_injection_v_per_m,
-        "density_ratio_at_injection": region.density_ratio_at_injection,
-    }
+def _fields_dict(cls: type, value: object | None) -> dict[str, object]:
+    """A dataclass as a dict, every field None when the value is absent."""
+    return {f.name: getattr(value, f.name, None) for f in fields(cls)}
+
+
+def region_to_dict(region: AboveThresholdRegion | None) -> dict[str, object]:
+    return _fields_dict(AboveThresholdRegion, region)
 
 
 def write_json(path: Path, payload: object) -> None:

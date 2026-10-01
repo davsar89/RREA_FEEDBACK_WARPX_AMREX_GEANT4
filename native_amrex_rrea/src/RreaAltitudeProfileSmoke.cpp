@@ -84,9 +84,9 @@ int main()
         rrea::smoke::require_close(profile.Interpolate(amrex::Real(10000.0)), 0.25, "value at upper edge", 256.0);
         rrea::smoke::require_close(profile.Interpolate(amrex::Real(5000.0)), 0.625, "linear midpoint", 256.0);
 
-        // RreaWarpXCoupling::TransportDensityRatioAtZ relies on these throws: it
-        // queries unclamped so that a domain reaching past profile coverage
-        // aborts instead of silently gaining a constant edge density.
+        // The density profile is queried unclamped, so a domain reaching past
+        // profile coverage aborts instead of silently gaining a constant edge
+        // density.
         require_throws(
             [&] { static_cast<void>(profile.Interpolate(amrex::Real(-1.0))); },
             "altitude below profile range");

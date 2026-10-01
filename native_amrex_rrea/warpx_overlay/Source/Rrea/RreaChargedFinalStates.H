@@ -7,15 +7,14 @@
 // COMPLETE event --
 // the sampled kinematics, the parent's post-event (K, direction), the spawned
 // secondary, the material sources and the group's conservation closure -- and
-// is used by both the live electron/positron loops and the newborn residual
-// advance, so a secondary can never be given different physics from the parent
-// that made it.
+// is used by the one charged history (AdvanceChargedHistory) for live and
+// newborn particles alike, so a secondary can never be given different
+// physics from the parent that made it.
 //
 // RNG identity stays with the caller: rng_key(channel) maps a channel id to
-// the caller's key, which is the particle's own stream at the substep's
-// interaction index in the live loops and the PARENT stream at the packed
-// transient index in the newborn advance.  The physics is the same draw on
-// whichever stream the caller owns.
+// the caller's key, which is the particle's own stream for a live particle
+// and its root ancestor's stream at the packed transient index (its own
+// lineage) for a newborn.
 //
 // Pinned by rrea_charged_interleave_smoke (the kinematics primitives these
 // call), rrea_secondary_group_smoke (the group/conservation contracts they
@@ -45,15 +44,20 @@ namespace rrea::warpx {
 //   hard knock-on   K > 2 T_cut (Moller, indistinguishable pair) or K > T_cut
 //                   (Bhabha, distinguishable);
 //   tracked brems   K > E_gamma,cut -- the channel is DEFINED by emitting a
-//                   photon at or above the transport cutoff, which a parent
-//                   at or below that cutoff cannot do.  The runtime photon
-//                   cutoff is a free parameter the table does not encode, so
-//                   this gate, not the table, owns it -- for BOTH species;
+//                   photon at or above the photon cutoff (the bundle's
+//                   brems_absolute_cutoff_eV), which a parent at or below it
+//                   cannot do; the rate column does not encode that, so this
+//                   gate owns it for BOTH species;
 //   annihilation    always open (e+ only), at any energy down to at rest.
-// One owner for the live electron, live positron and newborn loops: a gate
-// drifting at any one of them would let a secondary select a channel its own
-// parent could not, or select a channel whose defining product cannot exist.
-[[nodiscard]] RREA_HOST_DEVICE inline bool RreaChargedChannelOpenAt(
+// One owner for every charged history: a drifting gate would let a secondary
+// select a channel its own parent could not, or one whose defining product
+// cannot exist.
+//
+// The channel's STP inverse length (1/m per unit density ratio) is read from
+// its table only where the gate is open and is exactly zero elsewhere, so the
+// competing-risk inversion can never select a closed channel and a closed
+// channel never queries a table outside the domain where it is defined.
+[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaChargedChannelStpRate(
     rrea::RreaInteractionTablesView const& tables,
     bool is_positron,
     amrex::Real hard_secondary_threshold_eV,
@@ -62,48 +66,42 @@ namespace rrea::warpx {
     amrex::Real energy_eV,
     bool hard_moller_discrete_enabled = true)
 {
+    auto rate = [&](bool open, rrea::RreaTable table) {
+        return open ? RreaFrozenStpRate(tables.Require(table).Interpolate(energy_eV))
+                    : amrex::Real(0.0);
+    };
     if (is_positron) {
-        auto const coefficients =
-            tables.PositronTransportCoefficients(energy_eV, amrex::Real(1.0));
         switch (channel) {
         case 0:
-            return RreaHardBhabhaChannelOpen(
-                       energy_eV, hard_secondary_threshold_eV)
-                && coefficients.hard_bhabha_inverse_m > amrex::Real(0.0);
+            return rate(RreaHardBhabhaChannelOpen(energy_eV, hard_secondary_threshold_eV),
+                        rrea::RreaTable::PositronHardBhabhaInverseLength);
         case 1:
-            return energy_eV > photon_cutoff_eV
-                && coefficients.tracked_brems_inverse_m > amrex::Real(0.0);
+            return rate(energy_eV > photon_cutoff_eV,
+                        rrea::RreaTable::PositronTrackedBremsInverseLength);
         case 2:
-            return coefficients.annihilation_inverse_m > amrex::Real(0.0);
+            return rate(true, rrea::RreaTable::PositronAnnihilationInverseLength);
         default:
-            return false;
+            return amrex::Real(0.0);
         }
     }
-    auto const coefficients =
-        tables.ElectronTransportCoefficients(energy_eV, amrex::Real(1.0));
     switch (channel) {
     case 0:
-        return hard_moller_discrete_enabled
-            && RreaHardMollerChannelOpen(
-                energy_eV, hard_secondary_threshold_eV)
-            && coefficients.hard_moller_inverse_m > amrex::Real(0.0);
+        return rate(hard_moller_discrete_enabled
+                        && RreaHardMollerChannelOpen(energy_eV, hard_secondary_threshold_eV),
+                    rrea::RreaTable::ElectronHardMollerInverseLength);
     case 1:
-        return RreaElectronHardBremsChannelOpen(energy_eV, photon_cutoff_eV)
-            && coefficients.tracked_brems_inverse_m > amrex::Real(0.0);
+        return rate(energy_eV > photon_cutoff_eV,
+                    rrea::RreaTable::ElectronTrackedBremsInverseLength);
     default:
-        return false;
+        return amrex::Real(0.0);
     }
 }
 
 // Frozen per-channel STP inverse lengths of the competing discrete hazards at
-// one energy, in inverse metres per unit density ratio, in the same channel
-// order as the gate above ([2] is identically zero for an electron).  Each
-// entry is exactly zero unless its gate is open, and the gate SHORT-CIRCUITS,
-// so the competing-risk inversion can never select a closed channel and a
-// closed channel never queries a table outside the domain where it is defined.
-// Multiply by a segment's density path to get its optical depths: every rate
-// is exactly linear in the density ratio, so one lookup per refreeze serves
-// the whole chord.
+// one energy, in the gate's channel order ([2] is identically zero for an
+// electron).  Multiply by a segment's density path to get its optical depths:
+// every rate is exactly linear in the density ratio, so one lookup per
+// refreeze serves the whole chord.
 [[nodiscard]] RREA_HOST_DEVICE inline std::array<amrex::Real, 3> RreaChargedCompetingStpRates(
     rrea::RreaInteractionTablesView const& tables,
     bool is_positron,
@@ -112,43 +110,13 @@ namespace rrea::warpx {
     amrex::Real frozen_energy_eV,
     bool hard_moller_discrete_enabled = true)
 {
-    if (is_positron) {
-        return {
-            RreaFrozenStpRate(RreaChannelInverseLength(
-                RreaHardBhabhaChannelOpen(
-                    frozen_energy_eV, hard_secondary_threshold_eV),
-                [&] {
-                    return tables.PositronHardBhabhaMeanFreePath(
-                        frozen_energy_eV, amrex::Real(1.0));
-                })),
-            RreaFrozenStpRate(RreaChannelInverseLength(
-                frozen_energy_eV > photon_cutoff_eV,
-                [&] {
-                    return tables.PositronBremsstrahlungMeanFreePath(
-                        frozen_energy_eV, amrex::Real(1.0));
-                })),
-            RreaFrozenStpRate(RreaChannelInverseLength(true, [&] {
-                return tables.PositronAnnihilationMeanFreePath(
-                    frozen_energy_eV, amrex::Real(1.0));
-            }))};
+    std::array<amrex::Real, 3> rates{};
+    for (int channel = 0; channel < 3; ++channel) {
+        rates[static_cast<std::size_t>(channel)] = RreaChargedChannelStpRate(
+            tables, is_positron, hard_secondary_threshold_eV, photon_cutoff_eV,
+            channel, frozen_energy_eV, hard_moller_discrete_enabled);
     }
-    return {
-        RreaFrozenStpRate(RreaChannelInverseLength(
-            hard_moller_discrete_enabled
-                && RreaHardMollerChannelOpen(
-                    frozen_energy_eV, hard_secondary_threshold_eV),
-            [&] {
-                return tables.ElectronHardMollerMeanFreePath(
-                    frozen_energy_eV, amrex::Real(1.0));
-            })),
-        RreaFrozenStpRate(RreaChannelInverseLength(
-            RreaElectronHardBremsChannelOpen(
-                frozen_energy_eV, photon_cutoff_eV),
-            [&] {
-                return tables.ElectronBremsstrahlungMeanFreePath(
-                    frozen_energy_eV, amrex::Real(1.0));
-            })),
-        amrex::Real(0.0)};
+    return rates;
 }
 
 // Moller e-e- hard knock-on: the delta-ray branch that multiplies the RREA
@@ -157,8 +125,8 @@ namespace rrea::warpx {
 // so by convention the SECONDARY is the lower-energy one and T <= K/2.  The
 // channel's own phase-space gate (RreaHardMollerChannelOpen: K > 2 T_cut)
 // makes that clamp and the production threshold consistent, so the secondary
-// is always at or above T_cut -- and ReadParameters refuses a configuration
-// with T_cut <= E_cut, so it is always a TRACKED electron.  Lab angles come
+// is always at or above T_cut -- and LoadInteractionTables refuses a
+// configuration with T_cut <= E_cut, so it is always a TRACKED electron.  Lab angles come
 // from RreaSampleMollerLabDirections (cos^2(theta) = T(K+2mc^2)/(K(T+2mc^2))
 // for each outgoing electron, placed on opposite azimuths).
 template <class Effects, typename RngKeyFn>
@@ -209,14 +177,13 @@ RREA_HOST_DEVICE inline void RreaApplyHardMollerFinalState(
     dir_y = parent_dir_y;
     dir_z = parent_dir_z;
     fx.BeginGroup(RreaSecondaryProcess::HardMoller);
-    fx.tally.RecordHardMollerEvent(particle_weight, secondary_energy_eV);
+    fx.tally.RecordHardMollerEvent(particle_weight);
     fx.AddSecondary(RreaSecondarySpecies::Electron, Spawn{
         site.x_m, site.y_m, site.z_m,
         secondary_dir_x, secondary_dir_y, secondary_dir_z,
         particle_weight, secondary_energy_eV, site.elapsed_step_fraction});
     fx.AccumulateIonizationEvent(
-        0, site.r_m, site.z_m, particle_weight,
-        secondary_energy_eV, secondary_energy_eV);
+        site.r_m, site.z_m, particle_weight, secondary_energy_eV);
     fx.tally.RecordTransportIonization(
         particle_weight, secondary_energy_eV, false, true);
     fx.SetInteractionConservationClosure(
@@ -283,12 +250,10 @@ RREA_HOST_DEVICE inline void RreaApplyBhabhaFinalState(
         site.x_m, site.y_m, site.z_m,
         secondary_dir_x, secondary_dir_y, secondary_dir_z,
         particle_weight, secondary_energy_eV, site.elapsed_step_fraction});
-    fx.AccumulatePositiveIonSourceOnly(
-        0, site.r_m, site.z_m, particle_weight, secondary_energy_eV);
+    fx.AccumulatePositiveIonSourceOnly(site.r_m, site.z_m, particle_weight);
     fx.tally.RecordTransportIonization(
         particle_weight, secondary_energy_eV, false, true);
-    fx.tally.RecordPositronBhabhaEvent(
-        particle_weight, secondary_energy_eV, true);
+    fx.tally.RecordPositronBhabhaEvent(particle_weight);
     fx.SetInteractionConservationClosure(
         particle_weight, primary_before_eV, kinetic_energy_eV);
     fx.EndGroup();

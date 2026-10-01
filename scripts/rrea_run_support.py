@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Small shared helpers for the one profiled RREA production driver.
 
-It centralizes defaults, the schema-6 identity check, shared profiled-atmosphere
-overrides, protected user overrides, fresh-output handling, provenance, and
-checkpoint rotation for the production driver and launchers.
+It centralizes defaults, shared profiled-atmosphere overrides, protected user
+overrides, fresh-output handling, provenance, and checkpoint rotation for the
+production driver.
 """
 
 from __future__ import annotations
@@ -19,17 +19,12 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
-from rrea_profiled_atmosphere import (
-    ALTITUDE_AT_Z0_M,
-    DOMAIN_HEIGHT_M,
-    DOMAIN_RADIUS_M,
-)
+from rrea_profiled_atmosphere import ALTITUDE_AT_Z0_M, DOMAIN_HEIGHT_M, DOMAIN_RADIUS_M
 
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULTS_PATH = ROOT / "config/rrea_defaults.json"
 DEFAULT_BASE_INPUT = ROOT / "cases/rrea/production/inputs"
-SCHEMA6_TRANSPORT_MODEL = "rrea_mc_pic_v6_geant4_10_7_4p04"
 
 RUN_DIRECTORY_MARKER = ".rrea_run_directory.json"
 
@@ -39,13 +34,12 @@ MU0 = 1.25663706212e-6
 EPS0 = 8.8541878128e-12
 ELEMENTARY_CHARGE = 1.602176634e-19
 K_BOLTZ = 1.380649e-23
-# The video capture grid always spans the full domain radius. The driver
-# derives the video pixel counts from the simulation
-# grid (native resolution) and aborts on any capture radius other than the
-# domain radius.  The fraction below is the RENDER-TIME default display
-# crop for spatial visualizations (0.4 x domain covers the strong-field
-# region inside the taper).
+# The video capture grid always spans the full domain; this is the render-time
+# default display crop (0.4 x domain covers the strong-field region inside the
+# taper).
 VIDEO_DISPLAY_DOMAIN_FRACTION = 0.4
+
+
 def required_time_steps(stop_time_s: float, dt_s: float) -> int:
     """Ceiling division without adding a step for a roundoff-level integer."""
     if (
@@ -76,8 +70,6 @@ def load_rrea_defaults(path: Path = DEFAULTS_PATH) -> dict[str, Any]:
         value = defaults.get(key)
         if not isinstance(value, int) or value < 0:
             raise SystemExit(f"{path}: {key!r} must be a non-negative integer (got {value!r})")
-    if defaults["population_control_interval"] <= 0:
-        raise SystemExit(f"{path}: population_control_interval must be positive")
     if defaults["seed_macro_count"] <= 0:
         raise SystemExit(f"{path}: seed_macro_count must be positive")
     factors = defaults.get("population_ceiling_factors")
@@ -136,16 +128,6 @@ def load_rrea_defaults(path: Path = DEFAULTS_PATH) -> dict[str, Any]:
             f"{path}: parma_continuous_source.macro_count must be a positive "
             f"integer (got {parma_macro_count!r})"
         )
-    layout = defaults.get("olivia_layout")
-    if not isinstance(layout, dict):
-        raise SystemExit(f"{path}: olivia_layout must be an object")
-    for key in ("mpi_ranks", "cpus_per_rank", "transport_omp_threads"):
-        value = layout.get(key)
-        if not isinstance(value, int) or value <= 0:
-            raise SystemExit(f"{path}: olivia_layout.{key} must be a positive integer")
-    if layout["transport_omp_threads"] > layout["cpus_per_rank"]:
-        raise SystemExit(
-            f"{path}: olivia_layout.transport_omp_threads cannot exceed cpus_per_rank")
     capture = defaults.get("capture_defaults")
     if not isinstance(capture, dict):
         raise SystemExit(f"{path}: capture_defaults must be an object")
@@ -159,47 +141,6 @@ def load_rrea_defaults(path: Path = DEFAULTS_PATH) -> dict[str, Any]:
             or not 0.0 < float(taper_fraction) < 1.0):
         raise SystemExit(
             f"{path}: capture_defaults.field_taper_start_fraction must lie in (0,1)")
-    for target, guard in (
-        ("material_conduction_target", "material_conduction_guard"),
-        ("material_diffusion_target", "material_diffusion_guard"),
-        ("material_reaction_target", "material_reaction_guard"),
-    ):
-        target_value, guard_value = capture.get(target), capture.get(guard)
-        if not all(
-            isinstance(value, (int, float)) and math.isfinite(float(value))
-            for value in (target_value, guard_value)
-        ) or not 0.0 < float(target_value) <= float(guard_value) <= 1.0:
-            raise SystemExit(
-                f"{path}: capture_defaults controls must satisfy "
-                f"0 < {target} <= {guard} <= 1")
-    material_min = capture.get("material_min_substeps")
-    material_max = capture.get("material_max_substeps")
-    if (
-        not isinstance(material_min, int)
-        or not isinstance(material_max, int)
-        or not 1 <= material_min <= material_max
-    ):
-        raise SystemExit(
-            f"{path}: material substeps must satisfy 1 <= minimum <= maximum")
-    banned_video_keys = sorted(
-        {
-            "video_r_max_m", "video_nr", "video_nz",
-            "video_r_min_m", "video_z_min_m", "video_z_max_m",
-        } & set(capture)
-    )
-    if banned_video_keys:
-        raise SystemExit(
-            f"{path}: capture_defaults must NOT set "
-            f"{', '.join(banned_video_keys)}; the video capture grid spans "
-            f"the full domain at native resolution "
-            f"(derived in the driver); crop at render time only"
-        )
-    profiles = defaults.get("run_profiles")
-    if not isinstance(profiles, dict):
-        raise SystemExit(f"{path}: run_profiles must be an object")
-    for name, profile in profiles.items():
-        if not isinstance(profile, dict):
-            raise SystemExit(f"{path}: run_profiles.{name} must be an object")
     return defaults
 
 
@@ -287,46 +228,20 @@ def resolved_driver_arguments(args: Any) -> dict[str, Any]:
     }
 
 
-def require_schema6_config(path: Path) -> Path:
-    """Require the schema-6 version and model identity; the C++ loader owns semantics."""
-    path = path.expanduser().resolve()
-    if not path.is_file():
-        raise SystemExit(f"schema-6 transport configuration is not available: {path}")
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"cannot read schema-6 transport configuration {path}: {exc}") from exc
-    if payload.get("schema_version") != 6:
-        raise SystemExit(f"{path} has schema_version={payload.get('schema_version')!r}; expected 6")
-    if payload.get("transport_model") != SCHEMA6_TRANSPORT_MODEL:
-        raise SystemExit(
-            f"{path} has transport_model={payload.get('transport_model')!r}; "
-            f"expected {SCHEMA6_TRANSPORT_MODEL!r}"
-        )
-    return path
-
-
 def population_overrides(
     *,
     population_target: float,
-    control_interval: int | None,
+    control_interval: int,
     split_min_weight: float,
-    strict_ceilings: dict[str, int] | None = None,
+    strict_ceilings: dict[str, int] | None,
 ) -> list[str]:
     if population_target <= 0.0:
-        result = [
+        return [
             "rrea.population_ceiling_policy=strict_abort_v1",
             "rrea.population_target_electron_macros=0",
+            *(f"rrea.max_{species}_macros={value}"
+              for species, value in (strict_ceilings or {}).items()),
         ]
-        if strict_ceilings is not None:
-            for species in ("electron", "photon", "positron"):
-                value = strict_ceilings.get(species)
-                if not isinstance(value, int) or value <= 0:
-                    raise SystemExit(f"strict {species} macro ceiling must be a positive integer")
-                result.append(f"rrea.max_{species}_macros={value}")
-        return result
-    if control_interval is None or control_interval <= 0:
-        raise SystemExit("population_target > 0 requires a positive control interval")
     target = int(round(population_target))
     return [
         "rrea.population_ceiling_policy=adaptive_resample_v1",
@@ -351,33 +266,26 @@ def profiled_overrides(
     stop_time_s: float,
     max_step: int,
     transport_config: Path,
-    rng_seed: int | None = None,
-    population_target: float = DEFAULT_POPULATION_TARGET_ELECTRON_MACROS,
-    population_control_interval: int | None = DEFAULT_POPULATION_CONTROL_INTERVAL,
-    population_controller_rng_salt: int = DEFAULT_POPULATION_CONTROLLER_RNG_SALT,
-    population_split_min_weight: float | None = None,
-    population_ceilings: dict[str, int] | None = None,
-    extra: list[str] | tuple[str, ...] = (),
+    rng_seed: int | None,
+    population_target: float,
+    population_control_interval: int,
+    population_controller_rng_salt: int,
+    population_split_min_weight: float | None,
+    population_ceilings: dict[str, int] | None,
 ) -> list[str]:
     """Build the shared neutral profiled-atmosphere engine configuration.
 
     Source scheduling, capture diagnostics, and any interpretation of the
     resulting observables stay in their callers.  This function owns only the
-    realistic profile/mesh/time/population controls that must be identical
-    across the production capture and retained non-C&D studies.
+    realistic profile/mesh/time/population controls.
     """
-
-    domain_radius_m = float(getattr(args, "domain_radius_m", DOMAIN_RADIUS_M))
     profile_bounds = []
     if region is not None:
         active_min = max(0.0, region.bottom_altitude_m - ALTITUDE_AT_Z0_M)
         active_max = min(DOMAIN_HEIGHT_M, region.top_altitude_m - ALTITUDE_AT_Z0_M)
-        injection_max = min(active_max, region.injection_z_m + args.channel_length_m)
         profile_bounds = [
             f"rrea.profile_active_z_min_m={active_min:.17g}",
             f"rrea.profile_active_z_max_m={active_max:.17g}",
-            f"rrea.profile_injection_z_min_m={region.injection_z_m:.17g}",
-            f"rrea.profile_injection_z_max_m={injection_max:.17g}",
         ]
     split_min_weight = (
         population_split_min_weight
@@ -387,8 +295,6 @@ def profiled_overrides(
     return [
         f"rrea.case_id={case_id}",
         f"rrea.seed_schedule_path={schedule}",
-        f"rrea_electrons.source_schedule_file={schedule}",
-        f"rrea_electrons.source_schedule_case_id={case_id}",
         "rrea.initial_field_mode=altitude_profile",
         f"rrea.field_profile_path={args.field_profile}",
         f"rrea.profile_altitude_msl_at_z0_m={ALTITUDE_AT_Z0_M:.17g}",
@@ -398,9 +304,7 @@ def profiled_overrides(
         f"rrea.acceleration_z_max_m={DOMAIN_HEIGHT_M:.17g}",
         "rrea.air_density_model=altitude_profile",
         f"rrea.density_profile_path={args.density_profile}",
-        f"rrea.transport_density_profile_path={args.density_profile}",
         f"rrea.interaction_table_config={transport_config}",
-        f"rrea.transport_model={SCHEMA6_TRANSPORT_MODEL}",
         *population_overrides(
             population_target=population_target,
             control_interval=population_control_interval,
@@ -423,21 +327,13 @@ def profiled_overrides(
         "diag1.dump_last_timestep=0",
         "diag1.intervals=1000000000",
         f"diag1.file_prefix={run_dir}/diags/diag1",
-        f"geometry.prob_hi={domain_radius_m:.17g} {DOMAIN_HEIGHT_M:.17g}",
-        f"my_constants.domain_radius_m={domain_radius_m:.17g}",
+        f"geometry.prob_hi={DOMAIN_RADIUS_M:.17g} {DOMAIN_HEIGHT_M:.17g}",
         f"amr.n_cell={args.n_cell_r} {args.n_cell_z}",
         f"max_step={max_step}",
         f"stop_time={stop_time_s:.17g}",
         f"warpx.const_dt={args.dt_s:.17g}",
-        f"my_constants.domain_height_m={DOMAIN_HEIGHT_M:.17g}",
-        f"my_constants.altitude_m={ALTITUDE_AT_Z0_M:.17g}",
         "my_constants.seed_macro_particle_weight="
         f"{injected_real_electrons / args.macro_count:.17g}",
-        "my_constants.injected_physical_electrons_at_final_time="
-        f"{injected_real_electrons:.17g}",
-        f"my_constants.final_time_s={stop_time_s:.17g}",
-        f"my_constants.dt_const={args.dt_s:.17g}",
-        *extra,
     ]
 
 
@@ -463,34 +359,29 @@ _PROTECTED_PREFIXES = (
     "chk.",
     "my_constants.",
 )
-# Execution-only controls for the experimental CUDA backend. Physics/model,
-# cutoffs, geometry and population policy remain protected below.
-_GPU_RUNTIME_INTEGER_RANGES = {
-    "rrea.gpu_kinetic_batch_size": (1, 1_048_576),
-    "rrea.gpu_kinetic_heap_mib": (8, 2_147_483_647),
-    "rrea.gpu_population_batch_size": (1, 65_536),
-    "rrea.gpu_population_cpu_fallback": (0, 1),
-    "rrea.gpu_maxwell": (0, 1),
-    "rrea.gpu_fluid": (0, 1),
+# Execution-only controls for the experimental CUDA backend (the engine owns
+# their ranges). Physics/model, cutoffs, geometry and population policy remain
+# protected below.
+_GPU_RUNTIME_INTEGERS = {
+    "rrea.gpu_kinetic_batch_size",
+    "rrea.gpu_kinetic_heap_mib",
+    "rrea.gpu_population_batch_size",
+    "rrea.gpu_population_cpu_fallback",
+    "rrea.gpu_maxwell",
+    "rrea.gpu_fluid",
 }
 _GPU_RUNTIME_ENUMS = {"rrea.kinetic_backend": {"cpu", "gpu"}}
 _ALLOWED_USER_OVERRIDE_EXACT = {
-    "warpx.verbose", *_GPU_RUNTIME_INTEGER_RANGES, *_GPU_RUNTIME_ENUMS,
+    "warpx.verbose", *_GPU_RUNTIME_INTEGERS, *_GPU_RUNTIME_ENUMS,
 }
 
 
 def _validate_gpu_runtime_override(key: str, value: str) -> None:
-    """Check only execution controls; do not loosen the physics-key guard."""
+    """One token only: no bare ParmParse continuation or nested override."""
     if key in _GPU_RUNTIME_ENUMS and value not in _GPU_RUNTIME_ENUMS[key]:
         raise SystemExit(f"{key} must be cpu or gpu; got {value!r}")
-    if key in _GPU_RUNTIME_INTEGER_RANGES:
-        lo, hi = _GPU_RUNTIME_INTEGER_RANGES[key]
-        # One integer only: no bare ParmParse continuation or nested override.
-        if not value.isascii() or not value.isdecimal() or len(value) > 10:
-            raise SystemExit(f"{key} must be an integer in [{lo}, {hi}]")
-        if not lo <= int(value) <= hi:
-            raise SystemExit(f"{key} must be an integer in [{lo}, {hi}]")
-
+    if key in _GPU_RUNTIME_INTEGERS and not (value.isascii() and value.isdecimal()):
+        raise SystemExit(f"{key} must be one non-negative integer; got {value!r}")
 
 
 def validate_user_warpx_overrides(values: Iterable[str]) -> list[str]:
@@ -669,8 +560,9 @@ def rotate_checkpoints(
 ) -> int:
     """Keep the newest `keep` COMPLETE, quiet checkpoints; return removals.
 
-    The OLIVIA sbatch rotates separately. `min_age_s` keeps an active writer
-    out of reach even after the RREA completion marker appears.
+    The one rotation owner, for local and cluster runs alike. `min_age_s`
+    keeps an active writer out of reach even after the RREA completion marker
+    appears.
     """
     if keep < 1:
         raise ValueError("keep must be >= 1: refusing to delete every checkpoint")

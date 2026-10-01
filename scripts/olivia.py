@@ -2,14 +2,16 @@
 
 Every session task -- running commands, checking Slurm, moving files, building
 the engine -- goes through this tool; do not hand-write per-task ssh/scp
-scripts. Remote calls use the persistent ControlMaster socket. If it drops,
-the helper asks the opener to rebuild it in automated-TOTP mode from private
-local state; this module never reads or prints the credentials. Small push/pull
+scripts. Remote calls use a persistent ControlMaster, chosen by where this
+runs (see WHERE). Native Linux uses the `olivia` alias of ~/.ssh/config, whose
+master a plain `ssh olivia` opens. Windows and WSL use the opener's socket
+inside WSL; if it drops, the helper asks the opener to rebuild it in
+automated-TOTP mode from private local state, and this module never reads or
+prints the credentials. Small push/pull
 streams use gzip; whole-run restart transfers use resumable rsync.
 
-Profiled captures use `script cluster/olivia/submit_profiled_video.sh
-KEY=VALUE...`; C&D cases use their campaign planner. Commands live in
-docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md. Run `quota` first.
+Submission commands live in docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md (CPU) and
+docs/OLIVIA_GPU.md (GH200).
 
 `build` transfers committed HEAD (never the working tree) and submits the
 configured WarpX/AMReX build.
@@ -21,6 +23,7 @@ import argparse
 import configparser
 import gzip
 import io
+import platform
 import shlex
 import subprocess
 import sys
@@ -28,20 +31,29 @@ import tarfile
 import time
 from pathlib import Path
 
+# Where this process runs: Windows Python drives WSL, WSL is recognised by its
+# kernel release, anything else is native Linux.
+WHERE = ("windows" if sys.platform == "win32" else
+         "wsl" if "microsoft" in platform.uname().release.lower() else "linux")
 SOCKET = "/tmp/codex_olivia_dsarria_mux"
-LOGIN = "dsarria@olivia.sigma2.no"
 # One owner for the option set.  ConnectTimeout matches olivia_open_socket.sh's
 # own probe: a master that is alive but black-holed must fail, not hang, or
 # ensure_socket never reaches its reopen path.
-SSH_OPTS = ["-S", SOCKET, "-o", "ProxyCommand=false",
-            "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+if WHERE == "linux":
+    LOGIN = "olivia"
+else:
+    LOGIN = "dsarria@olivia.sigma2.no"
+    SSH_OPTS = ["-S", SOCKET, "-o", "ProxyCommand=false", *SSH_OPTS]
 RSH = "ssh " + " ".join(SSH_OPTS)
 
 ROOT = Path(__file__).resolve().parent.parent
 BASE = "/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke"
-TABLE_BUNDLE = "rrea_transport_tables/schema6/production"
 WARPX_SUBMODULE = "upstream/WarpX-26.06"
 AMREX_SUBMODULE = "upstream/AMReX-26.06"
+LINUX_HELP = (
+    "No live OLIVIA ControlMaster (native Linux) and `bash -ic 'ssh olivia true'` "
+    "could not open one; run `ssh olivia` once in a terminal.")
 SOCKET_HELP = (
     "OLIVIA control socket is not live and could not be reopened "
     "automatically.  Open it from a Windows-side shell (never git-bash -- it "
@@ -51,12 +63,8 @@ SOCKET_HELP = (
     "  wsl -e env OLIVIA_TOTP_AUTOMATED=1 bash scripts/olivia_open_socket.sh")
 
 
-# extractall's `filter` parameter landed in 3.12 and in the 3.10.12 security
-# backport.  This checkout's Windows interpreter is 3.10.11 -- one patch short
-# -- while its WSL interpreter is 3.12.3, so the identical command succeeded
-# from one shell and raised TypeError from the other.  tarfile.data_filter
-# exists exactly when the parameter is accepted, so ask about that rather than
-# comparing version tuples.
+# extractall's `filter` parameter exists exactly when tarfile.data_filter does
+# (3.12, and the 3.10.12 security backport).
 _TAR_EXTRACT_KWARGS = {"filter": "data"} if hasattr(tarfile, "data_filter") else {}
 
 
@@ -97,11 +105,19 @@ def socket_is_live() -> bool:
 def ensure_socket() -> None:
     """Reopen the mux socket automatically when it has dropped.
 
-    Runs the opener in automated-TOTP mode (the opener
-    exits 0 immediately when the socket is already usable). Runs directly on Linux; on Windows invoke from PowerShell/Python, not
-    Git Bash, to avoid rewriting the WSL socket path.
+    Windows and WSL only: runs the opener in automated-TOTP mode (the opener
+    exits 0 immediately when the socket is already usable). On Windows invoke
+    from PowerShell/Python, not Git Bash, to avoid rewriting the WSL socket
+    path. Native Linux reopens its `ssh olivia` master through an interactive
+    shell, because the login needs ~/.bashrc and a non-interactive caller has none.
     """
     if socket_is_live():
+        return
+    if WHERE == "linux":
+        subprocess.run(["bash", "-ic", "ssh olivia true"], check=False, timeout=240,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if not socket_is_live():
+            raise SystemExit(LINUX_HELP)
         return
     opener = Path(__file__).resolve().with_name("olivia_open_socket.sh")
     # The automated-TOTP flag must be set inside WSL: Windows-side environment
@@ -124,13 +140,8 @@ def cmd_run(args: argparse.Namespace) -> None:
 def cmd_script(args: argparse.Namespace) -> None:
     forwarded = list(args.args)
     with open(args.file, "rb") as handle:
-        # Strip CR before piping: remote bash reads this on stdin, so a CRLF
-        # working copy makes `set -euo pipefail` arrive as `pipefail\r` and
-        # die with "invalid option name" -- 20 lines before anything runs.
-        # .gitattributes pins the tree to eol=lf and git normalises on commit,
-        # so the committed script and the synced cluster copy are always fine;
-        # only a locally rewritten file on Windows can carry CRs here, and it
-        # looks CLEAN to `git status` because text=auto normalises on read.
+        # Strip CR: remote bash reads this on stdin, and a CRLF copy (a locally
+        # rewritten file on Windows) breaks `set -o pipefail`.
         script = handle.read().replace(b"\r\n", b"\n")
     print(text(["bash", "-s", "--", *forwarded], stdin=script))
 
@@ -161,7 +172,7 @@ def cmd_pull(args: argparse.Namespace) -> None:
     print(f"{args.local}: {len(data)} bytes")
 
 
-# Exactly what compute_rrea_optical_emissions.optical_series reads.
+# What the figure scripts read.
 CAPTURE_ANALYSIS_FILES = (
     "rrea_reduced.csv",
     "rrea_video/particle_moments.csv",
@@ -176,7 +187,7 @@ CAPTURE_OPTIONAL_FILES = (
     "rrea_video/electron_band_series.csv",
     # Huygens/Love observer series: the waveform and spectrum panels. Produced
     # by slurm_rrea_em_observers.sbatch, which reads the multi-GB boundary
-    # record that deliberately never leaves the cluster.
+    # record that pull-capture never fetches.
     "rrea_video/rrea_em_observer_ground.csv",
     "rrea_video/rrea_em_observer_ground_metadata.json",
     "rrea_video/rrea_em_observer_aircraft.csv",
@@ -202,7 +213,6 @@ RESTART_REQUIRED_FILES = (
     "rrea_video/video_frame_metadata.csv",
     "rrea_video/video_capture_metadata.json",
     "rrea_video/particle_moments.csv",
-    "rrea_video/field_direction_moments.csv",
 )
 # Present on most captures, and wanted when they are, but a capture without
 # them still restarts.
@@ -294,50 +304,6 @@ def cmd_pull_capture(args: argparse.Namespace) -> None:
         size = sum((dest / f).stat().st_size for f in CAPTURE_ANALYSIS_FILES)
         print(f"{capture}: {size/1e6:.1f} MB uncompressed "
               f"({len(result.stdout)/1e6:.1f} MB transferred) -> {dest}")
-
-
-def cmd_pull_checkpoint(args: argparse.Namespace) -> None:
-    """Bring one engine checkpoint tree home without capture streams.
-
-    This fetches engine state only; a production capture continuation also
-    needs its append-only streams and should use `pull-restart`.
-    rrea_em_boundary.bin is omitted because the engine can start a fresh
-    diagnostic record; fetch it separately only for a continuous EM record.
-    """
-    dest = args.dest / args.run
-    dest.mkdir(parents=True, exist_ok=True)
-    # Stream the growing checkpoint archive instead of buffering it in memory.
-    base = ssh_argv()
-    # A live run may rotate between probe and fetch. Re-resolve `auto`; a named
-    # checkpoint is never silently substituted.
-    attempts = 3 if args.checkpoint == "auto" else 1
-    for attempt in range(1, attempts + 1):
-        # COMPLETE is the engine's atomic publication record for a checkpoint.
-        chosen = _newest_complete_checkpoint(f"{BASE}/runs/{args.run}", args.checkpoint)
-        remote_dir, name = chosen.rsplit("/", 1)
-        remote = " ".join(shlex.quote(a) for a in
-                          ["tar", "czf", "-", "-C", remote_dir, name])
-        proc = subprocess.Popen(base + [remote], stdout=subprocess.PIPE)
-        try:
-            with tarfile.open(fileobj=proc.stdout, mode="r|gz") as tar:
-                tar.extractall(dest, **_TAR_EXTRACT_KWARGS)
-            failed = proc.wait() != 0
-        except tarfile.TarError:
-            proc.wait()
-            failed = True
-        if not failed:
-            break
-        if attempt == attempts:
-            raise SystemExit(
-                f"remote tar failed for {remote_dir}/{name} after "
-                f"{attempts} attempts")
-        print(f"{name} disappeared mid-pull (the run rotates checkpoints); "
-              f"re-resolving, attempt {attempt + 1}/{attempts}")
-    local = dest / name
-    size = sum(f.stat().st_size for f in local.rglob("*") if f.is_file())
-    print(f"{name}: {size/1e6:.1f} MB -> {local}")
-    print(f"resume with: --restart-checkpoint {local} --restart-epoch-break "
-          f"--restart-epoch-reason cluster_to_local_handoff")
 
 
 def _newest_complete_checkpoint(remote_dir: str, name: str) -> str:
@@ -445,21 +411,9 @@ def cmd_pull_restart(args: argparse.Namespace) -> None:
         _rsync(LOGIN + ":" + source, target,
                make_parent=target.rsplit("/", 1)[0])
 
-    print("")
-    print(f"staged {args.run} at {dest}")
-    print("resume from the Linux side; ranks may differ from the cluster's:")
-    cont = " \\\n    "
-    print("  python3 scripts/run_rrea_profiled_video_capture.py" + cont
-          + cont.join([
-              "--warpx-exe <local warpx.rz>",
-              f"--transport-config <repo>/{TABLE_BUNDLE}/transport_physics.json",
-              f"--run-root {args.dest.rstrip('/')}",
-              f"--output-dir {dest}/capture",
-              "--e0-peak-kv-per-m <E0>",
-              f"--restart-checkpoint {dest}/{name}",
-              "--restart-epoch-break --restart-epoch-reason cluster_to_local_handoff",
-              "--launcher mpiexec --ranks <N> --cpus-per-rank 1",
-          ]))
+    print(f"staged {args.run} at {dest}; resume it with the driver "
+          f"(--output-dir {dest}/capture --restart-checkpoint {dest}/{name}), "
+          "see docs/RREA_RERUN_GUIDE.md#restart")
 
 
 def cmd_push_restart(args: argparse.Namespace) -> None:
@@ -479,18 +433,13 @@ def cmd_push_restart(args: argparse.Namespace) -> None:
             f"{capture}/command.json is missing; a capture that never "
             "recorded its command cannot be restarted")
 
-    complete = sorted(
-        (d for root in (capture, source_run) for d in root.glob("chk*")
-         if (d / "rrea_checkpoint" / "COMPLETE").is_file()), key=lambda d: d.name)
-    if args.checkpoint != "auto":
-        matches = [d for d in complete if d.name == args.checkpoint]
-        if not matches:
-            raise SystemExit(f"{args.checkpoint} has no rrea_checkpoint/COMPLETE marker")
-        chosen = matches[-1]
-    elif complete:
-        chosen = complete[-1]
-    else:
-        raise SystemExit(f"no COMPLETE checkpoint under {source_run}")
+    from run_rrea_profiled_video_capture import resolve_restart_checkpoint
+    # Checkpoints sit beside the capture (OLIVIA layout) or inside it (the
+    # local driver default).
+    chk_root = source_run if any(source_run.glob("chk[0-9]*")) else capture
+    chosen = resolve_restart_checkpoint(
+        chk_root,
+        args.checkpoint if args.checkpoint == "auto" else str(chk_root / args.checkpoint))
 
     dest = f"{BASE}/runs/{args.run}"
     # One remote mkdir covers every target: rsync creates the checkpoint
@@ -503,22 +452,9 @@ def cmd_push_restart(args: argparse.Namespace) -> None:
     for source, target in plan:
         _rsync(source, LOGIN + ":" + target)
 
-    print("")
-    print(f"pushed {source_run} to {dest} (local copy untouched)")
-    tag = args.run[len("scratch_"):] if args.run.startswith("scratch_") else None
-    if tag is None:
-        print("NOTE: submit_profiled_video.sh derives its run dir as "
-              f"runs/scratch_<RUN_TAG>, so it will not find {args.run!r}. "
-              "Push to a 'scratch_'-prefixed name, or rename it there.")
-        tag = args.run
-    print("continue it with:")
-    print("  olivia.py script cluster/olivia/submit_profiled_video.sh \\")
-    print(f"    RUN_TAG={tag} PROFILED_VIDEO_RESTART_FROM=auto \\")
-    print("    RREA_WARPX_EXE=<engine> PROFILED_VIDEO_E0_KV_PER_M=<E0> \\")
-    print("    NTASKS=<N> WALLTIME=<hh:mm:ss>")
-    print("An engine or rank-count change needs the restart-epoch break "
-          "(PROFILED_VIDEO_RESTART_EPOCH_REASON), and the stop time must "
-          "stay the one the run was continuing from.")
+    print(f"pushed {source_run} to {dest} (local copy untouched); continue it "
+          "with submit_profiled_video.sh RUN_TAG=<run without 'scratch_'> "
+          "--restart-checkpoint auto, see docs/RREA_RERUN_GUIDE.md#restart")
 
 
 def run_local_shell(script: str) -> None:
@@ -557,9 +493,9 @@ def cmd_watch(args: argparse.Namespace) -> None:
 def cmd_status(args: argparse.Namespace) -> None:
     """One-shot snapshot of jobs and their capture progress when available.
 
-    Capture progress is available when the sbatch log echoes OUT=<run dir>;
-    custom exec/GPU controllers may omit it. Otherwise only job/log state is shown: shows Slurm state, log/stderr tails, and the tail of the
-    run's reduced diagnostics CSV. One remote round trip.
+    Shows Slurm state, log/stderr tails and, when the log echoes OUT=<run dir>
+    (the CPU capture sbatch does; slurm_rrea_gpu.sbatch does not), the tail of
+    OUT/capture/rrea_reduced.csv. One remote round trip.
     """
     ids = args.job_ids
     script = f"""set -u
@@ -661,11 +597,8 @@ gzip -dc > "$tmp"
 mkdir -p {repo}
 tar -xf "$tmp" -C {repo}
 rm -f "$tmp"
-cat {repo}/CODEX_SOURCE_COMMIT"""
-    marker = text(["bash", "-c", script],
-                  stdin=gzip.compress(tar, 6)).splitlines()[-1]
-    if marker != commit:
-        raise SystemExit(f"sync marker mismatch: {marker} != {commit}")
+"""
+    text(["bash", "-c", script], stdin=gzip.compress(tar, 6))
     print(f"repo_amrex_latest -> {commit}")
 
 
@@ -674,39 +607,23 @@ def cmd_build(args: argparse.Namespace) -> None:
     warpx_url, warpx_branch, warpx_commit = pinned_submodule(commit, WARPX_SUBMODULE)
     amrex_url, amrex_branch, amrex_commit = pinned_submodule(commit, AMREX_SUBMODULE)
     up = f"{BASE}/uploads/{commit}"
-    src = f"{BASE}/sources/rrea_cd_{commit}"
     warpx_src = f"{BASE}/upstream_git/davsar89-WarpX-{warpx_commit[:12]}"
     amrex_src = f"{BASE}/upstream_git/davsar89-AMReX-{amrex_commit[:12]}"
+    # The build job checks that both upstream checkouts are clean and pinned.
     script = f"""set -euo pipefail
-ensure_upstream() {{
-    local url="$1" branch="$2" commit="$3" path="$4"
-    if [[ ! -d "$path/.git" ]]; then
-        [[ ! -e "$path" ]] || {{ echo "non-git upstream path exists: $path" >&2; exit 2; }}
-        git clone --depth 1 --branch "$branch" "$url" "$path"
-    fi
-    [[ "$(git -C "$path" remote get-url origin)" == "$url" ]] \
-        || {{ echo "upstream origin mismatch: $path" >&2; exit 2; }}
-    [[ "$(git -C "$path" rev-parse HEAD)" == "$commit" ]] \
-        || {{ echo "upstream commit mismatch: $path" >&2; exit 2; }}
-    [[ -z "$(git -C "$path" status --porcelain --untracked-files=all)" ]] \
-        || {{ echo "upstream checkout is dirty: $path" >&2; exit 2; }}
-}}
-ensure_upstream {shlex.quote(warpx_url)} {shlex.quote(warpx_branch)} {warpx_commit} {warpx_src}
-ensure_upstream {shlex.quote(amrex_url)} {shlex.quote(amrex_branch)} {amrex_commit} {amrex_src}
-mkdir -p {up} {src}
+[[ -d {warpx_src} ]] || git clone --depth 1 --branch {shlex.quote(warpx_branch)} {shlex.quote(warpx_url)} {warpx_src}
+[[ -d {amrex_src} ]] || git clone --depth 1 --branch {shlex.quote(amrex_branch)} {shlex.quote(amrex_url)} {amrex_src}
+mkdir -p {up}
 gzip -dc > {up}/rrea_source.tar
-tar -xf {up}/rrea_source.tar -C {src}
-[ "$(cat {src}/CODEX_SOURCE_COMMIT)" = "{commit}" ] || {{ echo marker mismatch >&2; exit 1; }}
 cd {BASE}
-sbatch --parsable --export=ALL,\
+tar -xOf {up}/rrea_source.tar cluster/olivia/slurm_build_warpx_lto_only.sbatch \
+| sbatch --parsable --export=ALL,\
 RREA_SOURCE_ARCHIVE={up}/rrea_source.tar,\
 WARPX_SRC={warpx_src},\
 AMREX_SRC={amrex_src},\
 EXPECTED_WARPX_COMMIT={warpx_commit},\
 EXPECTED_AMREX_COMMIT={amrex_commit},\
-RREA_INSTALL_PARENT={BASE}/opt,\
-RREA_SMOKE_TABLE_CONFIG={BASE}/repo_amrex_latest/rrea_transport_tables/schema6/production/transport_physics.json \
-{src}/cluster/olivia/slurm_build_warpx_lto_only.sbatch"""
+RREA_INSTALL_PARENT={BASE}/opt"""
     job_id = text(["bash", "-c", script],
                   stdin=gzip.compress(tar, 6)).splitlines()[-1]
     print(f"commit={commit}")
@@ -725,8 +642,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("script", help="pipe a local script to remote bash -s")
     p.add_argument("file")
-    p.add_argument("args", nargs="*",
-                   help="forwarded to the remote script as $1..")
+    p.add_argument("args", nargs=argparse.REMAINDER,
+                   help="forwarded verbatim (options too) to the remote script as $1..")
     p.set_defaults(fn=cmd_script)
 
     p = sub.add_parser("jobs", help="queue + recent job history")
@@ -753,16 +670,6 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--list", action="store_true",
                    help="list the available captures and exit")
     p.set_defaults(fn=cmd_pull_capture)
-
-
-    p = sub.add_parser(
-        "pull-checkpoint",
-        help="fetch engine checkpoint state only")
-    p.add_argument("run", help="run name under runs/")
-    p.add_argument("checkpoint", nargs="?", default="auto",
-                   help="chk000000 name, or 'auto' for the newest complete one")
-    p.add_argument("--dest", type=Path, default=ROOT / "tmp/olivia_checkpoints")
-    p.set_defaults(fn=cmd_pull_checkpoint)
 
     p = sub.add_parser(
         "pull-restart",

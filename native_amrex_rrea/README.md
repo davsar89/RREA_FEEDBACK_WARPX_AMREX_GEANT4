@@ -14,7 +14,7 @@ containers, diagnostics, and checkpoints.
 Runtime geometry, atmosphere, field profile, source, timestep, and diagnostics
 are input-driven. What the coupling computes and why is documented in
 `docs/RREA_WARPX_AMREX_ARCHITECTURE_GUIDE.tex`; repository policy is
-`CLAUDE.md`.
+`AGENTS.md`.
 
 ## Build and checks
 

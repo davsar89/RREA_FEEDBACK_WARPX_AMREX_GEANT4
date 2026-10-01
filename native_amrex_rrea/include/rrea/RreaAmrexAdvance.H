@@ -12,6 +12,7 @@
 #include <AMReX_DistributionMapping.H>
 #include <AMReX_Geometry.H>
 #include <AMReX_MultiFab.H>
+#include <AMReX_Print.H>
 #include <AMReX_ParallelDescriptor.H>
 #include <AMReX_Vector.H>
 
@@ -22,8 +23,8 @@
 namespace rrea {
 
 // The AMReX-side field bindings of the ONE level the coupling runs on: the
-// particle charge deposit (read) and the cell-centred total field the
-// particle gather and closure read (written by CommitMaxwellTotalField).
+// particle charge deposit (read) and the cell-centred total field the closure
+// and the WarpX copyback read (written by CommitMaxwellTotalField).
 struct RreaAmrexLevelBinding {
     amrex::Geometry geom;
     amrex::BoxArray box_array;
@@ -58,16 +59,12 @@ struct RreaAmrexAdvanceConfig {
     // absolute binary64 accumulation residual.
     double maximum_represented_charge_e =
         std::numeric_limits<double>::quiet_NaN();
-    // The ion-drift center-of-mass sweep is pure
-    // diagnostics; the coupling sets this true only on reduced-CSV diag steps.
-    bool collect_ion_drift_center_diagnostics = true;
 };
 
 struct RreaAmrexAdvanceDiagnostics {
     double max_normalized_reaction_charge_residual = 0.0;
     // Realized-E/N accounting when an en_table_* closure evaluated this call:
     // min/max span the chemistry field and all fluid/Maxwell substeps;
-    // there is no Picard loop;
     // held_below_cells is the LAST evaluation's count of the declared
     // hold-lowest-node policy.  Above-range or invalid states abort before
     // any commit, so they never appear here.
@@ -138,14 +135,11 @@ struct RreaAmrexAdvanceDiagnostics {
 // temporarily into the substep spacing.
 class RreaAmrexAdvance {
 public:
-    RreaAmrexAdvance(
-        amrex::Vector<RreaAmrexLevelBinding> level_bindings,
-        int fluid_n_grow = 1);
+    // Single level: the Maxwell TM state is one replicated mesh.
+    RreaAmrexAdvance(RreaAmrexLevelBinding level, int fluid_n_grow = 1);
 
-    int FinestLevel() const noexcept;
-
-    LowEnergyFluidState& Fluid(int lev);
-    LowEnergyFluidState const& Fluid(int lev) const;
+    LowEnergyFluidState& Fluid() { return *m_fluid; }
+    LowEnergyFluidState const& Fluid() const { return *m_fluid; }
 
     // Realise the analytic thundercloud ambient on the Yee faces (verified
     // curl-free) and commit ambient + current scattered field as the total
@@ -176,12 +170,19 @@ public:
     void WriteMaxwellState(std::string const& checkpoint_dir) const
     {
         if (amrex::ParallelDescriptor::IOProcessor()) {
-            rrea::WriteMaxwellState(m_maxwell, checkpoint_dir);
+            rrea::WriteMaxwellState(
+                m_maxwell, checkpoint_dir,
+                m_last_diagnostics.maxwell_charge_continuity_signed_accum_e);
         }
     }
     void ReadMaxwellState(std::string const& checkpoint_dir)
     {
-        rrea::ReadMaxwellState(m_maxwell, checkpoint_dir);
+        if (!rrea::ReadMaxwellState(
+                m_maxwell, checkpoint_dir,
+                m_last_diagnostics.maxwell_charge_continuity_signed_accum_e)) {
+            amrex::Print() << "RREA restart: checkpoint predates the signed "
+                              "continuity accumulator; it restarts at 0 here\n";
+        }
         m_maxwell_boundary_record_ready = false;
     }
     // Empty path disables recording.  An off-axis vector surface integral is
@@ -191,39 +192,42 @@ public:
         if (dir != m_maxwell_boundary_dir) { m_maxwell_boundary_record_ready = false; }
         m_maxwell_boundary_dir = std::move(dir);
     }
-    void AppendMaxwellBoundaryRecord(double time_s, double dt_s)
+    void AppendMaxwellBoundaryRecord(double time_s)
     {
         if (!m_maxwell_boundary_dir.empty()
             && amrex::ParallelDescriptor::IOProcessor()) {
             rrea::AppendMaxwellBoundaryRecord(
-                m_maxwell, m_maxwell_boundary_dir, time_s, dt_s, !m_maxwell_boundary_record_ready);
+                m_maxwell, m_maxwell_boundary_dir, time_s, !m_maxwell_boundary_record_ready);
             m_maxwell_boundary_record_ready = true;
         }
     }
+    // Total field for the particle gather (RreaKineticFieldView::Gather): the
+    // same cell-centred face average CommitMaxwellTotalField publishes,
+    // interpolated bilinearly between cell centres on the shared stencil rule,
+    // with Er continued oddly to the axis.  Replicated state, hence valid on
+    // every rank for any in-domain point.
     [[nodiscard]] RreaKineticFieldView KineticFieldView() const noexcept;
-    [[nodiscard]] double MaxwellBthetaAt(double r_m, double z_m) const noexcept;
-    // Total field for the particle gather: the same cell-centred face average
-    // CommitMaxwellTotalField publishes, interpolated bilinearly between cell
-    // centres on the shared stencil rule, with Er continued oddly to the axis.
-    // Replicated state, hence valid on every rank for any in-domain point.
-    void GatherTotalFieldRZ(
-        double r_m, double z_m,
-        double& er, double& ez, double& btheta) const noexcept;
 
     RreaAmrexAdvanceDiagnostics const& LastDiagnostics() const noexcept
     {
         return m_last_diagnostics;
     }
+    // z-binned moment sum Jz dV of the last step's fluid face current, the
+    // substep average Maxwell received (replicated on every rank).
+    [[nodiscard]] std::vector<double> FluidCurrentMomentProfile(int nbins) const
+    {
+        return MaxwellJzMomentProfile(m_maxwell, m_jz_fluid_average, nbins);
+    }
 
 private:
-    void ValidateLevelBindings() const;
+    void ValidateLevelBinding() const;
     void ValidateEvolutionConfig(RreaAmrexAdvanceConfig const& config) const;
     void AssembleTotalCharge();
     // en_table closure support: evaluate the closure cell fields from the
     // CURRENT bound cell fields, then collectively reduce the range
     // diagnostics and abort on any above-range/invalid state before it can
     // be committed.  Called from the current field at each explicit
-    // fluid/Maxwell substep; there is no Picard loop.
+    // fluid/Maxwell substep.
     void EvaluateClosureFields(
         RreaAmrexAdvanceConfig const& config,
         bool build_mobility,
@@ -255,21 +259,21 @@ private:
     // and rebuild the cell averages the gather and closure use.
     void CommitMaxwellTotalField();
 
-    amrex::Vector<RreaAmrexLevelBinding> m_levels;
-    amrex::Vector<std::unique_ptr<LowEnergyFluidState>> m_fluids;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_rho_total;
+    RreaAmrexLevelBinding m_level;
+    std::unique_ptr<LowEnergyFluidState> m_fluid;
+    std::unique_ptr<amrex::MultiFab> m_rho_total;
     using FaceFabArray =
         amrex::Array<std::unique_ptr<amrex::MultiFab>, AMREX_SPACEDIM>;
-    amrex::Vector<FaceFabArray> m_face_efield;
-    amrex::Vector<FaceFabArray> m_face_number_flux;
+    FaceFabArray m_face_efield;
+    FaceFabArray m_face_number_flux;
     // en_table closure cell fields (1 ghost for the face stencil), allocated
     // lazily on the first step that selects a table model.
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_mu_e_cell;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_nu_att_cell;
+    std::unique_ptr<amrex::MultiFab> m_mu_e_cell;
+    std::unique_ptr<amrex::MultiFab> m_nu_att_cell;
     // Components (Drr, Drz, Dzz), built from the closure's D_L/D_T and the
     // current cell-centered field.  The identical face flux derived from this
     // tensor advances electron density and supplies Maxwell current.
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_diffusion_tensor_e_cell;
+    std::unique_ptr<amrex::MultiFab> m_diffusion_tensor_e_cell;
     bool m_background_field_initialized = false;
     RreaAmrexAdvanceDiagnostics m_last_diagnostics;
 
@@ -283,7 +287,8 @@ private:
     GpuVector<double> m_ez_face_count;
     // Full-domain face scratch, sized once and reused every substep: the
     // committed total field, the concatenated current Allreduce buffer, its
-    // kinetic arm, and the per-substep / time-averaged total current.
+    // kinetic arm, the per-substep / time-averaged total current and the
+    // time-averaged fluid-only Jz (a diagnostic of the same face current).
     GpuVector<double> m_total_er;
     GpuVector<double> m_total_ez;
     GpuVector<double> m_current_buffer;
@@ -293,10 +298,11 @@ private:
     GpuVector<double> m_jz_total;
     GpuVector<double> m_jr_average;
     GpuVector<double> m_jz_average;
+    GpuVector<double> m_jz_fluid;
+    GpuVector<double> m_jz_fluid_average;
     std::unique_ptr<amrex::MultiFab> m_maxwell_rho_previous;
     bool m_maxwell_continuity_primed = false;
-    // Previous step's realized substep count: logs changes, and rescales the
-    // lagged drift Courant number the next selector reads.
+    // Previous step's realized substep count; a change is logged.
     int m_maxwell_coupling_substeps = 0;
     std::vector<double> const* m_kinetic_jr_index = nullptr;
     std::vector<double> const* m_kinetic_jz_index = nullptr;

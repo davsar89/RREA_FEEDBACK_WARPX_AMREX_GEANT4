@@ -26,8 +26,7 @@ if(DEFINED TRANSPORT_CONFIG)
 endif()
 if(DEFINED SEED_SCHEDULE)
     list(APPEND command
-        "rrea.seed_schedule_path=${SEED_SCHEDULE}"
-        "rrea_electrons.source_schedule_file=${SEED_SCHEDULE}")
+        "rrea.seed_schedule_path=${SEED_SCHEDULE}")
 endif()
 
 execute_process(

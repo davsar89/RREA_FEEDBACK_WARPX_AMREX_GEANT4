@@ -9,7 +9,7 @@
 //
 //   1. narrow  : float32(x)                   -- the ONLY lossy step
 //   2. shuffle : out[j*N + i] = in[i*S + j]    -- blosc SHUFFLE, S = 4 bytes
-//   3. deflate : zlib level 1
+//   3. deflate : zlib level 6 (lossless)
 //
 // Step 2 is a pure permutation. Float values of similar magnitude share
 // exponent and high-mantissa bytes, so grouping like-significance bytes exposes
@@ -19,11 +19,11 @@
 //
 // Frames are variable length, so video_frame_metadata.csv carries the
 // byte_offset and byte_length of each; that IS the index, and it is what the
-// restart trim truncates on.  scripts/rrea_video_contract.py implements the
-// identical codec on the read side and is pinned against this one.
+// restart trim truncates on.  scripts/rrea_video_stream.py decodes it
+// (inflate, then rrea_table_pack.byte_unshuffle).
 
 #include <cstddef>
-#include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -33,32 +33,6 @@
 #include <AMReX_REAL.H>
 
 namespace rrea::video {
-
-inline constexpr int frame_codec_itemsize = 4;
-inline constexpr int frame_codec_zlib_level = 1;
-
-//! Narrow one array of amrex::Real into a float32 destination.
-inline void NarrowToFloat32(
-    amrex::Real const* src, std::size_t count, float* dst)
-{
-    for (std::size_t i = 0; i < count; ++i) {
-        dst[i] = static_cast<float>(src[i]);
-    }
-}
-
-//! out[j*N + i] = in[i*S + j] over N elements of S bytes (blosc SHUFFLE).
-inline void ByteShuffle(
-    unsigned char const* in, std::size_t count, int itemsize,
-    unsigned char* out)
-{
-    for (int j = 0; j < itemsize; ++j) {
-        unsigned char* dst = out + static_cast<std::size_t>(j) * count;
-        for (std::size_t i = 0; i < count; ++i) {
-            dst[i] = in[i * static_cast<std::size_t>(itemsize)
-                        + static_cast<std::size_t>(j)];
-        }
-    }
-}
 
 /*! Encode one whole frame: narrow, shuffle, deflate.
  *
@@ -73,22 +47,21 @@ inline void EncodeFrame(
     std::vector<unsigned char>& out)
 {
     std::size_t const count = arrays.size() * values_per_array;
-    std::vector<float> narrowed(count);
-    for (std::size_t a = 0; a < arrays.size(); ++a) {
-        NarrowToFloat32(
-            arrays[a], values_per_array, narrowed.data() + a * values_per_array);
+    std::vector<unsigned char> shuffled(count * sizeof(float));
+    for (std::size_t i = 0; i < count; ++i) {
+        float const value = static_cast<float>(
+            arrays[i / values_per_array][i % values_per_array]);
+        unsigned char bytes[sizeof(float)];
+        std::memcpy(bytes, &value, sizeof(float));
+        for (std::size_t j = 0; j < sizeof(float); ++j) {
+            shuffled[j * count + i] = bytes[j];
+        }
     }
-    std::size_t const raw_bytes = count * sizeof(float);
-    std::vector<unsigned char> shuffled(raw_bytes);
-    ByteShuffle(
-        reinterpret_cast<unsigned char const*>(narrowed.data()), count,
-        frame_codec_itemsize, shuffled.data());
-
-    uLongf bound = compressBound(static_cast<uLong>(raw_bytes));
+    uLongf bound = compressBound(static_cast<uLong>(shuffled.size()));
     out.resize(static_cast<std::size_t>(bound));
     int const status = compress2(
-        out.data(), &bound, shuffled.data(), static_cast<uLong>(raw_bytes),
-        frame_codec_zlib_level);
+        out.data(), &bound, shuffled.data(), static_cast<uLong>(shuffled.size()),
+        /*level=*/6);
     if (status != Z_OK) {
         amrex::Abort(
             "rrea video-v4: zlib compress2 failed with status "

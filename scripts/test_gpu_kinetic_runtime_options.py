@@ -23,16 +23,9 @@ def test_gpu_execution_controls_allowed():
 @pytest.mark.parametrize("option", [
     "rrea.kinetic_backend=automatic",
     "rrea.kinetic_backend=gpu rrea.low_energy_cutoff_eV=0",
-    "rrea.gpu_kinetic_batch_size=0",
-    "rrea.gpu_kinetic_batch_size=1048577",
-    "rrea.gpu_kinetic_heap_mib=7",
-    "rrea.gpu_kinetic_heap_mib=2147483648",
     "rrea.gpu_kinetic_heap_mib=1.5",
-    "rrea.gpu_population_batch_size=65537",
     "rrea.gpu_population_batch_size=-1",
-    "rrea.gpu_maxwell=2",
     "rrea.gpu_fluid=-1",
-    "rrea.gpu_population_cpu_fallback=2",
     "rrea.gpu_population_cpu_fallback=1 particles.nspecies=0",
     "rrea.gpu_kinetic_batch_size=١٢",
 ])

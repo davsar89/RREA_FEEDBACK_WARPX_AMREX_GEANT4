@@ -84,7 +84,7 @@ void run_case(char const* name, double q_w, double dt,
 
     // Convert the exact index-space flux to the physical Maxwell face current
     // and assert the cylindrical finite-volume continuity identity in SI.
-    double const q_unit_c = 1.602176634e-19;
+    double const q_unit_c = rrea::qe;
     std::vector<double> jr_physical;
     std::vector<double> jz_physical;
     rrea::ConvertPaddedIndexCurrentToPhysicalRZ(
@@ -165,7 +165,7 @@ void radial_current_moment_interior()
     g.z_lo = -18.0;
     g.resize();
     double const q_w = -2.3;
-    double const q_unit_c = 1.602176634e-19;
+    double const q_unit_c = rrea::qe;
     double const dt = 0.25;
     double const r0 = 4.2;
     double const r1 = 23.7;

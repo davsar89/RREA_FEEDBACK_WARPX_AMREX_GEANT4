@@ -26,11 +26,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 
-def _local_file(
-    env_name: str,
-    state_filename: str,
-    project_filename: str,
-) -> Path | None:
+def _local_file(env_name: str, state_filename: str) -> Path:
     explicit = os.environ.get(env_name, "").strip()
     if explicit:
         return Path(explicit)
@@ -39,14 +35,7 @@ def _local_file(
         state_root = str(
             Path.home() / ".local" / "share" / "rrea_warpx_amrex" / "olivia"
         )
-    state_path = Path(state_root) / state_filename
-    if state_path.is_file():
-        return state_path
-    project = os.environ.get("OLIVIA_LOCAL_PROJECT", "").strip()
-    project_path = Path(project) / project_filename if project else None
-    if project_path is not None and project_path.is_file():
-        return project_path
-    return state_path
+    return Path(state_root) / state_filename
 
 
 def _value_from_env_file(path: Path | None, wanted_key: str) -> str | None:
@@ -67,36 +56,12 @@ def _temporary_credential(wanted_key: str) -> str | None:
     return _value_from_env_file(Path(path_text) if path_text else None, wanted_key)
 
 
-def _password_from_local_note(path: Path | None) -> str | None:
-    if path is None or not path.is_file():
-        return None
-    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        normalized = line.lstrip("-* ").strip().lower()
-        if not normalized.startswith("password"):
-            continue
-        _key, separator, value = line.partition(":")
-        if not separator:
-            _key, separator, value = line.partition("=")
-        if separator and value.strip():
-            return value.strip().strip("`\"'")
-    return None
-
-
 def read_password() -> str:
-    env_file = _local_file(
-        "OLIVIA_ENV_FILE", "credentials.env", "olivia.env"
-    )
-    local_note = _local_file(
-        "OLIVIA_PASSWORD_FILE", "password_note.txt", "REMOTE_OLIVIA.md"
-    )
+    env_file = _local_file("OLIVIA_ENV_FILE", "credentials.env")
     for source in (
         os.environ.get("OLIVIA_PASSWORD", "").strip(),
         _temporary_credential("OLIVIA_PASSWORD"),
         _value_from_env_file(env_file, "OLIVIA_PASSWORD"),
-        _password_from_local_note(local_note),
     ):
         if source:
             return source
@@ -178,12 +143,8 @@ def _parse_otp_parameters(data: bytes) -> dict[str, Any]:
 
 
 def _qr_text() -> str:
-    qr_path = _local_file(
-        "OLIVIA_QR_FILE",
-        "authenticator_qr.jpg",
-        "QR_olivia_ssh.jpg",
-    )
-    if qr_path is None or not qr_path.is_file():
+    qr_path = _local_file("OLIVIA_QR_FILE", "authenticator_qr.jpg")
+    if not qr_path.is_file():
         raise SystemExit(
             "No local OLIVIA QR image found; use interactive TOTP or set "
             "OLIVIA_QR_FILE to the private authenticator export."
@@ -342,9 +303,7 @@ def _current_totp(secret: bytes, digits: int, digest, period: int) -> str:
 
 
 def _totp_from_local_credential() -> str:
-    env_file = _local_file(
-        "OLIVIA_ENV_FILE", "credentials.env", "olivia.env"
-    )
+    env_file = _local_file("OLIVIA_ENV_FILE", "credentials.env")
     setup_key = (
         os.environ.get("OLIVIA_TOTP_SECRET", "").strip()
         or _temporary_credential("OLIVIA_TOTP_SECRET")

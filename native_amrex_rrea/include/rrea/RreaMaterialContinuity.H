@@ -10,14 +10,14 @@ namespace rrea {
 
 inline constexpr double kMaterialContinuityRelativeTolerance = 1.0e-10;
 // Binary64 cancellation floor for the material identity, scaled by the largest
-// represented charge quantum. The sqrt(eps) allowance leaves cancellation
+// represented charge quantum. The 8 sqrt(eps) allowance leaves cancellation
 // headroom without hiding loss of a resolved macroparticle fraction.
 inline const double kMaterialContinuityAbsoluteMacroFraction =
-    8.0 * 0x1p-26;  // sqrt(binary64 epsilon)
+    8.0 * 0x1p-26;  // 8 sqrt(binary64 epsilon)
 
 struct MaterialChargeCell {
     double old_charge, new_charge, particle_charge, fluid_charge;
-    double source_e, source_pos, source_neg;
+    double source_e, source_pos;
 };
 
 struct MaterialContinuitySample {
@@ -49,8 +49,7 @@ RREA_HOST_DEVICE inline MaterialContinuitySample EvaluateMaterialContinuity(
         + dt * (std::abs(radial_hi) + std::abs(radial_lo)
                 + std::abs(axial_hi) + std::abs(axial_lo))
         + dt * qe * (std::max(charge.source_e, 0.0)
-                   + std::max(charge.source_pos, 0.0)
-                   + std::max(charge.source_neg, 0.0));
+                   + std::max(charge.source_pos, 0.0));
     double const volume = layout.CellVolume(i);
     double const floor = absolute_allowance_e * qe
         / (volume * kMaterialContinuityRelativeTolerance);

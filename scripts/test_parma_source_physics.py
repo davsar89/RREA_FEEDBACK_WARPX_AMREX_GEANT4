@@ -1,8 +1,8 @@
 """Committed pin for the PARMA continuous-column e-/e+ source module.
 
-Synthetic tables only -- no Fortran, no upstream clone.  The governing
-conversion q_s = phi_s/H (Ndot_s = A_cm2 * <int phi_s dE>_z, including the
-cm <-> m conversion) is verified analytically per species; macro allocation
+Synthetic tables only -- no Fortran, no upstream clone.  The CSDA birth rate
+Q(>E) = phi(E) S chi (including the unit conversions) is verified against its
+closed form per species; macro allocation
 between the species is proportional to physical rate; every sampling channel
 is checked against its own constructed CDF as an exact stratified quantile
 set per species; grids are compared with doubled resolution; identical local
@@ -38,10 +38,11 @@ MAX_EV = 1.0e10
 
 def synthetic_table(
     *,
-    electron_fn=lambda energy_eV, altitude_km: 1.0,
-    positron_fn=lambda energy_eV, altitude_km: 0.5,
+    electron_fn=lambda energy_eV, altitude_km: (energy_eV / 1.0e6) ** -2,
+    positron_fn=lambda energy_eV, altitude_km: 0.5 * (energy_eV / 1.0e6) ** -2,
     ang_fn=lambda mu, energy_eV, altitude_km: 1.0,
     refine: int = 1,
+    stopping: float = 2.0e5,
 ) -> ParmaSourceTable:
     altitude_km, energy_eV, angular_energy_eV, mu = _build_grids(
         MIN_EV, MAX_EV, refine
@@ -69,6 +70,8 @@ def synthetic_table(
             [[ang_fn(m, e, a) for m in mu] for e in angular_energy_eV]
             for a in altitude_km
         ],
+        stopping_eV_per_m_stp=[stopping for _ in energy_eV],
+        density_ratio=[1.0 for _ in altitude_km],
     )
 
 
@@ -79,28 +82,33 @@ def read_schedule(path: Path) -> list[dict]:
         return list(csv.DictReader(handle))
 
 
-def test_constant_spectra_pin_column_normalization_per_species(tmp_path):
-    # phi_s(E,z) = C_s per MeV everywhere: <int phi_s dE>_z = C_s * span_MeV
-    # exactly under trapezoid, so Ndot_s = pi*(100*R_m)^2 * C_s * span --
-    # the cm <-> m conversion pin, per species; total is their sum.
-    c_electron, c_positron = 3.0e-4, 1.0e-4
+def test_csda_birth_rate_pin_per_species(tmp_path):
+    # phi_s = c_s (E/MeV)^-2 with constant drag S and chi = 1: births above E
+    # are Q(>E) = c_s S (E/MeV)^-2 per cm^3 s at every altitude, independent
+    # of the column height (a phi/H source would scale as 1/H).
+    c_electron, c_positron, stopping = 3.0e-4, 1.0e-4, 2.0e5
     table = synthetic_table(
-        electron_fn=lambda e, a: c_electron,
-        positron_fn=lambda e, a: c_positron,
+        electron_fn=lambda e, a: c_electron * (e / 1.0e6) ** -2,
+        positron_fn=lambda e, a: c_positron * (e / 1.0e6) ** -2,
+        stopping=stopping,
     )
     prepared = PreparedParmaSource(table)
-    span_mev = (MAX_EV - MIN_EV) / 1.0e6
+    per_volume = stopping * 1.0e-8 * (
+        (MIN_EV / 1.0e6) ** -2 - (MAX_EV / 1.0e6) ** -2)
+    for name, c_species in (("electron", c_electron), ("positron", c_positron)):
+        for rate in prepared.production_rate[name]:
+            assert rate == pytest.approx(c_species * per_volume, rel=5e-3)
     radius_m = 2000.0
     audit = parma_source_audit(prepared, source_radius_m=radius_m)
     area_cm2 = math.pi * (radius_m * 100.0) ** 2
-    expected_e = area_cm2 * c_electron * span_mev
-    expected_p = area_cm2 * c_positron * span_mev
-    assert math.isclose(
-        audit["physical_electrons_per_s"], expected_e, rel_tol=1e-12
-    )
-    assert math.isclose(
-        audit["physical_positrons_per_s"], expected_p, rel_tol=1e-12
-    )
+    column_cm3 = area_cm2 * DOMAIN_HEIGHT_M * 100.0
+    assert audit["physical_electrons_per_s"] == pytest.approx(
+        column_cm3 * c_electron * per_volume, rel=5e-3)
+    assert audit["physical_positrons_per_s"] == pytest.approx(
+        column_cm3 * c_positron * per_volume, rel=5e-3)
+    # The bookkeeping pins below use the module's own rates exactly.
+    expected_e = audit["physical_electrons_per_s"]
+    expected_p = audit["physical_positrons_per_s"]
     assert math.isclose(
         audit["physical_particles_per_s_total"],
         expected_e + expected_p,
@@ -155,16 +163,16 @@ def test_constant_spectra_pin_column_normalization_per_species(tmp_path):
     ):
         density_integral = 0.0
         for i in range(1, len(energy_mev)):
-            lo = c_species / (
+            lo = c_species * energy_mev[i - 1] ** -2 / (
                 relativistic_beta(energy_eV[i - 1]) * SPEED_OF_LIGHT_CM_PER_S
             )
-            hi = c_species / (
+            hi = c_species * energy_mev[i] ** -2 / (
                 relativistic_beta(energy_eV[i]) * SPEED_OF_LIGHT_CM_PER_S
             )
             density_integral += 0.5 * (lo + hi) * (
                 energy_mev[i] - energy_mev[i - 1]
             )
-        expected_bath = area_cm2 * density_integral * 7.0e5  # 7 km column
+        expected_bath = area_cm2 * density_integral * DOMAIN_HEIGHT_M * 100.0
         assert math.isclose(
             audit["species"][name]["physical_bath_particles"],
             expected_bath,
@@ -316,17 +324,16 @@ def test_every_channel_is_an_exact_stratified_quantile_set(tmp_path):
 
 
 def test_extensions_keep_the_original_bath_weights_and_events(tmp_path):
-    table = synthetic_table(electron_fn=lambda energy, altitude: 3e-4,
-                            positron_fn=lambda energy, altitude: 1e-4)
+    table = synthetic_table(electron_fn=lambda energy, altitude: 3e-4 * (energy / 1e6) ** -2,
+                            positron_fn=lambda energy, altitude: 1e-4 * (energy / 1e6) ** -2)
     interval, radius, count = 2e-4, 2000.0, 40
     arguments = dict(table=table, case_id="extension", macro_count=count,
                      realization_id=7, source_radius_m=radius)
     original = tmp_path / "original.csv"
-    write_parma_seed_schedule(original, stop_time_s=interval, **arguments)
+    _, first = write_parma_seed_schedule(original, stop_time_s=interval, **arguments)
     previous = read_schedule(original)
     bath = [row for row in previous if row["source_region"] == "parma_column_bath"]
-    expected_weight = (math.pi * (100 * radius)**2 * 4e-4
-                       * (MAX_EV - MIN_EV) / 1e6 * interval / count)
+    expected_weight = first["physical_particles_per_s_total"] * interval / count
     for duration in (1.37 * interval, 2 * interval, 5 * interval):
         target = tmp_path / "extended.csv"
         total, audit = write_parma_seed_schedule(
@@ -423,9 +430,9 @@ def test_grid_refinement_converges_sub_percent():
     for name in ("electron", "positron"):
         for coarse_value, fine_value, label in (
             (
-                base.mean_integrated_flux[name],
-                fine.mean_integrated_flux[name],
-                "column mean flux",
+                base.column_rate_cm2_s[name],
+                fine.column_rate_cm2_s[name],
+                "column birth rate",
             ),
             (
                 base.mean_energy_eV_per_altitude(name)[0],
@@ -456,6 +463,8 @@ def test_generation_is_deterministic_and_echo_fails_closed(tmp_path):
         longitude_deg=-80.8,
         minimum_energy_eV=MIN_EV,
         maximum_energy_eV=MAX_EV,
+        probe=Path("unused"),
+        transport_config=Path("unused"),
     )
     assert loaded.energy_eV == table.energy_eV
     assert loaded.electron_spec_cm2_s_mev == table.electron_spec_cm2_s_mev
@@ -480,18 +489,12 @@ def test_generation_is_deterministic_and_echo_fails_closed(tmp_path):
             longitude_deg=-80.8,
             minimum_energy_eV=MIN_EV,
             maximum_energy_eV=MAX_EV,
+            probe=Path("unused"),
+            transport_config=Path("unused"),
         )
 
 
 def test_defaults_validation_rejects_bad_parma_blocks(tmp_path):
-    good = json.loads(DEFAULTS_PATH.read_text(encoding="utf-8"))
-    # The PARMA continuous e-/e+ column with its t=0 bath is the production
-    # default source; the pulse stays selectable.
-    assert good["seed_source_model"] == "parma_continuous_column"
-    parma = load_rrea_defaults(DEFAULTS_PATH)["parma_continuous_source"]
-    assert parma["macro_count"] == 100000
-    assert parma["source_radius_m"] == 2000.0
-
     def rejected(mutate, match):
         payload = json.loads(DEFAULTS_PATH.read_text(encoding="utf-8"))
         mutate(payload)

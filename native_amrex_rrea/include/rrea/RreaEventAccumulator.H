@@ -14,7 +14,6 @@
 
 #include <array>
 #include <cstdint>
-#include <memory>
 #include <vector>
 
 namespace rrea {
@@ -30,58 +29,35 @@ namespace rrea {
     return rz_shell_volume(r_inner, r_inner + dr, dz);
 }
 
-struct RreaEventAccumulatorLevelBinding {
-    amrex::Geometry geom;
-    amrex::BoxArray box_array;
-    amrex::DistributionMapping distribution_map;
-};
-
+// Material source rates of one step for the fluid, S = sum_k w_k / (V dt),
+// for low-energy electrons and positive ions: each event weight w_k is
+// deposited with the WarpX order-1 cell-centred shape (cic_axis) and
+// normalised by the RZ shell volume V of its cell.
 class RreaEventAccumulator {
 public:
     RreaEventAccumulator(
-        amrex::Vector<RreaEventAccumulatorLevelBinding> level_bindings,
+        amrex::Geometry const& geom,
+        amrex::BoxArray const& box_array,
+        amrex::DistributionMapping const& distribution_map,
         int n_grow);
 
-    int FinestLevel() const noexcept;
+    void Reset();
 
-    void Reset(int lev);
-    void ResetAll();
+    void AddLowElectronSource(double r_m, double z_m, double weight)
+    {
+        AddToField(0, r_m, z_m, weight);
+    }
+    void AddPositiveIonSource(double r_m, double z_m, double weight)
+    {
+        AddToField(1, r_m, z_m, weight);
+    }
 
-    // One CIC stencil for three species sources, event count and weighted energy.
-    void AddEvent(int lev, double r_m, double z_m,
-        std::array<double, 3> source_weights, double event_weight, double energy_loss_eV);
-    void AddLowElectronSource(int lev, double r_m, double z_m, double weight);
-    void AddPositiveIonSource(int lev, double r_m, double z_m, double weight);
-    void AddDirectNegativeIonSource(int lev, double r_m, double z_m, double weight);
-    void AddIonizationDiagnostic(
-        int lev,
-        double r_m,
-        double z_m,
-        double weight,
-        double energy_loss_eV);
+    // Folds the step's deposits into the fields, routes off-box deposits to
+    // their owners, divides by the RZ cell volume and dt, and fills ghosts.
+    void NormalizeAndSync(double dt_s);
 
-    // The three source-rate fields feed the fluid every step.  The event-count
-    // and energy-loss fields are diagnostic-only and can skip their expensive
-    // MPI/normalization passes between diagnostic writes.  Ghost filling stays
-    // independently controllable; the production caller currently keeps it on
-    // for the three physics fields to preserve the accepted halo semantics.
-    void NormalizeAndSync(
-        int lev,
-        double dt_s,
-        bool normalize_diagnostic_fields = true,
-        bool fill_boundaries = true);
-
-    amrex::MultiFab& LowElectronSourceRate(int lev);
-    amrex::MultiFab& PositiveIonSourceRate(int lev);
-    amrex::MultiFab& DirectNegativeIonSourceRate(int lev);
-    amrex::MultiFab& IonizationEventCount(int lev);
-    amrex::MultiFab& EnergyLossDensityEvPerM3(int lev);
-
-    amrex::MultiFab const& LowElectronSourceRate(int lev) const;
-    amrex::MultiFab const& PositiveIonSourceRate(int lev) const;
-    amrex::MultiFab const& DirectNegativeIonSourceRate(int lev) const;
-    amrex::MultiFab const& IonizationEventCount(int lev) const;
-    amrex::MultiFab const& EnergyLossDensityEvPerM3(int lev) const;
+    amrex::MultiFab const& LowElectronSourceRate() const { return m_fields[0]; }
+    amrex::MultiFab const& PositiveIonSourceRate() const { return m_fields[1]; }
 
     // Rank-local counters for order-1 contributions missing every valid box.
     // ghost = landed in a grow cell and was routed to the owner by the
@@ -121,29 +97,26 @@ private:
         double value;
     };
 
-    void AddToRecipientCell(int lev, int i, int j, std::array<double, 5> const& values);
-    amrex::MultiFab& FieldById(int lev, int field_id);
-    void FoldScratchIntoFields(int lev);
-    void FlushDeferredOffboxDeposits(int lev);
+    void AddToField(int field_id, double r_m, double z_m, double value);
+    void AddToRecipientCell(int field_id, int i, int j, double value);
+    void FoldScratchIntoFields();
+    void FlushDeferredOffboxDeposits();
 
-    amrex::Vector<RreaEventAccumulatorLevelBinding> m_levels;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_s_low_electron;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_s_positive_ion;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_s_direct_negative_ion;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_ionization_event_count;
-    amrex::Vector<std::unique_ptr<amrex::MultiFab>> m_energy_loss_density_ev_m3;
-    // All event fields share one immutable BoxArray and DistributionMap.
+    amrex::Geometry m_geom;
+    // Indexed by field id: low-energy electron, positive ion, direct negative
+    // ion.  All share one immutable BoxArray and DistributionMap.
+    std::array<amrex::MultiFab, 2> m_fields;
     // Preserve MFIter's local routing order without reconstructing it for
     // every shape-function recipient.
-    amrex::Vector<std::vector<LocalFabRoute>> m_local_fab_routes;
-    amrex::Vector<std::array<std::size_t, 2>> m_last_valid_route;
+    std::vector<LocalFabRoute> m_local_fab_routes;
+    std::array<std::size_t, 2> m_last_valid_route{0, 0};
     // Deposit scratch, one FAB per local grown box with one component per
     // event field.  Every recipient cell is written here with a plain indexed
     // add instead of a per-recipient MultiFab index lookup and atomic; the
     // whole scratch is folded into the fields once, at NormalizeAndSync, in
     // the order the deposits arrived, so per-cell sums are unchanged.
-    amrex::Vector<std::vector<amrex::BaseFab<amrex::Real>>> m_scratch;
-    amrex::Vector<std::vector<DeferredOffboxDeposit>> m_deferred_offbox;
+    std::vector<amrex::BaseFab<amrex::Real>> m_scratch;
+    std::vector<DeferredOffboxDeposit> m_deferred_offbox;
     std::uint64_t m_offrank_ghost_deposit_count = 0;
     std::uint64_t m_offrank_clamp_count = 0;
 };

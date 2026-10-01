@@ -1,3 +1,4 @@
+#include "rrea/RreaSmokeDomain.H"
 #include "rrea/RreaGpuSmoke.H"
 #include "rrea/RreaAmrexAdvance.H"
 #include "rrea/RreaSmokeRequire.H"
@@ -16,33 +17,11 @@
 
 namespace {
 
-struct TestDomain {
-    amrex::Geometry geom;
-    amrex::BoxArray ba;
-    amrex::DistributionMapping dm;
-};
+using rrea::smoke::TestDomain;
 
 TestDomain make_domain()
 {
-    amrex::IntVect lo(0);
-    amrex::IntVect hi(0);
-    hi[0] = 15;
-#if (AMREX_SPACEDIM >= 2)
-    hi[1] = 31;
-#endif
-    amrex::Box domain(lo, hi);
-    amrex::RealBox real_box;
-    real_box.setLo(0, 0.0);
-    real_box.setHi(0, 16.0);
-#if (AMREX_SPACEDIM >= 2)
-    real_box.setLo(1, 0.0);
-    real_box.setHi(1, 32.0);
-#endif
-    amrex::Vector<int> periodic(AMREX_SPACEDIM, 0);
-    amrex::Geometry geom(domain, &real_box, 0, periodic.data());
-    amrex::BoxArray ba(domain);
-    ba.maxSize(8);
-    return {geom, ba, amrex::DistributionMapping(ba)};
+    return rrea::smoke::MakeRzDomain(16, 32, 16.0, 32.0);
 }
 
 using rrea::smoke::require;
@@ -57,7 +36,7 @@ void run_maxwell_material_continuity_smoke()
     rho.setVal(0.0);
     rrea::RreaAmrexLevelBinding binding{
         domain.geom, domain.ba, domain.dm, &rho, &er, &ez, nullptr};
-    rrea::RreaAmrexAdvance advance({binding}, 1);
+    rrea::RreaAmrexAdvance advance(binding, 1);
     rrea::RreaAmrexAdvanceConfig config;
     config.maximum_represented_charge_e = 1.0;
     config.fluid.electron_drift_enable = true;
@@ -109,13 +88,13 @@ void run_maxwell_material_continuity_smoke()
     // coupling must choose four steps (0.0625 each) without weakening the
     // per-substep 0.1 bound or losing material continuity.
     double constexpr full_step_relaxation = 0.25;
-    double const sigma = full_step_relaxation * rrea::kMaxwellEps0
+    double const sigma = full_step_relaxation * rrea::eps0
         / stable_dt_s;
     double const ne = sigma / (rrea::qe * config.fluid.electron_mobility_m2_per_vs);
     rho.setVal(0.0);
-    advance.Fluid(0).SetVal(0.0);
-    advance.Fluid(0).LowElectronDensity().setVal(ne);
-    advance.Fluid(0).FluidChargeDensity().setVal(-rrea::qe * ne);
+    advance.Fluid().SetVal(0.0);
+    advance.Fluid().LowElectronDensity().setVal(ne);
+    advance.Fluid().FluidChargeDensity().setVal(-rrea::qe * ne);
     advance.PrimeMaxwellContinuityReference();
     advance.BindKineticCurrent(&jr, &jz, pad, rrea::qe);
     advance.AdvanceOneStep(stable_dt_s, config);
@@ -132,9 +111,9 @@ void run_maxwell_material_continuity_smoke()
     // A 0.25 outer-step reaction number selects four material steps at the
     // default 0.08 target; symmetric half reactions preserve exact constant
     // attachment in the zero-field/no-transport limit.
-    advance.Fluid(0).SetVal(0.0);
-    advance.Fluid(0).LowElectronDensity().setVal(1.0);
-    advance.Fluid(0).FluidChargeDensity().setVal(-rrea::qe);
+    advance.Fluid().SetVal(0.0);
+    advance.Fluid().LowElectronDensity().setVal(1.0);
+    advance.Fluid().FluidChargeDensity().setVal(-rrea::qe);
     config.fluid.attachment_frequency_s = 0.25 / stable_dt_s;
     advance.PrimeMaxwellContinuityReference();
     advance.BindKineticCurrent(&jr, &jz, pad, rrea::qe);
@@ -145,12 +124,12 @@ void run_maxwell_material_continuity_smoke()
                 < 1.0e-14,
             "realized reaction stiffness diagnostic is wrong");
     require(
-        std::abs(advance.Fluid(0).LowElectronDensity().min(0, 0, false)
+        std::abs(advance.Fluid().LowElectronDensity().min(0, 0, false)
                  - std::exp(-0.25)) < 1.0e-14,
         "symmetric material substeps changed exact constant attachment");
     config.fluid.attachment_frequency_s = 0.0;
 
-    advance.Fluid(0).SetVal(0.0);
+    advance.Fluid().SetVal(0.0);
     rho.setVal(0.0);
     advance.PrimeMaxwellContinuityReference();
     rho.setVal(1.0e-12);
@@ -185,7 +164,7 @@ void run_gather_total_field_smoke()
     rho.setVal(0.0);
     rrea::RreaAmrexLevelBinding binding{
         domain.geom, domain.ba, domain.dm, &rho, &er, &ez, nullptr};
-    rrea::RreaAmrexAdvance advance({binding}, 1);
+    rrea::RreaAmrexAdvance advance(binding, 1);
     rrea::RreaAmrexAdvanceConfig config;
     advance.InitializeBackgroundState(config.field_initializer);
     auto const dx = domain.geom.CellSizeArray();
@@ -205,7 +184,7 @@ void run_gather_total_field_smoke()
     int constexpr j = 7;
     for (double const frac : {0.25, 0.5, 0.75}) {
         double gathered[3] = {0.0, 0.0, 0.0};
-        advance.GatherTotalFieldRZ(
+        advance.KineticFieldView().Gather(
             (i + 0.5 + frac) * dx[0], (j + 0.5 + frac) * dx[1],
             gathered[0], gathered[1], gathered[2]);
         char const* const names[2] = {
@@ -229,9 +208,9 @@ void run_gather_total_field_smoke()
     // Inside the first half cell Er is the odd continuation of the first cell
     // centre, so it must vanish exactly on the axis.
     double axis[3] = {1.0, 0.0, 0.0};
-    advance.GatherTotalFieldRZ(0.0, 8.5 * dx[1], axis[0], axis[1], axis[2]);
+    advance.KineticFieldView().Gather(0.0, 8.5 * dx[1], axis[0], axis[1], axis[2]);
     require(axis[0] == 0.0, "gathered Er is not odd-continued to zero on the axis");
-    advance.GatherTotalFieldRZ(
+    advance.KineticFieldView().Gather(
         0.25 * dx[0], 8.5 * dx[1], axis[0], axis[1], axis[2]);
     double const first_cell_er = cell(er, 0, 8);
     require(std::abs(axis[0] - 0.5 * first_cell_er)
@@ -255,7 +234,7 @@ void run_conditioned_continuity_case(
     rho.setVal(0.0);
     rrea::RreaAmrexLevelBinding binding{
         domain.geom, domain.ba, domain.dm, &rho, &er, &ez, nullptr};
-    rrea::RreaAmrexAdvance advance({binding}, 1);
+    rrea::RreaAmrexAdvance advance(binding, 1);
     rrea::RreaAmrexAdvanceConfig config;
     config.maximum_represented_charge_e = maximum_charge_e;
     config.fluid.electron_drift_enable = true;
@@ -283,7 +262,7 @@ void run_conditioned_continuity_case(
     set_cell(
         rho, target_i, target_j, rrea::qe * particle_charge_e / volume);
     set_cell(
-        advance.Fluid(0).FluidChargeDensity(),
+        advance.Fluid().FluidChargeDensity(),
         target_i,
         target_j,
         rrea::qe * fluid_charge_e / volume);
@@ -298,10 +277,10 @@ void run_conditioned_continuity_case(
         static_cast<std::size_t>(nr_pad) * (nz + 2 * pad + 1), 0.0);
     double constexpr dt_s = 1.0e-9;
     set_cell(
-        advance.Fluid(0).LowElectronSourceRate(), target_i, target_j,
+        advance.Fluid().LowElectronSourceRate(), target_i, target_j,
         source_pair_e / (volume * dt_s));
     set_cell(
-        advance.Fluid(0).PositiveIonSourceRate(), target_i, target_j,
+        advance.Fluid().PositiveIonSourceRate(), target_i, target_j,
         (source_pair_e + source_imbalance_e) / (volume * dt_s));
     double const net_charge_e = particle_charge_e + fluid_charge_e;
     std::size_t const upper_face = static_cast<std::size_t>(target_i)
@@ -337,8 +316,8 @@ void run_conditioned_continuity_case(
                         * maximum_charge_e,
                 "source-conditioned fixture did not exceed the absolute floor");
             require(
-                advance.Fluid(0).LowElectronSourceRate().max(0, 0, false) == 0.0
-                    && advance.Fluid(0).PositiveIonSourceRate().max(0, 0, false) == 0.0,
+                advance.Fluid().LowElectronSourceRate().max(0, 0, false) == 0.0
+                    && advance.Fluid().PositiveIonSourceRate().max(0, 0, false) == 0.0,
                 "source rates were not cleared after the continuity gate");
         }
     } else {

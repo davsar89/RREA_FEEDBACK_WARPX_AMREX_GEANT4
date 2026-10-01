@@ -12,6 +12,10 @@
 #include <cstddef>
 #include <string>
 
+// Seed events from the schedule CSV (time, position, kinetic energy T,
+// direction, weight); injection sets the proper velocity
+// u = gamma beta c = c sqrt(gamma^2 - 1), gamma = 1 + T / (m_e c^2).
+
 namespace rrea {
 
 // The schedule's u-triple is dual-interpretation, dispatched on magnitude:
@@ -21,8 +25,7 @@ namespace rrea {
 // kinetic_energy_eV; at or above it, the triple is already electron
 // PROPER VELOCITY in m/s (1e6 m/s ~ gamma*beta 3.3e-3 ~ 2.8 eV, far
 // below the certified electron floor), passed through unchanged and
-// cross-checked against kinetic_energy_eV by ValidateProduction.  That
-// leaves ~2.5 decades of dead band on each side of the cliff.  The
+// cross-checked against kinetic_energy_eV by ValidateProduction.  The
 // validator and the injection hook MUST share this constant, or a
 // schedule validates under one reading and injects under the other.
 constexpr amrex::Real RreaSeedDirectionHintMaxMPerS = amrex::Real(1.0e6);
@@ -126,11 +129,9 @@ public:
 
     [[nodiscard]] bool Empty() const noexcept;
     [[nodiscard]] std::size_t Size() const noexcept;
-    [[nodiscard]] std::string const& Path() const noexcept;
     [[nodiscard]] RreaSeedEvent const& Event(std::size_t index) const;
 
 private:
-    std::string m_path;
     std::string m_case_id;
     amrex::Vector<RreaSeedEvent> m_events;
 };

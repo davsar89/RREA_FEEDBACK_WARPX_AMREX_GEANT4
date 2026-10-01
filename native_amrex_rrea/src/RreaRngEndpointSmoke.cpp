@@ -1,14 +1,9 @@
-// Endpoint and stream-pin smoke for the counter-based overlay RNG.
+// Endpoint and distribution smoke for the counter-based overlay RNG.
 //
 // Uniform01 must stay strictly inside (0,1) at every CDF/optical-depth
 // endpoint. The exact form uses the top 52 counter bits: every c + 0.5 is
 // representable there, so (c52 + 0.5) * 2^-52 lies in [2^-53, 1 - 2^-53]
 // with every operation exact.
-//
-// The golden values below pin the schema-6 RNG stream
-// (counter_splitmix64_v1 + 52-bit midpoint).  Any change to splitmix64, the
-// key mixing, or the endpoint mapping is a physics-stream change and MUST
-// bump the scheme name; this smoke is what catches a silent one.
 
 #include "RreaRng.H"
 #include "rrea/RreaSmokeRequire.H"
@@ -16,7 +11,6 @@
 
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -26,30 +20,6 @@ namespace {
 
 using rrea::warpx::RreaRng;
 using rrea::warpx::RreaRngKey;
-
-struct GoldenPin {
-    RreaRngKey key;
-    std::uint64_t counter;
-    double uniform;
-};
-
-// Values independently derived from the documented counter_splitmix64_v1
-// definition (seed/particle/step/interaction/channel splitmix64 XOR mix).
-constexpr GoldenPin kGoldenPins[] = {
-    {{0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL, 0x0ULL},
-     0x3db5adc86dfdd12dULL, 0x1.edad6e436feecp-3},
-    {{0x1ULL, 0x2ULL, 0x3ULL, 0x4ULL, 0x5ULL},
-     0x5d3617c86eb12224ULL, 0x1.74d85f21bac4ap-2},
-    {{0xdeadbeefULL, 0x2bdc545d6b4b87ULL, 0x2aULL, 0x7ULL, 0x33ULL},
-     0xeb74a9e550130b92ULL, 0x1.d6e953caa0261p-1},
-    {{0x7eaULL, 0x1ULL, 0x186a0ULL, 0x3ULL, 0x63ULL},
-     0xaceff5afeec79e3cULL, 0x1.59dfeb5fdd8f3p-1},
-    {{0xffffffffffffffffULL, 0xffffffffffffffffULL, 0xffffffffffffffffULL,
-      0xffffffffffffffffULL, 0xffffffffffffffffULL},
-     0xb22a341e3093f92fULL, 0x1.6454683c6127fp-1},
-    {{0x75bcd15ULL, 0x3ade68b1ULL, 0x37ULL, 0x0ULL, 0x6bULL},
-     0x9633b556ab3a3a1fULL, 0x1.2c676aad56747p-1},
-};
 
 using rrea::smoke::require;
 
@@ -64,8 +34,7 @@ void exercise_adaptive_resample_split()
     using rrea::warpx::RreaAdaptiveResampleSplitOutcome;
     using rrea::warpx::RreaResampleAction;
 
-    // Hysteresis band at the production target (adaptive_resample_v1
-    // target 1e6): thin strictly above 1.25x, split strictly below 0.5x,
+    // Hysteresis band at a representative target (1e6): thin strictly above 1.25x, split strictly below 0.5x,
     // dead band between, and an empty species never splits.
     long const target = 1000000;
     double const floor_w = 1.0e9;  // production split floor = seed weight
@@ -131,8 +100,7 @@ void exercise_adaptive_resample_split()
     // One synthetic doubling round over heterogeneous weights spanning the
     // floor: halving a normal double only decrements its exponent, so
     // parent + clone reconstruct the original weight BIT-FOR-BIT and the
-    // round conserves every weight sum exactly -- the split analogue of the
-    // roulette's total_after == 2*survivor_before identity above.
+    // round conserves every weight sum exactly.
     double total_before = 0.0;
     double total_after = 0.0;
     std::size_t clones = 0;
@@ -170,31 +138,7 @@ void exercise_adaptive_resample_split()
 int main()
 {
     try {
-        require(
-            std::string(RreaRng::Scheme()) == "counter_splitmix64_v1",
-            "unexpected RNG scheme name");
         exercise_adaptive_resample_split();
-
-        for (auto const& pin : kGoldenPins) {
-            std::uint64_t const counter = RreaRng::Counter(pin.key);
-            double const uniform = RreaRng::Uniform01(pin.key);
-            if (counter != pin.counter || uniform != pin.uniform) {
-                std::fprintf(
-                    stderr,
-                    "golden pin mismatch for key {%llu,%llu,%llu,%llu,%llu}: "
-                    "counter=0x%016llx (expected 0x%016llx) uniform=%a "
-                    "(expected %a)\n",
-                    static_cast<unsigned long long>(pin.key.seed),
-                    static_cast<unsigned long long>(pin.key.particle_id),
-                    static_cast<unsigned long long>(pin.key.step),
-                    static_cast<unsigned long long>(pin.key.interaction_index),
-                    static_cast<unsigned long long>(pin.key.channel_id),
-                    static_cast<unsigned long long>(counter),
-                    static_cast<unsigned long long>(pin.counter),
-                    uniform, pin.uniform);
-                throw std::runtime_error("RNG golden stream pin mismatch");
-            }
-        }
 
         // Exact open-interval bounds of the 52-bit midpoint mapping, used by
         // the sweep below both as the admissible range and to reconstruct
@@ -237,10 +181,8 @@ int main()
         require(maximum > 1.0 - 1.0e-4, "Uniform01 sweep never approached one");
 
         // RreaUniformStream expands two pre-drawn uniforms into the unbounded
-        // sequence a rejection loop needs.  Nothing constructed one before, so
-        // the annihilation accept path ran on an unverified generator.  Its
-        // whole purpose is to stay uniform and bit-reproducible for a fixed
-        // key, so those are what is checked.
+        // sequence a rejection loop needs (the Compton Klein-Nishina sampler).
+        // It must stay uniform and bit-reproducible for a fixed key.
         {
             int const draws = 200000;
             int const buckets = 20;

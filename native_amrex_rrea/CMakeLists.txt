@@ -2,8 +2,6 @@ cmake_minimum_required(VERSION 3.23)
 
 project(RreaAmrexFieldSolver LANGUAGES C CXX)
 
-include(GNUInstallDirs)
-
 if(NOT TARGET AMReX::amrex)
     find_package(AMReX REQUIRED)
 endif()
@@ -34,9 +32,8 @@ function(rrea_configure_gpu_target target_name)
     endif()
 endfunction()
 
-# The production transport tables ship as RREATBL containers (see
-# include/rrea/RreaTableContainer.H); inflating them is the only use.  The
-# WarpX overlay already links zlib for the video-v4 frame codec.
+# zlib inflates the RREATBL table containers (RreaTableContainer.H) and, via
+# this library's PUBLIC link, deflates the overlay's video-v4 frames.
 find_package(ZLIB REQUIRED)
 
 option(
@@ -91,16 +88,13 @@ add_library(rrea_amrex_field_solver STATIC
     src/RreaAmrexAdvance.cpp
     src/RreaDebugOptions.cpp
     src/RreaInteractionTables.cpp
-    src/RreaTransportPath.cpp
     src/RreaSeedSchedule.cpp
     src/LowEnergyFluidState.cpp
     src/LowEnergyFluidFaceTransport.cpp
 )
 
 target_include_directories(rrea_amrex_field_solver
-    PUBLIC
-        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
 
 target_link_libraries(rrea_amrex_field_solver
@@ -120,7 +114,17 @@ target_compile_definitions(rrea_amrex_field_solver
 )
 
 option(RREA_AMREX_BUILD_TESTS "Build lightweight RREA AMReX smoke tests" OFF)
-option(RREA_AMREX_INSTALL "Install the RREA AMReX overlay library" ON)
+
+# The table probe: its `drag` mode serves the PARMA seed source
+# (scripts/rrea_parma_source.py); the other modes print table values.
+add_executable(rrea_interaction_table_probe src/RreaInteractionTableProbe.cpp)
+target_link_libraries(rrea_interaction_table_probe
+    PRIVATE
+        rrea_amrex_field_solver
+)
+target_compile_features(rrea_interaction_table_probe PRIVATE cxx_std_17)
+rrea_require_target_ipo(rrea_interaction_table_probe)
+rrea_configure_gpu_target(rrea_interaction_table_probe)
 
 if(RREA_AMREX_BUILD_TESTS)
     # Register equation- and component-level native smokes.  The prepared
@@ -133,8 +137,8 @@ if(RREA_AMREX_BUILD_TESTS)
         CACHE FILEPATH
         "Schema-6 transport configuration handed to table-loading smokes")
 
-    # These tests read transport_physics.json from argv[1]; every other smoke takes no
-    # arguments and treats an unexpected one as a usage error.
+    # These tests read transport_physics.json from argv[1]; every other smoke is
+    # registered without arguments.
     set(RREA_CONFIG_SMOKES
         rrea_interaction_tables_smoke
         rrea_scattering_sampler_smoke
@@ -166,7 +170,7 @@ if(RREA_AMREX_BUILD_TESTS)
     rrea_add_smoke(rrea_table_container_smoke src/RreaTableContainerSmoke.cpp)
     rrea_add_smoke(rrea_interaction_tables_smoke src/RreaInteractionTablesSmoke.cpp)
     rrea_add_smoke(rrea_transport_path_smoke src/RreaTransportPathSmoke.cpp)
-    rrea_add_smoke(rrea_gauss_legendre8_smoke src/RreaGaussLegendre8Smoke.cpp)
+    rrea_add_smoke(rrea_gauss_legendre2_smoke src/RreaGaussLegendre2Smoke.cpp)
     rrea_add_smoke(rrea_altitude_profile_smoke src/RreaAltitudeProfileSmoke.cpp)
     rrea_add_smoke(rrea_field_gather_stencil_smoke src/RreaFieldGatherStencilSmoke.cpp)
     rrea_add_smoke(rrea_secondary_group_smoke src/RreaSecondaryGroupSmoke.cpp)
@@ -182,8 +186,7 @@ if(RREA_AMREX_BUILD_TESTS)
     rrea_add_smoke(rrea_population_gpu_smoke src/RreaPopulationGpuSmoke.cpp)
     rrea_add_smoke(rrea_maxwell_tm_rz_smoke src/RreaMaxwellTMRZSmoke.cpp)
     rrea_add_smoke(rrea_amrex_advance_smoke src/RreaAmrexAdvanceSmoke.cpp)
-    rrea_add_smoke(rrea_scattering_sampler_smoke src/RreaScatteringSamplerSmoke.cpp
-        warpx_overlay/Source/Rrea/RreaRng.cpp)
+    rrea_add_smoke(rrea_scattering_sampler_smoke src/RreaScatteringSamplerSmoke.cpp)
     rrea_add_smoke(rrea_event_accumulator_smoke src/RreaEventAccumulatorSmoke.cpp)
     rrea_add_smoke(rrea_reduced_observables_smoke src/RreaReducedObservablesSmoke.cpp)
 
@@ -222,67 +225,19 @@ if(RREA_AMREX_BUILD_TESTS)
         )
     endif()
 
-    # A CLI printer rather than a test: it asserts nothing, so it is built and
-    # carries the representative IPO check but is never registered with ctest.
-    add_executable(rrea_interaction_table_probe src/RreaInteractionTableProbe.cpp)
-    target_link_libraries(rrea_interaction_table_probe
-        PRIVATE
-            rrea_amrex_field_solver
-    )
-    target_compile_features(rrea_interaction_table_probe PRIVATE cxx_std_17)
-    rrea_require_target_ipo(rrea_interaction_table_probe)
-    rrea_configure_gpu_target(rrea_interaction_table_probe)
+    # Standalone header-only primitives (no AMReX link), so their pins run
+    # anywhere: the counter-RNG stream endpoints and charge-exact CIC thinning.
+    foreach(name IN ITEMS RngEndpoint CicResample)
+        string(REGEX REPLACE "([a-z])([A-Z])" "\\1_\\2" snake "${name}")
+        string(TOLOWER "rrea_${snake}_smoke" target)
+        add_executable(${target} src/Rrea${name}Smoke.cpp)
+        target_include_directories(${target}
+            PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/warpx_overlay/Source/Rrea
+                ${CMAKE_CURRENT_SOURCE_DIR}/include
+        )
+        target_compile_features(${target} PRIVATE cxx_std_17)
+        add_test(NAME ${target} COMMAND ${target})
+    endforeach()
 
-    # Compiles the WarpX-overlay counter RNG directly; deliberately standalone
-    # (no AMReX dependency) so the stream pins run anywhere.
-    add_executable(rrea_rng_endpoint_smoke
-        src/RreaRngEndpointSmoke.cpp
-        warpx_overlay/Source/Rrea/RreaRng.cpp
-    )
-    target_include_directories(rrea_rng_endpoint_smoke
-        PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/warpx_overlay/Source/Rrea
-            # RreaUniformStream is header-only, so pinning it here keeps this
-            # target free of the AMReX dependency.
-            ${CMAKE_CURRENT_SOURCE_DIR}/include
-    )
-    target_compile_features(rrea_rng_endpoint_smoke PRIVATE cxx_std_17)
-    add_test(NAME rrea_rng_endpoint_smoke COMMAND rrea_rng_endpoint_smoke)
-
-    # Charge-exact population thinning is another standalone primitive.  Link
-    # only the counter RNG used for endpoint selection; no AMReX state is
-    # needed to test the four deposited CIC moments and estimator contract.
-    add_executable(rrea_cic_resample_smoke
-        src/RreaCicResampleSmoke.cpp
-        warpx_overlay/Source/Rrea/RreaRng.cpp
-    )
-    target_include_directories(rrea_cic_resample_smoke
-        PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/warpx_overlay/Source/Rrea
-            ${CMAKE_CURRENT_SOURCE_DIR}/include
-    )
-    target_compile_features(rrea_cic_resample_smoke PRIVATE cxx_std_17)
-    add_test(NAME rrea_cic_resample_smoke COMMAND rrea_cic_resample_smoke)
-
-endif()
-
-if(RREA_AMREX_INSTALL)
-    install(
-        TARGETS rrea_amrex_field_solver
-        EXPORT RreaAmrexFieldSolverTargets
-        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    )
-
-    install(
-        DIRECTORY include/
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-    )
-
-    install(
-        EXPORT RreaAmrexFieldSolverTargets
-        NAMESPACE rrea::
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/RreaAmrexFieldSolver
-    )
 endif()

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 import csv
 import json
 import math
@@ -22,13 +23,14 @@ from rrea_profiled_atmosphere import (
     DEFAULT_DENSITY_PROFILE,
     DEFAULT_FIELD_PROFILE,
     DOMAIN_HEIGHT_M,
+    DOMAIN_RADIUS_M,
     ensure_profiles_cover_domain,
     find_lowest_above_threshold_region,
     load_density_ratio_profile,
     load_field_profile,
     load_threshold_profile,
     profile_metadata,
-    read_reduced,
+    read_csv_rows,
     region_to_dict,
     SOURCE_RADIUS_M,
     write_json,
@@ -36,22 +38,17 @@ from rrea_profiled_atmosphere import (
 )
 from rrea_profiled_atmosphere import launcher_prefix
 from rrea_cd_physics import (
-    CD_PLANE_FLUX_V1_HEADER,
     CD_ESCALATED_SEED_COUNT,
     CD_INITIAL_SEED_COUNT,
-    CD_PRODUCTION_TAPER_GEOMETRY,
     cd_population_ceilings,
     cd_diagnostic_seed_design,
     cd_seed_design,
     cd_transport_rng_seed,
 )
-from rrea_video_contract import (
-    estimate_video_stream_bytes,
+from rrea_video_stream import (
     parse_warp_control_points,
     warp_rate_us_per_s_at,
     ENERGY_THRESHOLD_EV,
-    VIDEO_ARRAYS_PER_FRAME,
-    VIDEO_V4_FORMAT,
 )
 from rrea_parma_source import (
     ensure_parma_source_table,
@@ -61,8 +58,6 @@ from rrea_profiled_atmosphere import SCHEMA6_CHARGED_ENERGY_MAX_EV
 from rrea_run_support import (
     CAPTURE_DEFAULTS,
     CELL_SIZE_M,
-    ELEMENTARY_CHARGE,
-    EPS0,
     TAPER_START_DOMAIN_FRACTION,
     DEFAULT_BASE_INPUT,
     DEFAULT_POPULATION_CONTROL_INTERVAL,
@@ -71,11 +66,9 @@ from rrea_run_support import (
     DEFAULT_SEED_MACRO_COUNT,
     DEFAULT_SEED_SOURCE_MODEL,
     PARMA_CONTINUOUS_SOURCE_DEFAULTS,
-    SCHEMA6_TRANSPORT_MODEL,
     profiled_overrides,
     prepare_fresh_output_directory,
     required_time_steps,
-    require_schema6_config,
     resolved_driver_arguments,
     run_command,
     validate_fresh_output_paths,
@@ -180,170 +173,28 @@ def read_csv_step_sequence(path: Path, *, context: str) -> list[int]:
 
 
 def plan_cd_plane_flux_trim(
-    path: Path,
-    *,
-    checkpoint_step: int,
-    checkpoint_write_count: int,
-    expected_altitudes_m: list[float],
+    path: Path, *, checkpoint_write_count: int, plane_count: int
 ) -> tuple[list[str], list[list[str]], int]:
-    """Validate and plan an exact checkpoint-count trim of plane-flux v1.
+    """Keep exactly the plane blocks the checkpoint counted.
 
-    The checkpoint count, rather than only ``step <= checkpoint_step``, is
-    authoritative because a final/checkpoint write can share a step. Complete
-    or torn blocks strictly after the checkpoint are disposable and therefore
-    recoverable, matching the existing video-tail restart semantics.
+    The checkpoint's write count, not ``step <= checkpoint_step``, is
+    authoritative because a final and a checkpoint write can share a step;
+    blocks after it, complete or torn, are discarded.  The engine owns the
+    row format.
     """
-    if checkpoint_write_count < 0:
+    try:
+        with path.open(newline="", encoding="utf-8") as handle:
+            header, *data = csv.reader(handle)
+    except (OSError, ValueError) as exc:
         raise SystemExit(
-            "restart: checkpoint cd_plane_write_count is negative -- refusing "
-            "to restart (no file modified)"
-        )
-    if not expected_altitudes_m:
-        raise ValueError("expected_altitudes_m must be non-empty")
-    if not path.exists():
-        raise SystemExit(
-            f"restart: plane diagnostics are enabled but {path} is missing -- "
-            "refusing to restart (no file modified)"
-        )
-
-    with path.open(newline="", encoding="utf-8") as handle:
-        rows = list(csv.reader(handle))
-    if not rows:
-        raise SystemExit(
-            f"restart: {path} is empty; expected the plane-flux v1 header -- "
-            "refusing to restart (no file modified)"
-        )
-    header = rows[0]
-    if header != list(CD_PLANE_FLUX_V1_HEADER):
-        raise SystemExit(
-            f"restart: {path} has unexpected header {header!r}; expected exact "
-            f"rrea_cd_plane_flux v1 header {list(CD_PLANE_FLUX_V1_HEADER)!r} -- "
-            "refusing to restart (no file modified)"
-        )
-
-    data = rows[1:]
-    plane_count = len(expected_altitudes_m)
+            f"restart: cannot read the plane-flux file {path}: {exc} -- refusing "
+            "to restart (no file modified)") from exc
     required_rows = checkpoint_write_count * plane_count
     if len(data) < required_rows:
-        complete = len(data) // plane_count
         raise SystemExit(
             f"restart: checkpoint records cd_plane_write_count="
-            f"{checkpoint_write_count}, but {path} contains only {complete} "
-            "complete candidate block(s) -- refusing to restart (no file modified)"
-        )
-
-    parsed_last: tuple[int, float] | None = None
-
-    def validate_block(
-        block: list[list[str]], block_index: int, *, strictly_after_checkpoint: bool
-    ) -> None:
-        nonlocal parsed_last
-        if not block:
-            return
-        first_signature: tuple[str, str, str] | None = None
-        block_step = -1
-        block_time = math.nan
-        for plane_offset, row in enumerate(block):
-            row_number = 2 + block_index * plane_count + plane_offset
-            if len(row) != len(CD_PLANE_FLUX_V1_HEADER):
-                raise SystemExit(
-                    f"restart: {path}:{row_number} has {len(row)} columns; "
-                    f"expected {len(CD_PLANE_FLUX_V1_HEADER)} -- refusing to "
-                    "restart (no file modified)"
-                )
-            try:
-                write_index = int(row[1])
-                step = int(row[2])
-                time_s = float(row[3])
-                plane_index = int(row[4])
-                altitude_m = float(row[5])
-            except ValueError as exc:
-                raise SystemExit(
-                    f"restart: {path}:{row_number} has malformed plane-flux "
-                    f"indices or coordinates ({exc}) -- refusing to restart "
-                    "(no file modified)"
-                ) from exc
-            if row[0] != "1":
-                raise SystemExit(
-                    f"restart: {path}:{row_number} has format_version={row[0]!r}; "
-                    "expected '1' -- refusing to restart (no file modified)"
-                )
-            if not math.isfinite(time_s) or not math.isfinite(altitude_m):
-                raise SystemExit(
-                    f"restart: {path}:{row_number} has non-finite time/altitude "
-                    "-- refusing to restart (no file modified)"
-                )
-            signature = (row[1], row[2], row[3])
-            if first_signature is None:
-                first_signature = signature
-                block_step = step
-                block_time = time_s
-            elif signature != first_signature:
-                raise SystemExit(
-                    f"restart: {path} block {block_index} does not have one "
-                    "identical write_index/step/time tuple -- refusing to "
-                    "restart (no file modified)"
-                )
-            if write_index != block_index:
-                raise SystemExit(
-                    f"restart: {path}:{row_number} has write_index={write_index}; "
-                    f"expected {block_index} -- refusing to restart (no file modified)"
-                )
-            if plane_index != plane_offset:
-                raise SystemExit(
-                    f"restart: {path}:{row_number} has plane_index={plane_index}; "
-                    f"expected {plane_offset} -- refusing to restart (no file modified)"
-                )
-            expected_altitude = expected_altitudes_m[plane_offset]
-            if not math.isclose(
-                altitude_m, expected_altitude, rel_tol=0.0, abs_tol=1.0e-9
-            ):
-                raise SystemExit(
-                    f"restart: {path}:{row_number} has altitude_m={altitude_m:.17g}; "
-                    f"expected {expected_altitude:.17g} at plane {plane_offset} -- "
-                    "refusing to restart (no file modified)"
-                )
-
-        if strictly_after_checkpoint:
-            if block_step < checkpoint_step:
-                raise SystemExit(
-                    f"restart: uncheckpointed plane block {block_index} has step "
-                    f"{block_step} < checkpoint step {checkpoint_step} -- refusing "
-                    "to restart (no file modified)"
-                )
-        elif block_step > checkpoint_step:
-            raise SystemExit(
-                f"restart: checkpointed plane block {block_index} has step "
-                f"{block_step} > checkpoint step {checkpoint_step} -- refusing "
-                "to restart (no file modified)"
-            )
-        if parsed_last is not None and (block_step, block_time) < parsed_last:
-            raise SystemExit(
-                f"restart: {path} plane blocks are not step/time ordered -- "
-                "refusing to restart (no file modified)"
-            )
-        parsed_last = (block_step, block_time)
-
-    for block_index in range(checkpoint_write_count):
-        offset = block_index * plane_count
-        validate_block(
-            data[offset : offset + plane_count],
-            block_index,
-            strictly_after_checkpoint=False,
-        )
-
-    tail_offset = required_rows
-    tail_block_index = checkpoint_write_count
-    while tail_offset < len(data):
-        block = data[tail_offset : tail_offset + plane_count]
-        validate_block(
-            block,
-            tail_block_index,
-            strictly_after_checkpoint=True,
-        )
-        tail_offset += len(block)
-        tail_block_index += 1
-
+            f"{checkpoint_write_count}, but {path} holds only {len(data)} of the "
+            f"{required_rows} rows it implies -- refusing to restart (no file modified)")
     return header, data[:required_rows], len(data) - required_rows
 
 
@@ -392,76 +243,18 @@ def frame_stream_end_bytes(
     return offset + length
 
 
-def video_frame_uncompressed_bytes(meta_json: Path, *, context: str) -> int:
-    """Validate the frame-stream contract; return a frame's decompressed size."""
-    try:
-        capture_meta = json.loads(meta_json.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise SystemExit(f"{context}: cannot read {meta_json}: {exc}") from exc
-    for key in ("nr", "nz", "real_size_bytes"):
-        if key not in capture_meta:
-            raise SystemExit(
-                f"{context}: {meta_json} is missing required key {key!r}"
-            )
-    stream_format = capture_meta.get("format")
-    if stream_format != VIDEO_V4_FORMAT:
-        raise SystemExit(
-            f"{context}: {meta_json} has unexpected format "
-            f"{stream_format!r} (want {VIDEO_V4_FORMAT})"
-        )
-    arrays = capture_meta.get("arrays_per_frame")
-    if arrays != list(VIDEO_ARRAYS_PER_FRAME):
-        raise SystemExit(
-            f"{context}: {meta_json} arrays_per_frame is {arrays!r}, expected "
-            f"the exact five-array list {list(VIDEO_ARRAYS_PER_FRAME)}"
-        )
-    for integer_key in ("nr", "nz", "real_size_bytes"):
-        value = capture_meta[integer_key]
-        if not isinstance(value, int) or isinstance(value, bool):
-            raise SystemExit(
-                f"{context}: {meta_json} {integer_key} must be an exact JSON "
-                "integer"
-            )
-    nr, nz = capture_meta["nr"], capture_meta["nz"]
-    real_size = capture_meta["real_size_bytes"]
-    if nr <= 0 or nz <= 0:
-        raise SystemExit(
-            f"{context}: {meta_json} has non-positive grid dims nr={nr} nz={nz}"
-        )
-    if real_size not in (4, 8):
-        raise SystemExit(
-            f"{context}: {meta_json} has invalid real_size_bytes={real_size} "
-            "(want 4 or 8)"
-        )
-    return len(arrays) * nr * nz * real_size
+def validate_restart_capture(output_dir: Path, chk_step: int) -> None:
+    """Non-mutating consistency check for a restart.
 
-
-def validate_restart_capture(
-    output_dir: Path, chk_step: int
-) -> int:
-    """Non-mutating presence and consistency checks for a restart.
-
-    Returns a frame's decompressed size. Run this and the schedule compatibility
-    checks before ``trim_restart_capture`` so rejection cannot mutate the capture.
+    Run this and the schedule compatibility checks before
+    ``trim_restart_capture`` so rejection cannot mutate the capture.
 
     `chk_step` scopes frame identity to the retained prefix; rows after the
     checkpoint are disposable, so a torn append tail remains recoverable.
     """
     video_dir = output_dir / "rrea_video"
-    meta_json = video_dir / "video_capture_metadata.json"
-    reduced_csv = output_dir / "rrea_reduced.csv"
-    # An absent, empty, header-only or malformed stream would be extended into
-    # an unusable stitched capture; each read below reports its own file.
-    if len(read_csv_step_sequence(reduced_csv, context="restart")) < 1:
-        raise SystemExit(
-            "restart: rrea_reduced.csv has no data rows; the previous job "
-            "never reached a diagnostic step -- refusing to restart"
-        )
-    # The three per-frame streams must describe the same frames: identical step
-    # sequences, not merely equal row counts. Only the prefix at or before the
-    # checkpoint step must
-    # agree -- rows after it are dropped by the trim, so a torn tail from a
-    # kill between the three appends stays recoverable.
+    # The two per-frame streams must describe the same frames: identical step
+    # sequences, not merely equal row counts.
     per_frame_steps = {
         path.name: [
             s
@@ -471,7 +264,6 @@ def validate_restart_capture(
         for path in (
             video_dir / "video_frame_metadata.csv",
             video_dir / "particle_moments.csv",
-            video_dir / "field_direction_moments.csv",
         )
     }
     reference = per_frame_steps["video_frame_metadata.csv"]
@@ -483,10 +275,6 @@ def validate_restart_capture(
             "...); the capture is internally inconsistent -- refusing to "
             "restart"
         )
-
-    # Corrupted or shortened layout metadata must never understate bytes per
-    # frame.
-    return video_frame_uncompressed_bytes(meta_json, context="restart")
 
 
 def require_restart_video_config_match(output_dir: Path, args: Any) -> None:
@@ -522,33 +310,9 @@ def require_restart_video_config_match(output_dir: Path, args: Any) -> None:
         )
 
 
-def validate_restart_checkpoint_structure(
-    *, output_dir: Path, checkpoint: Path
-) -> None:
-    """Refuse to TRUNCATE a capture against records this driver cannot parse.
-
-    Format, dimensions and state consistency belong to the engine's checkpoint
-    reader; only the two records the trim itself reads are checked here."""
-    try:
-        json.loads(
-            (checkpoint / "rrea_checkpoint" / "metadata.json").read_text(encoding="utf-8")
-        )
-        prior_payload = json.loads(
-            (output_dir / "command.json").read_text(encoding="utf-8")
-        )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise SystemExit(
-            f"restart: cannot read checkpoint/capture metadata ({exc}); "
-            "refusing to trim"
-        ) from exc
-    if not isinstance(prior_payload.get("metadata"), dict):
-        raise SystemExit("restart: command.json lacks its metadata object")
-
-
 def trim_restart_capture(
     output_dir: Path,
     chk_dir: Path,
-    frame_bytes: int,
     *,
     cd_plane_altitudes_m: list[float] | None = None,
 ) -> dict[str, Any]:
@@ -608,17 +372,18 @@ def trim_restart_capture(
     # aborts after the commit remain possible but harmless: a capture
     # trimmed exactly to the checkpoint step is itself a valid restart
     # state, and this trim is idempotent (re-running drops 0 rows).
-    reduced_csv = output_dir / "rrea_reduced.csv"
+    # The current profile is an optional side-car; a changed CSV schema is
+    # archived by the engine (ArchiveCsvIfHeaderChanged). Every step-stamped
+    # append stream is trimmed here.
     plans = {
-        # Absent only on a sanctioned schema migration (validated upstream by
-        # validate_restart_capture under --restart-epoch-break): nothing to
-        # trim, the engine writes a fresh schema-correct file.
-        **({} if not reduced_csv.exists() else {
-            "rrea_reduced_rows_dropped": (
-                reduced_csv,
-                plan_csv_trim(reduced_csv, step),
-            ),
-        }),
+        key: (path, plan_csv_trim(path, step))
+        for key, path in (
+            ("rrea_reduced_rows_dropped", output_dir / "rrea_reduced.csv"),
+            ("current_profile_rows_dropped", video_dir / "current_profile.csv"),
+        )
+        if path.exists()
+    }
+    plans.update({
         "video_frame_metadata_rows_dropped": (
             frame_meta,
             plan_csv_trim(frame_meta, step),
@@ -627,20 +392,15 @@ def trim_restart_capture(
             video_dir / "particle_moments.csv",
             plan_csv_trim(video_dir / "particle_moments.csv", step),
         ),
-        "field_direction_moments_rows_dropped": (
-            video_dir / "field_direction_moments.csv",
-            plan_csv_trim(video_dir / "field_direction_moments.csv", step),
-        ),
-    }
+    })
     if cd_plane_altitudes_m:
         plane_path = output_dir / "rrea_cd_plane_flux.csv"
         plans["cd_plane_flux_rows_dropped"] = (
             plane_path,
             plan_cd_plane_flux_trim(
                 plane_path,
-                checkpoint_step=step,
                 checkpoint_write_count=chk_cd_plane_writes,
-                expected_altitudes_m=cd_plane_altitudes_m,
+                plane_count=len(cd_plane_altitudes_m),
             ),
         )
     n_frames = len(plans["video_frame_metadata_rows_dropped"][1][1])
@@ -669,13 +429,8 @@ def trim_restart_capture(
             "modified)"
         )
 
-    # -------- commit phase: all checks passed; apply the plan.
-    # The capture is being modified/extended, so any finalization marker
-    # from a previous completed run is no longer valid; otherwise it could
-    # satisfy the sbatch no-op guard after a failed re-finalization.
-    for name in ("command_exit.json", "profiled_video_capture_summary.json",
-                 "run_finalized.json"):
-        (output_dir / name).unlink(missing_ok=True)
+    # -------- commit phase: all checks passed; apply the plan. run_command
+    # invalidates the previous completion markers before the engine starts.
     trim_log: dict[str, Any] = {"checkpoint": str(chk_dir), "checkpoint_step": step}
     for key, (path, (header, kept, dropped)) in plans.items():
         if dropped:
@@ -689,10 +444,9 @@ def trim_restart_capture(
     write_json(output_dir / "restart_trim_log.json", trim_log)
     print(
         f"restart from {chk_dir.name} (step {step}): kept {n_frames} frames, "
-        f"dropped rows reduced={trim_log.get('rrea_reduced_rows_dropped', 'ABSENT(schema migration)')} "
+        f"dropped rows reduced={trim_log.get('rrea_reduced_rows_dropped', 'ABSENT')} "
         f"frame_meta={trim_log['video_frame_metadata_rows_dropped']} "
-        f"moments={trim_log['particle_moments_rows_dropped']} "
-        f"dir_moments={trim_log['field_direction_moments_rows_dropped']}, "
+        f"moments={trim_log['particle_moments_rows_dropped']}, "
         f"cd_plane_rows={trim_log.get('cd_plane_flux_rows_dropped', 0)}, "
         f"truncated {trim_log['video_frames_bytes_truncated']} frame bytes",
         flush=True,
@@ -711,14 +465,15 @@ def require_compatible_schedule(
     order, so it establishes that every already-captured frame kept both its step and its
     capture_index -- the index the engine uses to position frames inside
     video_frames.bin -- and that the longer schedule only appends later ones.
-    Anything else (a moved frame, a changed frame interval) still fails closed.
+    A moved retained frame still fails closed.
     Returns True when the regenerated file is strictly longer.
 
-    Numeric cells compare with a 1e-12 relative tolerance rather than by
-    byte: regenerating a schedule on a different machine goes through that
-    platform's libm (exp/log/pow), whose last-ulp rounding can differ, while a
-    changed radius, count, realization or table changes the sampled values or
-    row ordering materially.
+    Numeric cells compare with a 1e-12 relative and absolute tolerance rather
+    than by byte: regenerating a schedule on a different machine goes through
+    that platform's libm (exp/log/pow), whose last-ulp rounding can differ (and
+    sqrt(1 - mu^2) amplifies it near vertical directions), while a changed
+    radius, count, realization or table changes the sampled values or row
+    ordering materially.
     """
     with fresh_path.open(newline="", encoding="utf-8") as handle:
         fresh = list(csv.reader(handle))
@@ -764,16 +519,10 @@ def _csv_rows_equivalent(
             except ValueError:
                 return False
             if not math.isclose(
-                fresh_value, existing_value, rel_tol=1e-12, abs_tol=0.0
+                fresh_value, existing_value, rel_tol=1e-12, abs_tol=1e-12
             ):
                 return False
     return True
-
-
-def linspace(start: float, stop: float, count: int) -> list[float]:
-    if count <= 1:
-        return [start]
-    return [start + (stop - start) * i / (count - 1) for i in range(count)]
 
 
 def build_frame_schedule(
@@ -783,10 +532,10 @@ def build_frame_schedule(
     final_time_s: float,
     warp_capture_points: list[tuple[float, float]] | None = None,
     warp_capture_fps: float = 12.0,
+    retained_rows: list[dict[str, Any]] | None = None,
+    append_after_step: int = 0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    # One uniform grid from t=0 at a fixed spacing (at 24 fps that is a fixed
-    # playback rate).  The grid does not depend on the stop time, so extending
-    # a run only appends frames: earlier captures keep their steps and indices.
+    # A uniform grid from t=0, with any retained restart prefix restored below.
     by_step: dict[int, dict[str, Any]] = {}
     frames: list[dict[str, Any]] = []
     for frame_index in range(int(math.floor(final_time_s / frame_interval_s + 1e-9)) + 1):
@@ -849,26 +598,29 @@ def build_frame_schedule(
         row["capture_index"] = index
     for frame in frames:
         frame["capture_index"] = old_to_new[int(frame["capture_index"])]
+    if retained_rows:
+        # A restart may change future snapshot spacing, never stored states
+        # or their indices. New times remain on the requested t=0 grid.
+        last_step = int(retained_rows[-1]["step"])
+        if final_time_s < last_step * dt_s - dt_s * 1e-6:
+            raise SystemExit("restart: video schedule cannot end before its retained prefix")
+        append_after_step = max(last_step, append_after_step)
+        capture_rows = retained_rows + [r for r in capture_rows if r["step"] > append_after_step]
+        indices = {int(r["step"]): i for i, r in enumerate(capture_rows)}
+        steps = list(indices)
+        for i, row in enumerate(capture_rows):
+            row["capture_index"] = i
+        for frame in frames:
+            position = bisect_left(steps, frame["step"])
+            step = min(steps[max(0, position - 1):position + 1],
+                       key=lambda s: abs(s - frame["step"]))
+            frame.update(step=step, captured_time_s=step * dt_s,
+                         capture_index=indices[step])
     render_map = {
         "fps": 24,
         "frames": frames,
     }
     return capture_rows, render_map
-
-
-def require_production_geometry(
-    *,
-    domain_radius_m: float,
-    n_cell_r: int,
-    taper_start_m: float | None,
-    taper_end_m: float | None,
-) -> None:
-    geometry = (domain_radius_m, n_cell_r, taper_start_m, taper_end_m)
-    if geometry != CD_PRODUCTION_TAPER_GEOMETRY:
-        raise SystemExit(
-            "the production driver uses one geometry: "
-            f"{CD_PRODUCTION_TAPER_GEOMETRY}, got {geometry}"
-        )
 
 
 def write_capture_schedule(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -884,14 +636,11 @@ def validate_completed_video_capture(
 ) -> int:
     """Require one complete binary frame in all streams per scheduled step."""
     video_dir = output_dir / "rrea_video"
-    meta_json = video_dir / "video_capture_metadata.json"
     frames_bin = video_dir / "video_frames.bin"
     stream_paths = (
         video_dir / "video_frame_metadata.csv",
         video_dir / "particle_moments.csv",
-        video_dir / "field_direction_moments.csv",
     )
-    video_frame_uncompressed_bytes(meta_json, context="video completion")
     expected_steps = [step for step in scheduled_steps if step > 0]
     per_stream_steps = {
         path.name: read_csv_step_sequence(path, context="video completion")
@@ -932,7 +681,6 @@ def capture_feature_overrides(
     frame_schedule: Path,
 ) -> list[str]:
     """Single owner of capture-specific ParmParse overrides."""
-    taper_start = getattr(args, "field_taper_r_start_m", None)
     return [
         "rrea.video_diag_enable=1",
         f"rrea.video_diag_output_dir={video_dir}",
@@ -944,24 +692,14 @@ def capture_feature_overrides(
         f"rrea.video_diag_z_min_m={args.video_z_min_m:.17g}",
         f"rrea.video_diag_z_max_m={args.video_z_max_m:.17g}",
         f"rrea.video_diag_energy_threshold_eV={args.energy_threshold_eV:.17g}",
-        *(
-            [
-                f"rrea.field_taper_r_start_m={taper_start:.17g}",
-                f"rrea.field_taper_r_end_m={args.field_taper_r_end_m:.17g}",
-            ]
-            if taper_start is not None
-            else []
-        ),
+        f"rrea.field_taper_r_start_m={args.field_taper_r_start_m:.17g}",
+        f"rrea.field_taper_r_end_m={args.field_taper_r_end_m:.17g}",
         "rrea.ion_drift_enable=1",
         f"rrea.ion_mobility_model={args.ion_mobility_model}",
         f"rrea.positive_ion_reduced_mobility_stp_m2_per_vs={args.positive_ion_reduced_mobility_stp_m2_per_vs:.17g}",
         f"rrea.negative_ion_reduced_mobility_stp_m2_per_vs={args.negative_ion_reduced_mobility_stp_m2_per_vs:.17g}",
         f"rrea.ion_mobility_density_ratio_floor={args.ion_mobility_density_ratio_floor:.17g}",
         f"rrea.ion_drift_cfl={args.ion_drift_cfl:.17g}",
-        # The production low-energy closure: source-anchored flux mobility,
-        # attachment and tensor diffusion from zero field through 100 Td.
-        # The absolute/constant engine arms are the native smokes'
-        # analytic controls and are not reachable from a run.
         f"rrea.electron_mobility_model={ELECTRON_MOBILITY_MODEL}",
         f"rrea.fluid_attachment_model={FLUID_ATTACHMENT_MODEL}",
         # Chemistry channels (see LowEnergyFluidState.cpp): effective O4+
@@ -986,17 +724,10 @@ def capture_feature_overrides(
             else []
         ),
         f"amr.max_grid_size={args.max_grid_size}",
-        # Periodic particle sorting is a pure permutation of storage, but this
-        # overlay is not yet invariant under it: secondaries are appended in
-        # traversal order, WarpX assigns their native IDs sequentially, and the
-        # counter-keyed RNG derives a particle's stream from that native ID. So
-        # a sort hands the same physical newborn a different stream. WarpX
-        # defaults to sorting every four steps on GPU and never on CPU, which
-        # made the two backends incomparable and the GPU arm irreproducible
-        # (measured: bitwise-identical physics for ten steps with sorting off,
-        # 78 of 165 reduced columns differing with it on). Pin it on every
-        # backend until newborn identity comes from ancestry rather than from
-        # the assigned ID; see docs/GPU_PORT.md.
+        # Newborn native IDs, and so their counter-keyed RNG streams, follow
+        # storage order, which periodic sorting permutes (WarpX sorts every four
+        # steps on GPU, never on CPU). Pin sorting off on every backend until
+        # newborn identity comes from ancestry; see docs/GPU_PORT.md.
         "warpx.sort_intervals=-1",
         *(
             [f"rrea.transport_omp_threads={args.transport_omp_threads}"]
@@ -1009,11 +740,6 @@ def capture_feature_overrides(
                 f"rrea.restart_epoch_change_reason={args.restart_epoch_reason}",
             ]
             if args.restart_epoch_break
-            else []
-        ),
-        *(
-            [f"algo.load_balance_intervals={args.load_balance_intervals}"]
-            if args.load_balance_intervals is not None
             else []
         ),
         *(
@@ -1039,15 +765,9 @@ def capture_feature_overrides(
             if args.cd_plane_diagnostics
             else []
         ),
-        *(["rrea.debug_disable_hard_moller_secondaries=1"] if args.disable_hard_moller_secondaries else []),
         *(
             [f"rrea.low_energy_cutoff_eV={args.low_energy_cutoff_eV:.17g}"]
             if args.low_energy_cutoff_eV is not None
-            else []
-        ),
-        *(
-            [f"rrea.hard_moller_secondary_threshold_eV={args.hard_moller_secondary_threshold_eV:.17g}"]
-            if args.hard_moller_secondary_threshold_eV is not None
             else []
         ),
     ]
@@ -1057,7 +777,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
     args.warpx_exe = args.warpx_exe.expanduser().resolve()
     args.output_dir = Path(os.path.abspath(args.output_dir.expanduser()))
     args.base_input = args.base_input.expanduser().resolve()
-    args.transport_config = args.transport_config.expanduser().resolve()
+    args.transport_config = transport_config = args.transport_config.expanduser().resolve()
     args.field_profile = args.field_profile.expanduser().resolve()
     args.density_profile = args.density_profile.expanduser().resolve()
     if args.run_root is not None:
@@ -1073,14 +793,13 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
     for label, path in (
         ("WarpX executable", args.warpx_exe),
         ("base input", args.base_input),
+        ("transport configuration", transport_config),
         ("field profile", args.field_profile),
         ("density profile", args.density_profile),
     ):
         if not path.is_file():
             raise SystemExit(f"missing {label}: {path}")
-    transport_config = require_schema6_config(args.transport_config)
     restart_chk: Path | None = None
-    restart_frame_bytes = 0
     if args.restart_checkpoint is not None:
         restart_chk = resolve_restart_checkpoint(
             args.checkpoint_prefix.parent
@@ -1088,9 +807,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             else args.output_dir,
             args.restart_checkpoint,
         )
-        restart_frame_bytes = validate_restart_capture(
-            args.output_dir, int(restart_chk.name[3:]),
-        )
+        validate_restart_capture(args.output_dir, int(restart_chk.name[3:]))
         require_restart_video_config_match(args.output_dir, args)
     # Defer a fresh-run output wipe until every read-only preflight has passed.
     field = load_field_profile(args.field_profile)
@@ -1104,7 +821,8 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         threshold=threshold,
         density_ratio=density,
     )
-    if region is None and args.seed_source_model == "coleman_dwyer_7p2mev":
+    # Pulse sources inject at the region's base; only PARMA needs none.
+    if region is None and args.seed_source_model != "parma_continuous_column":
         raise SystemExit(f"E0={args.e0_peak_kv_per_m:g} kV/m has no above-threshold region")
     cd_reference = coleman_dwyer_profile_reference(
         field=field,
@@ -1151,20 +869,19 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         taper_r_start_m=args.field_taper_r_start_m,
         taper_r_end_m=args.field_taper_r_end_m,
     )
-    if args.field_taper_r_start_m is not None:
-        fringe_loc = taper_audit["max_fringe_er_over_threshold_location"]
-        print(
-            f"field taper {args.field_taper_r_start_m:g}->"
-            f"{args.field_taper_r_end_m:g} m: column potential span "
-            f"{taper_audit['column_potential_span_v'] / 1e6:.1f} MV, max fringe |Er| = "
-            f"{taper_audit['max_fringe_er_v_per_m'] / 1e3:.1f} kV/m "
-            f"({taper_audit['max_fringe_over_e0']:.2f} x E0), worst "
-            f"{taper_audit['max_fringe_er_over_threshold']:.2f}x local threshold at "
-            f"r={fringe_loc['r_m']:.0f} m z={fringe_loc['z_m']:.0f} m; "
-            f"super-threshold fringe pockets: "
-            f"{taper_audit['n_super_threshold_pockets']} "
-            "(full-domain field-grid audit)"
-        )
+    fringe_loc = taper_audit["max_fringe_er_over_threshold_location"]
+    print(
+        f"field taper {args.field_taper_r_start_m:g}->"
+        f"{args.field_taper_r_end_m:g} m: column potential span "
+        f"{taper_audit['column_potential_span_v'] / 1e6:.1f} MV, max fringe |Er| = "
+        f"{taper_audit['max_fringe_er_v_per_m'] / 1e3:.1f} kV/m "
+        f"({taper_audit['max_fringe_over_e0']:.2f} x E0), worst "
+        f"{taper_audit['max_fringe_er_over_threshold']:.2f}x local threshold at "
+        f"r={fringe_loc['r_m']:.0f} m z={fringe_loc['z_m']:.0f} m; "
+        f"super-threshold fringe pockets: "
+        f"{taper_audit['n_super_threshold_pockets']} "
+        "(full-domain field-grid audit)"
+    )
     if not taper_audit["passed"] and not args.allow_taper_fringe:
         worst = max(taper_audit["pockets"], key=lambda p: p["er_over_threshold"])
         raise SystemExit(
@@ -1172,9 +889,8 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             "super-threshold radial-fringe pocket(s) (worst "
             f"|Er| {abs(worst['er_v_per_m']) / 1e3:.1f} kV/m = "
             f"{worst['er_over_threshold']:.2f}x "
-            f"threshold at r={worst['r_m']:.0f} m z={worst['z_m']:.0f} m). Widen the "
-            "fade, or pass --allow-taper-fringe to accept this audited "
-            "configuration"
+            f"threshold at r={worst['r_m']:.0f} m z={worst['z_m']:.0f} m); pass "
+            "--allow-taper-fringe to accept this audited configuration"
         )
     if not taper_audit["passed"]:
         print(
@@ -1229,13 +945,13 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
     if restart_chk is not None and args.seed_source_model == "parma_continuous_column":
         previous = json.loads((args.output_dir / "command.json").read_text(encoding="utf-8"))
         previous_source = previous["metadata"]["parma_source"]
-        sampling_interval_s = previous_source.get("sampling_interval_s", previous_source["stop_time_s"])
+        sampling_interval_s = previous_source["sampling_interval_s"]
 
     def write_schedule(target: Path) -> float:
         nonlocal parma_audit
         if args.seed_source_model == "parma_continuous_column":
-            # Fresh runs query PARMA once and store the flux table; restarts
-            # regenerate the probe from the stored table alone.
+            # Fresh runs query PARMA and the drag once and store the table;
+            # restarts regenerate the schedule from the stored table alone.
             table = ensure_parma_source_table(
                 parma_table,
                 latitude_deg=PARMA_CONTINUOUS_SOURCE_DEFAULTS["latitude_deg"],
@@ -1244,6 +960,8 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
                     "minimum_energy_eV"
                 ],
                 maximum_energy_eV=SCHEMA6_CHARGED_ENERGY_MAX_EV,
+                probe=args.warpx_exe.parent / "rrea_interaction_table_probe",
+                transport_config=transport_config,
             )
             total, parma_audit = write_parma_seed_schedule(
                 target,
@@ -1283,7 +1001,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
                 probe, schedule, "seed schedule", allow_append=True)
     else:
         # Every input is validated (profiles, above-threshold region, taper
-        # fringe and handoff), so it is safe to wipe/create the output dir.
+        # fringe and closure range), so it is safe to wipe/create the output dir.
         args.output_dir = prepare_fresh_output_directory(
             args.output_dir,
             run_root=args.run_root,
@@ -1306,16 +1024,11 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             else None
         ),
         warp_capture_fps=args.warp_capture_fps,
+        retained_rows=(read_csv_rows(args.output_dir / "video_capture_steps.csv")
+                       if restart_chk is not None else None),
+        append_after_step=(int(restart_chk.name[3:]) if restart_chk is not None else 0),
     )
-    frame_bytes = estimate_video_stream_bytes(
-        len(capture_rows), args.video_nr, args.video_nz
-    )
-    print(
-        f"video capture schedule: {len(capture_rows)} frames "
-        f"(~{frame_bytes / 1e9:.1f} GB uncompressed; realized compressed size "
-        f"is data-dependent)",
-        flush=True,
-    )
+    print(f"video capture schedule: {len(capture_rows)} frames", flush=True)
     frame_schedule = args.output_dir / "video_capture_steps.csv"
     extends_schedule = False
     if restart_chk is not None:
@@ -1384,14 +1097,9 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         }
     )
     if restart_chk is not None:
-        # Final read-only restart gate: an arbitrary complete checkpoint must
-        # not truncate a capture before compatibility has been checked.
-        validate_restart_checkpoint_structure(
-            output_dir=args.output_dir, checkpoint=restart_chk)
         trim_restart_capture(
             args.output_dir,
             restart_chk,
-            restart_frame_bytes,
             cd_plane_altitudes_m=[
                 z_m + ALTITUDE_AT_Z0_M for z_m in args.cd_plane_z_m
             ],
@@ -1438,10 +1146,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             "launcher": args.launcher,
             "resolved_driver_arguments": driver_arguments,
         },
-        completion_artifacts_to_invalidate=(
-            "profiled_video_capture_summary.json",
-            "run_finalized.json",
-        ),
+        completion_artifacts_to_invalidate=("profiled_video_capture_summary.json",),
         checkpoint_rotation=(
             (args.checkpoint_prefix, args.checkpoint_keep)
             if args.checkpoint_interval is not None
@@ -1455,11 +1160,10 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
     )
     video_logical_view_count = len(render_map["frames"])
     reduced_path = args.output_dir / "rrea_reduced.csv"
-    reduced_rows = read_reduced(reduced_path) if reduced_path.exists() else []
+    reduced_rows = read_csv_rows(reduced_path) if reduced_path.exists() else []
     summary = {
         **run_identity,
         "status": "completed",
-        "transport_model": SCHEMA6_TRANSPORT_MODEL,
         "interaction_table_config": str(transport_config),
         "restart_checkpoint": str(restart_chk) if restart_chk is not None else None,
         "case_id": case_id,
@@ -1474,11 +1178,6 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         "macro_count": args.macro_count,
         "injected_real_electrons": injected,
         "seed_time_window_s": args.seed_time_window_s,
-        # Pooling gate: a reduced-statistics realization is an engine
-        # diagnostic rather than science, so the report must be able to tell
-        # it apart from a full-statistics run.  The rest of the identity --
-        # seed design, escalation, resampling, epoch break -- is run_identity.
-        "cd_reduced_statistics_diagnostic": args.cd_diagnostic_seed_count is not None,
         "population_target_electron_macros": args.population_target_electron_macros,
         "population_control_interval": args.population_control_interval,
         "strict_population_ceilings": population_ceilings,
@@ -1490,44 +1189,10 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             if args.cd_plane_diagnostics
             else None
         ),
-        # For the two-species PARMA source this is the NET signed charge over
-        # the run (positrons positive); for pulse models it is the injected
-        # electron charge magnitude as before.
-        "injected_charge_C": (
-            (
-                parma_audit["physical_positrons_per_s"]
-                - parma_audit["physical_electrons_per_s"]
-            )
-            * args.stop_time_s
-            * ELEMENTARY_CHARGE
-            if parma_audit is not None
-            else injected * ELEMENTARY_CHARGE
-        ),
         "source_radius_m": (
             args.parma_source_radius_m
             if args.seed_source_model == "parma_continuous_column"
             else args.channel_radius_m
-        ),
-        # The rough self-field estimates assume the whole charge is present
-        # simultaneously inside the pulse disk; they are meaningless for the
-        # continuous column source and stay None there.
-        "rough_uniform_sphere_self_field_kV_per_m": (
-            injected * ELEMENTARY_CHARGE
-            / ((2.0 / 3.0) * math.pi * args.channel_radius_m**3)
-            * args.channel_radius_m
-            / (3.0 * EPS0)
-            / 1000.0
-            if args.seed_source_model != "parma_continuous_column"
-            else None
-        ),
-        "rough_uniform_cylinder_self_field_kV_per_m": (
-            injected * ELEMENTARY_CHARGE
-            / ((2.0 / 3.0) * math.pi * args.channel_radius_m**3)
-            * args.channel_radius_m
-            / (2.0 * EPS0)
-            / 1000.0
-            if args.seed_source_model != "parma_continuous_column"
-            else None
         ),
         "above_threshold_region": region_to_dict(region),
         "profiles": profile_metadata(field, density, threshold),
@@ -1604,8 +1269,7 @@ def require_together(args: argparse.Namespace, flag: str, reason: str) -> None:
 
 # The production low-energy fluid closure.  Both models read the measured
 # dry-air swarm bundle: a field-dependent flux mobility mu(E/N) and attachment
-# frequency nu(E/N, rho). Field-independent density-only projections are not
-# production models because they discard the realized reduced field.
+# frequency nu(E/N, rho).
 ELECTRON_MOBILITY_MODEL = "en_table_flux_v1"
 FLUID_ATTACHMENT_MODEL = "en_table_attachment_v1"
 
@@ -1625,7 +1289,9 @@ def parse_args() -> argparse.Namespace:
         help="Replace a non-empty output only when it carries the RREA ownership marker.",
     )
     parser.add_argument("--base-input", type=Path, default=DEFAULT_BASE_INPUT)
-    parser.add_argument("--transport-config", type=Path, required=True)
+    parser.add_argument(
+        "--transport-config", type=Path,
+        default=ROOT / "rrea_transport_tables/schema6/production/transport_physics.json")
     parser.add_argument("--field-profile", type=Path, default=DEFAULT_FIELD_PROFILE)
     parser.add_argument("--density-profile", type=Path, default=DEFAULT_DENSITY_PROFILE)
     parser.add_argument("--launcher", choices=["none", "srun", "mpiexec"], default="none")
@@ -1652,7 +1318,7 @@ def parse_args() -> argparse.Namespace:
              "backstops). "
              "The default comes from config/rrea_defaults.json through "
              "rrea_run_support.py. 0 disables population control "
-             "(strict_abort_v1). Restarts must keep the same value.",
+             "(strict_abort_v1).",
     )
     parser.add_argument(
         "--population-control-interval",
@@ -1678,8 +1344,8 @@ def parse_args() -> argparse.Namespace:
         "--restart-checkpoint",
         default=None,
         help="resume an interrupted run instead of starting fresh: a chkNNNNNN "
-             "directory, or 'auto' = the highest complete checkpoint next to "
-             "the capture dir. The capture dir is NOT wiped; capture files "
+             "directory, or 'auto' = the highest complete chkNNNNNN in the "
+             "--checkpoint-prefix directory (default: the output dir). The capture dir is NOT wiped; capture files "
              "are trimmed to the checkpoint step and the engine appends. "
              "Use --restart-epoch-break for an intentional engine, MPI-layout "
              "or physics-model transition; seed/frame schedules must remain "
@@ -1688,7 +1354,7 @@ def parse_args() -> argparse.Namespace:
     # Seed macro count comes from the single-source config. Population control,
     # when enabled, manages the maximum macro population independently.
     parser.add_argument("--macro-count", type=int,
-                        help="PARMA macros per initial sampling interval; extensions keep this sampling rate")
+                        help="Seed macros (PARMA: per initial sampling interval; extensions keep this sampling rate)")
     parser.add_argument("--injected-real-electrons", type=finite_float)
     parser.add_argument("--seed-time-window-s", type=finite_float, default=None)
     parser.add_argument(
@@ -1775,34 +1441,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--channel-radius-m", type=finite_float, default=None
     )
-    parser.add_argument("--channel-length-m", type=finite_float, default=None)
-    parser.add_argument("--n-cell-r", type=int, default=None)
     parser.add_argument("--n-cell-z", type=int, default=None)
-    parser.add_argument(
-        "--domain-radius-m",
-        type=finite_float,
-        default=None,
-        help="Physical RZ domain radius. The default and permitted production "
-        "geometry come from config/rrea_defaults.json.",
-    )
-    parser.add_argument(
-        "--field-taper-r-start-m",
-        type=finite_float,
-        default=None,
-        help=(
-            "Radius up to which the ambient field keeps its full profile "
-            "strength; a quintic-smoothstep taper brings it to zero at "
-            "--field-taper-r-end-m. Defaults derive from the configured taper "
-            "fraction and domain edge. Both flags must be supplied together, "
-            "and production-geometry validation still applies."
-        ),
-    )
-    parser.add_argument(
-        "--field-taper-r-end-m",
-        type=finite_float,
-        default=None,
-        help="Radius where the tapered ambient field reaches zero (default: domain edge).",
-    )
     parser.add_argument(
         "--allow-taper-fringe",
         action="store_true",
@@ -1832,7 +1471,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--video-nr", type=int, default=None)
     parser.add_argument("--video-nz", type=int, default=None)
     parser.add_argument("--video-frame-interval-s", type=finite_float, default=None,
-                        help="uniform capture spacing from t=0; extensions append to the same grid")
+                        help="capture spacing from t=0; restarts retain prior frames and change only future spacing")
     parser.add_argument(
         "--warp-capture-spec",
         help="Optional cinematic-playback control points "
@@ -1856,7 +1495,6 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--max-grid-size", type=int, default=None)
     parser.add_argument("--transport-omp-threads", type=int)
-    parser.add_argument("--load-balance-intervals")
     parser.add_argument("--checkpoint-interval", type=int)
     parser.add_argument("--checkpoint-prefix", type=Path,
                         help="checkpoint prefix (default: <output-dir>/chk)")
@@ -1866,16 +1504,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="COMPLETE checkpoints to retain while running (config default).",
     )
-    parser.add_argument(
-        "--disable-hard-moller-secondaries",
-        action="store_true",
-        help=(
-            "Disable discrete hard-Moller secondary spawning while restoring the "
-            "hard-Moller mean loss to the continuous collision drag."
-        ),
-    )
     parser.add_argument("--low-energy-cutoff-eV", type=finite_float)
-    parser.add_argument("--hard-moller-secondary-threshold-eV", type=finite_float)
     parser.add_argument(
         "--ion-mobility-model",
         choices=["absolute", "reduced_stp_density_scaled"],
@@ -1914,10 +1543,8 @@ def parse_args() -> argparse.Namespace:
     # these argparse defaults are None on purpose so the json value fills
     # every launch path identically and never bakes into provenance.
     for key in (
-        "dt_s", "stop_time_s",
-        "domain_radius_m", "n_cell_z",
-        "channel_radius_m", "channel_length_m",
-        "seed_time_window_s", "diag_interval",
+        "dt_s", "stop_time_s", "n_cell_z",
+        "channel_radius_m", "seed_time_window_s", "diag_interval",
         "video_frame_interval_s", "warp_capture_fps",
         "ion_mobility_model",
         "positive_ion_reduced_mobility_stp_m2_per_vs",
@@ -1933,44 +1560,16 @@ def parse_args() -> argparse.Namespace:
     ):
         if getattr(args, key) is None:
             setattr(args, key, CAPTURE_DEFAULTS[key])
-    for target, guard in (
-        ("material_conduction_target", "material_conduction_guard"),
-        ("material_diffusion_target", "material_diffusion_guard"),
-        ("material_reaction_target", "material_reaction_guard"),
-    ):
-        if not 0.0 < getattr(args, target) <= getattr(args, guard) <= 1.0:
-            raise SystemExit(
-                f"material controls must satisfy 0 < --{target.replace('_', '-')} "
-                f"<= --{guard.replace('_', '-')} <= 1")
-    if not 1 <= args.material_min_substeps <= args.material_max_substeps:
-        raise SystemExit(
-            "--material-min-substeps must be >= 1 and <= --material-max-substeps"
-        )
     # Resolve the one closure table from the canonical configuration.
     if args.electron_closure_table is None and CAPTURE_DEFAULTS.get(
         "electron_closure_table"
     ):
         args.electron_closure_table = ROOT / CAPTURE_DEFAULTS["electron_closure_table"]
-    # One-sane-value parameters are derived; the flags remain for deliberate
-    # one-off studies only.
-    if args.n_cell_r is None:
-        args.n_cell_r = round(args.domain_radius_m / CELL_SIZE_M)
-    # The default taper derives from the configured fraction and domain edge,
-    # including for C&D.
-    if (
-        args.field_taper_r_start_m is None
-        and args.field_taper_r_end_m is None
-    ):
-        args.field_taper_r_start_m = (
-            TAPER_START_DOMAIN_FRACTION * args.domain_radius_m
-        )
-        args.field_taper_r_end_m = args.domain_radius_m
-    require_production_geometry(
-        domain_radius_m=args.domain_radius_m,
-        n_cell_r=args.n_cell_r,
-        taper_start_m=args.field_taper_r_start_m,
-        taper_end_m=args.field_taper_r_end_m,
-    )
+    # One production geometry, derived from config/rrea_defaults.json.
+    args.domain_radius_m = DOMAIN_RADIUS_M
+    args.n_cell_r = round(DOMAIN_RADIUS_M / CELL_SIZE_M)
+    args.field_taper_r_start_m = TAPER_START_DOMAIN_FRACTION * DOMAIN_RADIUS_M
+    args.field_taper_r_end_m = DOMAIN_RADIUS_M
     # Capture the full domain and crop only while rendering. Pixel counts
     # default to native resolution; the C&D campaign may request thumbnails.
     args.video_r_min_m = 0.0
@@ -2028,7 +1627,8 @@ def parse_args() -> argparse.Namespace:
             )
         args.transport_rng_seed = expected_transport_seed
         require_together(args, "cd_diagnostic_seed_count", "cd_diagnostic_reason")
-        if args.cd_diagnostic_seed_count is not None and args.cd_seed_escalation_200k:
+        if args.cd_diagnostic_seed_count is not None and (
+                args.cd_seed_escalation_200k or args.cd_seed_escalation_reason):
             raise SystemExit(
                 "a reduced-statistics diagnostic cannot also be a 200k escalation"
             )
@@ -2039,8 +1639,6 @@ def parse_args() -> argparse.Namespace:
             if args.cd_seed_escalation_200k
             else CD_INITIAL_SEED_COUNT
         )
-        require_together(
-            args, "cd_seed_escalation_200k", "cd_seed_escalation_reason")
         try:
             args.cd_seed_design = (
                 cd_diagnostic_seed_design(
@@ -2079,9 +1677,7 @@ def parse_args() -> argparse.Namespace:
         # counting experiment. It can be permitted deliberately: at high peak
         # field the population, not physics time, is what exhausts the wall
         # clock, and a run killed before its front clears the top plane yields
-        # no endpoint at all. CIC-conserving stochastic reweighting keeps the
-        # estimate unbiased, but it does add variance, so the realization is labelled and
-        # must not be pooled with resampling-off realizations.
+        # no endpoint at all.
         require_together(
             args, "cd_allow_population_resampling",
             "cd_population_resampling_reason")
@@ -2164,11 +1760,9 @@ def parse_args() -> argparse.Namespace:
             raise SystemExit("set all three positive strict macro ceilings together")
         if args.population_target_electron_macros > 0:
             raise SystemExit("explicit strict macro ceilings require population resampling disabled")
-    if args.checkpoint_prefix is not None and args.checkpoint_interval is None:
-        raise SystemExit("--checkpoint-prefix requires --checkpoint-interval")
     if args.checkpoint_interval is not None and args.checkpoint_prefix is None:
         args.checkpoint_prefix = args.output_dir / "chk"
-    if args.checkpoint_keep is not None and args.checkpoint_keep < 1:
+    if args.checkpoint_keep < 1:
         raise SystemExit("--checkpoint-keep must be >= 1")
     if (
         args.injected_real_electrons is None
@@ -2181,31 +1775,6 @@ def parse_args() -> argparse.Namespace:
         )
     if args.seed_time_window_s < 0.0:
         raise SystemExit("--seed-time-window-s must be non-negative")
-    # Ambient-field radial taper is off unless both radii are given. The fade
-    # must be wide enough to keep its circulation-mandated fringe field safe,
-    # so both radii are explicit per-run choices.
-    if (args.field_taper_r_start_m is not None) != (
-        args.field_taper_r_end_m is not None
-    ):
-        raise SystemExit(
-            "set both --field-taper-r-start-m and --field-taper-r-end-m, "
-            "or neither"
-        )
-    # A negative taper radius is a hard error, not a silent "taper disabled";
-    # finite_float has already rejected NaN/Inf.
-    if args.field_taper_r_start_m is not None:
-        if not (
-            0.0
-            <= args.field_taper_r_start_m
-            < args.field_taper_r_end_m
-            <= args.domain_radius_m
-        ):
-            raise SystemExit(
-                "field taper requires 0 <= r_start < r_end <= domain radius "
-                f"(got {args.field_taper_r_start_m} m, "
-                f"{args.field_taper_r_end_m} m, "
-                f"domain {args.domain_radius_m} m)"
-            )
     if args.stop_time_s <= 0.0 or args.dt_s <= 0.0 or args.video_frame_interval_s <= 0.0:
         raise SystemExit("stop time, dt and video frame interval must be positive")
     if args.video_capture_final_time_s is not None and not (
@@ -2214,8 +1783,6 @@ def parse_args() -> argparse.Namespace:
         raise SystemExit(
             "--video-capture-final-time-s must be positive and no later than --stop-time-s"
         )
-    if args.ion_drift_cfl <= 0.0 or args.ion_drift_cfl > 1.0:
-        raise SystemExit("--ion-drift-cfl must be in (0, 1]")
     if args.electron_closure_table is None:
         raise SystemExit(
             "--electron-closure-table is required for the en_table closure"
@@ -2228,21 +1795,12 @@ def parse_args() -> argparse.Namespace:
         and args.population_split_min_weight < 0.0
     ):
         raise SystemExit("--population-split-min-weight must be non-negative")
-    # Every knob whose only constraint is "> 0", checked here because each one
-    # may still be filled in from CAPTURE_DEFAULTS or derived above.  The
-    # predicates that are NOT just positivity -- the (0, 1] CFL, the >= 1
-    # checkpoint keep, the >= 0 window and split weight, the taper ordering --
-    # stay written out where they belong.
+    # Every driver knob whose only constraint is "> 0", checked after the
+    # CAPTURE_DEFAULTS fill-in and the derivations above.
     REQUIRED_POSITIVE = (
         "cd_plane_output_interval_s", "ranks", "cpus_per_rank", "max_grid_size",
-        "macro_count",
-        "channel_radius_m", "channel_length_m", "n_cell_r", "n_cell_z",
-        "video_nr", "video_nz", "domain_radius_m",
-        "positive_ion_reduced_mobility_stp_m2_per_vs",
-        "negative_ion_reduced_mobility_stp_m2_per_vs",
-        "ion_mobility_density_ratio_floor", "population_control_interval",
-        "electron_ion_recombination_coefficient_m3_s",
-        "ion_ion_recombination_coefficient_m3_s",
+        "macro_count", "channel_radius_m", "n_cell_z",
+        "video_nr", "video_nz", "population_control_interval",
     )
     # injected_real_electrons is optional-positive because the PARMA source
     # derives it from the flux table (it stays None until schedule write).

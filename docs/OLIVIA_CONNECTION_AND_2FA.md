@@ -1,9 +1,13 @@
 # OLIVIA Connection and 2FA
 
 This guide covers OLIVIA host-key pinning, password + TOTP, and the reusable
-SSH socket. Post-connection commands are in
-`docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md`; sensitive local notes stay in
-`REMOTE_OLIVIA.md`.
+SSH socket on Windows/WSL. On native Linux none of it applies: `olivia.py`
+uses the `olivia` alias of `~/.ssh/config` (its own ControlMaster, 8 h
+persist) and reopens an expired master itself with `bash -ic 'ssh olivia true'`:
+the login needs `~/.bashrc`, which a non-interactive shell does not load.
+`olivia.py` picks
+the route from where it runs (`WHERE`: windows, wsl or linux). Post-connection commands are in
+`docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md`.
 
 No password, TOTP seed, live six-digit code, private key, or
 credential-bearing URL belongs in this file, Git, a source archive, a terminal
@@ -40,10 +44,11 @@ that authenticates *the server to you* and is not one of your login credentials.
 ## Local paths and ignored secret files
 
 ```text
+Linux repo:    /home/david/Desktop/rrea_warpx_amrex (native; no `wsl -e`)
 Windows repo:  C:\Users\david\Desktop\rrea_warpx_amrex
 WSL repo:      /mnt/c/Users/david/Desktop/rrea_warpx_amrex
-SSH socket:    /tmp/codex_olivia_dsarria_mux
-login:         dsarria@olivia.sigma2.no
+SSH socket:    /tmp/codex_olivia_dsarria_mux (Windows/WSL; Linux: ~/.ssh/cm-*)
+login:         dsarria@olivia.sigma2.no (Windows/WSL; Linux: alias `olivia`)
 private state: ~/.local/share/rrea_warpx_amrex/olivia
 ```
 
@@ -56,23 +61,22 @@ authenticator_qr.jpg  alternative authenticator export QR
 known_hosts           out-of-band-verified server key
 ```
 
-Use mode `0700` for the directory and `0600` for the files. The helpers prefer
-these paths. Existing ignored checkout files (`olivia.env`,
-`QR_olivia_ssh.jpg`, `REMOTE_OLIVIA.md`, and
-`.olivia_known_hosts`) remain compatibility inputs, but Windows drvfs mode bits
-are not an access-control boundary. None may be archived or committed.
+Use mode `0700` for the directory and `0600` for the files; the helpers read
+only these paths (or an explicit `OLIVIA_*_FILE`/`OLIVIA_KNOWN_HOSTS`
+override). Windows drvfs mode bits are not an access-control boundary, so none
+lives in the checkout.
 
 ## Authentication components (what the scripts do)
 
-- `scripts/olivia_pin_hostkey.sh` — scans and prints candidate host keys for
+- `scripts/olivia_pin_hostkey.sh`: scans and prints candidate host keys for
   out-of-band comparison; writes the private `known_hosts` only after you
   accept.
-- `scripts/olivia_open_socket.sh` — opens (or reuses) the ControlMaster socket
+- `scripts/olivia_open_socket.sh`: opens (or reuses) the ControlMaster socket
   with `StrictHostKeyChecking=yes` against the pin (no `accept-new`/TOFU
   fallback), password via the askpass, and the TOTP path selected as described
   under "Authentication method at a glance". It verifies a remote round trip
   before declaring the socket usable.
-- `scripts/olivia_askpass.py` — `SSH_ASKPASS` helper: answers the password and
+- `scripts/olivia_askpass.py`: `SSH_ASKPASS` helper: answers the password and
   OATH/OTP prompts from local ignored/private files only, never from a
   command line or transcript. The script is the authority on credential
   precedence, and the opener on how one-shot material is handed over, scrubbed,
@@ -88,7 +92,7 @@ are not an access-control boundary. None may be archived or committed.
 3. Require `StrictHostKeyChecking=yes`; the opener intentionally has no
    `accept-new` fallback.
 4. Open exactly one ControlMaster socket with `scripts/olivia_open_socket.sh`.
-5. No factor — seed, setup key, QR payload, or live code — is ever printed,
+5. No factor (seed, setup key, QR payload, or live code) is ever printed,
    logged, archived, or committed: interactive input stays silent and automated
    codes are computed in memory.
 
@@ -153,7 +157,7 @@ wsl -e env OLIVIA_TOTP_AUTOMATED=1 bash "$project/scripts/olivia_open_socket.sh"
 Authentication runs only when no usable ControlMaster socket exists. Raw
 credential environment variables are scrubbed
 before the daemonized master starts; only the requested askpass answer reaches
-SSH. WSL clock drift breaks TOTP — if login fails, check WSL clock skew vs real UTC
+SSH. WSL clock drift breaks TOTP; if login fails, check WSL clock skew vs real UTC
 (verify with .NET `UtcNow`, not PowerShell 5.1 `Get-Date -UFormat %s`, which is
 off by the timezone offset), the `credentials.env` password, and the 30 s TOTP
 window.

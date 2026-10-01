@@ -1,10 +1,8 @@
 #include "rrea/RreaAmrexAdvance.H"
 
 #include "rrea/RreaConstants.H"
-#include "rrea/RreaFieldGatherStencil.H"
 #include "rrea/RreaSegmentDepositionRZ.H"
 #include "rrea/RreaInteractionTables.H"
-#include "rrea/RreaTransportStorage.H"
 
 #include <AMReX_Array4.H>
 #include <AMReX_MFIter.H>
@@ -35,7 +33,7 @@ struct MaterialContinuityArrayView {
     double const* jr;
     double const* jz;
     amrex::Array4<amrex::Real const> old_charge, new_charge, particles, fluid;
-    amrex::Array4<amrex::Real const> source_e, source_pos, source_neg;
+    amrex::Array4<amrex::Real const> source_e, source_pos;
 
     RREA_HOST_DEVICE MaterialContinuitySample operator()(int i, int j, int k) const noexcept
     {
@@ -45,8 +43,7 @@ struct MaterialContinuityArrayView {
              static_cast<double>(particles(i,j,k)),
              static_cast<double>(fluid(i,j,k)),
              static_cast<double>(source_e(i,j,k)),
-             static_cast<double>(source_pos(i,j,k)),
-             static_cast<double>(source_neg(i,j,k))}, jr, jz);
+             static_cast<double>(source_pos(i,j,k))}, jr, jz);
     }
 };
 
@@ -123,15 +120,13 @@ using FaceFabArray =
 FaceFabArray make_face_fields(
     amrex::BoxArray const& cell_ba,
     amrex::DistributionMapping const& dm,
-    int ncomp, bool transport_workspace = false)
+    int ncomp)
 {
     FaceFabArray fields;
     for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
         amrex::BoxArray face_ba = cell_ba;
         face_ba.surroundingNodes(dir);
-        fields[dir] = transport_workspace
-            ? MakeTransportWorkspaceField(face_ba, dm, ncomp, 0)
-            : std::make_unique<amrex::MultiFab>(face_ba, dm, ncomp, 0);
+        fields[dir] = std::make_unique<amrex::MultiFab>(face_ba, dm, ncomp, 0);
         fields[dir]->setVal(0.0);
     }
     return fields;
@@ -155,7 +150,7 @@ bool table_attachment_selected(LowEnergyFluidConfig const& fluid)
 // derivatives: the mixed face differences commute exactly, so the interior
 // discrete curl seen by MaxwellAdvanceB is round-off zero.  The physical
 // boundary ghosts written by InitializePhi live on the boundary face, hence
-// the half-cell denominator at non-periodic high/low faces.
+// the half-cell denominator at the high/low faces.
 void compatible_gradient_to_faces(
     amrex::MultiFab const& phi,
     amrex::Geometry const& geom,
@@ -163,7 +158,6 @@ void compatible_gradient_to_faces(
 {
     auto const dx = geom.CellSizeArray();
     auto const domain = geom.Domain();
-    bool const periodic_z = geom.isPeriodic(1);
     for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
         auto& face = *faces[dir];
         for (amrex::MFIter mfi(face); mfi.isValid(); ++mfi) {
@@ -186,12 +180,11 @@ void compatible_gradient_to_faces(
                             / spacing;
                     }
                 }
-#if (AMREX_SPACEDIM >= 2)
                 else {
                     int const jlo = domain.smallEnd(1);
                     int const jhi = domain.bigEnd(1);
                     double spacing = dx[1];
-                    if (!periodic_z && (j <= jlo || j > jhi)) {
+                    if (j <= jlo || j > jhi) {
                         spacing = 0.5 * dx[1];
                     }
                     e(i, j, k) = -(
@@ -199,7 +192,6 @@ void compatible_gradient_to_faces(
                         - static_cast<double>(p(i, j - 1, k)))
                         / spacing;
                 }
-#endif
             });
         }
         face.OverrideSync(geom.periodicity());
@@ -237,8 +229,7 @@ void face_to_full_vector(
     int stride,
     GpuVector<double> const& count,
     double* value_out,
-    std::size_t value_size,
-    double const* additive_current = nullptr)
+    std::size_t value_size)
 {
     if (component_weights.size() > 3 || component_weights.size() >
         static_cast<std::size_t>(faces.nComp())) {
@@ -266,20 +257,8 @@ void face_to_full_vector(
     GpuSynchronize();
     GpuFor(GpuModule::Fluid, value_size, [=] RREA_HOST_DEVICE(std::size_t f) {
         if (multiplicity[f] > 0.0) { value_out[f] /= multiplicity[f]; }
-        if (additive_current) value_out[f] += additive_current[f];
     });
 }
-
-struct SplitFaceCurrent {
-    double const* combined;
-    double* radial;
-    double* axial;
-    std::size_t nr, nz;
-    RREA_HOST_DEVICE void operator()(std::size_t f) const noexcept {
-        if (f < nr) radial[f] = combined[f];
-        if (f < nz) axial[f] = combined[nr+f];
-    }
-};
 
 // Write a replicated full-domain face vector back into a face MultiFab.
 void full_vector_to_face(
@@ -302,26 +281,20 @@ void full_vector_to_face(
 }  // namespace
 
 RreaAmrexAdvance::RreaAmrexAdvance(
-    amrex::Vector<RreaAmrexLevelBinding> level_bindings,
+    RreaAmrexLevelBinding level,
     int fluid_n_grow)
-    : m_levels(std::move(level_bindings))
+    : m_level(std::move(level))
 {
     RequireHybridManagedMemory();
-    ValidateLevelBindings();
-    m_fluids.reserve(m_levels.size());
-    m_rho_total.reserve(m_levels.size());
-    for (auto const& level : m_levels) {
-        m_fluids.push_back(std::make_unique<LowEnergyFluidState>(
-            level.box_array, level.distribution_map, fluid_n_grow));
-        m_rho_total.push_back(std::make_unique<amrex::MultiFab>(
-            level.box_array, level.distribution_map, 1, 0));
-        m_rho_total.back()->setVal(0.0);
-        m_face_efield.push_back(make_face_fields(
-            level.box_array, level.distribution_map, 1, true));
-        m_face_number_flux.push_back(make_face_fields(
-            level.box_array, level.distribution_map, 3, true));
-    }
-    auto const& geom = m_levels[0].geom;
+    ValidateLevelBinding();
+    m_fluid = std::make_unique<LowEnergyFluidState>(
+        m_level.box_array, m_level.distribution_map, fluid_n_grow);
+    m_rho_total = std::make_unique<amrex::MultiFab>(
+        m_level.box_array, m_level.distribution_map, 1, 0);
+    m_rho_total->setVal(0.0);
+    m_face_efield = make_face_fields(m_level.box_array, m_level.distribution_map, 1);
+    m_face_number_flux = make_face_fields(m_level.box_array, m_level.distribution_map, 3);
+    auto const& geom = m_level.geom;
     m_maxwell.nr = geom.Domain().length(0);
     m_maxwell.nz = geom.Domain().length(1);
     m_maxwell.dr = geom.CellSize(0);
@@ -331,34 +304,15 @@ RreaAmrexAdvance::RreaAmrexAdvance(
     m_ambient = m_maxwell;
     m_ambient.btheta = {};
     m_er_face_count = face_multiplicity(
-        *m_face_efield[0][0], m_maxwell.nr + 1, m_maxwell.er.size());
+        *m_face_efield[0], m_maxwell.nr + 1, m_maxwell.er.size());
     m_ez_face_count = face_multiplicity(
-        *m_face_efield[0][1], m_maxwell.nr, m_maxwell.ez.size());
+        *m_face_efield[1], m_maxwell.nr, m_maxwell.ez.size());
 }
 
-int RreaAmrexAdvance::FinestLevel() const noexcept
-{
-    return static_cast<int>(m_levels.size()) - 1;
-}
-
-LowEnergyFluidState& RreaAmrexAdvance::Fluid(int lev)
-{
-    return *m_fluids.at(static_cast<std::size_t>(lev));
-}
-
-LowEnergyFluidState const& RreaAmrexAdvance::Fluid(int lev) const
-{
-    return *m_fluids.at(static_cast<std::size_t>(lev));
-}
-
-// The static ambient is reconstructed from its analytic potential rather than
-// checkpointed.  Taking its gradient directly on the Maxwell faces makes the
-// discrete curl identically zero; in particular the production radial taper
-// retains the Er fringe that cancels d(Ez)/dr.
 void RreaAmrexAdvance::InitializeBackgroundState(
     FieldInitializerConfig const& config)
 {
-    auto const& level = m_levels[0];
+    auto const& level = m_level;
     amrex::MultiFab phi(level.box_array, level.distribution_map, 1, 1);
     RreaFieldInitializer::InitializePhi(phi, level.geom, config);
     FaceFabArray faces = make_face_fields(
@@ -419,16 +373,11 @@ void RreaAmrexAdvance::EvaluateClosureFields(
             "en_table fluid models require a loaded electron closure binding");
     }
     auto ensure_fields =
-        [this](amrex::Vector<std::unique_ptr<amrex::MultiFab>>& fields,
-               int ncomp) {
-            if (!fields.empty()) {
-                return;
-            }
-            fields.reserve(m_levels.size());
-            for (auto const& level : m_levels) {
-                fields.push_back(MakeTransportWorkspaceField(
-                    level.box_array, level.distribution_map, ncomp, 1));
-                fields.back()->setVal(0.0);
+        [this](std::unique_ptr<amrex::MultiFab>& field, int ncomp) {
+            if (!field) {
+                field = std::make_unique<amrex::MultiFab>(
+                    m_level.box_array, m_level.distribution_map, ncomp, 1);
+                field->setVal(0.0);
             }
         };
     if (build_mobility) {
@@ -439,23 +388,19 @@ void RreaAmrexAdvance::EvaluateClosureFields(
         ensure_fields(m_nu_att_cell, 1);
     }
     LowEnergyClosureFieldDiagnostics local;
-    for (int lev = 0; lev < static_cast<int>(m_levels.size()); ++lev) {
-        auto const& level = m_levels[lev];
-        auto const& fluid = *m_fluids[lev];
-        BuildElectronClosureCellFields(
-            level.geom,
-            *level.efield_x,
-            *level.efield_z,
-            level.density_ratio,
-            config.fluid.transport_density_ratio,
-            *config.electron_closure,
-            &fluid.LowElectronDensity(),
-            &fluid.LowElectronSourceRate(),
-            build_mobility ? m_mu_e_cell[lev].get() : nullptr,
-            build_attachment ? m_nu_att_cell[lev].get() : nullptr,
-            build_mobility ? m_diffusion_tensor_e_cell[lev].get() : nullptr,
-            local);
-    }
+    BuildElectronClosureCellFields(
+        m_level.geom,
+        *m_level.efield_x,
+        *m_level.efield_z,
+        m_level.density_ratio,
+        config.fluid.transport_density_ratio,
+        *config.electron_closure,
+        &m_fluid->LowElectronDensity(),
+        &m_fluid->LowElectronSourceRate(),
+        build_mobility ? m_mu_e_cell.get() : nullptr,
+        build_attachment ? m_nu_att_cell.get() : nullptr,
+        build_mobility ? m_diffusion_tensor_e_cell.get() : nullptr,
+        local);
     // Collective gate: every rank reaches this reduction in lockstep (the
     // evaluation points are structural, not data-dependent), so an
     // above-range or invalid state aborts globally before any commit.
@@ -590,13 +535,13 @@ void RreaAmrexAdvance::BindKineticCurrent(
 void RreaAmrexAdvance::PrimeMaxwellContinuityReference()
 {
     if (!m_maxwell_rho_previous) {
-        auto const& level = m_levels[0];
+        auto const& level = m_level;
         m_maxwell_rho_previous = std::make_unique<amrex::MultiFab>(
             level.box_array, level.distribution_map, 1, 0);
     }
     AssembleTotalCharge();
     amrex::MultiFab::Copy(
-        *m_maxwell_rho_previous, *m_rho_total[0], 0, 0, 1, 0);
+        *m_maxwell_rho_previous, *m_rho_total, 0, 0, 1, 0);
     m_maxwell_continuity_primed = true;
 }
 
@@ -606,7 +551,7 @@ void RreaAmrexAdvance::PrimeMaxwellContinuityReference()
 // face field re-interpolated from checkpointed cell averages, owns the state.
 void RreaAmrexAdvance::CommitMaxwellTotalField()
 {
-    auto const& level = m_levels[0];
+    auto const& level = m_level;
     auto& total_r = m_total_er;
     auto& total_z = m_total_ez;
     total_r.resize(m_maxwell.er.size());
@@ -617,8 +562,8 @@ void RreaAmrexAdvance::CommitMaxwellTotalField()
     auto* const ez = total_z.data();
     GpuAdd(GpuModule::Fluid, field.er, ambient.er, er, total_r.size());
     GpuAdd(GpuModule::Fluid, field.ez, ambient.ez, ez, total_z.size());
-    full_vector_to_face(total_r, field.nr + 1, *m_face_efield[0][0]);
-    full_vector_to_face(total_z, field.nr, *m_face_efield[0][1]);
+    full_vector_to_face(total_r, field.nr + 1, *m_face_efield[0]);
+    full_vector_to_face(total_z, field.nr, *m_face_efield[1]);
 
     for (amrex::MFIter mfi(*level.efield_x); mfi.isValid(); ++mfi) {
         auto const ex = level.efield_x->array(mfi);
@@ -631,36 +576,14 @@ void RreaAmrexAdvance::CommitMaxwellTotalField()
 
 RreaKineticFieldView RreaAmrexAdvance::KineticFieldView() const noexcept
 {
-    auto const& geom=m_levels[0].geom;
+    auto const& geom=m_level.geom;
     auto const& domain=geom.Domain();
     return {m_maxwell.view(), m_ambient.view(), geom.ProbLo(0), geom.ProbLo(1),
-        {domain.smallEnd(0),domain.smallEnd(1)}, {domain.bigEnd(0),domain.bigEnd(1)},
-        geom.isPeriodic(1)};
+        {domain.smallEnd(0),domain.smallEnd(1)}, {domain.bigEnd(0),domain.bigEnd(1)}};
 }
 
-double RreaAmrexAdvance::MaxwellBthetaAt(double r_m,double z_m) const noexcept
-{
-    return KineticFieldView().MaxwellBthetaAt(r_m,z_m);
-}
-void RreaAmrexAdvance::GatherTotalFieldRZ(double r_m,double z_m,
-    double& er,double& ez,double& btheta) const noexcept
-{
-    KineticFieldView().Gather(r_m,z_m,er,ez,btheta);
-}
-
-
-// ---------------------------------------------------------------------------
-// Governing update per step (SI, axisymmetric m=0, TM triplet Er/Ez/Btheta):
-//     d(E_scattered)/dt = c^2 curl B - J_total / eps0
-//     d(Btheta)/dt      = -(curl E)_theta
-// with the static ambient profile E_amb carried separately (its sources are
-// the thundercloud, quasi-static on our record).  Conduction enters through
-// J_total = J_fluid + J_kinetic where J_fluid is the fluid's OWN committed
-// donor-upwind face current (which responded to E_total), so there is no
-// sigma term to double count, and fluid continuity and the field equation
-// share one identical current. Each adaptive material substep is certified
-// against the configured conductive, diffusive and reaction guards below.
-// ---------------------------------------------------------------------------
+// Each adaptive material substep is certified against the configured
+// conductive, diffusive and reaction guards below (physics: header).
 void RreaAmrexAdvance::AdvanceOneStep(
     double dt_s,
     RreaAmrexAdvanceConfig const& config)
@@ -721,26 +644,29 @@ void RreaAmrexAdvance::AdvanceOneStep(
     // substeps. The outer-step source rates remain intact through the
     // continuity gate, so their known time integral is distributed uniformly
     // and their gross accumulation scale remains available to that gate.
-    auto& fluid = *m_fluids[0];
-    auto const& level = m_levels[0];
+    auto& fluid = *m_fluid;
+    auto const& level = m_level;
     // A tiny non-mutating face build measures the current stiffness.  Choose
     // enough shared fluid/Maxwell steps to meet all configured accuracy
     // targets; the realized transport and reaction builds enforce guards.
+    fluid.ComputeConductivity(
+        config.fluid, level.density_ratio,
+        mobility_table ? m_mu_e_cell.get() : nullptr);
     fluid.PrepareExplicitCarrierTransport(
         level.geom, config.fluid, level.density_ratio);
     double constexpr probe_fraction = 1.0e-6;
     auto const probe = fluid.BuildExplicitFaceTransport(
         dt_s * probe_fraction, level.geom,
-        amrex::GetArrOfConstPtrs(m_face_efield[0]), config.fluid,
-        amrex::GetArrOfPtrs(m_face_number_flux[0]),
-        mobility_table ? m_mu_e_cell[0].get() : nullptr,
-        mobility_table ? m_diffusion_tensor_e_cell[0].get() : nullptr);
+        amrex::GetArrOfConstPtrs(m_face_efield), config.fluid,
+        amrex::GetArrOfPtrs(m_face_number_flux),
+        mobility_table ? m_mu_e_cell.get() : nullptr,
+        mobility_table ? m_diffusion_tensor_e_cell.get() : nullptr);
     double const full_conduction = dt_s
         * probe.max_face_conductivity_siemens_per_m / eps0;
     double const full_diffusion =
         probe.max_explicit_diffusion_number / probe_fraction;
     double const full_reaction = dt_s * fluid.MaxReactionFrequency(
-        config.fluid, attachment_table ? m_nu_att_cell[0].get() : nullptr);
+        config.fluid, attachment_table ? m_nu_att_cell.get() : nullptr);
     if (!std::isfinite(full_conduction) || !std::isfinite(full_diffusion)
         || !std::isfinite(full_reaction)) {
         throw std::runtime_error("fluid/Maxwell coupling stiffness is non-finite");
@@ -767,6 +693,10 @@ void RreaAmrexAdvance::AdvanceOneStep(
     double const coupling_dt_s = dt_s / static_cast<double>(coupling_substeps);
     m_jr_average.resize(m_maxwell.er.size());
     m_jz_average.resize(m_maxwell.ez.size());
+    m_jz_fluid_average.resize(m_maxwell.ez.size());
+    GpuFill(GpuModule::Fluid, m_jr_average.data(), m_jr_average.size(), 0.0);
+    GpuFill(GpuModule::Fluid, m_jz_average.data(), m_jz_average.size(), 0.0);
+    GpuFill(GpuModule::Fluid, m_jz_fluid_average.data(), m_jz_fluid_average.size(), 0.0);
     double const energy_before = MaxwellFieldEnergy(m_maxwell, &m_ambient);
     double const b_restagger_dt = 0.5 * (dt_s - coupling_dt_s);
     MaxwellAdvanceB(m_maxwell, b_restagger_dt);
@@ -774,7 +704,7 @@ void RreaAmrexAdvance::AdvanceOneStep(
         double const reaction_number = coupling_dt_s
             * fluid.MaxReactionFrequency(
                 config.fluid,
-                attachment_table ? m_nu_att_cell[0].get() : nullptr);
+                attachment_table ? m_nu_att_cell.get() : nullptr);
         m_last_diagnostics.fluid_max_reaction_number = std::max(
             m_last_diagnostics.fluid_max_reaction_number, reaction_number);
         if (reaction_number > config.material_reaction_guard) {
@@ -784,8 +714,8 @@ void RreaAmrexAdvance::AdvanceOneStep(
                 + std::to_string(config.material_reaction_guard));
         }
         fluid.UpdateFromIonizationSource(
-            0.5 * coupling_dt_s, config.fluid,
-            attachment_table ? m_nu_att_cell[0].get() : nullptr,
+            0.5 * coupling_dt_s, config.fluid, level.density_ratio,
+            attachment_table ? m_nu_att_cell.get() : nullptr,
             clear_sources);
         m_last_diagnostics.max_normalized_reaction_charge_residual = std::max(
             m_last_diagnostics.max_normalized_reaction_charge_residual,
@@ -793,17 +723,21 @@ void RreaAmrexAdvance::AdvanceOneStep(
     };
     for (int substep = 0; substep < coupling_substeps; ++substep) {
         advance_half_reaction(false);
+        fluid.ComputeConductivity(
+            config.fluid, level.density_ratio,
+            mobility_table ? m_mu_e_cell.get() : nullptr);
         fluid.PrepareExplicitCarrierTransport(
             level.geom, config.fluid, level.density_ratio);
         auto const face_transport = fluid.BuildExplicitFaceTransport(
             coupling_dt_s, level.geom,
-            amrex::GetArrOfConstPtrs(m_face_efield[0]), config.fluid,
-            amrex::GetArrOfPtrs(m_face_number_flux[0]),
-            mobility_table ? m_mu_e_cell[0].get() : nullptr,
-            mobility_table ? m_diffusion_tensor_e_cell[0].get() : nullptr);
+            amrex::GetArrOfConstPtrs(m_face_efield), config.fluid,
+            amrex::GetArrOfPtrs(m_face_number_flux),
+            mobility_table ? m_mu_e_cell.get() : nullptr,
+            mobility_table ? m_diffusion_tensor_e_cell.get() : nullptr);
         amrex::Real max_dt_sigma_over_eps0 = static_cast<amrex::Real>(
             coupling_dt_s
             * face_transport.max_face_conductivity_siemens_per_m / eps0);
+        amrex::ParallelDescriptor::ReduceRealMax(max_dt_sigma_over_eps0);
         m_last_diagnostics.maxwell_max_dt_sigma_face_over_eps0 = std::max(
             m_last_diagnostics.maxwell_max_dt_sigma_face_over_eps0,
             static_cast<double>(max_dt_sigma_over_eps0));
@@ -827,18 +761,22 @@ void RreaAmrexAdvance::AdvanceOneStep(
         }
         fluid.ApplyExplicitCarrierTransport(
             coupling_dt_s, level.geom,
-            amrex::GetArrOfPtrs(m_face_number_flux[0]), config.fluid,
-            level.density_ratio, config.collect_ion_drift_center_diagnostics);
+            amrex::GetArrOfPtrs(m_face_number_flux), config.fluid,
+            level.density_ratio);
 
         AssembleTotalFaceCurrent();
         auto* const jr_average = m_jr_average.data();
         auto* const jz_average = m_jz_average.data();
+        auto* const jz_fluid_average = m_jz_fluid_average.data();
         auto const* const jr_total = m_jr_total.data();
         auto const* const jz_total = m_jz_total.data();
-        auto const nr = m_jr_total.size(), nz = m_jz_total.size();
-        GpuFor(GpuModule::Fluid, std::max(nr,nz), [=] RREA_HOST_DEVICE(std::size_t f) {
-            if (f < nr) jr_average[f] = (substep == 0 ? 0.0 : jr_average[f]) + jr_total[f]/coupling_substeps;
-            if (f < nz) jz_average[f] = (substep == 0 ? 0.0 : jz_average[f]) + jz_total[f]/coupling_substeps;
+        auto const* const jz_fluid = m_jz_fluid.data();
+        GpuFor(GpuModule::Fluid, m_jr_total.size(), [=] RREA_HOST_DEVICE(std::size_t f) {
+            jr_average[f] += jr_total[f] / coupling_substeps;
+        });
+        GpuFor(GpuModule::Fluid, m_jz_total.size(), [=] RREA_HOST_DEVICE(std::size_t f) {
+            jz_average[f] += jz_total[f] / coupling_substeps;
+            jz_fluid_average[f] += jz_fluid[f] / coupling_substeps;
         });
         // Leapfrog B -> absorber -> E.  Joule work and the discrete boundary
         // term are bilinear in E, so their mean over E^m and E^{m+1} at the
@@ -849,9 +787,7 @@ void RreaAmrexAdvance::AdvanceOneStep(
         double const joule_before = MaxwellJoulePower(
             m_maxwell, &m_ambient, m_jr_total, m_jz_total,
             &m_last_diagnostics.maxwell_jz_moment_a_m);
-        MaxwellAdvanceE(
-            m_maxwell, coupling_dt_s, nullptr, nullptr,
-            &m_jr_total, &m_jz_total, nullptr, nullptr);
+        MaxwellAdvanceE(m_maxwell, coupling_dt_s, &m_jr_total, &m_jz_total);
         m_last_diagnostics.maxwell_joule_work_j += 0.5 * coupling_dt_s
             * (joule_before
                + MaxwellJoulePower(
@@ -876,11 +812,9 @@ void RreaAmrexAdvance::AdvanceOneStep(
     // count independent of the previous count.
     MaxwellAdvanceB(m_maxwell, -b_restagger_dt, true);
     m_last_diagnostics.maxwell_jz_moment_a_m /= coupling_substeps;
-    // Evolution uses face conductivity; publish cell sigma/tau only for the
-    // end-of-step diagnostics and checkpoint consumers.
     fluid.ComputeConductivity(
         config.fluid, level.density_ratio,
-        mobility_table ? m_mu_e_cell[0].get() : nullptr);
+        mobility_table ? m_mu_e_cell.get() : nullptr);
 
     if (!m_maxwell_continuity_primed || !m_maxwell_rho_previous) {
         throw std::runtime_error(
@@ -890,11 +824,13 @@ void RreaAmrexAdvance::AdvanceOneStep(
     VerifyMaterialContinuity(config, dt_s, m_jr_average, m_jz_average);
     fluid.LowElectronSourceRate().setVal(0.0);
     fluid.PositiveIonSourceRate().setVal(0.0);
-    fluid.DirectNegativeIonSourceRate().setVal(0.0);
-    auto const field_metrics = MaxwellFieldDiagnostics(m_maxwell, &m_ambient);
-    m_last_diagnostics.maxwell_btheta_max_t = field_metrics.max_btheta_t;
-    m_last_diagnostics.maxwell_scattered_energy_j = field_metrics.scattered_energy_j;
-    m_last_diagnostics.maxwell_energy_change_from_ambient_j = field_metrics.relative_energy_j;
+    auto const* const btheta = m_maxwell.btheta.data();
+    m_last_diagnostics.maxwell_btheta_max_t = GpuMax(GpuModule::Fluid, m_maxwell.btheta.size(),
+        [=] RREA_HOST_DEVICE(std::size_t f) { return std::abs(btheta[f]); });
+    m_last_diagnostics.maxwell_scattered_energy_j =
+        MaxwellFieldEnergy(m_maxwell);
+    m_last_diagnostics.maxwell_energy_change_from_ambient_j =
+        MaxwellFieldEnergy(m_maxwell, &m_ambient);
     m_last_diagnostics.maxwell_energy_balance_residual_j =
         m_last_diagnostics.maxwell_energy_change_from_ambient_j - energy_before
         + m_last_diagnostics.maxwell_joule_work_j
@@ -902,7 +838,7 @@ void RreaAmrexAdvance::AdvanceOneStep(
 
     RecordGaussMonitor();
     amrex::MultiFab::Copy(
-        *m_maxwell_rho_previous, *m_rho_total[0], 0, 0, 1, 0);
+        *m_maxwell_rho_previous, *m_rho_total, 0, 0, 1, 0);
     m_kinetic_jr_index = nullptr;
     m_kinetic_jz_index = nullptr;
 }
@@ -916,27 +852,33 @@ void RreaAmrexAdvance::AssembleTotalFaceCurrent()
     // loss of transverse pad support are tested, not only documented.  Normal
     // current on the physical boundary face is retained; no guard current is
     // clamped inward.  Both arms are rank-local, so both directions of both
-    // arms concatenate into ONE Allreduce per substep.
+    // arms, plus a copy of the fluid-only Jz for diagnostics, concatenate
+    // into ONE Allreduce per substep.
     std::size_t const er_faces = m_maxwell.er.size();
     std::size_t const ez_faces = m_maxwell.ez.size();
-    m_current_buffer.resize(er_faces + ez_faces);
+    m_current_buffer.resize(er_faces + 2 * ez_faces);
     face_to_full_vector(
-        *m_face_number_flux[0][0], {qe, -qe, -qe}, m_maxwell.nr + 1,
-        m_er_face_count, m_current_buffer.data(), er_faces, m_jr_kinetic.data());
+        *m_face_number_flux[0], {qe, -qe, -qe}, m_maxwell.nr + 1,
+        m_er_face_count, m_current_buffer.data(), er_faces);
     face_to_full_vector(
-        *m_face_number_flux[0][1], {qe, -qe, -qe}, m_maxwell.nr,
-        m_ez_face_count, m_current_buffer.data() + er_faces, ez_faces, m_jz_kinetic.data());
+        *m_face_number_flux[1], {qe, -qe, -qe}, m_maxwell.nr,
+        m_ez_face_count, m_current_buffer.data() + er_faces, ez_faces);
     auto* const buffer = m_current_buffer.data();
+    GpuCopy(GpuModule::Fluid, buffer + er_faces, buffer + er_faces + ez_faces, ez_faces);
+    auto const* const kinetic_r = m_jr_kinetic.data();
+    auto const* const kinetic_z = m_jz_kinetic.data();
+    GpuAdd(GpuModule::Fluid, buffer, kinetic_r, buffer, er_faces);
+    GpuAdd(GpuModule::Fluid, buffer + er_faces, kinetic_z, buffer + er_faces, ez_faces);
     // Retains the replicated MPI layout. On one rank this is a no-op; a
     // distributed Maxwell layout is a separate multi-GPU scalability task.
     amrex::ParallelDescriptor::ReduceRealSum(
         buffer, static_cast<int>(m_current_buffer.size()));
     m_jr_total.resize(er_faces);
     m_jz_total.resize(ez_faces);
-    auto* const jr = m_jr_total.data();
-    auto* const jz = m_jz_total.data();
-    GpuFor(GpuModule::Fluid, std::max(er_faces, ez_faces),
-        SplitFaceCurrent{buffer, jr, jz, er_faces, ez_faces});
+    m_jz_fluid.resize(ez_faces);
+    GpuCopy(GpuModule::Fluid, buffer, m_jr_total.data(), er_faces);
+    GpuCopy(GpuModule::Fluid, buffer + er_faces, m_jz_total.data(), ez_faces);
+    GpuCopy(GpuModule::Fluid, buffer + er_faces + ez_faces, m_jz_fluid.data(), ez_faces);
 }
 
 void RreaAmrexAdvance::VerifyMaterialContinuity(
@@ -949,15 +891,13 @@ void RreaAmrexAdvance::VerifyMaterialContinuity(
     // captured from the actual bound WarpX particle deposit plus persisted
     // fluid charge.  rho^{n+1} is assembled from those same objects by the
     // caller (AssembleTotalCharge). jr_total/jz_total are the time averages
-    // of the physical face vectors already used by Ampere's law. This therefore
-    // covers survival, birth, kinetic/fluid transfer, annihilation,
-    // resampling, and absorbing escape without using the segment
-    // depositor's synthetic endpoint-rho scratch.
-    auto const& level = m_levels[0];
-    auto& fluid = *m_fluids[0];
+    // of the physical face vectors already used by Ampere's law, not the
+    // segment depositor's synthetic endpoint-rho scratch.
+    auto const& level = m_level;
+    auto& fluid = *m_fluid;
     double const absolute_allowance_e = kMaterialContinuityAbsoluteMacroFraction
         * config.maximum_represented_charge_e;
-    auto const& rho_new = *m_rho_total[0];
+    auto const& rho_new = *m_rho_total;
     auto const& rho_old = *m_maxwell_rho_previous;
     auto const view_for = [&](amrex::MFIter const& mfi) {
         return MaterialContinuityArrayView{
@@ -967,8 +907,7 @@ void RreaAmrexAdvance::VerifyMaterialContinuity(
             level.rho_c_per_m3->const_array(mfi),
             fluid.FluidChargeDensity().const_array(mfi),
             fluid.LowElectronSourceRate().const_array(mfi),
-            fluid.PositiveIonSourceRate().const_array(mfi),
-            fluid.DirectNegativeIonSourceRate().const_array(mfi)};
+            fluid.PositiveIonSourceRate().const_array(mfi)};
     };
     amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpMax, amrex::ReduceOpSum> op;
     amrex::ReduceData<double, double, double> data(op);
@@ -1062,7 +1001,7 @@ void RreaAmrexAdvance::RecordGaussMonitor()
     // rho^{n+1} from the continuity gate.
     double residual_max = 0.0;
     double scale_max = 0.0;
-    auto const& rho = *m_rho_total[0];
+    auto const& rho = *m_rho_total;
     auto const field = std::as_const(m_maxwell).view();
     amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpMax> op;
     amrex::ReduceData<double, double> data(op);
@@ -1122,24 +1061,13 @@ void RreaAmrexAdvance::ValidateEvolutionConfig(
 
 void RreaAmrexAdvance::AssembleTotalCharge()
 {
-    for (int lev = 0; lev < static_cast<int>(m_levels.size()); ++lev) {
-        auto const& level = m_levels[lev];
-        auto const& fluid_rho = m_fluids[lev]->FluidChargeDensity();
-        amrex::MultiFab::Copy(
-            *m_rho_total[lev], *level.rho_c_per_m3, 0, 0, 1, 0);
-        amrex::MultiFab::Add(
-            *m_rho_total[lev], fluid_rho, 0, 0, 1, 0);
-    }
+    amrex::MultiFab::Copy(*m_rho_total, *m_level.rho_c_per_m3, 0, 0, 1, 0);
+    amrex::MultiFab::Add(*m_rho_total, m_fluid->FluidChargeDensity(), 0, 0, 1, 0);
 }
 
-void RreaAmrexAdvance::ValidateLevelBindings() const
+void RreaAmrexAdvance::ValidateLevelBinding() const
 {
-    if (m_levels.size() != 1) {
-        throw std::runtime_error(
-            "RreaAmrexAdvance is single-level: the Maxwell TM state is one "
-            "replicated mesh");
-    }
-    auto const& level = m_levels[0];
+    auto const& level = m_level;
     if (level.rho_c_per_m3 == nullptr
         || level.efield_x == nullptr || level.efield_z == nullptr) {
         throw std::runtime_error("RreaAmrexAdvance level has null field binding");

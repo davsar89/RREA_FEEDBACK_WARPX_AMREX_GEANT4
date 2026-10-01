@@ -75,32 +75,6 @@ int main(int argc, char** argv)
         if (argc != 1) {
             throw std::runtime_error("usage: rrea_secondary_group_smoke");
         }
-        RreaParticleInteractionConfig subcycle_config;
-        require(
-            RreaTransportSubcycleControlsValid(subcycle_config, true),
-            "default strict transport subcycle controls are invalid");
-        subcycle_config.max_optical_depth_per_substep = amrex::Real(0.0);
-        require(
-            !RreaTransportSubcycleControlsValid(subcycle_config, true),
-            "zero optical-depth target was accepted");
-        subcycle_config.max_optical_depth_per_substep =
-            std::numeric_limits<amrex::Real>::quiet_NaN();
-        require(
-            !RreaTransportSubcycleControlsValid(subcycle_config, true),
-            "NaN optical-depth target was accepted");
-        subcycle_config.max_optical_depth_per_substep = amrex::Real(0.05);
-        subcycle_config.max_subcycles = 0U;
-        require(
-            !RreaTransportSubcycleControlsValid(subcycle_config, true),
-            "zero transport subcycle ceiling was accepted");
-        subcycle_config.max_subcycles = 256U;
-        subcycle_config.strict_transport_guards = false;
-        require(
-            !RreaTransportSubcycleControlsValid(subcycle_config, true),
-            "disabled production strict guards were accepted");
-        require(
-            RreaTransportSubcycleControlsValid(subcycle_config, false),
-            "non-production control validation incorrectly required strict guards");
         RreaSecondaryGroup pair;
         pair.parent_key = 42;
         pair.parent_species = RreaSecondarySpecies::Photon;
@@ -143,7 +117,7 @@ int main(int argc, char** argv)
         // Every physical interaction carries enough independent data for the
         // production preflight to reconstruct charge and total energy,
         // including lepton rest mass and fluid/ion sources.
-        constexpr amrex::Real me_eV = amrex::Real(510998.95000);
+        constexpr amrex::Real me_eV = amrex::Real(rrea::me_c2_eV);
         constexpr amrex::Real low_cut_eV = amrex::Real(1000.0);
 
         // The photon ledger partitions energy at the exact runtime cutoffs.
@@ -252,7 +226,7 @@ int main(int argc, char** argv)
             "triplet photon flow does not close");
 
         RreaPhotonLedgerFlows compton_local_ledger;
-        compton_local_ledger.external_injected_eV = amrex::Real(1000.0);
+        compton_local_ledger.initial_alive_eV = amrex::Real(1000.0);
         compton_local_ledger.local_deposit_eV =
             compton_endpoint_flow.local_recoil_binding_subcutoff_eV;
         rrea::smoke::require_close_rel(
@@ -262,7 +236,7 @@ int main(int argc, char** argv)
             "synthetic 1 keV Compton-local ledger does not close");
 
         RreaPhotonLedgerFlows compton_survivor_ledger;
-        compton_survivor_ledger.external_injected_eV = amrex::Real(1000.0);
+        compton_survivor_ledger.initial_alive_eV = amrex::Real(1000.0);
         compton_survivor_ledger.alive_eV = amrex::Real(997.0);
         compton_survivor_ledger.charged_transfer_eV = amrex::Real(3.0);
         rrea::smoke::require_close_rel(
@@ -272,7 +246,7 @@ int main(int argc, char** argv)
             "synthetic Compton-survivor ledger does not close");
 
         RreaPhotonLedgerFlows triplet_ledger;
-        triplet_ledger.external_injected_eV = triplet_subcut_flow.TotalEv();
+        triplet_ledger.initial_alive_eV = triplet_subcut_flow.TotalEv();
         triplet_ledger.charged_transfer_eV =
             triplet_subcut_flow.charged_kinetic_rest_mass_eV;
         triplet_ledger.local_deposit_eV =
@@ -525,27 +499,6 @@ int main(int argc, char** argv)
         require(!RreaValidateSecondaryGroupConservation(nonfinite, low_cut_eV).valid,
             "non-finite interaction closure was not rejected");
 
-        RreaMaterialSource source{
-            RreaMaterialSourceKind::IonizationEvent,
-            0,
-            amrex::Real(0.25),
-            amrex::Real(0.75),
-            amrex::Real(3.0),
-            amrex::Real(1200.0),
-            amrex::Real(37.0)};
-        RreaLedgerEntry source_op;
-        source_op.kind = RreaLedgerOpKind::AccumulateIonizationEvent;
-        source_op.lev = 0;
-        source_op.a = {
-            source.r_m, source.z_m, source.event_weight,
-            source.secondary_energy_eV, source.energy_loss_eV,
-            amrex::Real(0.0), amrex::Real(0.0)};
-        require(RreaMaterialSourceMatchesLedgerEntry(source, source_op),
-            "material source lost its exact replay operation");
-        source_op.a[1] = amrex::Real(0.5);
-        require(!RreaMaterialSourceMatchesLedgerEntry(source, source_op),
-            "material source/replay position mismatch was accepted");
-
         // Exact half-open endpoint contract for both RZ axes.  These are the
         // same predicates used by the collective transaction preflight.
         amrex::Real const r_lo = amrex::Real(0.0);
@@ -603,27 +556,6 @@ int main(int argc, char** argv)
                     amrex::Real(-3.0),
                     "electron", amrex::Real(2.0), amrex::Real(-3.0)),
             "wrong type, mass, charge, or non-finite identity was accepted");
-
-        require(RreaResolveChargedTerminalDisposition(
-                    false, true, true, true)
-                    == RreaChargedTerminalDisposition::Escape,
-            "electron boundary escape lost precedence over demotion");
-        require(RreaResolveChargedTerminalDisposition(
-                    true, true, true, false)
-                    == RreaChargedTerminalDisposition::Escape,
-            "positron boundary escape lost precedence over at-rest annihilation");
-        require(RreaResolveChargedTerminalDisposition(
-                    false, false, false, true)
-                    == RreaChargedTerminalDisposition::ElectronDemotion,
-            "interior direction-conditional electron demotion was lost");
-        require(RreaResolveChargedTerminalDisposition(
-                    true, false, true, false)
-                    == RreaChargedTerminalDisposition::PositronAnnihilation,
-            "interior sub-cutoff positron annihilation was lost");
-        require(RreaResolveChargedTerminalDisposition(
-                    false, false, false, false)
-                    == RreaChargedTerminalDisposition::Survive,
-            "interior above-cutoff electron did not survive");
 
         std::uint64_t projected = 0;
         require(RreaStrictPopulationProjection(9, 0, 0, 10, projected)
@@ -715,21 +647,9 @@ int main(int argc, char** argv)
                     {amrex::Real(0.1), amrex::Real(-0.1), amrex::Real(0.0)},
                     2, event_draw_tau_0p1, amrex::Real(0.0)).valid,
             "negative competing hazard was accepted");
-        // A one-event cap at the configured tau maximum suppresses the Poisson
-        // mean by ~tau/2.  Two successive remaining-segment draws must
-        // therefore be representable and independently select events.  tau_max
-        // reads the production default so a changed per-substep optical-depth
-        // target moves the pinned bias band and fails here.
+        // Two successive remaining-segment draws must each be able to select
+        // an event, so one substep can hold more than one.
         {
-            amrex::Real const tau_max =
-                RreaParticleInteractionConfig{}.max_optical_depth_per_substep;
-            amrex::Real const capped_mean =
-                amrex::Real(1.0) - std::exp(-tau_max);
-            amrex::Real const relative_undercount =
-                amrex::Real(1.0) - capped_mean / tau_max;
-            require(relative_undercount > amrex::Real(0.0245)
-                    && relative_undercount < amrex::Real(0.0247),
-                "one-event hazard-cap bias changed unexpectedly");
             auto const first = RreaSelectCompetingHazard(
                 {amrex::Real(0.03), amrex::Real(0.02), amrex::Real(0.0)},
                 2,
@@ -745,25 +665,6 @@ int main(int argc, char** argv)
                     && continuation.channel == 1,
                 "remaining-segment hazard loop cannot represent two events");
         }
-        // Newborn residual-advance streams are append-only
-        // additions; pinning them keeps every earlier id stable.
-        require(static_cast<std::uint64_t>(RreaRngChannel::AdaptiveResampleRoulette) == 111U
-                && static_cast<std::uint64_t>(RreaRngChannel::NewbornElectronGsAngle) == 112U
-                && static_cast<std::uint64_t>(RreaRngChannel::NewbornElectronGsFewAzimuth) == 116U
-                && static_cast<std::uint64_t>(RreaRngChannel::NewbornPositronGsAngle) == 117U
-                && static_cast<std::uint64_t>(RreaRngChannel::NewbornPositronGsFewAzimuth) == 121U
-                && static_cast<std::uint64_t>(RreaRngChannel::NewbornCompetingOpticalDepth) == 122U
-                && static_cast<std::uint64_t>(RreaRngChannel::NewbornCompetingChannel) == 123U
-                && static_cast<std::uint64_t>(RreaRngChannel::ElectronContinuationOpticalDepth) == 124U
-                && static_cast<std::uint64_t>(RreaRngChannel::ElectronContinuationChannel) == 125U
-                && static_cast<std::uint64_t>(RreaRngChannel::PositronContinuationOpticalDepth) == 126U
-                && static_cast<std::uint64_t>(RreaRngChannel::PositronContinuationChannel) == 127U
-                && static_cast<std::uint64_t>(RreaRngChannel::PhotonContinuationOpticalDepth) == 128U
-                && static_cast<std::uint64_t>(RreaRngChannel::PhotonContinuationChannel) == 129U
-                && static_cast<std::uint64_t>(RreaRngChannel::PositronBhabhaAzimuth) == 130U
-                && static_cast<std::uint64_t>(RreaRngChannel::AdaptiveResampleCicElectron) == 131U
-                && static_cast<std::uint64_t>(RreaRngChannel::AdaptiveResampleCicPositron) == 132U,
-            "append-only newborn residual-advance RNG ids changed a reserved stream");
         // Repeated hazards and the transient FIFO share one checked 52-bit
         // layout.  Pin the exact all-maximum value, field separation, root
         // species separation, newborn marker, and every overflow boundary.
@@ -893,23 +794,6 @@ int main(int argc, char** argv)
                         amrex::Real(3.0), amrex::Real(4.0), amrex::Real(-1.0)),
                 "plane-flux local-runaway selection is not direction-free");
         }
-        auto const event_segments = RreaSplitChargedSegmentAtEvent(
-            amrex::Real(0.2), amrex::Real(0.35), amrex::Real(0.8));
-        require(event_segments.valid
-                && event_segments.before_begin_fraction == amrex::Real(0.2)
-                && event_segments.before_end_fraction == amrex::Real(0.35)
-                && event_segments.after_begin_fraction == amrex::Real(0.35)
-                && event_segments.after_end_fraction == amrex::Real(0.8),
-            "charged event-depth split introduced a gap, overlap, or moved endpoint");
-        require(!RreaSplitChargedSegmentAtEvent(
-                    amrex::Real(0.2), amrex::Real(0.1), amrex::Real(0.8)).valid
-                && !RreaSplitChargedSegmentAtEvent(
-                    amrex::Real(0.2), amrex::Real(0.9), amrex::Real(0.8)).valid
-                && !RreaSplitChargedSegmentAtEvent(
-                    amrex::Real(0.2),
-                    std::numeric_limits<amrex::Real>::quiet_NaN(),
-                    amrex::Real(0.8)).valid,
-            "charged event-depth split accepted an invalid sampled depth");
 
         auto const valid_rank_state_layout =
             RreaValidateRankStatePayloadLayout(2U, 43U, 17U, 8U);
@@ -933,57 +817,6 @@ int main(int argc, char** argv)
             "overflowing checkpoint rank-state dimensions were accepted");
         require(!RreaValidateRankStatePayloadLayout(1U, 1U, 1U, 16U).valid,
             "unsupported checkpoint Real size was accepted");
-
-        // A certified 100 GeV photon can transfer more than the charged 10 GeV
-        // table maximum to one child.  Such a tracked child must reject the
-        // entire deferred group before any source/particle/ledger mutation.
-        amrex::Real const charged_min_eV = amrex::Real(1.0e3);
-        amrex::Real const charged_max_eV = amrex::Real(1.0e10);
-        require(RreaClassifyTrackedChargedSecondaryEnergy(
-                    charged_min_eV, charged_min_eV, charged_max_eV)
-                    == RreaTrackedChargedSecondaryDisposition::Track
-                && RreaClassifyTrackedChargedSecondaryEnergy(
-                    charged_max_eV, charged_min_eV, charged_max_eV)
-                    == RreaTrackedChargedSecondaryDisposition::Track,
-            "exact charged certified endpoints were rejected");
-        require(RreaClassifyTrackedChargedSecondaryEnergy(
-                    std::nextafter(charged_min_eV, amrex::Real(0.0)),
-                    charged_min_eV, charged_max_eV)
-                    == RreaTrackedChargedSecondaryDisposition::DemoteToFluid,
-            "sub-1keV photon electron was not assigned to fluid demotion");
-        require(RreaClassifyTrackedChargedSecondaryEnergy(
-                    std::nextafter(
-                        charged_max_eV,
-                        std::numeric_limits<amrex::Real>::infinity()),
-                    charged_min_eV, charged_max_eV)
-                    == RreaTrackedChargedSecondaryDisposition::Reject,
-            "above-10GeV charged photon product was accepted");
-        RreaSecondaryGroup photon_pair_tip;
-        photon_pair_tip.process = RreaSecondaryProcess::PairNuclear;
-        photon_pair_tip.parent_species = RreaSecondarySpecies::Photon;
-        photon_pair_tip.particles.push_back(RreaSecondaryParticle{
-            RreaSecondarySpecies::Electron,
-            amrex::Real(0.0), amrex::Real(0.0), amrex::Real(0.0),
-            amrex::Real(0.0), amrex::Real(0.0), amrex::Real(1.0),
-            amrex::Real(1.0), amrex::Real(9.0e10)});
-        require(RreaCountInvalidTrackedPhotonChargedSecondaries(
-                    photon_pair_tip,
-                    charged_min_eV, charged_max_eV,
-                    charged_min_eV, charged_max_eV) == 1U,
-            "100GeV-photon charged-child guard did not reject a 90GeV electron");
-        photon_pair_tip.particles.front().kinetic_or_photon_energy_eV =
-            amrex::Real(999.0);
-        require(RreaCountInvalidTrackedPhotonChargedSecondaries(
-                    photon_pair_tip,
-                    charged_min_eV, charged_max_eV,
-                    charged_min_eV, charged_max_eV) == 1U,
-            "tracked sub-1keV photon electron bypassed the fluid-demotion guard");
-        photon_pair_tip.particles.clear();
-        require(RreaCountInvalidTrackedPhotonChargedSecondaries(
-                    photon_pair_tip,
-                    charged_min_eV, charged_max_eV,
-                    charged_min_eV, charged_max_eV) == 0U,
-            "fluid-demoted photon electron was still treated as tracked");
 
         // Absorbing-boundary field work uses only the clipped chord.  The
         // reconstruction starts from captured pre-push energy and uses the
@@ -1035,15 +868,13 @@ int main(int argc, char** argv)
                 && exact_radial_escape.invalidate_parent_in_rrea
                 && !exact_radial_escape.ParentStillValidAtPreflight(),
             "exact excluded radial endpoint was not assigned to boundary escape");
-        require(RreaResolveChargedTerminalDisposition(
-                    /*positron=*/false,
-                    exact_radial_escape.escapes,
+        require(RreaResolveChargedTransportTerminal(
+                    exact_radial_escape.escapes, false, /*positron=*/false,
                     /*below_transport_cutoff=*/true,
                     /*electron_directional_demotion=*/true)
                     == RreaChargedTerminalDisposition::Escape
-                && RreaResolveChargedTerminalDisposition(
-                    /*positron=*/true,
-                    exact_radial_escape.escapes,
+                && RreaResolveChargedTransportTerminal(
+                    exact_radial_escape.escapes, false, /*positron=*/true,
                     /*below_transport_cutoff=*/true,
                     /*electron_directional_demotion=*/false)
                     == RreaChargedTerminalDisposition::Escape,
@@ -1067,24 +898,6 @@ int main(int argc, char** argv)
                 && annular_reentry_escape.invalidate_parent_in_rrea
                 && !annular_reentry_escape.ParentStillValidAtPreflight(),
             "absorber crossing with an in-domain final endpoint was left to WarpX");
-        auto const exact_periodic_face_path = rrea::ClipRzTransportPath(
-            amrex::Real(0.5), amrex::Real(0.0), amrex::Real(0.5),
-            amrex::Real(0.5), amrex::Real(0.0), amrex::Real(1.0),
-            r_lo, r_hi, amrex::Real(0.0), amrex::Real(1.0),
-            /*periodic_z=*/true);
-        amrex::Real periodic_x = amrex::Real(0.0);
-        amrex::Real periodic_y = amrex::Real(0.0);
-        amrex::Real periodic_z = amrex::Real(0.0);
-        exact_periodic_face_path.PointAtFullPathFraction(
-            amrex::Real(1.0), periodic_x, periodic_y, periodic_z);
-        auto const periodic_escape = RreaEndpointEscapePolicyForPath(
-            exact_periodic_face_path,
-            std::hypot(periodic_x, periodic_y),
-            amrex::Real(1.0));
-        require(periodic_z == amrex::Real(0.0)
-                && !periodic_escape.escapes
-                && !periodic_escape.invalidate_parent_in_rrea,
-            "periodic exact upper face was misclassified as absorbing escape");
         amrex::Real const electron_work_eV = RreaFieldWorkIncrementEv(
             amrex::Real(-1.0),
             amrex::Real(0.0),

@@ -21,6 +21,6 @@ Required CSV files:
   requested case value, `E0_peak`.
 - `rrea_threshold_NRLMSISE00_gulf_284kVpm.csv`: the absolute neutral
   mass-density profile versus altitude. The density ratio and the scaled RREA
-  threshold are DERIVED from it against explicit reference densities -- the
+  threshold are DERIVED from it against explicit reference densities; the
   file's own `*_ratio_to_sea_level` and `RREA_Eth_abs_kV_per_m` columns are
   deliberately not read (see `scripts/rrea_profiled_atmosphere.py`).

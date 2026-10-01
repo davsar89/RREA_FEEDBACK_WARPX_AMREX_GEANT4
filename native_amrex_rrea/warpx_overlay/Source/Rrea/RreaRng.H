@@ -15,10 +15,8 @@ struct RreaRngKey {
 };
 
 enum class RreaRngChannel : std::uint64_t {
-    ElectronHardMollerEvent = 21,
     ElectronHardMollerEnergy = 22,
     ElectronHardMollerAzimuth = 23,
-    BremsEvent = 41,
     BremsPhotonEnergy = 42,
     BremsPhotonAngle = 43,
     BremsPhotonAzimuth = 44,
@@ -33,9 +31,6 @@ enum class RreaRngChannel : std::uint64_t {
     PhotoelectricAngle = 60,
     PhotoelectricAzimuth = 65,
     PairInvariant = 66,
-    PairLeptonPolar = 67,
-    PairLeptonAzimuth = 68,
-    PositronBhabhaEvent = 73,
     PositronBhabhaEnergy = 74,
     PositronBremsPhotonEnergy = 76,
     PositronBremsPhotonAngle = 77,
@@ -61,8 +56,6 @@ enum class RreaRngChannel : std::uint64_t {
     ElectronCompetingChannel = 108,
     PositronCompetingOpticalDepth = 109,
     PositronCompetingChannel = 110,
-    // Reserved retired roulette id; CIC-conserving resampling uses 131--132.
-    AdaptiveResampleRoulette = 111,
     // Newborn residual-advance GS elastic streams. The child
     // has no AMReX id until AddNParticles, so these streams are keyed on the
     // original tracked root and the checked 52-bit transient index packed by
@@ -130,10 +123,10 @@ enum class RreaAdaptiveResampleSpecies : std::uint64_t {
 }
 
 // The population controller's action selector, extracted header-inline so
-// the native smoke can pin the hysteresis band (roulette-outcome precedent
-// above): thinning engages strictly above 1.25x target, the split refill
-// strictly below 0.5x target and only when a positive split floor is
-// configured; the band between is a dead zone that prevents thrash.
+// the native smoke can pin the hysteresis band: thinning engages strictly
+// above 1.25x target, the split refill strictly below 0.5x target and only
+// when a positive split floor is configured; the band between is a dead zone
+// that prevents thrash.
 // Deterministic, no RNG.
 enum class RreaResampleAction { None, Thin, Split };
 
@@ -171,19 +164,6 @@ struct RreaSplitOutcome {
 }
 
 
-
-namespace rng_detail {
-
-RREA_HOST_DEVICE inline std::uint64_t splitmix64(std::uint64_t value) noexcept
-{
-    value += 0x9e3779b97f4a7c15ULL;
-    value = (value ^ (value >> 30U)) * 0xbf58476d1ce4e5b9ULL;
-    value = (value ^ (value >> 27U)) * 0x94d049bb133111ebULL;
-    return value ^ (value >> 31U);
-}
-
-}  // namespace
-
 RREA_HOST_DEVICE inline char const* RreaRng::Scheme() noexcept
 {
     return "counter_splitmix64_v1";
@@ -191,12 +171,12 @@ RREA_HOST_DEVICE inline char const* RreaRng::Scheme() noexcept
 
 RREA_HOST_DEVICE inline std::uint64_t RreaRng::Counter(RreaRngKey key) noexcept
 {
-    std::uint64_t state = rng_detail::splitmix64(key.seed);
-    state ^= rng_detail::splitmix64(key.particle_id + 0x100000001b3ULL);
-    state ^= rng_detail::splitmix64(key.step + 0x9e3779b97f4a7c15ULL);
-    state ^= rng_detail::splitmix64(key.interaction_index + 0xbf58476d1ce4e5b9ULL);
-    state ^= rng_detail::splitmix64(key.channel_id + 0x94d049bb133111ebULL);
-    return rng_detail::splitmix64(state);
+    std::uint64_t state = rrea::splitmix64(key.seed);
+    state ^= rrea::splitmix64(key.particle_id + 0x100000001b3ULL);
+    state ^= rrea::splitmix64(key.step + 0x9e3779b97f4a7c15ULL);
+    state ^= rrea::splitmix64(key.interaction_index + 0xbf58476d1ce4e5b9ULL);
+    state ^= rrea::splitmix64(key.channel_id + 0x94d049bb133111ebULL);
+    return rrea::splitmix64(state);
 }
 
 RREA_HOST_DEVICE inline double RreaRng::Uniform01(RreaRngKey key) noexcept

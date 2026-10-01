@@ -52,12 +52,9 @@ rrea_positrons.injection_style = none
 
 rrea.case_id = "actual_continuity_fixture"
 rrea.enable = 1
-rrea.transport_model = rrea_schema6_validation_debug
 rrea.debug_actual_continuity_fixture = 1
 rrea.debug_disable_checkpoint = 1
-rrea.field_model = maxwell_rz_yee_material_coupled
 rrea.low_energy_cutoff_eV = 1000.0
-rrea.photon_cutoff_eV = 50000.0
 rrea.population_ceiling_policy = adaptive_resample_v1
 rrea.population_target_electron_macros = 6
 rrea.population_target_positron_macros = 0

@@ -223,14 +223,13 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
     auto const& geom = warpx.Geom(0);
     auto const domain = geom.Domain();
     auto const plo = geom.ProbLoArray();
-    auto const phi = geom.ProbHiArray();
     auto const dx = geom.CellSizeArray();
     int const rank = amrex::ParallelDescriptor::MyProc();
     int const ranks = amrex::ParallelDescriptor::NProcs();
     PopulationRecordBuilder record;
     for (int d=0;d<2;++d) {
-        record.plo[d]=plo[d];record.phi[d]=phi[d];record.dx[d]=dx[d];
-        record.small[d]=domain.smallEnd(d);record.periodic[d]=geom.isPeriodic(d);
+        record.plo[d]=plo[d];record.dx[d]=dx[d];
+        record.small[d]=domain.smallEnd(d);
     }
     record.rank=rank;
     auto build_plan = [&](std::string const& species_name,
@@ -295,13 +294,9 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
         }
         amrex::Long global_count = static_cast<amrex::Long>(local.size());
         amrex::ParallelDescriptor::ReduceLongSum(global_count);
-        std::size_t const target_count = static_cast<std::size_t>(target);
-        if (target_count > std::numeric_limits<std::size_t>::max()
-                - target_count / 4U) {
-            amrex::Abort("adaptive_resample_v1 target overflows its control band");
-        }
-        result.thinning_due = static_cast<std::size_t>(global_count)
-            > target_count + target_count / 4U;
+        result.thinning_due = RreaAdaptiveResampleAction(
+            static_cast<long>(global_count), static_cast<long>(target), 0.0)
+            == RreaResampleAction::Thin;
         std::sort(owned.begin(), owned.end(), [](auto const& lhs, auto const& rhs) {
             if (lhs.support_r != rhs.support_r) return lhs.support_r < rhs.support_r;
             if (lhs.support_z != rhs.support_z) return lhs.support_z < rhs.support_z;
@@ -383,7 +378,26 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
                     }
                     return lhs.support_z < rhs.support_z;
                 });
+            // Every support gives up the same fraction of its removable
+            // capacity, so the thinning noise follows the population instead
+            // of cutting the supports nearest the axis to their floor first.
+            // The floor division's remainder goes one per support in sorted
+            // order; each support with capacity has room for it.
             amrex::Long remaining = nominal_request;
+            double const share = global_capacity > 0
+                ? static_cast<double>(nominal_request) / static_cast<double>(global_capacity)
+                : 0.0;
+            for (auto& summary : global_summaries) {
+                summary.request = static_cast<std::uint64_t>(
+                    std::floor(share * static_cast<double>(summary.capacity)));
+                remaining -= static_cast<amrex::Long>(summary.request);
+            }
+            for (auto& summary : global_summaries) {
+                if (remaining > 0 && summary.request < summary.capacity) {
+                    ++summary.request;
+                    --remaining;
+                }
+            }
             std::uint64_t summary_count = 0, summary_capacity = 0,
                           summary_floor = 0;
             for (std::size_t i = 0; i < global_summaries.size(); ++i) {
@@ -398,9 +412,6 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
                 summary_count += summary.count;
                 summary_capacity += summary.capacity;
                 summary_floor += summary.floor;
-                summary.request = static_cast<std::uint64_t>(std::min<amrex::Long>(
-                    remaining, static_cast<amrex::Long>(summary.capacity)));
-                remaining -= static_cast<amrex::Long>(summary.request);
                 requests_to_owner[summary.owner_rank].push_back(summary);
             }
             if (summary_count != static_cast<std::uint64_t>(global_count)
@@ -438,7 +449,7 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
         }
         PopulationRandomStream population_rng{m_rng_seed,
             m_population_controller_rng_salt,static_cast<std::uint64_t>(step),rng_species};
-        ExecutePopulationSupportPlans(owned,support_requests,ranks,stream_key,population_rng,
+        ExecutePopulationSupportPlans(owned,support_requests,stream_key,population_rng,
             [&](PopulationPlanResult const& plan,
                 rrea::KineticSpan<rrea::RreaGlobalCicUpdate const> updates) {
                 if(plan.removed>static_cast<std::size_t>(

@@ -73,30 +73,19 @@ public:
         amrex::Real dt_s);
 
     void AccumulateIonizationEvent(
-        int lev,
         amrex::Real r_m,
         amrex::Real z_m,
         amrex::Real event_weight,
-        amrex::Real secondary_energy_eV,
-        amrex::Real energy_loss_eV);
+        amrex::Real secondary_energy_eV);
     void AccumulatePositiveIonSourceOnly(
-        int lev,
-        amrex::Real r_m,
-        amrex::Real z_m,
-        amrex::Real ion_weight,
-        amrex::Real energy_loss_eV);
+        amrex::Real r_m, amrex::Real z_m, amrex::Real ion_weight);
     void AccumulateLowEnergyElectron(
-        int lev,
-        amrex::Real r_m,
-        amrex::Real z_m,
-        amrex::Real electron_weight,
-        amrex::Real energy_loss_eV);
+        amrex::Real r_m, amrex::Real z_m, amrex::Real electron_weight);
     // Replay target for one net-chord segment (signed charge in
     // elementary charges times macro weight; channels are the
-    // kRreaSegmentChannel* bits).  Deposits Jr/Jz plus the endpoint charge
-    // difference into the per-step scratch grid consumed by Maxwell.
+    // kRreaSegmentChannel* bits).  Deposits the segment's Jr/Jz index-space
+    // flux (no rho) into the per-step scratch grid consumed by Maxwell.
     void AccumulateChargedSegment(
-        int lev,
         amrex::Real r0_m,
         amrex::Real z0_m,
         amrex::Real r1_m,
@@ -104,7 +93,6 @@ public:
         amrex::Real charge_e_weight,
         std::uint64_t channels);
     void AccumulateChargedEscape(
-        int lev,
         amrex::Real trajectory_start_r_m,
         amrex::Real trajectory_start_z_m,
         amrex::Real final_microchord_start_r_m,
@@ -116,8 +104,8 @@ public:
         std::uint32_t faces);
 
     // The ONE AddNParticles batch commit (species policy = container name,
-    // ceiling, momentum mapping, counters); the three Create* entry points
-    // are thin adapters over it.
+    // ceiling, momentum mapping, counters); CreateLocalSecondaries is the
+    // species adapter over it.
     void CommitLocalParticleBatch(
         WarpX& warpx,
         std::string const& species_name,
@@ -137,8 +125,9 @@ public:
         int step,
         bool population_ceiling_preflighted);
 
-    void CreateLocalKineticElectrons(
+    void CreateLocalSecondaries(
         WarpX& warpx,
+        RreaSecondarySpecies species,
         std::vector<amrex::Real> const& x_m,
         std::vector<amrex::Real> const& y_m,
         std::vector<amrex::Real> const& z_m,
@@ -146,34 +135,8 @@ public:
         std::vector<amrex::Real> const& uy,
         std::vector<amrex::Real> const& uz,
         std::vector<amrex::Real> const& weight,
-        std::vector<amrex::Real> const& kinetic_energy_eV,
+        std::vector<amrex::Real> const& energy_eV,
         int step = 0,
-        bool population_ceiling_preflighted = false);
-
-    void CreateLocalKineticPositrons(
-        WarpX& warpx,
-        std::vector<amrex::Real> const& x_m,
-        std::vector<amrex::Real> const& y_m,
-        std::vector<amrex::Real> const& z_m,
-        std::vector<amrex::Real> const& ux,
-        std::vector<amrex::Real> const& uy,
-        std::vector<amrex::Real> const& uz,
-        std::vector<amrex::Real> const& weight,
-        std::vector<amrex::Real> const& kinetic_energy_eV,
-        int step = 0,
-        bool population_ceiling_preflighted = false);
-
-    void CreateLocalPhotons(
-        WarpX& warpx,
-        std::vector<amrex::Real> const& x_m,
-        std::vector<amrex::Real> const& y_m,
-        std::vector<amrex::Real> const& z_m,
-        std::vector<amrex::Real> const& ux,
-        std::vector<amrex::Real> const& uy,
-        std::vector<amrex::Real> const& uz,
-        std::vector<amrex::Real> const& weight,
-        std::vector<amrex::Real> const& photon_energy_eV,
-        int step,
         bool population_ceiling_preflighted = false);
 
     void PreflightSecondaryBatch(
@@ -205,12 +168,6 @@ public:
         bool at_rest_or_below_cutoff);
 
     amrex::Real LowEnergyCutoffEv() const noexcept;
-    amrex::Real HardMollerSecondaryThresholdEv() const noexcept
-    {
-        return m_hard_moller_secondary_threshold_eV;
-    }
-    amrex::Real PhotonCutoffEv() const noexcept { return m_photon_cutoff_eV; }
-    RreaInteractionTables const& InteractionTables() const noexcept;
     std::string const& ElectronSpeciesName() const noexcept { return m_seed_species_name; }
     std::string const& PhotonSpeciesName() const noexcept { return m_photon_species_name; }
     std::string const& PositronSpeciesName() const noexcept { return m_positron_species_name; }
@@ -220,17 +177,12 @@ public:
     // multithreaded while OMP_NUM_THREADS=1 keeps every AMReX kernel serial
     // and deterministic; per-chunk replay fixes the side-effect order.
     int TransportOmpThreads() const noexcept { return m_transport_omp_threads; }
-    // Density ratios derived from the absolute profile density.  Each ratio
-    // names the density it is relative to; they differ by 7 percent and are
-    // not interchangeable.
+    // Density ratios derived from the absolute profile density; each names the
+    // density it is relative to.
     amrex::Real TransportReferenceDensityKgM3() const;
-    amrex::Real TransportDensityRatioAtZ(amrex::Real z_m) const;
-    amrex::Real MobilityDensityRatioAtZ(amrex::Real z_m) const;
+    [[nodiscard]] TransportDensityView TransportDensity() const;
+    amrex::Real MobilityDensityRatio(amrex::Real transport_ratio) const;
     amrex::Real ProfileAltitudeMslAtZ(amrex::Real z_m) const noexcept;
-    RreaFieldSample GatherFieldRZ(
-        int lev,
-        amrex::Real r_m,
-        amrex::Real z_m) const;
     [[nodiscard]] bool CdPlaneDiagnosticsEnabled() const noexcept
     {
         return m_cd_plane_flux.Enabled();
@@ -246,13 +198,6 @@ public:
     // a no-fail swap and therefore remains safe after physical replay starts.
     void CommitPreparedCdElectronPlaneCrossings(
         RreaPlaneFluxAccumulator::PreparedUpdate&& prepared) noexcept;
-    // Read-only geometry predicate used to validate every deferred material
-    // source and correlated secondary before the collective population
-    // preflight.  The upper physical faces are excluded.
-    bool SecondaryGroupPositionInDomain(
-        int lev,
-        amrex::Real r_m,
-        amrex::Real z_m) const noexcept;
     void RefreshNativeParticleCounts(WarpX& warpx);
 
     bool BeforeFieldSolve(
@@ -296,21 +241,18 @@ private:
         long target);
     // Validation-only end-to-end Maxwell continuity fixture.  It mutates the
     // actual managed WarpX containers and the real fluid/event/current paths;
-    // production transport rejects the enabling flag before initialization.
+    // the production driver refuses the enabling flag.
     void InjectActualContinuityFixtureParticles(WarpX& warpx, int step);
     void RunActualContinuityFixtureStep(WarpX& warpx, int step);
     void VerifyActualContinuityFixtureAfterAdvance(WarpX& warpx, int step);
     void DepositParticleChargeToRreaGrid(WarpX& warpx);
     void CopyAdaptersToWarpXFields();
-    void AuditLevelLayouts(int lev) const;
     void WriteMeshFields(std::string const& dir) const;
     void WriteRankState(std::string const& dir) const;
     void ReadRankState(std::string const& dir);
-    // Registry values and their fold classes are
-    // emitted by ONE visitor per registry, so the capture order and the fold
-    // table cannot drift apart -- misclassifying a field means mislabelling it
-    // at its single definition site, and the write-time Replicated police in
-    // WriteRankState catches that on every ordinary checkpoint.
+    // Registry values and their fold classes are emitted by ONE visitor per
+    // registry, so the capture order and the fold table cannot drift apart;
+    // a rank-count fold checks that Replicated rows agree across ranks.
     template <typename Visit>
     void VisitRankIntegerState(Visit&& visit) const;
     template <typename Visit>
@@ -327,10 +269,6 @@ private:
     void RestoreRankState(
         std::vector<std::uint64_t> const& integers,
         std::vector<amrex::Real> const& reals);
-    bool EventSourcePositionInDomain(
-        int lev,
-        amrex::Real r_m,
-        amrex::Real z_m) const noexcept;
     void ReadMeshFields(std::string const& dir);
     void WriteMetadata(std::string const& dir) const;
     void ReadMetadata(std::string const& dir);
@@ -362,29 +300,13 @@ private:
     // before the newly injected particles move.
     bool m_maxwell_continuity_reprime_required = true;
     bool m_debug_disable_transport = false;
-    bool m_debug_disable_diagnostics = false;
-    bool m_debug_disable_field_copyback = false;
     bool m_debug_disable_checkpoint = false;
     bool m_debug_actual_continuity_fixture = false;
     bool m_actual_continuity_fixture_injected = false;
-    bool m_actual_continuity_fixture_passed = false;
     int m_actual_continuity_fixture_steps_completed = 0;
-    std::uint64_t m_actual_continuity_fixture_survivors = 0;
-    std::uint64_t m_actual_continuity_fixture_births = 0;
-    std::uint64_t m_actual_continuity_fixture_demotions = 0;
-    std::uint64_t m_actual_continuity_fixture_annihilations = 0;
-    std::uint64_t m_actual_continuity_fixture_native_escapes = 0;
-    std::uint64_t m_actual_continuity_fixture_newborn_escapes = 0;
     amrex::Real m_profile_active_z_min_m = std::numeric_limits<amrex::Real>::quiet_NaN();
     amrex::Real m_profile_active_z_max_m = std::numeric_limits<amrex::Real>::quiet_NaN();
-    amrex::Real m_profile_injection_z_min_m = std::numeric_limits<amrex::Real>::quiet_NaN();
-    amrex::Real m_profile_injection_z_max_m = std::numeric_limits<amrex::Real>::quiet_NaN();
     amrex::Real m_low_energy_cutoff_eV =
-        std::numeric_limits<amrex::Real>::quiet_NaN();
-    // 0 == unset: every table-driven run takes this from the loaded transport configuration.
-    amrex::Real m_hard_moller_secondary_threshold_eV = amrex::Real(0.0);
-    bool m_hard_moller_secondary_threshold_input_set = false;
-    amrex::Real m_photon_cutoff_eV =
         std::numeric_limits<amrex::Real>::quiet_NaN();
     int m_diag_interval = 0;
     // Mesh diagnostics are inode-heavy: -1 follows diag_interval, 0 disables
@@ -404,13 +326,8 @@ private:
     int m_cd_plane_last_observed_step = -1;
     amrex::Real m_cd_plane_last_observed_time_s =
         -std::numeric_limits<amrex::Real>::infinity();
-    std::string m_ion_mobility_model = "absolute";
-    // A REDUCED mobility is defined at Loschmidt number density, i.e. dry air
-    // at 0 C and 1 atm.  That is not the density the transport tables were
-    // generated at (20 C, 1.20479), so the two must never share a ratio.
-    // Derived from n_loschmidt_m3 rather than quoted: 1.29230 kg/m^3.
-    static constexpr amrex::Real kReducedMobilityReferenceDensityKgM3 =
-        amrex::Real(rrea::rho_loschmidt_kg_m3);
+    // Net-chord current grid padding, shared by its sizing and its consumer.
+    static constexpr int kNetChordPadCells = 2;
     std::string m_case_id;
     std::string m_seed_schedule_path;
     std::string m_seed_species_name = "rrea_electrons";
@@ -421,7 +338,6 @@ private:
     // exactly when an en_table_* fluid model is selected.
     std::string m_electron_closure_table_path;
     LowEnergyElectronClosure m_electron_closure;
-    std::string m_transport_model;
     std::string m_output_dir = "rrea_output";
     std::string m_video_diag_output_dir;
     std::string m_video_diag_frame_schedule_path;
@@ -463,7 +379,7 @@ private:
     amrex::Real m_ion_pair_source_z_weighted_m = amrex::Real(0.0);
     std::uint64_t m_rng_seed = 0;
     std::uint64_t m_population_controller_rng_salt = 0;
-    std::string m_rng_scheme = "counter_splitmix64_v1";
+    std::string m_rng_scheme;
     // See TransportOmpThreads().
     int m_transport_omp_threads = 0;
     amrex::Real m_transport_density_ratio = amrex::Real(1.0);
@@ -472,7 +388,6 @@ private:
     amrex::Real m_profile_altitude_msl_at_z0_m = amrex::Real(0.0);
     std::string m_initial_field_mode = "constant";
     // Maxwell TM is the sole RREA field evolution path.
-    std::string m_field_model = "maxwell_rz_yee_material_coupled";
     std::string m_field_profile_path;
     std::string m_density_profile_path;
     RreaAltitudeProfile m_transport_density_profile;
@@ -480,9 +395,9 @@ private:
     long m_max_electron_macros = 0;
     long m_max_photon_macros = 0;
     long m_max_positron_macros = 0;
-    // adaptive_resample_v1 population control (step-boundary unbiased,
-    // per-realization CIC-charge-exact resample; 0 = disabled for that
-    // species).  Strict ceilings above stay as fail-closed backstops.
+    // adaptive_resample_v1 population control (unbiased per-realization
+    // CIC-charge-exact thinning in the secondary transaction plus
+    // step-boundary split refill; 0 = disabled for that species).  Strict ceilings above stay as fail-closed backstops.
     long m_population_target_electron_macros = 0;
     long m_population_target_positron_macros = 0;
     // No native policy default: production runners/decks own this value via
@@ -491,7 +406,7 @@ private:
     amrex::Real m_population_split_min_weight = amrex::Real(0.0);
     // Net-chord current: per-step, rank-local scratch, never
     // checkpointed (rebuilt every step, so no mesh-sidecar or rank-state
-    // epoch).  The grid is padded by two cells beyond the physical domain in
+    // epoch).  The grid is padded by kNetChordPadCells cells beyond the physical domain in
     // +r and both z directions so boundary-adjacent CIC support never clamps
     // (clamping breaks the discrete continuity identity; the axis fold is
     // exact and needs no pad).  rho carries only the escape primitive's
@@ -514,7 +429,6 @@ private:
     std::uint64_t m_resample_thin_rounds = 0;
     amrex::Real m_resample_killed_weight = amrex::Real(0.0);
     amrex::Real m_resample_boost_weight = amrex::Real(0.0);
-    amrex::Real m_resample_orphan_weight = amrex::Real(0.0);
     amrex::Real m_resample_split_weight = amrex::Real(0.0);
     amrex::Real m_resample_killed_energy_eV = amrex::Real(0.0);
     amrex::Real m_resample_boost_energy_eV = amrex::Real(0.0);
@@ -522,13 +436,7 @@ private:
     std::array<amrex::Long, 2> m_resample_geometric_floor{{0, 0}};
     int m_population_control_preapplied_step = -1;
     unsigned m_population_control_preapplied_species = 0;
-    std::uint64_t m_injection_hook_count = 0;
-    std::uint64_t m_before_field_solve_count = 0;
-    std::uint64_t m_field_advance_count = 0;
-    std::uint64_t m_diagnostics_write_count = 0;
     std::uint64_t m_video_frame_write_count = 0;
-    std::uint64_t m_checkpoint_write_count = 0;
-    std::uint64_t m_checkpoint_read_count = 0;
 
     RreaAmrexAdvanceConfig m_advance_config;
     RreaParticleInteractionConfig m_transport_config;
@@ -540,7 +448,7 @@ private:
     // solver, the event sources and the fluid are cell-centred, so the
     // cell-centred adapters are unconditional: the engine deposits, solves and
     // gathers on them and CopyAdaptersToWarpXFields interpolates back.
-    amrex::Vector<rrea::RreaAmrexLevelBinding> m_level_bindings;
+    rrea::RreaAmrexLevelBinding m_level;
     amrex::MultiFab* m_native_er = nullptr;
     amrex::MultiFab* m_native_ez = nullptr;
     std::unique_ptr<amrex::MultiFab> m_rho_adapter;

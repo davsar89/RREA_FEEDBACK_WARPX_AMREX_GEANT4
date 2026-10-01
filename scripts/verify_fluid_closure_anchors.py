@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the active low-energy closure against published dry-air swarm data.
 
-Production reads mobility, tensor diffusion and attachment from the zero--100
+Production reads mobility, tensor diffusion and attachment from the zero--60
 Td hybrid dry-air bundle; this checks the shipped table against cited source
 rows using unit-explicit conversions.
 
@@ -22,6 +22,8 @@ from __future__ import annotations
 import csv
 import math
 from pathlib import Path
+
+from rrea_profiled_atmosphere import N_LOSCHMIDT_M3
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -79,8 +81,8 @@ DE_URQUIJO_DRY_AIR_LONGITUDINAL_DIFFUSION = (
 )
 # Dutton, J. Phys. Chem. Ref. Data 4, 577 (1975), Table 2.19 [docs/papers/1.555525.pdf]:
 # experimental transverse characteristic energy D_T/mu for dry CO2-free air.
-# Units are volts.  The full bracketing source grid is retained so the 30-Td
-# closure endpoint is interpolated, never extrapolated.
+# Units are volts.  The full bracketing source grid is retained so every
+# closure node through 60 Td is interpolated, never extrapolated.
 DUTTON_DRY_AIR_TRANSVERSE_DIFFUSION_TO_MOBILITY = (
     # E/N [Td], D_T/mu [V]
     (0.2980, 0.099), (0.600, 0.146), (0.894, 0.179),
@@ -119,6 +121,10 @@ THERMAL_K3_O2_THIRD_BODY_CM6_S = 2.4e-30
 THERMAL_K3_N2_THIRD_BODY_CM6_S = 8.5e-32
 DRY_AIR_O2_FRACTION = 0.21
 DRY_AIR_N2_FRACTION = 0.79
+# The fluid has no impact-ionization channel; Morrow-Lowke alpha reaches 8% of
+# the two-body attachment at 60 Td (75% at 100 Td), so the table stops there and
+# the engine aborts above it rather than run without ionization.
+CLOSURE_MAX_EN_TD = 60.0
 
 
 def _primary_log_interp(rows: tuple[tuple[float, float], ...], x: float) -> float:
@@ -155,8 +161,8 @@ DE_URQUIJO_DRY_AIR = tuple(
         }
     )
 )
-LOSCHMIDT_CM3 = 2.6868e19
-LOSCHMIDT_M3 = 2.6868e25
+LOSCHMIDT_M3 = N_LOSCHMIDT_M3
+LOSCHMIDT_CM3 = N_LOSCHMIDT_M3 / 1.0e6
 TOWNSEND_V_M2 = 1.0e-21
 
 
@@ -185,17 +191,24 @@ def low_field_drift_m_s(en_td: float) -> float:
 
 
 def low_field_eta_over_n2_cm5(en_td: float, w_m_s: float) -> float:
-    """Dry-air three-body attachment: thermal limit then Appendix-A5 fit."""
+    """Dry-air three-body attachment.  Below 1 Td, the Shimamori-Hatano
+    thermal rates scaled by the Kossyi et al. (Plasma Sources Sci. Technol. 1,
+    207, 1992) electron-temperature dependence, Te from the node's own D_T/mu;
+    the Appendix-A5 power law diverges as E/N -> 0.  From 1 Td the A5 fit
+    (within 10% of the Kossyi form there); 3 Td is de Urquijo."""
     if en_td == 3.0:
         return dict(DE_URQUIJO_DRY_AIR_ATTACHMENT)[3.0] * 1.0e-39
-    if en_td == ZERO_FIELD_PROXY_TD:
-        k3 = DRY_AIR_O2_FRACTION * (
-            DRY_AIR_O2_FRACTION * THERMAL_K3_O2_THIRD_BODY_CM6_S
-            + DRY_AIR_N2_FRACTION * THERMAL_K3_N2_THIRD_BODY_CM6_S
-        )
-        return k3 / (w_m_s * 100.0)
-    return MORROW_LOWKE_ETA3_PREF_CM5 * (en_td * 1.0e-17) ** (
-        MORROW_LOWKE_ETA3_EXPONENT)
+    if en_td >= 1.0:
+        return morrow_lowke_eta3_over_n2_cm5(en_td)
+    tg = 294.0
+    te = max(low_field_diffusion_ref(en_td, 1.0)[1] / 8.617333262e-5, tg)
+    def kossyi(k_thermal: float, power: int, activation_k: float) -> float:
+        return k_thermal * (tg / te) ** power * math.exp(
+            activation_k * (te - tg) / (te * tg))
+    k3 = DRY_AIR_O2_FRACTION * (
+        DRY_AIR_O2_FRACTION * kossyi(THERMAL_K3_O2_THIRD_BODY_CM6_S, 1, 700.0)
+        + DRY_AIR_N2_FRACTION * kossyi(THERMAL_K3_N2_THIRD_BODY_CM6_S, 2, 1500.0))
+    return k3 / (w_m_s * 100.0)
 
 
 def low_field_diffusion_ref(
@@ -222,13 +235,14 @@ def low_field_diffusion_ref(
 
 
 def high_field_nodes_td() -> tuple[float, ...]:
-    """Source-node union for the dry-air 30--100 Td transition."""
+    """Source-node union for the dry-air 30--60 Td transition."""
     return tuple(sorted(
-        {row[0] for row in DE_URQUIJO_DRY_AIR_DRIFT if 30.0 < row[0] <= 100.0}
+        {row[0] for row in DE_URQUIJO_DRY_AIR_DRIFT
+         if 30.0 < row[0] <= CLOSURE_MAX_EN_TD}
         | {row[0] for row in DE_URQUIJO_DRY_AIR_LONGITUDINAL_DIFFUSION
-           if 30.0 < row[0] <= 100.0}
+           if 30.0 < row[0] <= CLOSURE_MAX_EN_TD}
         | {row[0] for row in DUTTON_DRY_AIR_TRANSVERSE_DIFFUSION_TO_MOBILITY
-           if 30.0 < row[0] <= 100.0}
+           if 30.0 < row[0] <= CLOSURE_MAX_EN_TD}
     ))
 
 
@@ -344,6 +358,8 @@ def main() -> int:
 
     def check(en_td: float, column: str, expected: float, source: str) -> None:
         nonlocal checks
+        if en_td > CLOSURE_MAX_EN_TD:
+            return
         checks += 1
         row = rows.get(en_td)
         if row is None:
@@ -389,7 +405,7 @@ def main() -> int:
         )
 
     for en_td, dt_over_mu_v in DUTTON_DRY_AIR_TRANSVERSE_DIFFUSION_TO_MOBILITY:
-        if en_td > 100.0:
+        if en_td > CLOSURE_MAX_EN_TD:
             continue
         row = rows.get(en_td)
         if row is None:
@@ -408,10 +424,10 @@ def main() -> int:
                 f"expected {dt_over_mu_v:.12g}"
             )
 
-    if min(rows) != ZERO_FIELD_PROXY_TD or max(rows) != 100.0:
+    if min(rows) != ZERO_FIELD_PROXY_TD or max(rows) != CLOSURE_MAX_EN_TD:
         failures.append(
             f"closure range is {min(rows):g}--{max(rows):g} Td, "
-            f"expected {ZERO_FIELD_PROXY_TD:g}--100 Td"
+            f"expected {ZERO_FIELD_PROXY_TD:g}--{CLOSURE_MAX_EN_TD:g} Td"
         )
     if float(rows[7.0]["longitudinal_diffusion_ref_m2_per_s"]) <= 0.0:
         failures.append("excluded nonphysical 7 Td diffusion zero was retained")

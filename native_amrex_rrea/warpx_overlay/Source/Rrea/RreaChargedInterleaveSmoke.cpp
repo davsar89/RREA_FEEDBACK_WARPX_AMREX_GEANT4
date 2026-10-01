@@ -7,6 +7,7 @@
 #include "RreaParticleInteraction.H"
 #include "rrea/RreaLorentzPush.H"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
@@ -18,7 +19,6 @@
 
 namespace {
 
-constexpr double kMeC2eV = 510998.95000;  // the engine's own constant
 
 using rrea::smoke::require;
 
@@ -95,45 +95,38 @@ void exercise_cone_direction()
 
 void exercise_moller_cosines()
 {
-    using rrea::warpx::RreaMollerPrimaryCosThetaLab;
-    using rrea::warpx::RreaMollerSecondaryCosThetaLab;
+    using rrea::warpx::RreaMollerCosThetaLab;
 
     // Closed form cos^2 = eps (T + 2m) / (T (eps + 2m)) at spread points.
     for (double t_eV : {2.0e5, 1.0e6, 7.2e6, 5.0e7, 1.0e9}) {
         for (double fraction : {0.05, 0.25, 0.5}) {
             double const eps = fraction * t_eV;
             double const expected = std::sqrt(
-                eps * (t_eV + 2.0 * kMeC2eV) / (t_eV * (eps + 2.0 * kMeC2eV)));
+                eps * (t_eV + 2.0 * rrea::me_c2_eV) / (t_eV * (eps + 2.0 * rrea::me_c2_eV)));
             rrea::smoke::require_close_rel(
-                RreaMollerSecondaryCosThetaLab(t_eV, eps), expected, 1.0e-14,
+                RreaMollerCosThetaLab(t_eV, eps), expected, 1.0e-14,
                 "secondary lab cosine matches the two-body closed form");
         }
     }
 
     // At T = 2 Tcut with an even split, the knock-on must leave the parent
     // axis decisively (closed form: cos = 0.7379...).
-    require(RreaMollerSecondaryCosThetaLab(2.0e5, 1.0e5) < 0.80,
+    require(RreaMollerCosThetaLab(2.0e5, 1.0e5) < 0.80,
         "threshold knock-on must not be field-aligned");
 
     // Limits: a vanishing transfer is perpendicular, a total transfer is
     // forward, and an even split gives equal cosines for both leptons.
-    require(RreaMollerSecondaryCosThetaLab(1.0e6, 1.0e-6) < 1.0e-3,
+    require(RreaMollerCosThetaLab(1.0e6, 1.0e-6) < 1.0e-3,
         "vanishing transfer must leave perpendicular");
-    require(RreaMollerSecondaryCosThetaLab(1.0e6, 1.0e6) == 1.0,
+    require(RreaMollerCosThetaLab(1.0e6, 1.0e6) == 1.0,
         "total transfer must be exactly forward");
-    rrea::smoke::require_close_rel(
-        RreaMollerSecondaryCosThetaLab(1.0e6, 5.0e5),
-        RreaMollerPrimaryCosThetaLab(1.0e6, 5.0e5),
-        1.0e-15,
-        "even split gives symmetric lepton cosines");
-    require(RreaMollerPrimaryCosThetaLab(1.0e6, 1.0e6) == 1.0,
+    require(RreaMollerCosThetaLab(1.0e6, 0.0) == 1.0,
         "fully-drained parent takes the guard branch exactly");
 }
 
 void exercise_moller_lab_directions()
 {
-    using rrea::warpx::RreaMollerPrimaryCosThetaLab;
-    using rrea::warpx::RreaMollerSecondaryCosThetaLab;
+    using rrea::warpx::RreaMollerCosThetaLab;
     using rrea::warpx::RreaSampleMollerLabDirections;
 
     double const ix = 0.267261241912424, iy = 0.534522483824849,
@@ -154,12 +147,12 @@ void exercise_moller_lab_directions()
                     "secondary is unit norm");
                 rrea::smoke::require_close_rel(
                     dot(sx, sy, sz, ix, iy, iz),
-                    double(RreaMollerSecondaryCosThetaLab(t_eV, eps)),
+                    double(RreaMollerCosThetaLab(t_eV, eps)),
                     1.0e-14,
                     "secondary sits on its own two-body cone");
                 rrea::smoke::require_close_rel(
                     dot(px, py, pz, ix, iy, iz),
-                    double(RreaMollerPrimaryCosThetaLab(t_eV, eps)),
+                    double(RreaMollerCosThetaLab(t_eV, t_eV - eps)),
                     1.0e-14,
                     "scattered parent sits on its own two-body cone");
                 // Opposite azimuths: the two transverse components must be
@@ -199,7 +192,7 @@ void exercise_photon_recoil_and_rotation()
     require(cx < 0.0 && cz > 0.0,
         "transverse emission recoils the parent the opposite way");
     double const p_initial =
-        std::sqrt(1.0e6 * (1.0e6 + 2.0 * kMeC2eV));
+        std::sqrt(1.0e6 * (1.0e6 + 2.0 * rrea::me_c2_eV));
     rrea::smoke::require_close_rel(
         cx, -2.0e5 / std::sqrt(2.0e5 * 2.0e5 + p_initial * p_initial),
         1.0e-14, "recoil deflection follows exact momentum subtraction");
@@ -219,50 +212,39 @@ void exercise_ion_pair_partition()
 {
     using rrea::warpx::RreaPartitionContinuousIonPairs;
 
-    struct Interval {
-        amrex::Real begin_fraction, end_fraction, density_ratio;
-    };
-    Interval const intervals[] = {
-        {0.0, 0.4, 1.0},   // clamped to [0.25, 0.4] by the segment
-        {0.4, 1.0, 0.5},   // clamped to [0.4, 0.85]
-        {0.9, 0.95, 2.0},  // outside the segment once clamped: must be skipped
-    };
-    amrex::Real const stopping_stp = amrex::Real(1.0e5);
-    double emitted_fraction[2] = {0.0, 0.0};
-    double emitted_weight[2] = {0.0, 0.0};
+    // The whole collision share of the segment's in-domain part, dE_col/W_air
+    // at weight 100, lands at the midpoint of [0.25, 0.85] clamped to the span
+    // [0.0, 0.7].
     int emits = 0;
+    double midpoint = 0.0;
+    double weight = 0.0;
     RreaPartitionContinuousIonPairs(
-        intervals, 2.0, 0.25, 0.85, 6.0e4, 7.5e4, 100.0, 34.0, stopping_stp,
+        0.0, 0.7, 0.25, 0.85, 6.0e4, 100.0, 34.0,
         [&](amrex::Real midpoint_fraction, amrex::Real pair_weight) {
-            require(emits < 2, "partition emitted more intervals than overlap");
-            emitted_fraction[emits] = midpoint_fraction;
-            emitted_weight[emits] = pair_weight;
             ++emits;
+            midpoint = midpoint_fraction;
+            weight = pair_weight;
         });
-    require(emits == 2, "partition must emit exactly the overlapping intervals");
-    // Analytic proration: raw losses 2*0.15*1e5 = 3e4 and 2*0.45*5e4 = 4.5e4
-    // against the caller total 7.5e4, scaled onto the clamped segment loss
-    // 6e4, then divided by W_air = 34 eV per pair at weight 100.
-    rrea::smoke::require_close_rel(emitted_fraction[0], 0.325, 1.0e-15, "first interval midpoint");
-    rrea::smoke::require_close_rel(emitted_fraction[1], 0.625, 1.0e-15, "second interval midpoint");
-    rrea::smoke::require_close_rel(emitted_weight[0], 100.0 * 2.4e4 / 34.0, 1.0e-12,
-        "first interval prorated pair weight");
-    rrea::smoke::require_close_rel(emitted_weight[1], 100.0 * 3.6e4 / 34.0, 1.0e-12,
-        "second interval prorated pair weight");
-    rrea::smoke::require_close_rel(
-        (emitted_weight[0] + emitted_weight[1]) * 34.0 / 100.0, 6.0e4, 1.0e-12,
-        "proration must conserve the clamped segment collision loss");
+    require(emits == 1, "partition must emit exactly one ion-pair point");
+    rrea::smoke::require_close_rel(midpoint, 0.475, 1.0e-15, "clamped segment midpoint");
+    rrea::smoke::require_close_rel(weight * 34.0 / 100.0, 6.0e4, 1.0e-12,
+        "ion pairs must carry exactly the segment collision loss");
 
-    // A closed segment emits nothing; a sub-unity W_air divides by the 1.0
-    // floor rather than amplifying the pair weight.
+    // A closed segment or one outside the span emits nothing; a sub-unity
+    // W_air divides by the 1.0 floor rather than amplifying the pair weight.
     RreaPartitionContinuousIonPairs(
-        intervals, 2.0, 0.25, 0.85, 0.0, 7.5e4, 100.0, 34.0, stopping_stp,
+        0.0, 0.7, 0.25, 0.85, 0.0, 100.0, 34.0,
         [&](amrex::Real, amrex::Real) {
             require(false, "zero segment loss must not emit ion pairs");
         });
+    RreaPartitionContinuousIonPairs(
+        0.0, 0.2, 0.25, 0.85, 6.0e4, 100.0, 34.0,
+        [&](amrex::Real, amrex::Real) {
+            require(false, "a segment outside the span must not emit ion pairs");
+        });
     double floored_weight = 0.0;
     RreaPartitionContinuousIonPairs(
-        intervals, 2.0, 0.25, 0.4, 3.0e4, 3.0e4, 100.0, 0.5, stopping_stp,
+        0.0, 0.7, 0.25, 0.4, 3.0e4, 100.0, 0.5,
         [&](amrex::Real, amrex::Real pair_weight) {
             floored_weight = pair_weight;
         });
@@ -272,28 +254,9 @@ void exercise_ion_pair_partition()
 
 void exercise_decision_helpers()
 {
-    using rrea::warpx::RreaChargedChannelRevalidation;
     using rrea::warpx::RreaChargedStopIsEscape;
     using rrea::warpx::RreaChargedTerminalDisposition;
-    using rrea::warpx::RreaClassifyChargedChannelRevalidation;
     using rrea::warpx::RreaResolveChargedTransportTerminal;
-
-    // Revalidation: an open channel proceeds regardless of the frozen state;
-    // drag-closed becomes the explicit null event; closed-at-selection is the
-    // fail-closed abort arm (asserted on the classifier, not a death test).
-    require(RreaClassifyChargedChannelRevalidation(true, true)
-            == RreaChargedChannelRevalidation::Proceed,
-        "open channel must proceed");
-    require(RreaClassifyChargedChannelRevalidation(true, false)
-            == RreaChargedChannelRevalidation::Proceed,
-        "open-at-event must proceed whatever the frozen state");
-    require(RreaClassifyChargedChannelRevalidation(false, true)
-            == RreaChargedChannelRevalidation::NullEvent,
-        "drag-closed channel must become an explicit null event, "
-        "never a silent resample or conversion");
-    require(RreaClassifyChargedChannelRevalidation(false, false)
-            == RreaChargedChannelRevalidation::Invalid,
-        "closed-at-selection must fail closed");
 
     // Stop-vs-escape: a stop exactly AT the clip root of an exiting chord is
     // an escape (the >= boundary), an interior stop on an exiting chord is a
@@ -310,73 +273,28 @@ void exercise_decision_helpers()
     // Terminal composition: an observed exit outranks a recorded stop for
     // BOTH species -- the swapped ordering emits two 511 keV photons and ion
     // pairs in-domain for a particle that already left.
-    require(RreaResolveChargedTransportTerminal(
-                true, true,
-                RreaChargedTerminalDisposition::ElectronDemotion,
-                false, true, true)
+    require(RreaResolveChargedTransportTerminal(true, true, false, true, true)
             == RreaChargedTerminalDisposition::Escape,
         "electron: escape must outrank a recorded mid-chord stop");
-    require(RreaResolveChargedTransportTerminal(
-                true, true,
-                RreaChargedTerminalDisposition::PositronAnnihilation,
-                true, true, false)
+    require(RreaResolveChargedTransportTerminal(true, true, true, true, false)
             == RreaChargedTerminalDisposition::Escape,
         "positron: escape must outrank a recorded mid-chord stop");
-    require(RreaResolveChargedTransportTerminal(
-                false, true,
-                RreaChargedTerminalDisposition::PositronAnnihilation,
-                true, false, false)
+    require(RreaResolveChargedTransportTerminal(false, true, true, false, false)
+            == RreaChargedTerminalDisposition::PositronAnnihilation
+            && RreaResolveChargedTransportTerminal(false, true, false, false, false)
+            == RreaChargedTerminalDisposition::ElectronDemotion,
+        "an in-domain mid-chord stop takes the species stop disposition");
+    require(RreaResolveChargedTransportTerminal(false, false, true, true, false)
             == RreaChargedTerminalDisposition::PositronAnnihilation,
-        "in-domain mid-chord stop takes the species stop disposition");
-    require(RreaResolveChargedTransportTerminal(
-                false, false,
-                RreaChargedTerminalDisposition::ElectronDemotion,
-                true, true, false)
-            == RreaChargedTerminalDisposition::PositronAnnihilation,
-        "neither exit nor stop delegates to the endpoint resolution");
-    require(RreaResolveChargedTransportTerminal(
-                false, false,
-                RreaChargedTerminalDisposition::ElectronDemotion,
-                false, false, false)
+        "a sub-cutoff positron end state annihilates at rest");
+    require(RreaResolveChargedTransportTerminal(false, false, false, false, true)
+            == RreaChargedTerminalDisposition::ElectronDemotion
+            && RreaResolveChargedTransportTerminal(false, false, true, false, true)
+            == RreaChargedTerminalDisposition::Survive,
+        "the nonrunaway gate demotes electrons only");
+    require(RreaResolveChargedTransportTerminal(false, false, false, false, false)
             == RreaChargedTerminalDisposition::Survive,
         "an above-cutoff in-domain electron survives");
-}
-
-void exercise_channel_inverse_length()
-{
-    using rrea::warpx::RreaChannelInverseLength;
-
-    // 4 m at 2 MeV and unit density, scaling as 1/density like a real table.
-    int calls = 0;
-    auto mfp_at = [&calls](double energy_eV, double density_ratio) {
-        ++calls;
-        return 4.0 * (energy_eV / 1.0e6) / density_ratio;
-    };
-
-    rrea::smoke::require_close_rel(
-        RreaChannelInverseLength(true, [&] { return mfp_at(2.0e6, 1.0); }),
-        1.0 / 8.0, 1.0e-14, "open channel inverts the mean free path");
-    rrea::smoke::require_close_rel(
-        RreaChannelInverseLength(true, [&] { return mfp_at(2.0e6, 0.25); }),
-        0.25 / 8.0, 1.0e-14, "inverse length scales with density ratio");
-
-    // The gate is EXACT: a closed channel contributes nothing, so the hazard
-    // inversion can never select it.  A small residual would let it fire.
-    int const before = calls;
-    require(RreaChannelInverseLength(false, [&] { return mfp_at(2.0e6, 1.0); })
-                == 0.0,
-        "closed channel is exactly zero");
-    // ...and it SHORT-CIRCUITS: a closed channel must not query the table at
-    // all, because the channel gate is what keeps the lookup inside the
-    // energy range where that channel is defined.
-    require(calls == before,
-        "closed channel must not evaluate the mean free path");
-
-    // A non-positive mean free path is a table hole, not an infinite rate.
-    require(RreaChannelInverseLength(true, [] { return 0.0; }) == 0.0,
-        "non-positive mean free path yields zero, never a division");
-    require(RreaChannelInverseLength(true, [] { return -1.0; }) == 0.0,
-        "negative mean free path yields zero");
 }
 
 void exercise_charged_field_half_kick()
@@ -461,6 +379,7 @@ struct InterleaveRecorder {
     bool consume_parent_on_event = false;
 
     std::vector<double> frozen_energies;
+    double first_frozen_eV = 0.0;  // 0: freeze the entry energy
     std::vector<double> taus;
     struct Segment { double begin, end, frozen; };
     std::vector<Segment> segments;
@@ -481,10 +400,10 @@ struct InterleaveRecorder {
             amrex::Real(0.0),
             amrex::Real(1.0),
             kinetic_eV,
+            first_frozen_eV > 0.0 ? amrex::Real(first_frozen_eV) : kinetic_eV,
             cutoff_eV,
             /*channel_count=*/2,
             /*max_event_ordinal=*/64,
-            "smoke",
             [&](amrex::Real frozen_eV, amrex::Real begin, amrex::Real end) {
                 frozen_energies.push_back(double(frozen_eV));
                 double const tau = double(end - begin) * double(frozen_eV) / 1.0e6;
@@ -778,6 +697,71 @@ void exercise_substep_interleave()
     }
 }
 
+void exercise_midpoint_freeze()
+{
+    using rrea::warpx::RreaChargedMidpointFreezeEnergy;
+    require(RreaChargedMidpointFreezeEnergy(1.0e6, 4.0e3, 0.0, 1.0e3) == 1.002e6,
+        "without drag the midpoint is the post-kick energy K + W/2");
+    require(RreaChargedMidpointFreezeEnergy(1.0e6, 4.0e3, 4.0e3, 1.0e3) == 1.0e6,
+        "at force balance the midpoint is the entry energy");
+    require(RreaChargedMidpointFreezeEnergy(2.0e3, 0.0, 1.0e4, 1.0e3) == 1.0e3,
+        "the midpoint never falls below the cutoff");
+    // The interleave freezes the first pass at the supplied midpoint and
+    // every later pass at the survivor energy.
+    InterleaveRecorder rec;
+    rec.kinetic_eV = 1.0e6;
+    rec.first_frozen_eV = 9.0e5;
+    rec.cutoff_eV = 1.0e3;
+    rec.open_above_eV = 0.0;
+    rec.draws = {{u_for_tau(0.2), 0.1}, {u_for_tau(10.0), 0.1}};
+    rec.event_losses_eV = {1.0e5};
+    rec.run();
+    require(rec.frozen_energies.size() == 2
+            && rec.frozen_energies[0] == 9.0e5,
+        "the first hazard pass must freeze the midpoint energy");
+    // Survivor: 1e6 - drag to the event (0.5 * 0.2 * 9e5) - the 1e5 event loss.
+    rrea::smoke::require_close_rel(rec.frozen_energies[1], 8.1e5, 1.0e-12,
+        "later passes refreeze at the survivor energy");
+}
+
+// The newborn clock: a particle born at elapsed fraction b is owed exactly
+// the residual 1 - b, and its clock runs linearly through it,
+//     t = min(1, b + (1 - b) (n_done + clamp(f, 0, 1)) / N).
+// b = 0 is the live parent's plain (n_done + f) / N clock.
+void exercise_newborn_clock()
+{
+    using rrea::warpx::RreaNewbornElapsedStepFraction;
+    using rrea::warpx::RreaNewbornResidualFraction;
+    require(RreaNewbornResidualFraction(-0.5) == 1.0
+            && RreaNewbornResidualFraction(1.5) == 0.0,
+        "the residual budget must clamp to [0, 1]");
+    for (double const b : {0.0, 0.25, 0.6, 0.999}) {
+        double const residual = RreaNewbornResidualFraction(b);
+        require(std::abs(residual - (1.0 - b)) <= 1.0e-15,
+            "a newborn is owed exactly the residual 1 - b");
+        for (std::uint64_t const n : {1U, 3U, 16U}) {
+            for (std::uint64_t done = 0; done < n; ++done) {
+                for (double const f : {-0.5, 0.0, 0.3, 1.0, 1.5}) {
+                    double const within = std::min(1.0, std::max(0.0, f));
+                    double const expected = std::min(1.0,
+                        b + (1.0 - b) * (static_cast<double>(done) + within)
+                            / static_cast<double>(n));
+                    require(std::abs(RreaNewbornElapsedStepFraction(
+                                b, residual, done, n, f) - expected) <= 1.0e-15,
+                        "the newborn clock must follow its closed form");
+                }
+            }
+            require(RreaNewbornElapsedStepFraction(b, residual, 0, n, 0.0) == b,
+                "the clock must start at birth");
+            require(std::abs(RreaNewbornElapsedStepFraction(
+                        b, residual, n - 1, n, 1.0) - 1.0) <= 1.0e-15,
+                "the clock must end at the end of the step");
+        }
+    }
+    require(RreaNewbornElapsedStepFraction(0.0, 1.0, 2, 8, 0.5) == 2.5 / 8.0,
+        "a live parent runs the plain (n_done + f) / N clock");
+}
+
 void exercise_exact_charged_boundary_crossings()
 {
     using rrea::ClipRzTransportPath;
@@ -790,7 +774,7 @@ void exercise_exact_charged_boundary_crossings()
     auto path = [](double r0, double z0, double r1, double z1) {
         return ClipRzTransportPath(
             r0, 0.0, z0, r1, 0.0, z1,
-            0.0, 8.0, 0.0, 10.0, false);
+            0.0, 8.0, 0.0, 10.0);
     };
     auto check_crossing = [&path](
         char const* name,
@@ -887,9 +871,10 @@ int main()
         exercise_decision_helpers();
         exercise_event_interleave();
         exercise_substep_interleave();
+        exercise_newborn_clock();
+        exercise_midpoint_freeze();
         exercise_exact_charged_boundary_crossings();
         exercise_poisson_sample();
-        exercise_channel_inverse_length();
         exercise_charged_field_half_kick();
         std::cout << "rrea_charged_interleave_smoke passed\n";
         return 0;

@@ -2,7 +2,8 @@
 
 The 337.1-nm baseline is the Rosado dry-air fluorescence yield, scaled by
 local pressure and temperature.  Xu et al.'s 300--430-nm enhancement is kept
-only as a heuristic scenario inside its published domain (E/N >= 16 Td);
+only as a heuristic scenario inside its published domain (E/N >= 16 Td),
+normalised so it joins the baseline continuously there (f(16 Td) = 1);
 below 16 Td the baseline is used unchanged.  The 777.4-nm estimate remains an
 order-of-magnitude cold-air scenario.
 
@@ -27,6 +28,7 @@ import numpy as np
 
 from rrea_cloud_scattering import (
     OBSERVER_ALTITUDE_M_MSL,
+    OBSERVER_FOV_HALF_DIAGONAL_DEG,
     emission_weighted_altitude,
 )
 from compute_rrea_radio_waveform import (
@@ -34,14 +36,13 @@ from compute_rrea_radio_waveform import (
     as_float,
     boxcar,
     figure_argument_parser,
-    read_csv_rows,
 )
-from rrea_video_contract import dedup_reduced_rows_by_step
-from rrea_profiled_atmosphere import ALTITUDE_AT_Z0_M
+from rrea_video_stream import dedup_reduced_rows_by_step
+from rrea_profiled_atmosphere import ALTITUDE_AT_Z0_M, read_csv_rows
 from rrea_run_support import C, K_BOLTZ
 
 # ---------------------------------------------------------------------------
-# Constants (provenance in the module docstring)
+# Constants
 # Keep numerically identical to rrea::mean_energy_per_ion_pair_air_eV; the
 # native constant owns the physics and this analysis copy only converts units.
 W_AIR_EV = 33.97  # eV per ion pair in dry air, ICRU Report 31 (1979)
@@ -54,17 +55,12 @@ FY337_REF_P_HPA = 800.0
 FY337_REF_T_K = 293.0
 P_PRIME_337_HPA = 15.9  # AIRFLY quenching reference pressure at 293 K
 E_PHOTON_337_J = 5.894e-19  # h*c / 337.1 nm
-# 337.1 nm PHOTON share of the 2P+1N 300-430 nm complex: 1.021 of 4.05 ph/m
-# at 1013 hPa, 20 C (Nagano et al., Astropart. Phys. 22 (2004) 235, Table 2).
-# Turns the 337 nm photon yield into the band total used by the Xu anchor.
-FRACTION_337_OF_300_430 = 0.252
-# Minimum-ionizing dynamic friction force in air at STP.
-DEDX_STP_MEV_PER_M = 0.220
-
 # Xu et al. (2015) section 4.1: total fluorescence photons (300-430 nm,
 # quenched, ground pressure) per runaway electron per meter in steady RREA.
 # Xu's first point is 16 Td; there is deliberately no invented 0-Td anchor.
 XU_EN_TD = np.array([16.0, 46.5, 69.9])
+XU_YIELD_PH_PER_M = np.array([6.2, 10.7, 38.3])
+EN_TD_SOURCE_COLUMN = "en_td_accel_src_weighted_mean"
 
 # 777.4 nm OI multiplet
 SIGMA_777_CM2 = 4.23e-18  # e + O2 -> O(3p5P), 100 eV (Erdman & Zipf 1987)
@@ -87,6 +83,7 @@ def load_reduced(path: Path) -> dict:
     required_source_columns = (
         "ion_pair_source_weight_cumulative",
         "ion_pair_source_z_weighted_m_cumulative",
+        EN_TD_SOURCE_COLUMN,
     )
     missing = [key for key in required_source_columns if key not in ordered[0]]
     if missing:
@@ -113,24 +110,11 @@ def load_reduced(path: Path) -> dict:
         "n_ge1MeV": col("N_kinetic_e_ge_1MeV_real"),
         "energy_loss_eV_cum": col("transport_energy_loss_eV"),
         "photon_absorbed_eV_cum": col("photon_absorbed_energy_eV"),
-        "positron_loss_eV_cum": col("positron_transport_energy_loss_eV"),
         "soft_brems_eV_cum": col("photon_continuous_soft_brems_energy_eV"),
     }
-    # ne_low-weighted |E|/E0_peak: prefer the largest recorded channel radius.
-    # Missing column -> None: the caller must NOT assume an unscreened field.
-    frac_key = None
-    for key in ordered[0]:
-        if key.startswith("profile_active_abs_e_over_e0_peak_ne_low_weighted_r"):
-            radius = float(key.rsplit("_r", 1)[1].rstrip("m"))
-            if frac_key is None or radius > frac_key[1]:
-                frac_key = (key, radius)
-    out["field_fraction"] = col(frac_key[0]) if frac_key else None
-    out["field_fraction_column"] = (
-        frac_key[0] if frac_key
-        else "(missing; field screening unknown, Xu enhancement NOT applied)")
-    # Ambient peak field as the engine recorded it (0/absent -> None).
-    e0 = as_float(ordered[-1], "profile_e0_peak_v_per_m", 0.0)
-    out["e0_peak_v_per_m"] = e0 if e0 > 0.0 else None
+    # The engine's realized E/N (local |E| and density) weighted by the
+    # ion-pair source: the field in which the fluorescing secondaries are born.
+    out["en_td_src"] = col(EN_TD_SOURCE_COLUMN)
     return out
 
 
@@ -167,23 +151,18 @@ def fy337_ph_per_mev(p_hpa: np.ndarray, temp_k: np.ndarray) -> np.ndarray:
     return y0 / (1.0 + p_hpa / p_prime)
 
 
-# Field-free degradation baseline and the 0 Td anchor, derived from the yield
-# model above so a change there cannot silently desynchronize the enhancement.
-XU_FLOOR_PH_PER_M = float(
-    DEDX_STP_MEV_PER_M
-    * fy337_ph_per_mev(np.array([1013.25]), np.array([FY337_REF_T_K]))[0]
-    / FRACTION_337_OF_300_430)
-XU_YIELD_PH_PER_M = np.array([6.2, 10.7, 38.3])
-
-
 def quench_factor_777(n_m3: np.ndarray) -> np.ndarray:
     quench = KQ_N2_777_M3_S * X_N2 * n_m3 + KQ_O2_777_M3_S * X_O2 * n_m3
     return A_777_PER_S / (A_777_PER_S + quench)
 
 
 def enhancement_337(en_td: np.ndarray) -> np.ndarray:
-    """Xu heuristic in its published domain; baseline below 16 Td."""
-    ratio = XU_YIELD_PH_PER_M / XU_FLOOR_PH_PER_M
+    """Xu heuristic in its published domain; baseline below 16 Td.
+
+    Xu's own yield relative to his 16 Td point, where swarm excitation of
+    N2 C3Pi_u adds nothing to the energy-deposition route: the deposition
+    yield (fy337) carries the absolute scale, Xu only the E/N dependence."""
+    ratio = XU_YIELD_PH_PER_M / XU_YIELD_PH_PER_M[0]
     en = np.asarray(en_td, dtype=float)
     result = np.ones_like(en)
     valid = en >= XU_EN_TD[0]
@@ -243,15 +222,10 @@ def optical_series(
     *,
     profile_csv: Path | None = None,
     z0_altitude_m: float | None = None,
-    e0_peak_kv_per_m: float | None = None,
     smooth_us: float = 1.0,
     verbose: bool = True,
 ) -> dict:
     """Compute the 337.1 / 777.4 nm source-rate series for one capture.
-
-    e0_peak_kv_per_m=None (the default) uses the ambient peak field the
-    capture itself recorded (profile_e0_peak_v_per_m in rrea_reduced.csv);
-    an explicit value overrides it (a WARN is printed if they disagree).
 
     Returns the source, atmosphere, yield, and diagnostic series. The video
     renderer imports this function so optical outputs share one implementation.
@@ -317,40 +291,8 @@ def optical_series(
     fy337 = fy337_ph_per_mev(p_hpa, temp_k)
     q777 = quench_factor_777(n_m3)
 
-    # Ambient peak field: explicit argument > capture-recorded value.
-    e0_csv_kv = (reduced["e0_peak_v_per_m"] / 1e3
-                 if reduced["e0_peak_v_per_m"] is not None else None)
-    if e0_peak_kv_per_m is None:
-        if e0_csv_kv is not None:
-            e0_kv = e0_csv_kv
-            e0_origin = "from capture profile_e0_peak_v_per_m"
-        else:
-            raise ValueError(
-                "capture does not record profile_e0_peak_v_per_m; pass "
-                "e0_peak_kv_per_m explicitly instead of inventing a case field"
-            )
-    else:
-        e0_kv = e0_peak_kv_per_m
-        e0_origin = "explicit argument"
-        if e0_csv_kv is not None and abs(e0_kv - e0_csv_kv) > 0.01 * e0_csv_kv:
-            print(f"WARN: explicit E0 = {e0_kv:g} kV/m disagrees with the "
-                  f"capture's recorded {e0_csv_kv:g} kV/m -- E/N and the Xu "
-                  f"enhancement follow the explicit value")
-    if verbose:
-        print(f"ambient peak field E0 = {e0_kv:g} kV/m ({e0_origin})")
-
-    if reduced["field_fraction"] is not None:
-        en_td = e0_kv * 1e3 * reduced["field_fraction"] / n_m3 / 1e-21
-        f_enh = enhancement_337(en_td)
-    else:
-        # No screening diagnostic: do NOT fabricate an unscreened field.
-        print("WARN: no ne_low-weighted field-fraction column in "
-              "rrea_reduced.csv -- field screening unknown, Xu enhancement "
-              "NOT applied (r337_hi = r337_lo)")
-        en_td = np.zeros_like(t)
-        f_enh = np.ones_like(t)
-
-    f_enh_source = "scalar " + reduced["field_fraction_column"]
+    en_td = reduced["en_td_src"]
+    f_enh = enhancement_337(en_td)
 
     r337_lo = dep_mev_s * fy337  # degradation term only
     r337_hi = r337_lo * f_enh  # x Xu field-enhancement estimate (not a bound)
@@ -375,10 +317,6 @@ def optical_series(
         "r777_mid": r777_mid,
         "r777_hi": r777_mid * UNCERTAINTY_FACTOR_777,
         "ev_per_pair": ev_per_pair,
-        "field_fraction_column": reduced["field_fraction_column"],
-        "f_enh_source": f_enh_source,
-        "e0_peak_kv_per_m_used": e0_kv,
-        "e0_origin": e0_origin,
     }
 
 
@@ -405,11 +343,7 @@ def scattered_irradiance(
     source-weighted mean Xu factor, avoiding an unnecessary third Monte Carlo
     run for a deliberately heuristic correction.
     """
-    try:
-        from rrea_cloud_scattering import ALOFT_CLOUD, scattered_flux
-    except ImportError as exc:  # pragma: no cover - environment-dependent
-        print(f"cloud scattering unavailable ({exc}); geometric panel only")
-        return None
+    from rrea_cloud_scattering import ALOFT_CLOUD, scattered_flux
     if cloud_top_m is not None:
         cloud = {**(cloud or {}), "top_m": float(cloud_top_m)}
     t, alt_m = series["t_s"], series["alt_m"]
@@ -420,7 +354,7 @@ def scattered_irradiance(
             ("irr337_lo", series["r337_lo"], "337", E_PHOTON_337_J),
             ("irr777", series["r777_mid"], "777", E_PHOTON_777_J),
         ):
-            t_obs, flux, _ = scattered_flux(
+            t_obs, flux = scattered_flux(
                 t, rate, alt_m, band=band, observer_alt_m=observer_alt_m,
                 n_photons=n_photons, seed=seed, cloud=cloud)
             if arrival_t is None:
@@ -444,7 +378,9 @@ def scattered_irradiance(
         f"{effective_cloud['top_m']/1e3:g} km MSL, "
         f"{effective_cloud['droplet_n_cm3']:g} cm^-3, "
         f"{effective_cloud['droplet_radius_m']*1e6:g} um droplets; "
-        f"observer {observer_alt_m/1e3:g} km MSL; {n_photons:,} histories"
+        f"observer {observer_alt_m/1e3:g} km MSL, photometer "
+        f"{2 * OBSERVER_FOV_HALF_DIAGONAL_DEG:g} deg full diagonal; "
+        f"{n_photons:,} histories"
     )
     if verbose:
         i = int(np.argmax(out["irr337_lo"]))
@@ -505,10 +441,6 @@ def main() -> int:
                              "rrea_threshold_NRLMSISE00_gulf_284kVpm.csv)")
     parser.add_argument("--z0-altitude-m", type=float, default=None,
                         help="MSL altitude of z=0 (default: capture metadata JSON)")
-    parser.add_argument("--e0-peak-kv-per-m", type=float, default=None,
-                        help="ambient peak field (default: the capture's "
-                             "recorded profile_e0_peak_v_per_m; explicit "
-                             "values override it with a WARN on mismatch)")
     parser.add_argument("--observer-altitude-km-msl", type=float,
                         default=OBSERVER_ALTITUDE_M_MSL / 1e3,
                         help="observer MSL altitude for the irradiance panel "
@@ -525,7 +457,6 @@ def main() -> int:
         args.capture_dir,
         profile_csv=args.profile_csv,
         z0_altitude_m=args.z0_altitude_m,
-        e0_peak_kv_per_m=args.e0_peak_kv_per_m,
         smooth_us=args.smooth_us,
     )
     t, dt = series["t_s"], series["dt_s"]
@@ -562,7 +493,7 @@ def main() -> int:
     print(f"emission altitude at peak: {alt_m[i_peak]/1e3:.2f} km MSL, "
           f"P = {p_hpa[i_peak]:.0f} hPa, FY337 = {fy337[i_peak]:.1f} ph/MeV, "
           f"q777 = {q777[i_peak]:.2e}")
-    print(f"E/N (ne_low-weighted, {series['field_fraction_column']}): "
+    print(f"E/N ({EN_TD_SOURCE_COLUMN}): "
           f"{en_td[i_peak]:.1f} Td at peak -> 337 enhancement x{f_enh[i_peak]:.2f}")
     print(f"peak 337.1 nm source rate: {r337_lo[i_peak]:.3e} - {r337_hi[i_peak]:.3e} ph/s "
           f"({r337_lo[i_peak]*E_PHOTON_337_J:.3e} - {r337_hi[i_peak]*E_PHOTON_337_J:.3e} W)")

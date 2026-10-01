@@ -1,6 +1,5 @@
-// Configuration, startup contracts and table/schedule loading for
-// RreaWarpXCoupling: everything that runs before any coupled state is
-// allocated, mutated, or consumes RNG.
+// Configuration, startup contracts, table/schedule loading, InitFromWarpX and
+// checkpoint restore for RreaWarpXCoupling.
 
 #include "RreaWarpXCoupling.H"
 
@@ -46,12 +45,6 @@ using detail::read_binary_file;
 using detail::validate_rrea_external_field_contract;
 
 namespace {
-
-constexpr char kProductionTransportModel[] =
-    "rrea_mc_pic_v6_geant4_10_7_4p04";
-constexpr char kValidationTransportModel[] =
-    "rrea_schema6_validation_debug";
-
 
 bool query_bool(amrex::ParmParse& pp, char const* name, bool value)
 {
@@ -152,26 +145,21 @@ void validate_managed_species_lifecycle(
     std::string injection_style = "none";
     pp.query("injection_style", injection_style);
     injection_style = lower_copy(injection_style);
-    auto queried_bool = [&pp](char const* key, bool default_value = false) {
-        int value = default_value ? 1 : 0;
-        pp.query(key, value);
-        return value != 0;
-    };
-    bool const do_not_push = queried_bool("do_not_push");
-    bool const do_not_gather = queried_bool("do_not_gather");
-    bool const do_not_deposit = queried_bool("do_not_deposit");
+    bool const do_not_push = query_bool(pp, "do_not_push", false);
+    bool const do_not_gather = query_bool(pp, "do_not_gather", false);
+    bool const do_not_deposit = query_bool(pp, "do_not_deposit", false);
     bool const native_process =
         particles.DoFieldIonization() != 0
         || particles.DoQED() != 0
-        || queried_bool("do_classical_radiation_reaction")
-        || queried_bool("do_qed_quantum_sync")
-        || queried_bool("do_qed_breit_wheeler")
-        || queried_bool("do_qed_virtual_photons")
-        || queried_bool("initialize_self_fields");
+        || query_bool(pp, "do_classical_radiation_reaction", false)
+        || query_bool(pp, "do_qed_quantum_sync", false)
+        || query_bool(pp, "do_qed_breit_wheeler", false)
+        || query_bool(pp, "do_qed_virtual_photons", false)
+        || query_bool(pp, "initialize_self_fields", false);
     if (injection_style != "none"
         || particles.doContinuousInjection()
         || particles.do_splitting
-        || queried_bool("do_resampling")
+        || query_bool(pp, "do_resampling", false)
         || do_not_push
         || (charged && (do_not_deposit || do_not_gather
                         || particles.do_not_deposit != 0))
@@ -339,35 +327,19 @@ void validate_rrea_particle_boundary_contract(WarpX const& warpx)
     amrex::ignore_unused(warpx);
     amrex::Abort("RREA schema-6 transport boundary contract requires WarpX RZ");
 #else
-    if (warpx.finestLevel() != 0) {
-        amrex::Abort("RREA schema-6 pre-boundary transport is not certified for AMR levels > 0");
-    }
     auto const& lo = WarpX::particle_boundary_lo;
     auto const& hi = WarpX::particle_boundary_hi;
     bool const axis_none = lo[0] == ParticleBoundaryType::None;
-    amrex::Real const axis_tolerance = amrex::Real(64.0)
-        * std::numeric_limits<amrex::Real>::epsilon()
-        * amrex::max(amrex::Real(1.0), std::abs(warpx.Geom(0).ProbHi(0)));
-    if (std::abs(warpx.Geom(0).ProbLo(0)) > axis_tolerance) {
-        amrex::Abort(
-            "RREA schema-6 RZ coupling requires geometry.prob_lo[0]=0 so "
-            "the low-r field boundary is the physical symmetry axis; annular "
-            "or other nonzero-ProbLo(r) domains are not certified");
-    }
     bool const radial_certified =
         (axis_none || lo[0] == ParticleBoundaryType::Absorbing)
         && hi[0] == ParticleBoundaryType::Absorbing;
     bool const z_absorbing = lo[1] == ParticleBoundaryType::Absorbing
         && hi[1] == ParticleBoundaryType::Absorbing;
-    bool const z_periodic = lo[1] == ParticleBoundaryType::Periodic
-        && hi[1] == ParticleBoundaryType::Periodic;
-    bool const geometry_z_periodic = warpx.Geom(0).isPeriodic(1);
-    if (!radial_certified || (!z_absorbing && !z_periodic)
-        || z_periodic != geometry_z_periodic) {
+    if (!radial_certified || !z_absorbing || warpx.Geom(0).isPeriodic(1)) {
         std::ostringstream message;
         message << "RREA schema-6 transport certifies absorbing radial boundaries "
-                   "(plus None at the r=0 axis) and either paired absorbing or paired "
-                   "periodic axial boundaries; open, reflecting, thermal, mixed, and "
+                   "(plus None at the r=0 axis) and paired absorbing axial "
+                   "boundaries; periodic, open, reflecting, thermal, mixed, and "
                    "other boundary modes are unsupported. "
                    "Configured boundary enum values: rlo=" << static_cast<int>(lo[0])
                 << " rhi=" << static_cast<int>(hi[0])
@@ -391,23 +363,15 @@ void validate_rrea_field_boundary_contract(WarpX const& warpx)
         && hi[0] == FieldBoundaryType::PEC;
     bool const z_pec = lo[1] == FieldBoundaryType::PEC
         && hi[1] == FieldBoundaryType::PEC;
-    bool const z_periodic = lo[1] == FieldBoundaryType::Periodic
-        && hi[1] == FieldBoundaryType::Periodic;
-    bool const geometry_z_periodic = warpx.Geom(0).isPeriodic(1);
-    bool const particle_z_periodic =
-        WarpX::particle_boundary_lo[1] == ParticleBoundaryType::Periodic
-        && WarpX::particle_boundary_hi[1] == ParticleBoundaryType::Periodic;
-    if (!radial_axis_pec || (!z_pec && !z_periodic)
-        || z_periodic != geometry_z_periodic
-        || z_periodic != particle_z_periodic) {
+    if (!radial_axis_pec || !z_pec) {
         std::ostringstream message;
         message
             << "RREA Maxwell TM supports exactly field boundaries "
-               "[rlo=None(axis), rhi=PEC] with either [zlo=PEC, zhi=PEC] "
-               "or paired axial Periodic boundaries. Field, particle, and "
-               "Geometry axial periodicity must agree; PMC, open, PML, "
-               "PEC-insulator, damped, mixed, and other field boundaries are "
-               "unsupported. Configured field enum values: rlo="
+               "[rlo=None(axis), rhi=PEC, zlo=PEC, zhi=PEC] (the RREA "
+               "Maxwell solver applies its own open Silver-Mueller faces); "
+               "periodic, PMC, open, PML, PEC-insulator, damped, mixed, and "
+               "other field boundaries are unsupported. Configured field enum "
+               "values: rlo="
             << static_cast<int>(lo[0])
             << " rhi=" << static_cast<int>(hi[0])
             << " zlo=" << static_cast<int>(lo[1])
@@ -502,8 +466,6 @@ void RreaWarpXCoupling::ReadParameters()
     amrex::ParmParse pp("rrea");
     m_enabled = query_bool(pp, "enable", false);
     m_debug_disable_transport = query_bool(pp, "debug_disable_transport", false);
-    m_debug_disable_diagnostics = query_bool(pp, "debug_disable_diagnostics", false);
-    m_debug_disable_field_copyback = query_bool(pp, "debug_disable_field_copyback", false);
     m_debug_disable_checkpoint = query_bool(pp, "debug_disable_checkpoint", false);
     m_debug_actual_continuity_fixture =
         query_bool(pp, "debug_actual_continuity_fixture", false);
@@ -523,15 +485,9 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query("population_ceiling_policy", m_population_ceiling_policy);
     m_population_ceiling_policy = lower_copy(m_population_ceiling_policy);
     pp.query("low_energy_cutoff_eV", m_low_energy_cutoff_eV);
-    m_hard_moller_secondary_threshold_input_set =
-        pp.query(
-            "hard_moller_secondary_threshold_eV",
-            m_hard_moller_secondary_threshold_eV) > 0;
-    pp.query("photon_cutoff_eV", m_photon_cutoff_eV);
     pp.query("case_id", m_case_id);
     pp.query("seed_schedule_path", m_seed_schedule_path);
     pp.query("seed_species", m_seed_species_name);
-    pp.query("electron_species", m_seed_species_name);
     pp.query("photon_species", m_photon_species_name);
     pp.query("positron_species", m_positron_species_name);
     if (m_enabled) {
@@ -541,7 +497,6 @@ void RreaWarpXCoupling::ReadParameters()
             m_positron_species_name);
     }
     pp.query("interaction_table_config", m_interaction_table_config_path);
-    pp.query("transport_model", m_transport_model);
     pp.query("output_dir", m_output_dir);
     m_video_diag_enable = query_bool(pp, "video_diag_enable", false);
     pp.query("video_diag_output_dir", m_video_diag_output_dir);
@@ -580,17 +535,11 @@ void RreaWarpXCoupling::ReadParameters()
             "rrea.cd_plane_output_interval_s/core_radius_m requires a non-empty "
             "rrea.cd_plane_z_m list");
     }
-    pp.query("ion_mobility_model", m_ion_mobility_model);
-    m_ion_mobility_model = lower_copy(m_ion_mobility_model);
-    if (m_ion_mobility_model.empty()) {
-        m_ion_mobility_model = "absolute";
-    }
-    if (m_ion_mobility_model != "absolute"
-        && m_ion_mobility_model != "reduced_stp_density_scaled") {
-        amrex::Abort(
-            "rrea.ion_mobility_model must be 'absolute' or "
-            "'reduced_stp_density_scaled'");
-    }
+    // Model strings and mobility values are validated by the fluid
+    // (LowEnergyFluidState::ValidateCarrierTransportConfig) where they are used.
+    pp.query("ion_mobility_model", m_advance_config.fluid.ion_mobility_model);
+    m_advance_config.fluid.ion_mobility_model =
+        lower_copy(m_advance_config.fluid.ion_mobility_model);
     pp.query(
         "positive_ion_reduced_mobility_stp_m2_per_vs",
         m_advance_config.fluid.positive_ion_reduced_mobility_stp_m2_per_vs);
@@ -600,7 +549,6 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query(
         "ion_mobility_density_ratio_floor",
         m_advance_config.fluid.ion_mobility_density_ratio_floor);
-    m_advance_config.fluid.ion_mobility_model = m_ion_mobility_model;
     pp.query("diag_interval", m_diag_interval);
     pp.query("mesh_diag_interval", m_mesh_diag_interval);
     pp.query("max_electron_macros", m_max_electron_macros);
@@ -617,10 +565,8 @@ void RreaWarpXCoupling::ReadParameters()
             "'adaptive_resample_v1'");
     }
     if (m_population_ceiling_policy == "adaptive_resample_v1") {
-        // adaptive_resample_v1: global survivor-plus-staged-candidate CIC
-        // thinning above 1.25x target, then exact macro doubling below 0.5x
-        // target (never below population_split_min_weight). Strict ceilings
-        // remain fail-closed resource backstops above the control band.
+        // adaptive_resample_v1 (band: RreaAdaptiveResampleAction); strict
+        // ceilings remain fail-closed backstops above it.
         if (m_population_target_electron_macros <= 0
             && m_population_target_positron_macros <= 0) {
             amrex::Abort(
@@ -688,24 +634,12 @@ void RreaWarpXCoupling::ReadParameters()
         LoadVideoFrameSchedule();
     }
 
-    if (m_seed_schedule_path.empty()) {
-        amrex::ParmParse pp_electrons("rrea_electrons");
-        pp_electrons.query("source_schedule_file", m_seed_schedule_path);
-        pp_electrons.query("source_schedule_case_id", m_case_id);
-    }
-
     pp.query("fluid_attachment_frequency_s", m_advance_config.fluid.attachment_frequency_s);
     pp.query("fluid_attachment_model", m_advance_config.fluid.attachment_model);
     m_advance_config.fluid.attachment_model =
         lower_copy(m_advance_config.fluid.attachment_model);
     if (m_advance_config.fluid.attachment_model.empty()) {
         m_advance_config.fluid.attachment_model = "constant";
-    }
-    if (m_advance_config.fluid.attachment_model != "constant"
-        && m_advance_config.fluid.attachment_model != "en_table_attachment_v1") {
-        amrex::Abort(
-            "rrea.fluid_attachment_model must be 'constant'"
-            " or 'en_table_attachment_v1'");
     }
     pp.query(
         "electron_ion_recombination_coefficient_m3_s",
@@ -722,11 +656,8 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query("material_reaction_guard", m_advance_config.material_reaction_guard);
     pp.query("material_min_substeps", m_advance_config.material_min_substeps);
     pp.query("material_max_substeps", m_advance_config.material_max_substeps);
-    pp.query("electron_mobility_m2_V_s", m_advance_config.fluid.electron_mobility_m2_per_vs);
     pp.query("electron_mobility_m2_per_vs", m_advance_config.fluid.electron_mobility_m2_per_vs);
-    pp.query("positive_ion_mobility_m2_V_s", m_advance_config.fluid.positive_ion_mobility_m2_per_vs);
     pp.query("positive_ion_mobility_m2_per_vs", m_advance_config.fluid.positive_ion_mobility_m2_per_vs);
-    pp.query("negative_ion_mobility_m2_V_s", m_advance_config.fluid.negative_ion_mobility_m2_per_vs);
     pp.query("negative_ion_mobility_m2_per_vs", m_advance_config.fluid.negative_ion_mobility_m2_per_vs);
     m_advance_config.fluid.ion_drift_enable = query_bool(pp, "ion_drift_enable", false);
     // Electron drift persists conduction charge. Disabling it is diagnostic
@@ -738,13 +669,6 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query("electron_mobility_model", m_advance_config.fluid.electron_mobility_model);
     m_advance_config.fluid.electron_mobility_model =
         lower_copy(m_advance_config.fluid.electron_mobility_model);
-    if (m_advance_config.fluid.electron_mobility_model != "absolute"
-        && m_advance_config.fluid.electron_mobility_model
-            != "en_table_flux_v1") {
-        amrex::Abort(
-            "rrea.electron_mobility_model must be 'absolute'"
-            " or 'en_table_flux_v1'");
-    }
     // The en_table models read one unit-bearing CSV and validate its physics
     // directly. A supplied table without a table model is a configuration
     // error, never a silent no-op.
@@ -776,56 +700,13 @@ void RreaWarpXCoupling::ReadParameters()
                 "fluid model is selected");
         }
     }
-    auto const finite_nonnegative = [](amrex::Real value) {
-        return std::isfinite(static_cast<double>(value))
-            && value >= amrex::Real(0.0);
-    };
-    if (!finite_nonnegative(
-            m_advance_config.fluid.positive_ion_reduced_mobility_stp_m2_per_vs)
-        || !finite_nonnegative(
-            m_advance_config.fluid.negative_ion_reduced_mobility_stp_m2_per_vs)
-        || !finite_nonnegative(
-            m_advance_config.fluid.positive_ion_mobility_m2_per_vs)
-        || !finite_nonnegative(
-            m_advance_config.fluid.negative_ion_mobility_m2_per_vs)
-        || !std::isfinite(
-            m_advance_config.fluid.ion_mobility_density_ratio_floor)) {
-        amrex::Abort(
-            "rrea inactive ion mobilities must be finite/non-negative");
-    }
-    if (m_advance_config.fluid.ion_drift_enable) {
-        if (m_ion_mobility_model == "reduced_stp_density_scaled") {
-            if (!(m_advance_config.fluid.positive_ion_reduced_mobility_stp_m2_per_vs
-                    > amrex::Real(0.0))
-                || !(m_advance_config.fluid.negative_ion_reduced_mobility_stp_m2_per_vs
-                    > amrex::Real(0.0))
-                || !(m_advance_config.fluid.ion_mobility_density_ratio_floor
-                    > amrex::Real(0.0))) {
-                amrex::Abort(
-                    "rrea active density-scaled ion drift requires positive "
-                    "reduced mobilities and density-ratio floor");
-            }
-        } else if (!(m_advance_config.fluid.positive_ion_mobility_m2_per_vs
-                         > amrex::Real(0.0))
-            || !(m_advance_config.fluid.negative_ion_mobility_m2_per_vs
-                         > amrex::Real(0.0))) {
-            amrex::Abort(
-                "rrea active absolute ion drift requires positive ion mobilities");
-        }
-    }
     pp.query("ion_drift_cfl", m_advance_config.fluid.ion_drift_cfl);
-    if (m_advance_config.fluid.ion_drift_cfl <= amrex::Real(0.0)
-        || m_advance_config.fluid.ion_drift_cfl > amrex::Real(1.0)) {
-        amrex::Abort("rrea.ion_drift_cfl must be in (0, 1]");
-    }
     // OpenMP thread count for the transport particle loops only (0 = follow the
     // global OpenMP setting); per-chunk replay fixes the side-effect order.
     pp.query("transport_omp_threads", m_transport_omp_threads);
     if (m_transport_omp_threads < 0) {
         amrex::Abort("rrea.transport_omp_threads must be >= 0");
     }
-    // Ion-drift finite-volume substeps use tile-disjoint stencil writes and no
-    // reductions.
     pp.query("initial_field_mode", m_initial_field_mode);
     m_initial_field_mode = lower_copy(m_initial_field_mode);
     if (m_initial_field_mode.empty()) {
@@ -834,26 +715,10 @@ void RreaWarpXCoupling::ReadParameters()
     if (m_initial_field_mode != "constant" && m_initial_field_mode != "altitude_profile") {
         amrex::Abort("rrea.initial_field_mode must be 'constant' or 'altitude_profile'");
     }
-    // Maxwell TM is the one field equation exposed by the RREA coupling.
-    pp.query("field_model", m_field_model);
-    m_field_model = lower_copy(m_field_model);
-    if (m_field_model.empty()) {
-        m_field_model = "maxwell_rz_yee_material_coupled";
-    }
-    if (m_field_model != "maxwell_rz_yee_material_coupled") {
-        amrex::Abort(
-            "rrea.field_model '" + m_field_model
-            + "' is not supported; RREA uses only "
-              "'maxwell_rz_yee_material_coupled'");
-    }
-    pp.query("acceleration_field_V_m", m_advance_config.field_initializer.ez_acceleration_v_per_m);
     pp.query("acceleration_field_v_per_m", m_advance_config.field_initializer.ez_acceleration_v_per_m);
     amrex::Real profile_e0_peak_v_per_m =
         std::abs(m_advance_config.field_initializer.ez_acceleration_v_per_m);
-    int profile_e0_key_count = 0;
-    profile_e0_key_count += pp.query("profile_e0_peak_V_m", profile_e0_peak_v_per_m);
-    profile_e0_key_count += pp.query("profile_e0_peak_v_per_m", profile_e0_peak_v_per_m);
-    if (profile_e0_key_count > 0) {
+    if (pp.query("profile_e0_peak_v_per_m", profile_e0_peak_v_per_m) > 0) {
         m_advance_config.field_initializer.ez_acceleration_v_per_m =
             -std::abs(profile_e0_peak_v_per_m);
     }
@@ -871,21 +736,7 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query(
         "field_taper_r_end_m",
         m_advance_config.field_initializer.taper_r_end_m);
-    {
-        auto const& field = m_advance_config.field_initializer;
-        bool const taper_configured =
-            field.taper_r_start_m >= 0.0 || field.taper_r_end_m >= 0.0;
-        if (taper_configured && !field.TaperActive()) {
-            amrex::Abort(
-                "rrea.field_taper requires 0 <= field_taper_r_start_m < "
-                "field_taper_r_end_m (set both, or neither)");
-        }
-    }
     pp.query("field_profile_path", m_field_profile_path);
-    std::string field_profile_altitude_column = "altitude_km_MSL";
-    std::string field_profile_value_column = "minus_Ez_kV_per_m";
-    pp.query("field_profile_altitude_column", field_profile_altitude_column);
-    pp.query("field_profile_value_column", field_profile_value_column);
     bool const field_profile_path_provided = !m_field_profile_path.empty();
     if (field_profile_path_provided && m_initial_field_mode != "altitude_profile") {
         amrex::Abort(
@@ -911,34 +762,18 @@ void RreaWarpXCoupling::ReadParameters()
         m_advance_config.field_initializer.use_altitude_profile = true;
         m_advance_config.field_initializer.ez_altitude_profile.LoadCsv(
             m_field_profile_path,
-            field_profile_altitude_column,
-            field_profile_value_column,
+            "altitude_km_MSL",
+            "minus_Ez_kV_per_m",
             amrex::Real(1000.0),
             amrex::Real(1000.0));
     }
     pp.query("profile_active_z_min_m", m_profile_active_z_min_m);
     pp.query("profile_active_z_max_m", m_profile_active_z_max_m);
-    pp.query("profile_injection_z_min_m", m_profile_injection_z_min_m);
-    pp.query("profile_injection_z_max_m", m_profile_injection_z_max_m);
-    auto const validate_optional_z_band =
-        [](char const* name, amrex::Real z_min, amrex::Real z_max) {
-            bool const min_set = std::isfinite(static_cast<double>(z_min));
-            bool const max_set = std::isfinite(static_cast<double>(z_max));
-            if (min_set != max_set) {
-                amrex::Abort(std::string("rrea.") + name + " requires both z_min_m and z_max_m");
-            }
-            if (min_set && z_max <= z_min) {
-                amrex::Abort(std::string("rrea.") + name + " requires z_max_m > z_min_m");
-            }
-        };
-    validate_optional_z_band(
-        "profile_active",
-        m_profile_active_z_min_m,
-        m_profile_active_z_max_m);
-    validate_optional_z_band(
-        "profile_injection",
-        m_profile_injection_z_min_m,
-        m_profile_injection_z_max_m);
+    if (std::isfinite(static_cast<double>(m_profile_active_z_min_m))
+        != std::isfinite(static_cast<double>(m_profile_active_z_max_m))
+        || m_profile_active_z_max_m <= m_profile_active_z_min_m) {
+        amrex::Abort("rrea.profile_active requires both z_min_m < z_max_m or neither");
+    }
 
     m_ledger.low_energy_cutoff_eV = m_low_energy_cutoff_eV;
 
@@ -967,20 +802,11 @@ void RreaWarpXCoupling::ReadParameters()
     if (m_transport_density_ratio <= amrex::Real(0.0)) {
         amrex::Abort("rrea.transport_density_ratio must be positive");
     }
-    m_advance_config.fluid.transport_density_ratio = m_transport_density_ratio;
     pp.query("density_profile_path", m_density_profile_path);
-    pp.query("transport_density_profile_path", m_density_profile_path);
     if (!m_density_profile_path.empty() && air_density_model != "altitude_profile") {
         amrex::Abort(
             "rrea.density_profile_path requires rrea.air_density_model=altitude_profile");
     }
-    std::string density_profile_altitude_column = "altitude_km_MSL";
-    // Absolute density, not either of the CSV's pre-divided ratio columns:
-    // those are 1.0 at the sounding's own warm surface row, which is not a
-    // physical reference for anything.
-    std::string density_profile_value_column = "mass_density_g_cm3";
-    pp.query("density_profile_altitude_column", density_profile_altitude_column);
-    pp.query("density_profile_value_column", density_profile_value_column);
     m_transport_density_profile_enabled = air_density_model == "altitude_profile";
     if (m_transport_density_profile_enabled) {
         if (m_density_profile_path.empty()) {
@@ -988,8 +814,10 @@ void RreaWarpXCoupling::ReadParameters()
         }
         m_transport_density_profile.LoadCsv(
             m_density_profile_path,
-            density_profile_altitude_column,
-            density_profile_value_column,
+            "altitude_km_MSL",
+            // Absolute density, not either of the CSV's pre-divided ratio
+            // columns: those are 1.0 at the sounding's own warm surface row.
+            "mass_density_g_cm3",
             amrex::Real(1000.0),
             // g/cm^3 -> kg/m^3. Tables load after profile initialization, so
             // the profile stores absolute density and each consumer divides
@@ -997,8 +825,6 @@ void RreaWarpXCoupling::ReadParameters()
             amrex::Real(1000.0),
             /*require_positive=*/true);
     }
-    m_transport_config.rng_seed = m_rng_seed;
-    m_transport_config.density_ratio = m_transport_density_ratio;
     pp.query(
         "transport_max_optical_depth_per_substep",
         m_transport_config.max_optical_depth_per_substep);
@@ -1051,91 +877,24 @@ void RreaWarpXCoupling::ReadParameters()
             "risks integer overflow in the substep drivers");
     }
     if (m_transport_config.max_subcycles > 16383U) {
-        // The repeated-hazard RNG layout gives the transport segment 14 bits.
-        // Event ordinals and transient lineages have their own checked fields
-        // and reject the still-uncommitted transaction if they overflow.
-        // Production decks run 8192; fail closed at input parsing instead of
-        // reaching an unrepresentable late segment.
+        // The repeated-hazard RNG layout gives the transport segment 14 bits
+        // (live hazard indices and newborn packing); fail closed at input
+        // parsing instead of reaching an unrepresentable late segment.
         amrex::Abort(
-            "rrea.transport_max_subcycles > 16383 is incompatible with the "
-            "newborn residual-advance RNG packing (14-bit fields)");
+            "rrea.transport_max_subcycles > 16383 exceeds the 14-bit RNG "
+            "segment field");
     }
+    require_positive_finite(
+        m_transport_config.max_optical_depth_per_substep,
+        "transport_max_optical_depth_per_substep");
     m_transport_config.debug_disable_hard_moller_secondaries =
         query_bool(pp, "debug_disable_hard_moller_secondaries", false);
-    m_transport_config.strict_transport_guards =
-        query_bool(pp, "transport_strict_guards", true);
-    if (m_enabled && !RreaTransportSubcycleControlsValid(
-            m_transport_config,
-            /*require_strict_guards=*/true)) {
+    if (m_transport_config.debug_disable_hard_moller_secondaries
+        && !rrea::DebugTransportSensitivityOptions().enable) {
         amrex::Abort(
-            "Schema-6 production transport requires "
-            "rrea.transport_strict_guards=1, a finite positive "
-            "rrea.transport_max_optical_depth_per_substep, and a positive "
-            "rrea.transport_max_subcycles");
-    }
-
-    // A production physics epoch may not use validation shortcuts to bypass
-    // the schema-6 table/model semantics or the coupled EM contract. The
-    // separate validation model is retained for static/fixed-source fixtures
-    // that never claim production transport.
-    if (m_enabled) {
-        bool const production_model =
-            m_transport_model == kProductionTransportModel;
-        bool const validation_model =
-            m_transport_model == kValidationTransportModel;
-        if (!production_model && !validation_model) {
-            amrex::Abort(
-                "Enabled schema-6 RREA requires rrea.transport_model="
-                "rrea_mc_pic_v6_geant4_10_7_4p04, or the explicitly "
-                "non-production rrea_schema6_validation_debug fixture model.");
-        }
-        if (production_model) {
-            if (m_interaction_table_config_path.empty()) {
-                amrex::Abort(
-                    "Schema-6 production requires "
-                    "rrea.interaction_table_config before any state mutation.");
-            }
-            if (m_debug_disable_transport
-                || m_debug_disable_field_copyback
-                || m_debug_actual_continuity_fixture) {
-                amrex::Abort(
-                    "Schema-6 production transport forbids "
-                    "rrea.debug_disable_transport, "
-                    "rrea.debug_disable_field_copyback, and "
-                    "rrea.debug_actual_continuity_fixture. Use "
-                    "rrea_schema6_validation_debug for non-production fixtures.");
-            }
-            bool const sensitivity_study =
-                rrea::DebugTransportSensitivityOptions().enable;
-            if (m_transport_config.debug_disable_hard_moller_secondaries
-                && !sensitivity_study) {
-                amrex::Abort(
-                    "Schema-6 production permits "
-                    "rrea.debug_disable_hard_moller_secondaries=1 only when "
-                    "rrea.debug_transport_sensitivity_enable=1 records an "
-                    "explicitly labeled sensitivity study.");
-            }
-        }
-        if (m_debug_actual_continuity_fixture) {
-            if (!validation_model) {
-                amrex::Abort(
-                    "rrea.debug_actual_continuity_fixture is available only "
-                    "with rrea.transport_model=rrea_schema6_validation_debug");
-            }
-            if (m_debug_disable_transport
-                || !m_debug_disable_checkpoint
-                || m_population_ceiling_policy != "adaptive_resample_v1"
-                || m_population_target_electron_macros != 6
-                || m_population_target_positron_macros != 0
-                || m_population_control_interval != 1
-                || m_population_split_min_weight != amrex::Real(1.0)) {
-                amrex::Abort(
-                    "rrea.debug_actual_continuity_fixture requires the pinned "
-                    "Maxwell validation deck (electron target 6, "
-                    "positron target 0, interval 1, split floor 1, no fixed "
-                    "source or disabled transport, checkpointing disabled)");
-            }
-        }
+            "rrea.debug_disable_hard_moller_secondaries=1 requires "
+            "rrea.debug_transport_sensitivity_enable=1, which labels the run "
+            "a sensitivity study");
     }
 
     m_parameters_read = true;
@@ -1167,9 +926,7 @@ void RreaWarpXCoupling::InitFromWarpX(WarpX& warpx)
 
     // Event-source deposition is intentionally the exact cell-centered
     // WarpX order-1 RZ stencil.  A different particle shape would make the
-    // kinetic charge and low-energy reaction sources discretely inconsistent,
-    // so fail closed even if a non-canonical launcher bypasses Python's
-    // protected-override checks.
+    // kinetic charge and low-energy reaction sources discretely inconsistent.
     if (WarpX::nox != 1 || WarpX::noz != 1) {
         amrex::Abort(
             "RREA coupled transport requires algo.particle_shape=1 so event "
@@ -1192,28 +949,19 @@ void RreaWarpXCoupling::InitFromWarpX(WarpX& warpx)
         m_positron_species_name);
     validate_rrea_native_diag_current_deposit_contract(warpx);
 
-    // Validate the production model, every deployed transport table, and the
-    // certified cutoff contract semantically before allocating or mutating
-    // any coupled field/fluid/event state.  This path consumes no RNG.
+    // Load and validate the transport tables and the cutoff contract before
+    // allocating or mutating any coupled field/fluid/event state.  This path
+    // consumes no RNG.
     LoadInteractionTables();
     LoadSeedSchedule();
     ValidateSeedSchedule(warpx);
     BuildBindings(warpx);
 
-    amrex::Vector<RreaEventAccumulatorLevelBinding> event_bindings;
-    event_bindings.reserve(m_level_bindings.size());
-    for (auto const& binding : m_level_bindings) {
-        event_bindings.push_back(RreaEventAccumulatorLevelBinding{
-            binding.geom,
-            binding.box_array,
-            binding.distribution_map});
-    }
-
-    m_advance = std::make_unique<RreaAmrexAdvance>(m_level_bindings, 1);
-    // Four grow cells cover backtracked photon interaction points up to four
-    // cells off-box (c*dt is below one production cell); deposits land in
-    // the grow region and SumBoundary routes them to the owning rank.
-    m_events = std::make_unique<RreaEventAccumulator>(event_bindings, 4);
+    m_advance = std::make_unique<RreaAmrexAdvance>(m_level, 1);
+    // Four grow cells cover deposits up to four cells off-box (c*dt is below
+    // one production cell); SumBoundary routes them to the owning rank.
+    m_events = std::make_unique<RreaEventAccumulator>(
+        m_level.geom, m_level.box_array, m_level.distribution_map, 4);
     m_air_interaction = std::make_unique<RreaParticleInteraction>(m_transport_config);
     m_initialized = true;
     bool const restoring = !m_pending_checkpoint_dir.empty();
@@ -1237,7 +985,6 @@ void RreaWarpXCoupling::InitFromWarpX(WarpX& warpx)
         "initial_population", -1);
 
     amrex::Print() << "RREA coupling initialized: Maxwell RZ-Yee material coupling"
-                   << ", field_model=" << m_field_model
                    << ", low_energy_cutoff_eV=" << m_low_energy_cutoff_eV
                    << ", seed_events=" << m_seed_schedule.Size()
                    << ", initial_field_mode=" << m_initial_field_mode
@@ -1265,32 +1012,22 @@ void RreaWarpXCoupling::ValidateSeedSchedule(WarpX const& warpx) const
         return;
     }
     if (!InteractionTablesRequired()) {
-        // Table-driven transport is off (rrea.debug_disable_transport or the
-        // fixed-ionization debug source without a transport configuration): the seeds only
-        // exercise injection and direct PIC deposition, and the schema-6
-        // production gate separately forbids every one of these debug
-        // switches, so there are legitimately no certified table ranges to
-        // validate against.  The direct_pic_charge and checkpoint_v2 gates
-        // and the debug smoke deck all seed particles in exactly this
-        // configuration.
+        // Table-driven transport is off (rrea.debug_disable_transport): the
+        // seeds only exercise injection and direct PIC deposition, so there
+        // are no certified table ranges to validate against.
         return;
-    }
-    if (m_interaction_tables.SchemaVersion() != 6) {
-        amrex::Abort(
-            "A nonempty RREA seed schedule requires loaded production schema-6 "
-            "interaction tables before seed validation");
     }
 #if !defined(WARPX_DIM_RZ)
     amrex::ignore_unused(warpx);
     amrex::Abort("RREA production seed validation requires WarpX RZ geometry");
 #else
-    auto const electron_range =
-        m_interaction_tables.ElectronCertifiedEnergyRangeEv();
+    auto const charged_range =
+        m_interaction_tables.ChargedCertifiedEnergyRangeEv();
     auto const& geometry = warpx.Geom(0);
     try {
         m_seed_schedule.ValidateProduction(
-            electron_range.min_eV,
-            electron_range.max_eV,
+            charged_range.min_eV,
+            charged_range.max_eV,
             geometry.ProbLo(0),
             geometry.ProbHi(0),
             geometry.ProbLo(1),
@@ -1316,127 +1053,43 @@ void RreaWarpXCoupling::LoadInteractionTables()
     if (m_interaction_tables_loaded) {
         return;
     }
-    bool const needs_tables = InteractionTablesRequired();
-    if (!needs_tables) {
-        m_interaction_tables_loaded = true;
+    m_interaction_tables_loaded = true;
+    if (!InteractionTablesRequired()) {
         return;
     }
     if (m_interaction_table_config_path.empty()) {
         amrex::Abort(
-            "Schema-6 transport requires "
-            "rrea.interaction_table_config unless debug fixed source is enabled");
+            "Schema-6 transport requires rrea.interaction_table_config");
     }
     m_interaction_tables.Load(m_interaction_table_config_path);
-    if (m_transport_model.empty()
-        || m_transport_model != m_interaction_tables.TransportModel()) {
-        amrex::Abort(
-            "rrea.transport_model must exactly match the loaded table configuration");
-    }
-    auto const electron_range =
-        m_interaction_tables.ElectronCertifiedEnergyRangeEv();
+    auto const charged_range =
+        m_interaction_tables.ChargedCertifiedEnergyRangeEv();
     if (!std::isfinite(static_cast<double>(m_low_energy_cutoff_eV))) {
-        m_low_energy_cutoff_eV = electron_range.min_eV;
+        m_low_energy_cutoff_eV = charged_range.min_eV;
     }
-    amrex::Real const table_photon_cutoff_eV =
-        m_interaction_tables.BremsAbsoluteCutoffEv();
-    if (std::isfinite(static_cast<double>(m_photon_cutoff_eV))
-        && m_photon_cutoff_eV != table_photon_cutoff_eV) {
-        amrex::Abort(
-            "rrea.photon_cutoff_eV does not match the selected interaction "
-            "table configuration's brems_absolute_cutoff_eV");
-    }
-    m_photon_cutoff_eV = table_photon_cutoff_eV;
     m_ledger.low_energy_cutoff_eV = m_low_energy_cutoff_eV;
-    if (!RreaTransportSubcycleControlsValid(
-            m_transport_config,
-            /*require_strict_guards=*/true)) {
-        amrex::Abort(
-            "Loaded schema-6 production tables require strict, finite positive "
-            "transport subcycle controls");
-    }
-    amrex::Real const configured_hard_moller_threshold =
-        m_interaction_tables.HardMollerSecondaryThresholdEv();
-    if (configured_hard_moller_threshold > amrex::Real(0.0)) {
-        if (m_hard_moller_secondary_threshold_input_set) {
-            amrex::Real const denom =
-                amrex::max(std::abs(configured_hard_moller_threshold), amrex::Real(1.0));
-            if (std::abs(m_hard_moller_secondary_threshold_eV - configured_hard_moller_threshold)
-                / denom > amrex::Real(1.0e-9)) {
-                amrex::Abort(
-                    "rrea.hard_moller_secondary_threshold_eV does not match "
-                    "the selected interaction-table transport configuration");
-            }
-        } else {
-            m_hard_moller_secondary_threshold_eV = configured_hard_moller_threshold;
-        }
-    }
-    // The deck's scalar rrea.transport_density_ratio is relative to the density
-    // the tables were generated at, so the fluid -- whose reduced mobilities are
-    // quoted at Loschmidt -- needs it re-expressed against that density instead.
-    // The transport reference density is available only after table parsing.
+    // The fluid's mobility density ratio is Loschmidt-relative, and the table
+    // reference density it converts from is available only after parsing.
     m_advance_config.fluid.transport_density_ratio =
-        m_transport_density_ratio * TransportReferenceDensityKgM3()
-        / kReducedMobilityReferenceDensityKgM3;
-    // Hard contract, not a hint: low_energy_cutoff_eV < hard_moller_secondary
-    // _threshold_eV.  Hard secondaries are sampled only at or above the
-    // threshold while restricted dE/dx already carries everything below it as
-    // continuous drag, so an inverted configuration counts that energy twice --
-    // once as drag, once as a born-then-dropped particle -- and silently loses
-    // ion-pair yield.  The threshold is TABLE-defined and the production deck
-    // does not set it, so a bundle built at a different Tcut can invert this
-    // with the deck untouched.  A warning in a 64-rank log is not a guard.
-    if (m_hard_moller_secondary_threshold_eV > amrex::Real(0.0)
-        && m_low_energy_cutoff_eV >= m_hard_moller_secondary_threshold_eV) {
-        std::ostringstream fatal;
-        fatal << "RREA config: rrea.low_energy_cutoff_eV (" << m_low_energy_cutoff_eV
-              << ") >= hard_moller_secondary_threshold_eV ("
-              << m_hard_moller_secondary_threshold_eV
-              << "); hard secondaries would spawn at or below the transport "
-                 "cutoff and their energy would be double-counted against "
-                 "restricted dE/dx -- lower the cutoff or use a bundle whose "
-                 "threshold is above it";
-        amrex::Abort(fatal.str());
+        MobilityDensityRatio(m_transport_density_ratio);
+    // The charged cutoff must lie in the certified range (interpolation is
+    // strict, never clamped) and below the table's hard-secondary threshold
+    // T_cut: restricted dE/dx already carries every transfer below T_cut as
+    // drag, so a cutoff at or above it counts that energy twice and loses
+    // ion-pair yield.
+    amrex::Real const threshold_eV =
+        m_interaction_tables.HardMollerSecondaryThresholdEv();
+    if (!charged_range.Contains(m_low_energy_cutoff_eV)
+        || m_low_energy_cutoff_eV >= threshold_eV) {
+        std::ostringstream message;
+        message << std::setprecision(17) << "rrea.low_energy_cutoff_eV="
+                << m_low_energy_cutoff_eV
+                << " eV must lie in the charged certified range ["
+                << charged_range.min_eV << ", " << charged_range.max_eV
+                << "] eV and below the hard-secondary threshold "
+                << threshold_eV << " eV";
+        amrex::Abort(message.str());
     }
-
-    // Schema 6 has one inclusive certified range per species and every
-    // production interpolation is strict: there is no endpoint clamping or
-    // extrapolation to warn about.  Validate the configured entry energies
-    // against those authorities before transport/state mutation or RNG use.
-    auto require_in_certified_range = [](
-        char const* setting,
-        amrex::Real value_eV,
-        char const* species,
-        rrea::RreaCertifiedEnergyRange const& range) {
-        if (!std::isfinite(static_cast<double>(value_eV))
-            || !range.Contains(value_eV)) {
-            std::ostringstream message;
-            message << setting << "=" << std::setprecision(17) << value_eV
-                    << " eV is outside the schema-6 " << species
-                    << " certified inclusive range [" << range.min_eV << ", "
-                    << range.max_eV << "] eV; clamping and extrapolation are forbidden";
-            amrex::Abort(message.str());
-        }
-    };
-    auto const positron_range = m_interaction_tables.PositronCertifiedEnergyRangeEv();
-    auto const photon_range = m_interaction_tables.PhotonCertifiedEnergyRangeEv();
-    require_in_certified_range(
-        "rrea.low_energy_cutoff_eV", m_low_energy_cutoff_eV,
-        "electron", electron_range);
-    require_in_certified_range(
-        "rrea.low_energy_cutoff_eV", m_low_energy_cutoff_eV,
-        "positron", positron_range);
-    require_in_certified_range(
-        "rrea.photon_cutoff_eV", m_photon_cutoff_eV,
-        "photon", photon_range);
-    require_in_certified_range(
-        "rrea.hard_moller_secondary_threshold_eV",
-        m_hard_moller_secondary_threshold_eV,
-        "electron", electron_range);
-    require_in_certified_range(
-        "rrea.hard_moller_secondary_threshold_eV",
-        m_hard_moller_secondary_threshold_eV,
-        "positron", positron_range);
-    m_interaction_tables_loaded = true;
 }
 
 void RreaWarpXCoupling::LoadPendingCheckpointIfAny()
@@ -1460,7 +1113,6 @@ void RreaWarpXCoupling::LoadPendingCheckpointIfAny()
         ReadMetadata(root);
         ReadMeshFields(root);
         ReadRankState(root);
-        ++m_checkpoint_read_count;
         amrex::Print() << "RREA checkpoint restored from "
                        << m_pending_checkpoint_dir
                        << ", next_seed_event=" << m_next_seed_event

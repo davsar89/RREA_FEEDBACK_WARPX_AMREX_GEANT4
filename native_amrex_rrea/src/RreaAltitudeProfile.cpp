@@ -16,14 +16,12 @@ namespace {
 using rrea::csv_text::split_csv_line;
 using rrea::csv_text::trim;
 
+// A profile value must also be finite.
 amrex::Real parse_real(std::string const& text, std::string const& column)
 {
-    std::istringstream stream(text);
-    amrex::Real value = amrex::Real(0.0);
-    stream >> value;
-    if (!stream || !stream.eof() || !std::isfinite(static_cast<double>(value))) {
-        throw std::runtime_error("Invalid numeric altitude profile value in column "
-            + column + ": " + text);
+    auto const value = rrea::csv_text::parse_number<amrex::Real>(text, column);
+    if (!std::isfinite(static_cast<double>(value))) {
+        throw std::runtime_error("Non-finite altitude profile value in column " + column);
     }
     return value;
 }
@@ -50,14 +48,7 @@ void RreaAltitudeProfile::LoadCsv(
     if (!std::getline(input, header_line)) {
         throw std::runtime_error("Empty RREA altitude profile: " + path);
     }
-    auto const headers = split_csv_line(header_line);
-    std::map<std::string, int> columns;
-    for (std::size_t i = 0; i < headers.size(); ++i) {
-        auto const [_, inserted] = columns.emplace(headers[i], static_cast<int>(i));
-        if (!inserted) {
-            throw std::runtime_error("Duplicate RREA altitude profile column: " + headers[i]);
-        }
-    }
+    auto const columns = rrea::csv_text::column_indices(header_line, "RREA altitude profile");
     auto const altitude_it = columns.find(altitude_column);
     if (altitude_it == columns.end()) {
         throw std::runtime_error("Missing RREA altitude profile column: " + altitude_column);
@@ -109,9 +100,6 @@ void RreaAltitudeProfile::LoadCsv(
         throw std::runtime_error("RREA altitude profile has zero value everywhere: " + path);
     }
 
-    m_path = path;
-    m_altitude_column = altitude_column;
-    m_value_column = value_column;
     m_altitude_m.assign(altitudes.begin(), altitudes.end());
     m_value.assign(values.begin(), values.end());
     m_max_abs_value = max_abs_value;
@@ -150,21 +138,6 @@ amrex::Real RreaAltitudeProfile::MinAltitudeM() const noexcept
 amrex::Real RreaAltitudeProfile::MaxAltitudeM() const noexcept
 {
     return Loaded() ? m_altitude_m.back() : amrex::Real(0.0);
-}
-
-std::string const& RreaAltitudeProfile::Path() const noexcept
-{
-    return m_path;
-}
-
-std::string const& RreaAltitudeProfile::AltitudeColumn() const noexcept
-{
-    return m_altitude_column;
-}
-
-std::string const& RreaAltitudeProfile::ValueColumn() const noexcept
-{
-    return m_value_column;
 }
 
 }  // namespace rrea

@@ -106,7 +106,6 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
         return;
     }
     InitFromWarpX(warpx);
-    ++m_injection_hook_count;
     if (m_debug_actual_continuity_fixture) {
         InjectActualContinuityFixtureParticles(warpx, step);
     }
@@ -369,8 +368,9 @@ void RreaWarpXCoupling::CommitLocalParticleBatch(
     // diag/checkpoint writes (see RefreshNativeParticleCounts call sites).
 }
 
-void RreaWarpXCoupling::CreateLocalKineticElectrons(
+void RreaWarpXCoupling::CreateLocalSecondaries(
     WarpX& warpx,
+    RreaSecondarySpecies species,
     std::vector<amrex::Real> const& x_m,
     std::vector<amrex::Real> const& y_m,
     std::vector<amrex::Real> const& z_m,
@@ -378,131 +378,60 @@ void RreaWarpXCoupling::CreateLocalKineticElectrons(
     std::vector<amrex::Real> const& uy,
     std::vector<amrex::Real> const& uz,
     std::vector<amrex::Real> const& weight,
-    std::vector<amrex::Real> const& kinetic_energy_eV,
+    std::vector<amrex::Real> const& energy_eV,
     int step,
     bool population_ceiling_preflighted)
 {
+    bool const photon = species == RreaSecondarySpecies::Photon;
+    bool const positron = species == RreaSecondarySpecies::Positron;
     CommitLocalParticleBatch(
-        warpx, m_seed_species_name, m_max_electron_macros,
-        "electron_secondary_batch", /*photon_momentum=*/false,
-        m_kinetic_secondary_electron_count, m_kinetic_secondary_weight,
-        x_m, y_m, z_m, ux, uy, uz, weight, kinetic_energy_eV,
-        step, population_ceiling_preflighted);
-}
-
-void RreaWarpXCoupling::CreateLocalKineticPositrons(
-    WarpX& warpx,
-    std::vector<amrex::Real> const& x_m,
-    std::vector<amrex::Real> const& y_m,
-    std::vector<amrex::Real> const& z_m,
-    std::vector<amrex::Real> const& ux,
-    std::vector<amrex::Real> const& uy,
-    std::vector<amrex::Real> const& uz,
-    std::vector<amrex::Real> const& weight,
-    std::vector<amrex::Real> const& kinetic_energy_eV,
-    int step,
-    bool population_ceiling_preflighted)
-{
-    CommitLocalParticleBatch(
-        warpx, m_positron_species_name, m_max_positron_macros,
-        "positron_secondary_batch", /*photon_momentum=*/false,
-        m_positron_created_count, m_positron_created_weight,
-        x_m, y_m, z_m, ux, uy, uz, weight, kinetic_energy_eV,
-        step, population_ceiling_preflighted);
-}
-
-void RreaWarpXCoupling::CreateLocalPhotons(
-    WarpX& warpx,
-    std::vector<amrex::Real> const& x_m,
-    std::vector<amrex::Real> const& y_m,
-    std::vector<amrex::Real> const& z_m,
-    std::vector<amrex::Real> const& ux,
-    std::vector<amrex::Real> const& uy,
-    std::vector<amrex::Real> const& uz,
-    std::vector<amrex::Real> const& weight,
-    std::vector<amrex::Real> const& photon_energy_eV,
-    int step,
-    bool population_ceiling_preflighted)
-{
-    CommitLocalParticleBatch(
-        warpx, m_photon_species_name, m_max_photon_macros,
-        "photon_secondary_batch", /*photon_momentum=*/true,
-        m_photon_created_count, m_photon_created_weight,
-        x_m, y_m, z_m, ux, uy, uz, weight, photon_energy_eV,
+        warpx,
+        photon ? m_photon_species_name
+               : (positron ? m_positron_species_name : m_seed_species_name),
+        photon ? m_max_photon_macros
+               : (positron ? m_max_positron_macros : m_max_electron_macros),
+        photon ? "photon_secondary_batch"
+               : (positron ? "positron_secondary_batch" : "electron_secondary_batch"),
+        /*photon_momentum=*/photon,
+        photon ? m_photon_created_count
+               : (positron ? m_positron_created_count : m_kinetic_secondary_electron_count),
+        photon ? m_photon_created_weight
+               : (positron ? m_positron_created_weight : m_kinetic_secondary_weight),
+        x_m, y_m, z_m, ux, uy, uz, weight, energy_eV,
         step, population_ceiling_preflighted);
 }
 
 void RreaWarpXCoupling::AccumulateIonizationEvent(
-    int lev,
     amrex::Real r_m,
     amrex::Real z_m,
     amrex::Real event_weight,
-    amrex::Real secondary_energy_eV,
-    amrex::Real energy_loss_eV)
+    amrex::Real secondary_energy_eV)
 {
-    if (event_weight <= amrex::Real(0.0)) {
-        return;
+    AccumulatePositiveIonSourceOnly(r_m, z_m, event_weight);
+    // An above-cutoff secondary belongs to the kinetic path; adding it to
+    // ne_low as well would double-count its charge and energy.
+    if (secondary_energy_eV < m_low_energy_cutoff_eV) {
+        AccumulateLowEnergyElectron(r_m, z_m, event_weight);
     }
-    if (!m_events) {
-        amrex::Abort(
-            "RREA ionization source cannot be committed because the event accumulator is unavailable");
-    }
-    if (!EventSourcePositionInDomain(lev, r_m, z_m)) {
-        amrex::Abort(
-            "RREA ionization source position is outside the half-open physical domain");
-    }
-
-    // Above-cutoff secondaries remain kinetic; do not book their charge twice.
-    m_events->AddEvent(lev, r_m, z_m,
-        {secondary_energy_eV < m_low_energy_cutoff_eV ? event_weight : 0.0,
-         event_weight, 0.0}, event_weight, energy_loss_eV);
-    m_ion_pair_source_weight += event_weight;
-    m_ion_pair_source_z_weighted_m += event_weight * z_m;
 }
 
 void RreaWarpXCoupling::AccumulatePositiveIonSourceOnly(
-    int lev,
-    amrex::Real r_m,
-    amrex::Real z_m,
-    amrex::Real ion_weight,
-    amrex::Real energy_loss_eV)
+    amrex::Real r_m, amrex::Real z_m, amrex::Real ion_weight)
 {
     if (ion_weight <= amrex::Real(0.0)) {
         return;
     }
-    if (!m_events) {
-        amrex::Abort(
-            "RREA positive-ion source cannot be committed because the event accumulator is unavailable");
-    }
-    if (!EventSourcePositionInDomain(lev, r_m, z_m)) {
-        amrex::Abort(
-            "RREA positive-ion source position is outside the half-open physical domain");
-    }
-    m_events->AddEvent(lev, r_m, z_m, {0.0, ion_weight, 0.0}, ion_weight, energy_loss_eV);
+    m_events->AddPositiveIonSource(r_m, z_m, ion_weight);
     m_ion_pair_source_weight += ion_weight;
     m_ion_pair_source_z_weighted_m += ion_weight * z_m;
 }
 
 void RreaWarpXCoupling::AccumulateLowEnergyElectron(
-    int lev,
-    amrex::Real r_m,
-    amrex::Real z_m,
-    amrex::Real electron_weight,
-    amrex::Real energy_loss_eV)
+    amrex::Real r_m, amrex::Real z_m, amrex::Real electron_weight)
 {
-    if (electron_weight <= amrex::Real(0.0)) {
-        return;
+    if (electron_weight > amrex::Real(0.0)) {
+        m_events->AddLowElectronSource(r_m, z_m, electron_weight);
     }
-    if (!m_events) {
-        amrex::Abort(
-            "RREA low-energy-electron source cannot be committed because the event accumulator is unavailable");
-    }
-    if (!EventSourcePositionInDomain(lev, r_m, z_m)) {
-        amrex::Abort(
-            "RREA low-energy-electron source position is outside the half-open physical domain");
-    }
-    m_events->AddEvent(lev, r_m, z_m,
-        {electron_weight, 0.0, 0.0}, electron_weight, energy_loss_eV);
 }
 
 void RreaWarpXCoupling::RecordPhotonLocalDeposit(

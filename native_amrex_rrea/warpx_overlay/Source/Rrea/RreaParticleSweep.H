@@ -1,11 +1,12 @@
 #ifndef RREA_PARTICLE_SWEEP_H
 #define RREA_PARTICLE_SWEEP_H
 
-// Rank-local host visitor over live RZ macroparticles.
+// The ONE rank-local sweep over live RZ macroparticles.
 //
 // Soft-deleted macros keep their SoA slots until the next compaction, so a
 // sum that does not skip invalid ids counts particles the engine has already
-// removed. This visitor filters them before host bookkeeping and population work.
+// removed.  Every coupling and diagnostic reduction goes through this loop so
+// that guard has a single owner.
 //
 // Energies: a charged macro's kinetic energy is T = (gamma - 1) m_e c^2 with
 // gamma = sqrt(1 + u^2/c^2) (u is the stored proper velocity), evaluated by
@@ -48,9 +49,8 @@ struct RreaLiveParticle {
     // gamma = sqrt(1 + u^2/c^2); v_z = u_z / gamma.
     [[nodiscard]] RREA_HOST_DEVICE amrex::Real Gamma() const noexcept
     {
-        constexpr amrex::Real c = kRreaSpeedOfLightMPerS;
-        return std::sqrt(
-            amrex::Real(1.0) + (ux * ux + uy * uy + uz * uz) / (c * c));
+        return std::sqrt(amrex::Real(1.0)
+            + (ux * ux + uy * uy + uz * uz) / (rrea::c_m_per_s * rrea::c_m_per_s));
     }
     [[nodiscard]] RREA_HOST_DEVICE amrex::Real PhotonEnergyEv() const noexcept
     {
@@ -59,8 +59,7 @@ struct RreaLiveParticle {
     // The parent key the secondary transaction stages removals under.
     [[nodiscard]] RREA_HOST_DEVICE std::uint64_t StableKey() const noexcept
     {
-        return static_cast<std::uint64_t>(rrea::kinetic::abs_id(id))
-            ^ (static_cast<std::uint64_t>(cpu) << 40);
+        return rrea::kinetic::stable_particle_key(id, cpu);
     }
 };
 
@@ -100,10 +99,7 @@ void RreaForEachValidParticle(WarpXParticleContainer& species, Fn&& fn)
 #endif
 }
 
-// Named functor rather than an extended __device__ lambda: the enclosing
-// template takes the caller's Kernel and Consume as template arguments, and
-// nvcc forbids a function-local type there when the body contains an extended
-// lambda. The device body is unchanged.
+// Named functor: nvcc extended-lambda restriction (see RreaKineticGpu.H).
 #if defined(RREA_USE_CUDA) && defined(WARPX_DIM_RZ)
 template<class Tile,class Output,class Kernel>
 struct RreaLiveParticleLaunch {

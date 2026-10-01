@@ -10,10 +10,10 @@
 namespace rrea {
 
 // Interpolate an authoritative cell-centered scalar onto any WarpX native
-// staggering.  Nodal directions average the two bracketing cells.  Periodic
-// neighbors come from a filled one-cell source halo; only physical boundaries
-// use one-sided clamping.  FillBoundaryAndSync then resolves overlapping valid
-// nodes and fills the destination's interior/periodic guards in one operation.
+// staggering.  Nodal directions average the two bracketing cells, with the
+// neighbour from a filled one-cell source halo; the physical boundaries (the
+// RZ domain has no periodic direction) clamp one-sided.  FillBoundaryAndSync
+// then resolves overlapping valid nodes and fills the destination's guards.
 inline void InterpolateCellCenteredToNative(
     amrex::MultiFab const& cell_src,
     amrex::MultiFab& native_dst,
@@ -34,24 +34,12 @@ inline void InterpolateCellCenteredToNative(
 
     auto const ix = native_dst.ixType();
     bool const node_r = ix.nodeCentered(0);
-#if (AMREX_SPACEDIM >= 2)
     bool const node_z = ix.nodeCentered(1);
-#else
-    bool const node_z = false;
-#endif
     auto const domain = geom.Domain();
     int const cell_lo_r = domain.smallEnd(0);
     int const cell_hi_r = domain.bigEnd(0);
-    bool const periodic_r = geom.isPeriodic(0);
-#if (AMREX_SPACEDIM >= 2)
     int const cell_lo_z = domain.smallEnd(1);
     int const cell_hi_z = domain.bigEnd(1);
-    bool const periodic_z = geom.isPeriodic(1);
-#else
-    int const cell_lo_z = 0;
-    int const cell_hi_z = 0;
-    bool const periodic_z = false;
-#endif
     for (amrex::MFIter mfi(native_dst, amrex::TilingIfNotGPU());
          mfi.isValid(); ++mfi) {
         auto const bx = mfi.tilebox();
@@ -63,15 +51,10 @@ inline void InterpolateCellCenteredToNative(
                 amrex::Real sum = amrex::Real(0.0);
                 int count = 0;
                 for (int a = (node_r ? -1 : 0); a <= 0; ++a) {
-                    int ii = i + a;
-                    if (!periodic_r) {
-                        ii = amrex::min(amrex::max(ii, cell_lo_r), cell_hi_r);
-                    }
+                    int const ii = amrex::min(amrex::max(i + a, cell_lo_r), cell_hi_r);
                     for (int b = (node_z ? -1 : 0); b <= 0; ++b) {
-                        int jj = j + b;
-                        if (!periodic_z) {
-                            jj = amrex::min(amrex::max(jj, cell_lo_z), cell_hi_z);
-                        }
+                        int const jj =
+                            amrex::min(amrex::max(j + b, cell_lo_z), cell_hi_z);
                         sum += src_arr(ii, jj, k);
                         ++count;
                     }
