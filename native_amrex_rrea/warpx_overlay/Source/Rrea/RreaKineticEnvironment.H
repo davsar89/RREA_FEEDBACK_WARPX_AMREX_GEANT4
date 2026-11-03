@@ -2,6 +2,7 @@
 #define RREA_KINETIC_ENVIRONMENT_H
 #include "rrea/RreaAltitudeProfile.H"
 #include "rrea/RreaKineticFieldView.H"
+#include "rrea/RreaElectronCreation.H"
 #include <cstdint>
 namespace rrea::warpx {
 struct RreaFieldSample {
@@ -29,6 +30,7 @@ struct KineticEnvironment {
     std::uint64_t seed=0;
     amrex::Real low_cutoff=0, moller_cutoff=0, photon_cutoff=0;
     bool planes_enabled=false;
+    bool electron_creation_enabled=false;
     rrea::KineticResource allocation{};
     RREA_HOST_DEVICE std::uint64_t RngSeed() const {return seed;}
     RREA_HOST_DEVICE amrex::Real LowEnergyCutoffEv() const {return low_cutoff;}

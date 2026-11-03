@@ -1,11 +1,9 @@
 """Optical source and CloudScat observer curves for one RREA capture.
 
-The 337.1-nm baseline is the Rosado dry-air fluorescence yield, scaled by
-local pressure and temperature.  Xu et al.'s 300--430-nm enhancement is kept
-only as a heuristic scenario inside its published domain (E/N >= 16 Td),
-normalised so it joins the baseline continuously there (f(16 Td) = 1);
-below 16 Td the baseline is used unchanged.  The 777.4-nm estimate remains an
-order-of-magnitude cold-air scenario.
+The 337.1-nm deposition term is the Rosado dry-air fluorescence yield, scaled
+by local pressure and temperature. A separate Phelps/BOLSIG swarm envelope
+assesses the omitted field-driven contribution; it is not added as a prediction.
+The 777.4-nm estimate remains an order-of-magnitude cold-air scenario.
 
 The native positive-ion creation source supplies both the ion-pair rate and
 its source-weighted altitude.  Positive-ion density changes are deliberately
@@ -23,6 +21,7 @@ import json
 import math
 import sys
 from pathlib import Path
+from textwrap import fill
 
 import numpy as np
 
@@ -55,12 +54,10 @@ FY337_REF_P_HPA = 800.0
 FY337_REF_T_K = 293.0
 P_PRIME_337_HPA = 15.9  # AIRFLY quenching reference pressure at 293 K
 E_PHOTON_337_J = 5.894e-19  # h*c / 337.1 nm
-# Xu et al. (2015) section 4.1: total fluorescence photons (300-430 nm,
-# quenched, ground pressure) per runaway electron per meter in steady RREA.
-# Xu's first point is 16 Td; there is deliberately no invented 0-Td anchor.
-XU_EN_TD = np.array([16.0, 46.5, 69.9])
-XU_YIELD_PH_PER_M = np.array([6.2, 10.7, 38.3])
-EN_TD_SOURCE_COLUMN = "en_td_accel_src_weighted_mean"
+# Gilmore, Laher & Espy (1992), doi:10.1063/1.555910: C(v'=0) -> B(v''=0).
+C0_BRANCH_337 = 1.31e7 * 3.71e-8  # A00 times the radiative lifetime
+SWARM_TABLE = (Path(__file__).resolve().parent.parent / "rrea_fluid_closure"
+               / "dry_air_swarm_hybrid_v3/n2_c_excitation.csv")
 
 # 777.4 nm OI multiplet
 SIGMA_777_CM2 = 4.23e-18  # e + O2 -> O(3p5P), 100 eV (Erdman & Zipf 1987)
@@ -83,7 +80,6 @@ def load_reduced(path: Path) -> dict:
     required_source_columns = (
         "ion_pair_source_weight_cumulative",
         "ion_pair_source_z_weighted_m_cumulative",
-        EN_TD_SOURCE_COLUMN,
     )
     missing = [key for key in required_source_columns if key not in ordered[0]]
     if missing:
@@ -109,12 +105,11 @@ def load_reduced(path: Path) -> dict:
         "ion_pair_source_z_weighted_m_cumulative": source_z_weighted,
         "n_ge1MeV": col("N_kinetic_e_ge_1MeV_real"),
         "energy_loss_eV_cum": col("transport_energy_loss_eV"),
-        "photon_absorbed_eV_cum": col("photon_absorbed_energy_eV"),
         "soft_brems_eV_cum": col("photon_continuous_soft_brems_energy_eV"),
     }
-    # The engine's realized E/N (local |E| and density) weighted by the
-    # ion-pair source: the field in which the fluorescing secondaries are born.
-    out["en_td_src"] = col(EN_TD_SOURCE_COLUMN)
+    # Missing assessment data remains missing; it does not imply zero light.
+    for key in ("N_low_e_real", "closure_realized_max_en_td"):
+        out[key] = np.array([as_float(row, key, float("nan")) for row in ordered])
     return out
 
 
@@ -152,26 +147,103 @@ def fy337_ph_per_mev(p_hpa: np.ndarray, temp_k: np.ndarray) -> np.ndarray:
 
 
 def quench_factor_777(n_m3: np.ndarray) -> np.ndarray:
+    """OI survival A/(A + N sum(x_s k_s)); Niemi et al. (2005) proxy rates."""
     quench = KQ_N2_777_M3_S * X_N2 * n_m3 + KQ_O2_777_M3_S * X_O2 * n_m3
     return A_777_PER_S / (A_777_PER_S + quench)
 
 
-def enhancement_337(en_td: np.ndarray) -> np.ndarray:
-    """Xu heuristic in its published domain; baseline below 16 Td.
+def photon_probability_337(n_m3, temperature_K):
+    """Photons per C(v'=0) excitation, with the same AIRFLY quenching as FY."""
+    pressure = np.asarray(n_m3) * K_BOLTZ * np.asarray(temperature_K) / 100
+    return C0_BRANCH_337 * fy337_ph_per_mev(pressure, temperature_K) / fy337_ph_per_mev(
+        np.zeros_like(pressure), temperature_K)
 
-    Xu's own yield relative to his 16 Td point, where swarm excitation of
-    N2 C3Pi_u adds nothing to the energy-deposition route: the deposition
-    yield (fy337) carries the absolute scale, Xu only the E/N dependence."""
-    ratio = XU_YIELD_PH_PER_M / XU_YIELD_PH_PER_M[0]
-    en = np.asarray(en_td, dtype=float)
-    result = np.ones_like(en)
-    valid = en >= XU_EN_TD[0]
-    result[valid] = np.exp(np.interp(
-        np.clip(en[valid], XU_EN_TD[0], XU_EN_TD[-1]),
-        XU_EN_TD,
-        np.log(ratio),
-    ))
-    return result
+
+def source_yield_bounds(altitude, density, temperature, mean_altitude):
+    """Bound E[FY(z)] from the native source centroid, without assuming its width.
+
+    Jensen's inequality applied to a convex minorant / concave majorant.
+    FY decreases with N*T**0.14. Independent endpoint extrema bound each
+    linearly interpolated atmosphere segment; the hulls then bound any
+    positive source distribution with the recorded first moment.
+    """
+    z, n, temp = (np.asarray(a) for a in (altitude, density, temperature))
+    bounds = []
+    for sign, extreme in ((1, np.maximum), (-1, np.minimum)):
+        nn, tt = extreme(n[:-1], n[1:]), extreme(temp[:-1], temp[1:])
+        segment = sign * fy337_ph_per_mev(nn*K_BOLTZ*tt/100, tt)
+        y = np.minimum(np.r_[segment[0], segment], np.r_[segment, segment[-1]])
+        hull = []
+        for i in range(len(z)):
+            while len(hull) > 1:
+                a, b = hull[-2:]
+                if (y[b]-y[a])*(z[i]-z[b]) < (y[i]-y[b])*(z[b]-z[a]):
+                    break
+                hull.pop()
+            hull.append(i)
+        bound = np.interp(mean_altitude, z[hull], y[hull])
+        # Tiny cumulative-source differences can lose their centroid to
+        # roundoff; in that case only the whole-domain bound is supported.
+        bound = np.where((mean_altitude >= z[0]) & (mean_altitude <= z[-1]),
+                         bound, y.min())
+        bounds.append(sign * bound)
+    return np.array(bounds)
+
+
+def swarm_emission_envelope(time_s, electrons, en_max, pair_count, atmosphere,
+                            table_path=SWARM_TABLE, deposition_yield_lower=None):
+    """P_sw <= N_e max(N_N2*k_C*b337); deposition >= S_pair min(W*FY).
+
+    Maximize over the tabulated gas/model cases and every E/N knot up to the
+    next enclosing node. This bounds a nonmonotone interpolant, without treating
+    the source-weighted field as the electron-weighted field or cancelling
+    differently weighted quenching. Fraction C0=1 is an upper spectral choice.
+    The numerical tail and molecular-source assumptions remain model limits.
+    """
+    t, ne, en = (np.asarray(a, dtype=float) for a in (time_s, electrons, en_max))
+    missing = dict(upper_ph_s=np.full(t.shape, np.nan), fraction=np.nan,
+                   interval_fraction=np.full(t.shape, np.nan),
+                   interval_photons=np.full(t.shape, np.nan), note="swarm unassessed")
+    if not Path(table_path).is_file() or not np.all(np.isfinite(ne + en)):
+        return missing
+    with Path(table_path).open() as stream:
+        rows = list(csv.DictReader(line for line in stream if not line.startswith("#")))
+    def column(key):
+        return np.array([float(r[key]) for r in rows])
+    grid, temp, density = (column(k) for k in ("en_td", "temperature_K", "density_m3"))
+    n, temperature = atmosphere
+    if (np.any(ne < 0) or np.any(en < 0) or np.any(en > grid.max())
+            or np.min(n) < density.min() or np.max(n) > density.max()
+            or np.min(temperature) < temp.min() or np.max(temperature) > temp.max()):
+        missing["note"] = "swarm unassessed: outside coefficient domain"
+        return missing
+    rate = (column("k_c_m3_s") + column("tail_envelope_m3_s"))
+    x_n2 = (1 - column("argon_fraction")) * X_N2 / (X_N2 + X_O2)
+    rate *= x_n2 * density * photon_probability_337(density, temp)
+    allowed = np.ones(grid.shape, dtype=bool)
+    for values, physical in ((density, n), (temp, temperature)):
+        nodes = np.unique(values)
+        lo = nodes[np.searchsorted(nodes, np.min(physical), side="right") - 1]
+        hi = nodes[np.searchsorted(nodes, np.max(physical), side="left")]
+        allowed &= (values >= lo) & (values <= hi)
+    knots = np.unique(grid)
+    upper = np.maximum.accumulate([rate[(grid == e) & allowed].max() for e in knots])
+    per_electron = upper[np.searchsorted(knots, en, side="left")]
+    photon_rate = ne * per_electron
+    # Use exact native pair-count differences, not a smoothed source integral.
+    if deposition_yield_lower is None:
+        deposition_yield_lower = np.min(fy337_ph_per_mev(
+            np.asarray(n) * K_BOLTZ * np.asarray(temperature) / 100, temperature))
+    eta_min = W_AIR_EV * 1e-6 * deposition_yield_lower
+    dep = np.diff(pair_count) * eta_min
+    emitted = .5 * (photon_rate[:-1] + photon_rate[1:]) * np.diff(t)
+    ratios = np.full(t.shape, np.nan)
+    np.divide(emitted, dep, out=ratios[1:], where=dep > 0)
+    fraction = float(emitted.sum()/dep.sum()) if dep.sum() > 0 else np.nan
+    note = (f"sampled swarm model envelope: {fraction:.3%} of deposition fluence"
+            if np.isfinite(fraction) else "swarm envelope reported as absolute photons")
+    return dict(upper_ph_s=photon_rate, fraction=fraction,
+                interval_fraction=ratios, interval_photons=np.r_[np.nan, emitted], note=note)
 
 
 def native_pair_source_series(
@@ -214,7 +286,10 @@ def native_pair_source_series(
         left=interval_rate[0],
         right=interval_rate[-1],
     )
-    return np.clip(boxcar(rate, float(np.median(dt_interval)), smooth_s), 0.0, None), mean_z
+    rate = np.clip(boxcar(rate, float(np.median(dt_interval)), smooth_s), 0.0, None)
+    # Smoothing and irregular diagnostic spacing must not create or lose pairs.
+    rate *= delta_weight.sum() / np.trapezoid(rate, t)
+    return rate, mean_z
 
 
 def optical_series(
@@ -267,20 +342,14 @@ def optical_series(
     # Absorbed photons are already folded into the pair count; brems below the
     # table-defined cut is continuous drag, never re-deposited, so it is the one channel
     # genuinely MISSING from the fluorescence driver.
-    total_loss_eV = max(energy_loss, 1.0)
-    photon_share = (
-        reduced["photon_absorbed_eV_cum"][-1]
-        - reduced["photon_absorbed_eV_cum"][0]
-    ) / total_loss_eV
     soft_brems_share = (
         reduced["soft_brems_eV_cum"][-1]
         - reduced["soft_brems_eV_cum"][0]
-    ) / total_loss_eV
+    ) / max(pair_count * W_AIR_EV, 1.0)
     if verbose:
-        print(f"photon-deposited share of energy: {photon_share:.2e} "
-              f"(folded into pairs); soft-brems drag share: "
-              f"{soft_brems_share:.2e} (radiated, never re-deposited -- "
-              f"yields are low by at most this much)")
+        print(f"soft-brems drag / native deposition energy: "
+              f"{soft_brems_share:.2e} (untransported radiative energy; "
+              f"its fluorescence is unassessed)")
 
     # Source altitude is the native positive-ion creation-rate centroid.
     alt_m = z0_m + source_mean_z_m
@@ -291,12 +360,32 @@ def optical_series(
     fy337 = fy337_ph_per_mev(p_hpa, temp_k)
     q777 = quench_factor_777(n_m3)
 
-    en_td = reduced["en_td_src"]
-    f_enh = enhancement_337(en_td)
-
-    r337_lo = dep_mev_s * fy337  # degradation term only
-    r337_hi = r337_lo * f_enh  # x Xu field-enhancement estimate (not a bound)
+    r337 = dep_mev_s * fy337  # degradation term only
     r777_mid = pairs_rate * EXC_PER_PAIR_777 * q777
+
+    z = profile["alt_m"]
+    command_file = capture_dir / "command.json"
+    if command_file.exists():
+        command = json.loads(command_file.read_text())["command"]
+        # Recorded runtime geometry, including any final command-line override.
+        limits = {arg.split("=", 1)[0]: [float(x) for x in arg.split("=", 1)[1].split()]
+                  for arg in command if arg.startswith(("geometry.prob_lo=", "geometry.prob_hi="))}
+        if "geometry.prob_hi" in limits:
+            lo = z0_m + limits.get("geometry.prob_lo", [0., 0.])[-1]
+            hi = z0_m + limits["geometry.prob_hi"][-1]
+            z = np.r_[lo, profile["alt_m"][(profile["alt_m"] > lo) & (profile["alt_m"] < hi)], hi]
+    atmosphere = tuple(np.interp(z, profile["alt_m"], profile[k]) for k in ("n_m3", "temp_k"))
+    delta_pairs = np.diff(reduced["ion_pair_source_weight_cumulative"])
+    source_z = np.full(delta_pairs.shape, np.nan)
+    np.divide(np.diff(reduced["ion_pair_source_z_weighted_m_cumulative"]),
+              delta_pairs, out=source_z, where=delta_pairs > 0)
+    yield_bounds = source_yield_bounds(z, *atmosphere, source_z + z0_m)
+    swarm = swarm_emission_envelope(
+        t, reduced["N_low_e_real"], reduced["closure_realized_max_en_td"],
+        reduced["ion_pair_source_weight_cumulative"], atmosphere,
+        deposition_yield_lower=yield_bounds[0])
+    if verbose:
+        print(swarm["note"])
 
     return {
         "t_s": t,
@@ -309,10 +398,9 @@ def optical_series(
         "p_hpa": p_hpa,
         "fy337": fy337,
         "q777": q777,
-        "en_td": en_td,
-        "f_enh": f_enh,
-        "r337_lo": r337_lo,
-        "r337_hi": r337_hi,
+        "r337": r337,
+        "swarm": swarm,
+        "deposition_fluence_bounds": W_AIR_EV*1e-6*(yield_bounds @ delta_pairs),
         "r777_lo": r777_mid / UNCERTAINTY_FACTOR_777,
         "r777_mid": r777_mid,
         "r777_hi": r777_mid * UNCERTAINTY_FACTOR_777,
@@ -333,15 +421,12 @@ def scattered_irradiance(
     """Observed irradiance [uW/m^2] at the observer through cloud transport.
 
     Hands the source rates to scripts/rrea_cloud_scattering.py (cloudscat) and
-    returns {t_s, irr337_lo, irr337_hi, irr777, label} on CloudScat's absolute
+    returns {t_s, irr337, irr777, label} on CloudScat's absolute
     observer-arrival timeline, or None when CloudScat is unavailable.
 
     This REPLACES the geometric curve rather than correcting it: cloudscat's
     next-event estimator already carries the direct term through exp(-tau).
 
-    The 337 upper scenario is the transported baseline multiplied by the
-    source-weighted mean Xu factor, avoiding an unnecessary third Monte Carlo
-    run for a deliberately heuristic correction.
     """
     from rrea_cloud_scattering import ALOFT_CLOUD, scattered_flux
     if cloud_top_m is not None:
@@ -351,7 +436,7 @@ def scattered_irradiance(
     arrival_t = None
     try:
         for key, rate, band, photon_j in (
-            ("irr337_lo", series["r337_lo"], "337", E_PHOTON_337_J),
+            ("irr337", series["r337"], "337", E_PHOTON_337_J),
             ("irr777", series["r777_mid"], "777", E_PHOTON_777_J),
         ):
             t_obs, flux = scattered_flux(
@@ -366,10 +451,6 @@ def scattered_irradiance(
         # Default-on must degrade to the geometric panel, not kill the figure.
         print(f"cloud scattering skipped: {exc}")
         return None
-    weight = np.clip(series["r337_lo"], 0.0, None)
-    mean_enh = (float(np.average(series["f_enh"], weights=weight))
-                if float(np.sum(weight)) > 0.0 else 1.0)
-    out["irr337_hi"] = out["irr337_lo"] * mean_enh
     out["t_s"] = np.asarray(arrival_t)
     effective_cloud = {**ALOFT_CLOUD, **(cloud or {})}
     out["label"] = (
@@ -383,8 +464,8 @@ def scattered_irradiance(
         f"{n_photons:,} histories"
     )
     if verbose:
-        i = int(np.argmax(out["irr337_lo"]))
-        print(f"cloud-scattered 337 nm peak: {out['irr337_lo'][i]:.3e} uW/m^2 "
+        i = int(np.argmax(out["irr337"]))
+        print(f"cloud-scattered 337 nm peak: {out['irr337'][i]:.3e} uW/m^2 "
               f"at absolute arrival time {out['t_s'][i]*1e6:.1f} us")
     return out
 
@@ -463,8 +544,7 @@ def main() -> int:
     pairs_rate, dep_mev_s = series["pairs_rate"], series["dep_mev_s"]
     alt_m, n_m3, p_hpa = series["alt_m"], series["n_m3"], series["p_hpa"]
     fy337, q777 = series["fy337"], series["q777"]
-    en_td, f_enh = series["en_td"], series["f_enh"]
-    r337_lo, r337_hi = series["r337_lo"], series["r337_hi"]
+    r337 = series["r337"]
     r777_lo, r777_mid, r777_hi = (
         series["r777_lo"], series["r777_mid"], series["r777_hi"])
 
@@ -474,7 +554,7 @@ def main() -> int:
     else:
         # ER-2 geometry: observer directly overhead at the given MSL altitude.
         _, _, _, label = observer_geometry(
-            alt_m, r337_lo, args.observer_altitude_km_msl * 1e3
+            alt_m, r337, args.observer_altitude_km_msl * 1e3
         )
         direct_distance_m = np.abs(
             args.observer_altitude_km_msl * 1e3 - alt_m
@@ -486,22 +566,22 @@ def main() -> int:
     to_irradiance_777 = E_PHOTON_777_J / (4.0 * math.pi * direct_distance_m**2) * 1e6
     direct_arrival_us = (t + direct_distance_m / C) * 1e6
 
-    i_peak = int(np.argmax(r337_lo))
-    total_337_lo = float(np.trapezoid(r337_lo, t))
-    total_337_hi = float(np.trapezoid(r337_hi, t))
+    i_peak = int(np.argmax(r337))
+    total_337 = float(np.trapezoid(r337, t))
     total_777 = float(np.trapezoid(r777_mid, t))
     print(f"emission altitude at peak: {alt_m[i_peak]/1e3:.2f} km MSL, "
           f"P = {p_hpa[i_peak]:.0f} hPa, FY337 = {fy337[i_peak]:.1f} ph/MeV, "
           f"q777 = {q777[i_peak]:.2e}")
-    print(f"E/N ({EN_TD_SOURCE_COLUMN}): "
-          f"{en_td[i_peak]:.1f} Td at peak -> 337 enhancement x{f_enh[i_peak]:.2f}")
-    print(f"peak 337.1 nm source rate: {r337_lo[i_peak]:.3e} - {r337_hi[i_peak]:.3e} ph/s "
-          f"({r337_lo[i_peak]*E_PHOTON_337_J:.3e} - {r337_hi[i_peak]*E_PHOTON_337_J:.3e} W)")
+    print(f"peak 337.1 nm deposition rate: {r337[i_peak]:.3e} ph/s "
+          f"({r337[i_peak]*E_PHOTON_337_J:.3e} W)")
     print(f"peak 777.4 nm source rate: {r777_mid[i_peak]:.3e} ph/s "
           f"(x/{UNCERTAINTY_FACTOR_777:.0f} band)")
-    print(f"totals so far: 337 nm {total_337_lo:.3e}-{total_337_hi:.3e} ph, "
+    print(f"totals so far: 337 nm {total_337:.3e} ph, "
           f"777 nm {total_777:.3e} ph; 337/777 ratio ~ "
-          f"{total_337_lo/max(total_777,1.0):.0f}")
+          f"{total_337/max(total_777,1.0):.0f}")
+    lo, hi = series["deposition_fluence_bounds"]
+    print(f"337 nm spatial-quenching bound from native source centroid: "
+          f"{lo:.3e} .. {hi:.3e} ph (source width unresolved)")
 
     scattered = (
         scattered_irradiance(
@@ -518,7 +598,7 @@ def main() -> int:
     t_us = t * 1e6
     fig, axes = plt.subplots(3, 1, figsize=(11, 11), sharex=False,
                              constrained_layout=True)
-    title = args.title or f"RREA optical emissions: {args.capture_dir}"
+    title = args.title or f"RREA optical emissions: {args.capture_dir.name}"
     fig.suptitle(title, fontsize=13)
 
     ax = axes[0]
@@ -533,15 +613,18 @@ def main() -> int:
     ax.set_title("Lightcurve and ionization driver", fontsize=10)
 
     ax = axes[1]
-    ax.fill_between(t_us, np.clip(r337_lo, 1e10, None), np.clip(r337_hi, 1e10, None),
-                    color="tab:blue", alpha=0.35,
-                    label="337.1 nm N$_2$ 2P(0,0) [degradation .. x Xu field-enhancement estimate]")
-    ax.plot(t_us, r337_lo, color="tab:blue", lw=1.2)
+    ax.plot(t_us, r337, color="tab:blue", lw=1.2,
+            label="337.1 nm N$_2$ 2P(0,0), deposition")
+    if np.any(np.isfinite(series["swarm"]["upper_ph_s"])):
+        ax.plot(t_us, series["swarm"]["upper_ph_s"], "--", color="0.4", lw=.8,
+                label="omitted swarm: model envelope")
     ax.fill_between(t_us, np.clip(r777_lo, 1e10, None), np.clip(r777_hi, 1e10, None),
                     color="tab:red", alpha=0.30,
                     label=f"777.4 nm OI [x/{UNCERTAINTY_FACTOR_777:.0f} nominal; order-of-magnitude model]")
     ax.plot(t_us, r777_mid, color="tab:red", lw=1.2)
     ax.set_yscale("log")
+    ax.set_ylim(max(r337.max()/1e8, 1.),
+                2*np.nanmax([r337, r777_hi, series["swarm"]["upper_ph_s"]]))
     ax.set_ylabel("source photon rate (ph/s)")
     ax.set_xlabel("source time (us)")
     ax.axvline(t_us[i_peak], color="0.7", ls=":", lw=1)
@@ -552,40 +635,34 @@ def main() -> int:
         fontsize=10)
 
     ax = axes[2]
-    ax.fill_between(direct_arrival_us,
-                    np.clip(r337_lo * to_irradiance_337, 1e-12, None),
-                    np.clip(r337_hi * to_irradiance_337, 1e-12, None),
-                    color="tab:blue", alpha=0.35,
-                    label="337.1 nm, free space")
+    ax.plot(direct_arrival_us, r337 * to_irradiance_337,
+            color="tab:blue", label="337.1 nm, free space")
     ax.fill_between(direct_arrival_us,
                     np.clip(r777_lo * to_irradiance_777, 1e-12, None),
                     np.clip(r777_hi * to_irradiance_777, 1e-12, None),
                     color="tab:red", alpha=0.30, label="777.4 nm, free space")
     if scattered is not None:
         arrival_us = scattered["t_s"] * 1e6
-        ax.fill_between(arrival_us,
-                        np.clip(scattered["irr337_lo"], 1e-12, None),
-                        np.clip(scattered["irr337_hi"], 1e-12, None),
-                        color="#0d366b", alpha=0.55, label="337.1 nm, scattered")
-        ax.plot(arrival_us, scattered["irr337_lo"], color="#0d366b", lw=1.2)
+        ax.plot(arrival_us, scattered["irr337"], color="#0d366b", lw=1.2,
+                label="337.1 nm, scattered")
         ax.plot(arrival_us, scattered["irr777"], color="#7c1a19", lw=1.2,
                 label="777.4 nm, scattered")
     ax.set_ylim(bottom=0.0)
-    ax.set_ylabel(f"irradiance ({dist_label}) (uW/m$^2$)")
+    ax.set_ylabel("irradiance (uW/m$^2$)")
     ax.set_xlabel("absolute observer arrival time (us)")
     ax.legend(loc="lower right", fontsize=9)
-    ax.set_title(
-        "Isotropic-source irradiance (no atmosphere/scattering)"
+    ax.set_title(fill(
+        f"Isotropic-source irradiance at {dist_label} (no atmosphere/scattering)"
         if scattered is None else
         f"Absolute-arrival irradiance: free space vs "
-        f"cloudscat transport ({scattered['label']})",
+        f"cloudscat transport ({scattered['label']})", 110),
         fontsize=10)
 
     caveat = (
         "337 baseline anchored to Rosado dry-air fluorescence yield; "
-        "Xu-2015 enhancement is a heuristic used only for E/N >= 16 Td; "
+        f"{series['swarm']['note']}; "
         "777.4 nm is an independent order-of-magnitude model (O2 dissociative excitation, "
-        "Erdman & Zipf 1987; x/3 band nominal, O(3p3P)-proxy quenching; not Xu-validated). "
+        "Erdman & Zipf 1987; x/3 band nominal, O(3p3P)-proxy quenching). "
         "Native pair-source-weighted emission altitude; "
         "no hot-leader channel (real events add leader 777.4 nm). "
         + ("No radiative transfer: free-space 1/(4 pi d^2) only."
@@ -593,7 +670,7 @@ def main() -> int:
            f"Transported curves: {scattered['label']}; direct term included, "
            "so they replace rather than correct the free-space reference.")
     )
-    fig.text(0.02, -0.015, caveat, fontsize=7.5, style="italic", wrap=True)
+    fig.supxlabel(fill(caveat, 140), fontsize=7.5, style="italic", ha="left", x=.02)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(args.output, dpi=180, bbox_inches="tight")
     print(f"wrote {args.output}")
@@ -603,14 +680,16 @@ def main() -> int:
         writer = csv.writer(handle)
         header = [
             "time_s", "pairs_per_s", "dep_MeV_per_s", "alt_m", "n_m3", "p_hPa",
-            "fy337_ph_per_MeV", "quench777", "en_td", "f_enh_337",
-            "r337_lo_ph_s", "r337_hi_ph_s", "r777_mid_ph_s",
+            "fy337_ph_per_MeV", "quench777",
+            "r337_ph_s", "r777_mid_ph_s", "swarm_model_upper_ph_s",
+            "swarm_interval_fraction", "swarm_interval_upper_ph",
             "free_space_arrival_time_s"]
         writer.writerow(header)
         for i in range(len(t)):
             row = [t[i], pairs_rate[i], dep_mev_s[i], alt_m[i], n_m3[i],
-                   p_hpa[i], fy337[i], q777[i], en_td[i], f_enh[i],
-                   r337_lo[i], r337_hi[i], r777_mid[i],
+                   p_hpa[i], fy337[i], q777[i], r337[i], r777_mid[i],
+                   series["swarm"]["upper_ph_s"][i], series["swarm"]["interval_fraction"][i],
+                   series["swarm"]["interval_photons"][i],
                    direct_arrival_us[i] * 1e-6]
             writer.writerow([f"{v:.8e}" for v in row])
     print(f"wrote {companion}")
@@ -620,14 +699,12 @@ def main() -> int:
             writer = csv.writer(handle)
             writer.writerow([
                 "absolute_arrival_time_s",
-                "scat337_lo_uW_m2",
-                "scat337_hi_uW_m2",
+                "scat337_uW_m2",
                 "scat777_uW_m2",
             ])
             for values in zip(
                 scattered["t_s"],
-                scattered["irr337_lo"],
-                scattered["irr337_hi"],
+                scattered["irr337"],
                 scattered["irr777"],
                 strict=True,
             ):

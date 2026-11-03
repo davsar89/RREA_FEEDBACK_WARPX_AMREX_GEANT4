@@ -502,7 +502,8 @@ def copy_overlay(overlay_dir: Path, output_dir: Path) -> None:
     target = output_dir / "Source" / "Rrea"
     if target.exists():
         shutil.rmtree(target)
-    shutil.copytree(overlay_source, target)
+    # Refreshed inputs must be newer than objects built from the previous copy.
+    shutil.copytree(overlay_source, target, copy_function=shutil.copy)
 
 
 def main() -> None:

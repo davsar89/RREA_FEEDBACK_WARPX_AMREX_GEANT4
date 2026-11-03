@@ -37,46 +37,44 @@ fi
 PERMANENT_OUT="${REMOTE_ROOT}/runs/profiled_video_schema6_${SLURM_JOB_ID:-manual}"
 SCRATCH_BASE="${LOCALSCRATCH:-${SCRATCH:-/localscratch/${SLURM_JOB_ID:-manual}}}"
 OUT="${PROFILED_VIDEO_SCRATCH_OUT:-${SCRATCH_BASE}/profiled_video_schema6_${SLURM_JOB_ID:-manual}}"
+OUT=$(realpath -m -- "${OUT}")
+case "${OUT}" in
+    "$(realpath -m -- "${REMOTE_ROOT}/runs")"/*) PERMANENT_OUT="${OUT}" ;;
+esac
 CAPTURE_OUT="${OUT}/capture"
 mkdir -p "${CAPTURE_OUT}" "${PERMANENT_OUT}" "${REMOTE_ROOT}/logs"
 cd "${REPO_ROOT}"
 
 stage_outputs() {
     local status=$?
-    # Best-effort staging: the EXIT trap must not die early, so disable errexit
-    # for the handler and preserve the original job status explicitly.
+    # Best-effort scratch staging preserves the original job status.
     set +e
     mkdir -p "${PERMANENT_OUT}"
     if [[ -d "${OUT}" ]]; then
-        rsync -a --prune-empty-dirs \
-            --include='*/' \
-            --include='*.json' \
-            --include='*.csv' \
-            --include='*.txt' \
-            --include='*.log' \
-            --include='*.mp4' \
-            --include='*.png' \
-            --exclude='*.bin' \
-            --exclude='*.npz' \
-            --exclude='rrea_diag/***' \
-            --exclude='chk*/***' \
-            --exclude='*' \
-            "${OUT}/" "${PERMANENT_OUT}/" || true
-        # ALWAYS preserve the final COMPLETE checkpoint (highest step whose
-        # rrea_checkpoint/COMPLETE marker exists) so the run can be extended
-        # past stop_time via amr.restart without redoing from step 0.  A
-        # wall-time kill can leave the newest chk dir mid-write, so the
-        # completion-marker filter is required. Post-run
-        # cleanup may delete intermediate chk* dirs but NEVER this one.
+        if [[ "${OUT}" != "${PERMANENT_OUT}" ]]; then
+            rsync -a --prune-empty-dirs \
+                --include='*/' \
+                --include='*.json' \
+                --include='*.csv' \
+                --include='*.txt' \
+                --include='*.log' \
+                --include='*.mp4' \
+                --include='*.png' \
+                --exclude='*.bin' \
+                --exclude='*.npz' \
+                --exclude='rrea_diag/***' \
+                --exclude='chk*/***' \
+                --exclude='*' \
+                "${OUT}/" "${PERMANENT_OUT}/" || true
+        fi
+        # Retain the newest COMPLETE checkpoint, including after a failed run.
         local last_chk=""
         last_chk=$(find "${OUT}" -maxdepth 1 -type d -name 'chk*' 2>/dev/null \
             | grep -E '/chk[0-9]+$' | sort -V \
             | while read -r c; do [[ -f "${c}/rrea_checkpoint/COMPLETE" ]] && echo "${c}"; done \
             | tail -1) || true
         if [[ -n "${last_chk}" && -d "${last_chk}" ]]; then
-            # Record the staged-checkpoint marker ONLY on rsync success --
-            # a marker without the data would falsely claim a restart anchor.
-            if rsync -a "${last_chk}" "${PERMANENT_OUT}/"; then
+            if [[ "${OUT}" == "${PERMANENT_OUT}" ]] || rsync -a "${last_chk}" "${PERMANENT_OUT}/"; then
                 printf '%s\n' "$(basename "${last_chk}")" > "${PERMANENT_OUT}/final_checkpoint_name.txt"
             else
                 echo "WARNING: rsync of final checkpoint ${last_chk} FAILED; no restart anchor staged" >&2
@@ -121,26 +119,18 @@ CAPTURE_ARGS+=("$@")
 
 "${PYTHON_BIN}" "${CAPTURE_ARGS[@]}"
 
-# Archive the complete re-render inputs (raw frame stream, metadata, compact
-# diagnostics) into permanent storage; only rrea_diag trees and checkpoints
-# are left out.
-ARCHIVE="${PERMANENT_OUT}/video_capture_${SLURM_JOB_ID:-manual}.tar"
-if command -v zstd >/dev/null 2>&1; then
-    ARCHIVE="${ARCHIVE}.zst"
-    tar -C "${OUT}" \
-        --exclude='rrea_diag' \
-        --exclude='chk*' \
-        --exclude='diags' \
-        -I 'zstd -T0 -8' -cf "${ARCHIVE}" capture
-else
-    ARCHIVE="${ARCHIVE}.gz"
-    tar -C "${OUT}" \
-        --exclude='rrea_diag' \
-        --exclude='chk*' \
-        --exclude='diags' \
-        -czf "${ARCHIVE}" capture
+# Persistent captures already contain the complete render/restart streams.
+if [[ "${OUT}" != "${PERMANENT_OUT}" ]]; then
+    ARCHIVE="${PERMANENT_OUT}/video_capture_${SLURM_JOB_ID:-manual}.tar.gz"
+    COMPRESSION=(-z)
+    if command -v zstd >/dev/null 2>&1; then
+        ARCHIVE="${ARCHIVE%.gz}.zst"
+        COMPRESSION=(-I 'zstd -T0 -8')
+    fi
+    tar -C "${OUT}" --exclude='rrea_diag' --exclude='chk*' --exclude='diags' \
+        "${COMPRESSION[@]}" -cf "${ARCHIVE}" capture
+    echo "re-render archive: ${ARCHIVE}"
 fi
-du -h "${ARCHIVE}"
 
 ln -sfn "${PERMANENT_OUT}" "${REMOTE_ROOT}/runs/profiled_video_schema6_latest"
 du -sh "${PERMANENT_OUT}" || true
@@ -148,4 +138,3 @@ find "${PERMANENT_OUT}" -type f | wc -l || true
 date
 echo "profiled schema-6 scratch output: ${OUT}"
 echo "profiled schema-6 staged output: ${PERMANENT_OUT}"
-echo "re-render archive: ${ARCHIVE}"

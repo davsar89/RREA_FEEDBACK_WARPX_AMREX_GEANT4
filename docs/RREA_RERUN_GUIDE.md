@@ -17,9 +17,12 @@ For an existing clone, run `git submodule update --init`. The gitlinks under
 forks. Local source preparation uses the WarpX submodule by default; the OLIVIA
 build helper uses the pinned WarpX/AMReX refs and commits.
 
-`upstream/Geant4-10.7.4` pins the Geant4 source for a future schema-6
-regeneration (the generation tools are not in the repository); running the
-shipped tables needs no Geant4.
+`upstream/Geant4-10.7.4` pins the reference source.
+`tools/generate_charged_tables` extracts restricted ionization stopping,
+hard rates and complementary secondary distributions as reference CSVs.
+Assembling a runnable cutoff bundle remains manual, using the existing
+`scripts/rrea_table_pack.py`; this is not a full-bundle generator.
+Running the shipped tables needs no Geant4.
 
 The packed schema-6 bundle is tracked and travels with every clone and
 `olivia.py sync`; there is no separate table transfer. Its semantics belong to
@@ -46,6 +49,15 @@ The seed scenarios are described in the README. The PARMA source
 is configured by the `parma_continuous_source` block: latitude/longitude,
 minimum energy, `source_radius_m`, and `macro_count`, one knob for stream and
 bath resolution together.
+
+Both production scenarios include this background. `parma_plus_1mev_pulse`
+adds one initial 1 MeV electron pulse: `--macro-count`,
+`--injected-real-electrons`, `--channel-radius-m` and `--seed-time-window-s`
+describe the pulse; its PARMA macro count stays configuration-owned.
+The default is still `parma_continuous_column`, where `--macro-count` controls
+the PARMA interval. C&D has no background. Combined-run continuations retain
+the pulse and bath once and append only future PARMA events; old pulse-only
+captures are not converted. Continuous seeding does not guarantee new pulses.
 
 A FRESH PARMA start builds the vendored Fortran evaluator with gfortran,
 queries the ensemble drag through `rrea_interaction_table_probe` (built beside
@@ -104,17 +116,13 @@ views use the nearest retained state and record its actual capture time.
 Snapshots use float32 display fields with lossless shuffle/zlib level-6
 compression; the checkpoint retains full simulation precision.
 
-Changing the frame interval does **not** delete earlier raw frames. Deliberate
-thinning of a stopped capture must compact the frame stream, byte offsets,
-capture indices, schedule, render map, particle moments and derived per-frame
-series together, retaining the actual times of the selected states. The
-checkpoint's per-rank video write count and next-frame cursor, plus its
-metadata frame count, must agree with that compacted stream; editing
-`metadata.json` alone is insufficient. Work on a copy of the capture and checkpoint, preserve every
-particle, field and physical counter, and verify a production restart that
-writes a new frame and complete checkpoint before removing the dense source.
-Video thinning leaves the timestep and radio boundary-record sampling intact;
-keep approved rendered products and a complete compacted restart anchor.
+Changing frame spacing retains earlier raw frames. Approved thinning must keep
+the frame stream, offsets, capture indices, schedule, render map, moments and
+derived series aligned at their actual times. Creation-history members and the
+checkpoint's `history_bytes` must also agree, as must video write counts and
+cursors. Work on a copy, preserve particle/field state and physical counters,
+and verify a production restart that writes a frame and COMPLETE checkpoint
+before removing the dense source. Preserve approved products and radio sampling.
 
 ## Short convergence branches
 
@@ -165,7 +173,7 @@ B=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/runs/cd_resampled
 python scripts/olivia.py script cluster/olivia/submit_gpu.sh CPUS=48 QOS=devel WALLTIME=02:00:00 run \
   --transport-omp-threads 48 \
   --run-root "$B" --output-dir "$B/e105_r0" --e0-peak-kv-per-m 105 --dt-s 2.5e-9 \
-  --stop-time-s 1e-5 --video-capture-final-time-s 1e-5 --video-frame-interval-s 1e-5 \
+  --stop-time-s 1e-5 --video-capture-final-time-s 1e-5 \
   --video-nr 64 --video-nz 128 --seed-source-model coleman_dwyer_7p2mev \
   --seed-realization-id 0 --cd-plane-diagnostics --checkpoint-interval 500 \
   --cd-allow-population-resampling --cd-population-resampling-reason bounded_population_cd_check \
@@ -182,6 +190,26 @@ accepts its paired dt ratio as timestep evidence but never pools it with, or
 promotes it to, a scientific ensemble.
 
 ## Products
+
+For accumulated electron-creation maps, enable
+`--extra-warpx-arg rrea.electron_creation_bin_m=25` before a fresh run, then use:
+
+```text
+python3 scripts/plot_rrea_electron_creation.py <capture>/rrea_video/electron_creation_history.bin.gz --output e125_videos/creation.png
+```
+
+The architecture guide defines the observable and safe live-history retrieval;
+script `--help` describes adaptive and explicit time intervals.
+
+For linear/log electron lightcurves with time-linked near-axis field profiles,
+run `python3 scripts/plot_rrea_electrons_and_field.py <capture> <figure.png>`.
+An `.npz` output extracts compact data on the capture host; pass that file as
+the input to render locally. `--panels` sets the snapshot count;
+`--scan-step-us` sets analysis sampling only. Snapshots resolve changes in
+field-profile shape, always including the initial frame, electron peak and
+latest frame. The field is the saved magnitude in the first radial cell,
+as in the standard video; every panel includes the 284 kV/m threshold scaled
+by the run's density relative to the project's standard-air reference.
 
 Unqualified video/radio requests use these defaults: one six-panel MP4
 (electron, ion, photon, positron, absolute field, field fraction), with the

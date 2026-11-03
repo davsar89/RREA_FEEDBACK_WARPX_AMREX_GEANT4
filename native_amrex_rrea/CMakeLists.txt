@@ -125,6 +125,7 @@ target_link_libraries(rrea_interaction_table_probe
 target_compile_features(rrea_interaction_table_probe PRIVATE cxx_std_17)
 rrea_require_target_ipo(rrea_interaction_table_probe)
 rrea_configure_gpu_target(rrea_interaction_table_probe)
+install(TARGETS rrea_interaction_table_probe RUNTIME DESTINATION bin)
 
 if(RREA_AMREX_BUILD_TESTS)
     # Register equation- and component-level native smokes.  The prepared
@@ -167,6 +168,7 @@ if(RREA_AMREX_BUILD_TESTS)
     endfunction()
 
     rrea_add_smoke(rrea_seed_schedule_smoke src/RreaSeedScheduleSmoke.cpp)
+    rrea_add_smoke(rrea_electron_creation_smoke src/RreaElectronCreationSmoke.cpp)
     rrea_add_smoke(rrea_table_container_smoke src/RreaTableContainerSmoke.cpp)
     rrea_add_smoke(rrea_interaction_tables_smoke src/RreaInteractionTablesSmoke.cpp)
     rrea_add_smoke(rrea_transport_path_smoke src/RreaTransportPathSmoke.cpp)

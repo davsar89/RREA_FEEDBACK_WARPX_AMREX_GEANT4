@@ -64,6 +64,24 @@ def test_material_accuracy_controls_resolve_and_reach_engine(
     assert "warpx.sort_intervals=-1" in overrides
 
 
+@pytest.mark.parametrize("campaign", [False, True])
+def test_mesh_refinement_keeps_physical_domain_and_video_cadence(monkeypatch, campaign):
+    flags = ["--warpx-exe", "warpx", "--e0-peak-kv-per-m", "125"]
+    if campaign:
+        from cluster.olivia.submit_rrea_cd_campaign import (
+            CampaignExecutionInputs, build_cases, case_driver_args)
+        flags = case_driver_args(build_cases("e0-scan", accepted_dt_ns=2.5)[0],
+            CampaignExecutionInputs(Path.cwd(), Path("warpx"), Path("tables")))
+    monkeypatch.setattr("sys.argv", ["capture", *flags,
+        "--n-cell-r", "128", "--n-cell-z", "512"])
+    args = parse_args()
+    assert (args.n_cell_r, args.n_cell_z) == (128, 512)
+    from rrea_run_support import CAPTURE_DEFAULTS
+    assert args.domain_radius_m == args.video_r_max_m == CAPTURE_DEFAULTS["domain_radius_m"]
+    assert args.video_z_max_m == CAPTURE_DEFAULTS["domain_height_m"]
+    assert args.video_frame_interval_s == pytest.approx(1e-6)
+
+
 def _checkpoint(root: Path, step: int, *, complete: bool = True,
                 age_s: float = 3600.0) -> Path:
     path = root / f"chk{step:06d}"
@@ -99,11 +117,24 @@ def test_parma_controls_and_checkpoint_namespaces(monkeypatch, tmp_path, field_k
 
 
 def test_checkpoint_rotation_keeps_newest_complete_only(tmp_path: Path) -> None:
-    for step in (40, 80, 120, 160):
+    for step in (998000, 999000, 1000000, 1001000):
         _checkpoint(tmp_path, step)
     assert rotate_checkpoints(tmp_path / "chk", 2) == 2
     assert sorted(path.name for path in tmp_path.glob("chk*")) == [
-        "chk000120", "chk000160"]
+        "chk1000000", "chk1001000"]
+
+
+def test_combined_pulse_arguments_and_retired_selector(monkeypatch):
+    argv = ["capture", "--warpx-exe", "warpx", "--e0-peak-kv-per-m", "125",
+            "--seed-source-model", "parma_plus_1mev_pulse", "--macro-count", "17",
+            "--injected-real-electrons", "1e9", "--parma-source-radius-m", "1500"]
+    monkeypatch.setattr("sys.argv", argv)
+    args = parse_args()
+    assert args.macro_count == 17 and args.injected_real_electrons == 1e9
+    assert args.parma_source_radius_m == 1500 and args.seed_time_window_s == 0
+    argv[6] = "production_mono_1mev"
+    with pytest.raises(SystemExit):
+        parse_args()
 
 
 def test_checkpoint_rotation_never_deletes_incomplete_or_live(tmp_path: Path) -> None:
@@ -151,6 +182,10 @@ def test_protected_physics_overrides_are_rejected_as_one_family() -> None:
         with pytest.raises(SystemExit, match="protected production key"):
             validate_user_warpx_overrides([token])
     assert validate_user_warpx_overrides(["warpx.verbose=2"]) == ["warpx.verbose=2"]
+    diagnostic = ["rrea.electron_creation_bin_m=25"]
+    assert validate_user_warpx_overrides(diagnostic) == diagnostic
+    with pytest.raises(SystemExit, match="one number"):
+        validate_user_warpx_overrides(["rrea.electron_creation_bin_m=25 rrea.low_energy_cutoff_eV=0"])
 
 
 def test_cd_spectrum_is_bounded_stratified_and_permuted() -> None:

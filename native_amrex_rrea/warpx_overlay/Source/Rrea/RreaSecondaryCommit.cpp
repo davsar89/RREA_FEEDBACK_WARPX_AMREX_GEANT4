@@ -57,6 +57,7 @@ void TransportStep::DrainAndCommitSecondaries()
         std::vector<amrex::Real> spawn_uz;
         std::vector<amrex::Real> spawn_weight;
         std::vector<amrex::Real> spawn_energy;
+        std::vector<amrex::Real> spawn_counted;
         std::vector<amrex::Real> photon_x;
         std::vector<amrex::Real> photon_y;
         std::vector<amrex::Real> photon_z;
@@ -95,6 +96,7 @@ void TransportStep::DrainAndCommitSecondaries()
                 spawn_uy.push_back(particle.dir_y); spawn_uz.push_back(particle.dir_z);
                 spawn_weight.push_back(particle.weight);
                 spawn_energy.push_back(particle.kinetic_or_photon_energy_eV);
+                spawn_counted.push_back(particle.electron_counted);
                 break;
             case RreaSecondarySpecies::Photon:
                 photon_x.push_back(particle.x_m); photon_y.push_back(particle.y_m);
@@ -343,7 +345,7 @@ void TransportStep::DrainAndCommitSecondaries()
             spawn_weight,
             spawn_energy,
             step,
-            /*population_ceiling_preflighted=*/true);
+            /*population_ceiling_preflighted=*/true, spawn_counted);
         coupling.CreateLocalSecondaries(
             warpx, RreaSecondarySpecies::Photon,
             photon_x,

@@ -1,17 +1,16 @@
-"""Far-field radio (sferic) waveform from a profiled-video capture directory.
+"""Compact-current-moment radio estimate from a profiled-video capture.
 
 Method (Dwyer & Cummer, JGR 118, 3769, 2013, doi:10.1002/jgra.50188; repo
-copy docs/papers/tgf_radio_dwyer_cummer.pdf): for the azimuthally symmetric
-RZ source only the vertical current moment M(t) = integral Jz dV [A*m] radiates, and
-the radiation field of a compact vertical current element is
+copy docs/papers/tgf_radio_dwyer_cummer.pdf): in the compact electric-dipole
+approximation, axisymmetry leaves the vertical current moment
+M(t) = integral Jz dV [A*m]. Its radiation field is
 
-    E_theta(R, theta, t) = mu0 * sin(theta) / (4 pi R) * dM/dt  (retarded),
+    E_theta(R, theta, t) = mu0 * sin(theta) / (4 pi R) * dM/dt  (retarded).
 
-doubled for the perfectly conducting ground image when the receiver is at
-the ground (their section 8).  dipole_field_terms() below carries that term
-together with the near-field pair and the E_r component, so a near-field
-consumer (the ALOFT EFCM panels of plot_rrea_radio_multiband.py) shares one
-implementation with the far-field one.
+The optional --ground-image applies the far-field PEC factor of two
+(their section 8); free space is the default. dipole_field_terms() also
+provides the Coulomb/induction terms. Finite-source effects require the
+z-resolved or full Huygens reductions used by plot_rrea_radio_multiband.py.
 
 The current capture contract records the current moments every diagnostic
 interval in global_jz_kinetic_e_A_m (all kinetic electrons),
@@ -382,8 +381,9 @@ def dipole_field_terms(
 
     which degenerates to E_r for an observer directly overhead (the LIP
     field-mill case, where the radiation term is exactly zero) and to
-    -E_theta for a receiver on the ground at theta = 90 deg.  image_factor = 2 adds the co-directed perfectly conducting
-    ground image (their section 8).
+    -E_theta at theta = 90 deg (broadside to the dipole). image_factor = 2
+    is the far-field ground-image approximation (their section 8), not an
+    explicit image source with its own distance and retarded time.
     """
     near = image_factor / (4.0 * math.pi * EPS0)
     if p_moment is None:

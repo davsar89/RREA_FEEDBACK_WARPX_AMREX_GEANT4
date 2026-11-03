@@ -249,21 +249,24 @@ public:
     // Spectral-rate bound for the local reaction Jacobian,
     //   nu_att + nu_det + alpha_ei(ne+n_pos) + alpha_ii(n_pos+n_neg),
     // used only to choose/check the reaction/transport splitting interval.
-    // Exact channel solves remain in UpdateFromIonizationSource.
+    // The initial probe can use the source-projected transport scratch state;
+    // realized guards use the physical densities. Chemistry is unchanged.
     double MaxReactionFrequency(
         LowEnergyFluidConfig const& config,
-        amrex::MultiFab const* attachment_frequency_cell = nullptr);
+        amrex::MultiFab const* attachment_frequency_cell = nullptr,
+        bool use_prepared_densities = false);
     // FluidChargeDensity is an independently persisted conservative variable.
     // After a caller directly changes any carrier density, call
     // ComputeFluidChargeDensity once before the next chemistry/production
     // advance.  Chemistry and drift then update charge from their exact
     // source/current balance instead of reconstructing a near-cancellation.
-    // Freeze the post-chemistry state used by the explicit conservative
-    // carrier flux and its identical Maxwell current.
+    // Freeze densities for the shared carrier/Maxwell face flux. Only the
+    // initial stiffness probe projects n + source_dt_s*S into this scratch.
     void PrepareExplicitCarrierTransport(
         amrex::Geometry const& geom,
         LowEnergyFluidConfig const& config,
-        amrex::MultiFab const* density_ratio = nullptr);
+        amrex::MultiFab const* density_ratio = nullptr,
+        double source_dt_s = 0.0);
     // Governing face law for species s:
     //   Gamma_s = sign(q_s) mu_s E n_upwind - delta_se D.grad(n_e).
     // Values 0 < n <= carrier_transport_vacuum_density_m3 are read as vacuum

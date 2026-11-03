@@ -14,9 +14,8 @@ inline constexpr long double kRreaGl2Node =
 }  // namespace detail
 
 // Deterministic two-point Gauss-Legendre integration of an N-component
-// integrand, EXACT for any cubic.  The charged field impulse uses it over the
-// in-domain chord span, where the gathered field is bilinear in (r, z) and
-// the chord is affine, so the integrand is quadratic in the path fraction.
+// integrand, EXACT for any cubic. Field-work applicability and approximation
+// limits belong to the consumer in RreaPathFieldWork.H.
 // Samples are evaluated in the fixed order (-, +).
 template <typename Real, std::size_t N, typename Function>
 RREA_HOST_DEVICE std::array<Real, N> RreaGaussLegendre2IntegrateArray(

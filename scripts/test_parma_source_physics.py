@@ -29,8 +29,9 @@ from rrea_parma_source import (
     write_parma_seed_schedule,
     write_parma_source_table,
 )
-from rrea_profiled_atmosphere import ALTITUDE_AT_Z0_M, DOMAIN_HEIGHT_M
+from rrea_profiled_atmosphere import ALTITUDE_AT_Z0_M, DOMAIN_HEIGHT_M, write_seed_schedule
 from rrea_run_support import load_rrea_defaults, DEFAULTS_PATH
+from run_rrea_profiled_video_capture import require_compatible_schedule
 
 MIN_EV = 1.0e5
 MAX_EV = 1.0e10
@@ -356,6 +357,48 @@ def test_extensions_keep_the_original_bath_weights_and_events(tmp_path):
     second_energies = [row["kinetic_energy_eV"] for row in electrons
                        if interval <= float(row["time_s"]) < 2 * interval]
     assert first_energies != second_energies
+
+
+@pytest.mark.parametrize("pulse_count,pulse_weight", [(5, 1e4), (13, 1e12)])
+def test_pulse_addition_preserves_parma_and_extends_only_the_stream(tmp_path, pulse_count, pulse_weight):
+    table = synthetic_table(electron_fn=lambda e, z: 3e-4 * (e / 1e6) ** -2,
+                            positron_fn=lambda e, z: 1e-4 * (e / 1e6) ** -2)
+    interval = 1e-7
+    parma = dict(table=table, case_id="combined", macro_count=200,
+                 realization_id=3, source_radius_m=2000.0, sampling_interval_s=interval)
+    pulse = dict(case_id="combined", injection_z_m=1000.0, macro_count=pulse_count,
+                 total_weight_real_electrons=pulse_weight, source_radius_m=42.0)
+    background = tmp_path / "parma.csv"
+    background_total, audit = write_parma_seed_schedule(background, stop_time_s=interval, **parma)
+    combined = tmp_path / "combined.csv"
+    assert write_seed_schedule(combined, **pulse) == pulse_weight
+    total, combined_audit = write_parma_seed_schedule(
+        combined, stop_time_s=interval, append_offset=pulse_count, **parma)
+    assert total == pytest.approx(background_total)
+    assert combined_audit == audit
+    rows = read_schedule(combined)
+    burst, bath_and_stream = rows[:pulse_count], rows[pulse_count:]
+    assert sum(float(r["weight_real_electrons"]) for r in burst) == pytest.approx(pulse_weight)
+    assert all(float(r["time_s"]) == 0 and float(r["kinetic_energy_eV"]) == 1e6
+               and r["species_id"] == "1" for r in burst)
+    assert len({r["macro_index"] for r in rows}) == len(rows)
+    assert len(bath_and_stream) == len(read_schedule(background))
+    for actual, expected in zip(bath_and_stream, read_schedule(background)):
+        assert int(actual["macro_index"]) == int(expected["macro_index"]) + pulse_count
+        for key in expected.keys() - {"macro_index"}:
+            if key in {"case_id", "source_region", "direction_model"}:
+                assert actual[key] == expected[key]
+            else:
+                assert float(actual[key]) == pytest.approx(float(expected[key]), rel=1e-13, abs=1e-15)
+    assert {r["species_id"] for r in bath_and_stream if float(r["time_s"]) == 0} == {"1", "2"}
+    extended = tmp_path / "extended.csv"
+    write_seed_schedule(extended, **pulse)
+    write_parma_seed_schedule(extended, stop_time_s=3 * interval, append_offset=pulse_count, **parma)
+    assert require_compatible_schedule(extended, combined, "combined seeds", allow_append=True)
+    added = read_schedule(extended)[len(rows):]
+    assert all(r["source_region"] == "parma_column_cylinder" and float(r["time_s"]) >= interval
+               for r in added)
+    assert {r["species_id"] for r in added if float(r["time_s"]) > 2.9 * interval} == {"1", "2"}
 
 
 def test_domain_bounds_directions_and_species_columns(tmp_path):

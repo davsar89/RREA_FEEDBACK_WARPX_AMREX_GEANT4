@@ -20,6 +20,7 @@
 #                    dt 2.5 ns; Nyquist 50 MHz against a 300 kHz LF band edge
 #                    and the 0.5/5 MHz EFCM digitizer Nyquists)
 #   EM_AZIMUTH       azimuthal quadrature nodes, off-axis observers only
+#   RADIO_PYTHON     Python with NumPy and Numba (default python3)
 #   EM_OBSERVERS     which of the three to run (default all); one observer at a
 #                    coarse stride is how you calibrate wall time before
 #                    committing to the full reduction
@@ -38,6 +39,10 @@ module load matplotlib/3.10.3-gfbf-2025a
 
 REMOTE_ROOT="${REMOTE_ROOT:-/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke}"
 REPO_ROOT="${REPO_ROOT:-${REMOTE_ROOT}/repo_amrex_latest}"
+RADIO_PYTHON="${RADIO_PYTHON:-python3}"
+export NUMBA_NUM_THREADS="${SLURM_CPUS_PER_TASK:-2}"
+export NUMBA_THREADING_LAYER=omp
+export OPENBLAS_NUM_THREADS=1
 : "${EM_INPUT_DIR:?set EM_INPUT_DIR to the capture directory}"
 EM_TIME_STRIDE="${EM_TIME_STRIDE:-4}"
 EM_AZIMUTH="${EM_AZIMUTH:-256}"
@@ -53,7 +58,7 @@ ls -l "${EM_INPUT_DIR}/rrea_em_boundary.bin"
 while read -r altitude offset tag; do
     [[ " ${EM_OBSERVERS} " == *" ${tag} "* ]] || continue
     echo "=== observer ${tag}: ${altitude} km MSL, ${offset} km offset ==="
-    python3 scripts/compute_rrea_em_radio.py "${EM_INPUT_DIR}" \
+    "${RADIO_PYTHON}" scripts/compute_rrea_em_radio.py "${EM_INPUT_DIR}" \
         --observer-altitude-km "${altitude}" \
         --observer-offset-km "${offset}" \
         --azimuth-samples "${EM_AZIMUTH}" \

@@ -26,6 +26,7 @@ case "$mode" in
         python3 scripts/run_rrea_profiled_video_capture.py \
             --warpx-exe "$GPU_WORK/build/bin/warpx.rz.MPI.CUDA.DP.PDP.EB" \
             --launcher srun --ranks "$GPUS" --cpus-per-rank "${SLURM_CPUS_PER_TASK:-12}" --omp-threads 1 \
+            --transport-omp-threads "${SLURM_CPUS_PER_TASK:-12}" \
             --extra-warpx-arg amrex.the_arena_is_managed=1 \
             --extra-warpx-arg amrex.the_arena_init_size=0 "$@"
         ;;

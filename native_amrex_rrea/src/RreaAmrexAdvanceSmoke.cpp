@@ -108,6 +108,36 @@ void run_maxwell_material_continuity_smoke()
             <= rrea::kMaterialContinuityRelativeTolerance,
         "time-averaged substep current failed full-step continuity");
 
+    // Initially empty fluid: a neutral source reaches either dt*sigma/eps0
+    // or dt*alpha*(ne+np) = 0.4. Two substeps fail the 0.1 realized guard.
+    for (bool reaction_limited : {false, true}) {
+        advance.Fluid().SetVal(0.0);
+        double const source_ne = reaction_limited ? 1.0e12 : 1.6 * ne;
+        config.fluid.ion_drift_enable = false;
+        config.fluid.electron_ion_recombination_coefficient_m3_per_s =
+            reaction_limited ? 0.2 / (source_ne * stable_dt_s) : 0.0;
+        advance.Fluid().LowElectronSourceRate().setVal(source_ne / stable_dt_s);
+        advance.Fluid().PositiveIonSourceRate().setVal(source_ne / stable_dt_s);
+        advance.PrimeMaxwellContinuityReference();
+        advance.BindKineticCurrent(&jr, &jz, pad, rrea::qe);
+        advance.AdvanceOneStep(stable_dt_s, config);
+        auto const& diag = advance.LastDiagnostics();
+        require(diag.material_substeps > 2
+                    && diag.maxwell_max_dt_sigma_face_over_eps0 <= config.material_conduction_guard
+                    && diag.fluid_max_reaction_number <= config.material_reaction_guard
+                    && diag.maxwell_charge_continuity_max_relative <= rrea::kMaterialContinuityRelativeTolerance,
+                "source burst was not resolved with conserved charge");
+        double const final_ne = advance.Fluid().LowElectronDensity().min(0, 0, false);
+        require(final_ne > 0.0 && final_ne <= source_ne * (1.0 + 1.0e-14),
+                "stiffness probe changed the physical source integral");
+        if (!reaction_limited) {
+            require(std::abs(final_ne / source_ne - 1.0) < 1.0e-14,
+                    "source projection was committed or lost from the physical update");
+        }
+    }
+    config.fluid.ion_drift_enable = true;
+    config.fluid.electron_ion_recombination_coefficient_m3_per_s = 0.0;
+
     // A 0.25 outer-step reaction number selects four material steps at the
     // default 0.08 target; symmetric half reactions preserve exact constant
     // attachment in the zero-field/no-transport limit.

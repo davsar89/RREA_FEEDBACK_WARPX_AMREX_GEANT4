@@ -48,13 +48,16 @@ scenarios:
   electron/positron column plus its stationary background at t = 0, derived
   from PARMA (`scripts/rrea_parma_source.py`). This is the realistic
   thunderstorm seeding environment and the default production mode.
-- `production_mono_1mev`: a mono-energetic 1 MeV pulse injected in a narrow
-  source region, representing the intense secondary burst of a very high
-  energy cosmic-ray shower.
+- `parma_plus_1mev_pulse`: the same PARMA bath and continuous background plus
+  one 1 MeV electron pulse in a narrow source region, representing an intense
+  cosmic-ray shower. PARMA injection continues after the pulse and any quenching.
+  `--macro-count` controls the pulse; the background count comes from
+  `parma_continuous_source` in the defaults. This replaces the pulse-only mode
+  for fresh runs; historical pulse-only captures are not migrated.
 
 The separate `coleman_dwyer_7p2mev` mode is not a production scenario. It uses
-the RREA Coleman--Dwyer seed cohort to test pure RREA multiplication in
-isolation.
+the Coleman--Dwyer seed cohort to measure early spatial RREA multiplication;
+photon/positron feedback and field coupling remain enabled.
 
 ## Production path and HPC targets
 
@@ -95,6 +98,7 @@ cases/rrea/            canonical production input
 EFIELD_profile/        altitude-dependent field and density profiles
 cluster/olivia/        Olivia Slurm launchers and C&D campaign planner
 scripts/               production runner, analysis, validation, and rendering
+tools/                 optional offline Geant4 charged-reference extractor
 docs/                  live architecture, rerun, and HPC guides
 ```
 

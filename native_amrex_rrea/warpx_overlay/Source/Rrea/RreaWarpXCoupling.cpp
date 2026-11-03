@@ -111,6 +111,7 @@ KineticEnvironment RreaWarpXCoupling::KineticView() const
     result.moller_cutoff=m_interaction_tables.HardMollerSecondaryThresholdEv();
     result.photon_cutoff=m_interaction_tables.BremsAbsoluteCutoffEv();
     result.planes_enabled=CdPlaneDiagnosticsEnabled();
+    result.electron_creation_enabled=m_electron_creation_bin_m > 0;
     return result;
 }
 
@@ -157,6 +158,8 @@ void RreaWarpXCoupling::EnsurePreviousPositionComponents(WarpX& warpx)
         ensure(species, "rrea_prev_ux");
         ensure(species, "rrea_prev_uy");
         ensure(species, "rrea_prev_uz");
+        if (m_electron_creation_bin_m > 0 && species_name == m_seed_species_name)
+            ensure(species, rrea::electron_creation_attribute);
     };
     add_for_species(m_seed_species_name);
     add_for_species(m_photon_species_name);
@@ -588,6 +591,8 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
             // The run starts on the analytic ambient (scattered field zero)
             // and seed charge builds its field dynamically at finite speed.
             CopyAdaptersToWarpXFields();
+            m_advance->SetMaxwellBoundaryRecordDir(m_output_dir);
+            m_advance->AppendMaxwellBoundaryRecord(static_cast<double>(time_s));
         }
         // Refresh physical field guards on both fresh initialization and
         // restored native state so the first gather is independent of

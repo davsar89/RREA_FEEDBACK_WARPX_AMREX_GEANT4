@@ -297,7 +297,8 @@ void LowEnergyFluidState::UpdateFromIonizationSource(
 
 double LowEnergyFluidState::MaxReactionFrequency(
     LowEnergyFluidConfig const& config,
-    amrex::MultiFab const* attachment_frequency_cell)
+    amrex::MultiFab const* attachment_frequency_cell,
+    bool use_prepared_densities)
 {
     bool const table_attachment = config.attachment_model == "en_table_attachment_v1";
     if (table_attachment != (attachment_frequency_cell != nullptr)) {
@@ -311,9 +312,9 @@ double LowEnergyFluidState::MaxReactionFrequency(
     amrex::Array4<amrex::Real const> nu_default{};
     for (amrex::MFIter mfi(*m_ne_low, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const bx = mfi.tilebox();
-        auto const ne = m_ne_low->const_array(mfi);
-        auto const np = m_n_pos->const_array(mfi);
-        auto const nn = m_n_neg->const_array(mfi);
+        auto const ne = (use_prepared_densities ? m_transport_old_ele : m_ne_low)->const_array(mfi);
+        auto const np = (use_prepared_densities ? m_transport_old_pos : m_n_pos)->const_array(mfi);
+        auto const nn = (use_prepared_densities ? m_transport_old_neg : m_n_neg)->const_array(mfi);
         auto const rate = m_charge_residual->array(mfi);
         auto const nu = table_attachment
             ? attachment_frequency_cell->const_array(mfi) : nu_default;

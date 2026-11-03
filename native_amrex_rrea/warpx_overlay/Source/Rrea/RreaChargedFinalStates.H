@@ -356,6 +356,8 @@ RREA_HOST_DEVICE inline void RreaApplyBremsFinalState(
             particle_weight, photon_energy_eV, site.elapsed_step_fraction});
     } else if (disposition.local_deposit_energy_eV > amrex::Real(0.0)) {
         deposit_local(disposition.local_deposit_energy_eV);
+        fx.tally.photon_local_deposit_energy_eV +=
+            particle_weight * disposition.local_deposit_energy_eV;
     }
     fx.SetInteractionConservationClosure(
         particle_weight, parent_before_eV, kinetic_energy_eV);

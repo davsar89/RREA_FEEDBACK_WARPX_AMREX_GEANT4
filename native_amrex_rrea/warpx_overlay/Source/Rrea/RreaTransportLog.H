@@ -351,6 +351,16 @@ struct BasicTransportSideEffects {
         TargetGroup().ledger_entries.push_back(std::move(op));
     }
 
+    RREA_HOST_DEVICE void AccumulateElectronCreation(
+        amrex::Real r, amrex::Real z, amrex::Real weight, bool injected = false)
+    {
+        Op op;
+        op.kind = OpKind::AccumulateElectronCreation;
+        op.a = {r, z, weight};
+        op.b0 = injected;
+        AppendOp(op);
+    }
+
     RREA_HOST_DEVICE void AppendMaterialSource(RreaMaterialSource source, Op op)
     {
         auto& group = TargetGroup();
@@ -523,6 +533,9 @@ struct BasicTransportSideEffects {
         for (auto const& group : groups) {
         for (auto const& op : group.ledger_entries) {
             switch (op.kind) {
+            case OpKind::AccumulateElectronCreation:
+                coupling.AccumulateElectronCreation(op.a[0], op.a[1], op.a[2], op.b0);
+                break;
             case OpKind::AccumulateIonizationEvent:
                 coupling.AccumulateIonizationEvent(
                     op.a[0], op.a[1], op.a[2], op.a[3]);

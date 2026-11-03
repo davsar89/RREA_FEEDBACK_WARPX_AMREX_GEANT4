@@ -499,6 +499,7 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query("interaction_table_config", m_interaction_table_config_path);
     pp.query("output_dir", m_output_dir);
     m_video_diag_enable = query_bool(pp, "video_diag_enable", false);
+    pp.query("electron_creation_bin_m", m_electron_creation_bin_m);
     pp.query("video_diag_output_dir", m_video_diag_output_dir);
     pp.query("video_diag_frame_schedule_file", m_video_diag_frame_schedule_path);
     pp.query("video_diag_nr", m_video_diag_nr);
@@ -956,6 +957,9 @@ void RreaWarpXCoupling::InitFromWarpX(WarpX& warpx)
     LoadSeedSchedule();
     ValidateSeedSchedule(warpx);
     BuildBindings(warpx);
+    m_electron_creation.Initialize(m_electron_creation_bin_m,
+        {m_level.geom.ProbLo(0), m_level.geom.ProbHi(0),
+         m_level.geom.ProbLo(1), m_level.geom.ProbHi(1)});
 
     m_advance = std::make_unique<RreaAmrexAdvance>(m_level, 1);
     // Four grow cells cover deposits up to four cells off-box (c*dt is below
@@ -1113,6 +1117,12 @@ void RreaWarpXCoupling::LoadPendingCheckpointIfAny()
         ReadMetadata(root);
         ReadMeshFields(root);
         ReadRankState(root);
+        if (m_electron_creation_bin_m > 0 && amrex::ParallelDescriptor::IOProcessor()) {
+            m_electron_creation.Read(join_path(root, "electron_creation.bin"));
+            if (m_video_diag_enable)
+                m_electron_creation.RestoreHistory(
+                    join_path(m_video_diag_output_dir, "electron_creation_history.bin.gz"));
+        }
         amrex::Print() << "RREA checkpoint restored from "
                        << m_pending_checkpoint_dir
                        << ", next_seed_event=" << m_next_seed_event

@@ -368,6 +368,8 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     }
 
     global_vector_sum(electron_weight);
+    auto creation_weights = m_electron_creation.weights;
+    if (!creation_weights.empty()) global_vector_sum(creation_weights);
     global_vector_sum(photon_weight_grid);
     global_vector_sum(positron_weight_grid);
     global_vector_sum(positive_ion_density_volume_sum);
@@ -450,6 +452,11 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
         if (!m_video_stream_initialized) {
             collective_create_dir_all(m_video_diag_output_dir);
             if (amrex::ParallelDescriptor::IOProcessor()) {
+                if (!creation_weights.empty()) {
+                    std::ofstream history(join_path(m_video_diag_output_dir,
+                        "electron_creation_history.bin.gz"),std::ios::binary);
+                    if (!history) amrex::Abort("cannot initialize electron creation history");
+                }
                 {
                     std::ofstream frames(
                         join_path(m_video_diag_output_dir, "video_frames.bin"),
@@ -517,6 +524,12 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
         std::uint64_t frame_byte_offset = 0;
         std::uint64_t frame_byte_length = 0;
         if (amrex::ParallelDescriptor::IOProcessor()) {
+            if (!creation_weights.empty()) {
+                auto const history = join_path(m_video_diag_output_dir,"electron_creation_history.bin.gz");
+                m_electron_creation.Write(history,time_s,m_profile_altitude_msl_at_z0_m,
+                                          creation_weights,true);
+                m_electron_creation.history_bytes = std::filesystem::file_size(history);
+            }
             {
                 // video-v4: one shuffled, deflated float32 blob per frame
                 // (rrea::video::EncodeFrame states the encoding).  The offset

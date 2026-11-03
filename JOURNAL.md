@@ -4,6 +4,37 @@ Chronological record of campaigns. What the code *is* lives in `docs/`; this
 file records what was tried, what it measured, and what was rejected, so a
 later session does not repeat a dead end. Newest first.
 
+## 2026-10-28: Energetic-electron first-passage map
+
+The history-enabled production build passed 29 native and 25 delivery tests;
+splitting and a two-to-four-rank restart retained 10.75 physical electrons.
+OLIVIA build 2665210 and capture 2665235 replaced the single-map build 2663525
+and capture 2663574 (cancelled before starting). The E125 pulse-plus-PARMA
+repeat targets 1 ms in `runs/scratch_e125_pulse_parma_creation_1ms_20261028`.
+Observable and usage: architecture and rerun guides.
+
+## 2026-10-28: Radio reduction
+
+OLIVIA benchmark 2660207 measured a 5x radio speedup with unchanged sampling;
+48 physics/delivery tests passed. Random-read advice remained filesystem-latency
+bound and was rejected. Benchmark source and raw timings:
+`warpx_rrea_smoke/tmp/radio_production_benchmark_20261028.{py,json}`.
+Measurements and scope are in the architecture guide's performance tables.
+
+The direct C++/OpenMP port failed the 50% time-saving requirement; Numba stays.
+Screen 2664522 ran on `devel`; source and all paired timings remain in
+`warpx_rrea_smoke/tmp/radio_cpp_20261028/` (`screening.json`). No production
+C++ implementation or dependency was added; R9 records the comparison.
+
+## 2026-10-27: Molecular optical assessment and cutoff study
+
+Findings and retained physics are in the architecture guide's optical and
+Coleman-Dwyer sections. In OLIVIA's `warpx_rrea_smoke`, the raw charged
+references and study bundles are in `molecular_20261027/`, and captures in
+`runs/scratch_molecular_unit_*`. Local MCAIR diagnostic scripts/results are in
+`.codex_tmp/molecular/`; their source revision was not recorded, so those
+comparisons remain exploratory. No native correction was adopted from them.
+
 ## 2026-09-28: Bloat, staleness and second-owner cleanup
 
 Removed dead code and restated facts across docs, launchers and engine (net

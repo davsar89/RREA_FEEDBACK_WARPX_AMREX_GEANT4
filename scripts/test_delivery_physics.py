@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import ast
 import csv
+import gzip
 import importlib
 import inspect
 import json
@@ -24,6 +25,45 @@ from render_rrea_profiled_video import (
     shared_strip_time_limits_us,
 )
 from rrea_run_support import C, EPS0
+from plot_rrea_electron_creation import load_creation_map, accumulation_panels
+
+
+def test_creation_density_uses_annular_volume_and_physical_weights(tmp_path):
+    path = tmp_path / "electron_creation.bin"
+    weights = np.array([[[2*math.pi, 6*math.pi]], [[math.pi, 0.]]], dtype="<f8")
+    path.write_bytes(struct.pack("<8s2i7d", b"RREACR1\0", 2, 1,
+                               0., 2., 0., 2., 1e6, 1e-3, 6000.) + weights.tobytes())
+    data = load_creation_map(path)
+    np.testing.assert_allclose(data["density"], [[[1., 1.]], [[.5, 0.]]])
+    np.testing.assert_allclose(data["z"], [6000., 6002.])
+    assert data["weights"].sum() == pytest.approx(9*math.pi)
+
+
+def test_creation_intervals_follow_burst_and_partition_unique_weights(tmp_path):
+    path = tmp_path / "history.bin.gz"
+    with path.open("wb") as out:
+        for time_us,total in zip([1,10,11,12,100],[1,2,6,10,12]):
+            weights = np.array([[[total-1.,0.]],[[1.,0.]]],dtype="<f8")
+            record = struct.pack("<8s2i7dQ",b"RREACR2\0",2,1,
+                                 0.,2.,0.,2.,1e6,time_us*1e-6,6000.,0)
+            out.write(gzip.compress(record+weights.tobytes()))
+    full, intervals = accumulation_panels(path,count=3)
+    np.testing.assert_allclose([(a*1e6,b*1e6) for a,b,_ in intervals],
+                               [(0,11),(11,12),(12,100)])
+    np.testing.assert_allclose([w.sum() for _,_,w in intervals],[6,4,2])
+    np.testing.assert_allclose(sum(w for _,_,w in intervals),full["weights"].sum(axis=0))
+    _, manual = accumulation_panels(path,bounds_us=[0,10,100])
+    np.testing.assert_allclose([w.sum() for _,_,w in manual],[2,10])
+    with pytest.raises(ValueError,match="finer"):
+        accumulation_panels(path,bounds_us=[0,10,10.1,100])
+    with pytest.raises(ValueError,match="recorded time range"):
+        accumulation_panels(path,bounds_us=[0,101])
+    with path.open("ab") as out:
+        changed_grid = struct.pack("<8s2i7dQ",b"RREACR2\0",2,1,
+                                   0.,4.,0.,2.,1e6,110e-6,6000.,0)
+        out.write(gzip.compress(changed_grid+weights.tobytes()))
+    with pytest.raises(ValueError,match="changes grid"):
+        accumulation_panels(path)
 
 SCRIPT = Path(__file__).resolve().parent / "compute_rrea_em_radio.py"
 
@@ -458,10 +498,11 @@ def test_optical_strip_units_values_and_time_axis(monkeypatch, tmp_path, cloud_r
     from render_rrea_profiled_video import optical_strip_series
 
     (tmp_path / "rrea_reduced.csv").touch()
-    source = {"t_s": np.array([0.0, 1e-6]), "r337_lo": [2.0, 4.0],
+    source = {"t_s": np.array([0.0, 1e-6]), "r337": [2.0, 4.0],
+              "swarm": {"note": "swarm unassessed"},
               "r777_mid": [3.0, 6.0]}
     transported = {"t_s": np.array([20e-6, 23e-6]),
-                   "irr337_lo": [2000.0, 4000.0], "irr777": [3000.0, 6000.0]}
+                   "irr337": [2000.0, 4000.0], "irr777": [3000.0, 6000.0]}
     monkeypatch.setattr(optical, "optical_series", lambda *a, **kw: source)
     monkeypatch.setattr(optical, "scattered_irradiance",
                         lambda *a, **kw: transported if cloud_result else None)

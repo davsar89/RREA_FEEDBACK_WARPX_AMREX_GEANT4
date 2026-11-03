@@ -553,6 +553,7 @@ enum class RreaLedgerOpKind : int {
     RecordPositronAnnihilation,
     AccumulateChargedSegment,
     AccumulateChargedEscape,
+    AccumulateElectronCreation,
 };
 
 // AccumulateChargedSegment channel bits (op.u0): the terminal disposition of
@@ -595,6 +596,7 @@ struct RreaSecondaryParticle {
     std::uint64_t root_rng_particle_id = 0;
     std::uint64_t transient_lineage = 0;
     RreaSecondarySpecies root_species = RreaSecondarySpecies::Electron;
+    bool electron_counted = false;
 };
 
 struct RreaTransientRngIndex {

@@ -48,7 +48,8 @@ PARMA's macro count is per initial time interval, so scale it with the stop
 time: the production count over a short interval makes the weights tiny.
 The diagnostic interval is shorter than the 40-step run so the reduced CSV
 needed by analysis and capture continuation is produced.
-The wrapper sets the managed arena; the deck selects host kinetics and the
+The wrapper sets the managed arena and defaults host transport threads to the
+allocated CPUs; an explicit transport-thread argument overrides this. The deck selects host kinetics and the
 engine defaults field and fluid updates to the GPU. Pass
 `--extra-warpx-arg rrea.kinetic_backend=gpu` for device kinetics. It uses one
 GPU by default. Set `GPUS=2`, `GPUS=3` or `GPUS=4` before `run` to

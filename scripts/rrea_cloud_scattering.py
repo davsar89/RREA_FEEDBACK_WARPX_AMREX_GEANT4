@@ -33,9 +33,8 @@ each read out of the cloudscat source rather than assumed:
   position: the sub-source altitudes follow the beam as it drifts, which a
   single impulse-response kernel could not do without an altitude grid.
 
-cloudscat lives in external/cloudscat_cpp as a pristine untracked clone. The
-binary is an ELF executable built under WSL, and on Windows it is invoked
-through `wsl`.
+cloudscat lives in external/cloudscat_cpp. Its ELF binary runs on native
+Linux or WSL; Windows invokes it through `wsl`.
 """
 
 from __future__ import annotations
@@ -62,7 +61,7 @@ CLONE_HINT = (
 BUILD_HINT = (
     f"wsl cmake -S {CLOUDSCAT_DIR} -B {CLOUDSCAT_BIN.parent} "
     f"-DCMAKE_BUILD_TYPE=Release -DCLOUDSCAT_BUILD_TESTS=OFF && "
-    f"wsl cmake --build {CLOUDSCAT_BIN.parent} -j --target cloudscat_run")
+    f"wsl cmake --build {CLOUDSCAT_BIN.parent} --parallel 2 --target cloudscat_run")
 
 # Cloud properties follow cloudscat's doc/configs/aloft_337.json except for the
 # 16 km top used for this intracloud scenario. The source altitude is measured
@@ -115,7 +114,7 @@ def ensure_cloudscat(build: bool = True) -> None:
     for stage in (
         ["cmake", "-S", ".", "-B", CLOUDSCAT_BIN.parent.name, "-DCMAKE_BUILD_TYPE=Release",
          "-DCLOUDSCAT_BUILD_TESTS=OFF"],
-        ["cmake", "--build", CLOUDSCAT_BIN.parent.name, "-j", "--target", "cloudscat_run"],
+        ["cmake", "--build", CLOUDSCAT_BIN.parent.name, "--parallel", "2", "--target", "cloudscat_run"],
     ):
         joined = " ".join(stage)
         cmd = (["wsl", "-e", "bash", "-lc",

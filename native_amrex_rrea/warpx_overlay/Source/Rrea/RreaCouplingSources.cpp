@@ -117,7 +117,7 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
 
     // One buffer set per seed species: index 0 electrons, 1 positrons.
     struct SeedBuffers {
-        amrex::Vector<amrex::ParticleReal> x, y, z, ux, uy, uz, weights;
+        amrex::Vector<amrex::ParticleReal> x, y, z, ux, uy, uz, weights, counted;
     };
     std::array<SeedBuffers, 2> buffers;
 
@@ -148,6 +148,11 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
         buffer.uz.push_back(static_cast<amrex::ParticleReal>(momentum.uz));
         buffer.weights.push_back(
             static_cast<amrex::ParticleReal>(event.weight_real_electrons));
+        bool counted = false;
+        if (m_electron_creation_bin_m > 0)
+            static_cast<void>(rrea::ElectronFirstPassage(counted,
+                event.kinetic_energy_eV, event.kinetic_energy_eV));
+        buffer.counted.push_back(counted);
         m_injected_physical_weight += event.weight_real_electrons;
         ++m_next_seed_event;
     }
@@ -188,6 +193,9 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
         int const nattr_real = append_rrea_previous_position_attributes(
             container, target.buffer.x, target.buffer.y, target.buffer.z,
             target.buffer.ux, target.buffer.uy, target.buffer.uz, attr_real);
+        if (container.HasRealComp(rrea::electron_creation_attribute))
+            attr_real[1 + container.GetRealCompIndex(rrea::electron_creation_attribute) - PIdx::nattribs]
+                = target.buffer.counted;
         amrex::Vector<amrex::Vector<int>> attr_int;
         container.AddNParticles(
             0,
@@ -204,6 +212,13 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
             attr_int,
             // uniqueparticles=0 partitions the global seed list across ranks.
             0);
+        // The schedule is replicated; book each physical injection on one rank.
+        if (m_electron_creation_bin_m > 0 && target.species_name == m_seed_species_name
+            && amrex::ParallelDescriptor::IOProcessor())
+            for (long i=0; i<target.count; ++i)
+                if (target.buffer.counted[i])
+                    AccumulateElectronCreation(std::hypot(target.buffer.x[i], target.buffer.y[i]),
+                        target.buffer.z[i], target.buffer.weights[i], true);
     }
 
     m_injected_macro_count +=
@@ -252,12 +267,13 @@ void RreaWarpXCoupling::CommitLocalParticleBatch(
     std::vector<amrex::Real> const& weight,
     std::vector<amrex::Real> const& energy_eV,
     int step,
-    bool population_ceiling_preflighted)
+    bool population_ceiling_preflighted,
+    std::vector<amrex::Real> const& counted)
 {
     std::size_t const count = x_m.size();
     if (y_m.size() != count || z_m.size() != count || ux.size() != count
         || uy.size() != count || uz.size() != count || weight.size() != count
-        || energy_eV.size() != count) {
+        || energy_eV.size() != count || (!counted.empty() && counted.size() != count)) {
         amrex::Abort("RREA local particle batch has inconsistent vector sizes");
     }
 
@@ -268,6 +284,7 @@ void RreaWarpXCoupling::CommitLocalParticleBatch(
     amrex::Vector<amrex::ParticleReal> py;
     amrex::Vector<amrex::ParticleReal> pz;
     amrex::Vector<amrex::ParticleReal> weights;
+    amrex::Vector<amrex::ParticleReal> counted_values;
     x.reserve(count);
     y.reserve(count);
     z.reserve(count);
@@ -315,6 +332,10 @@ void RreaWarpXCoupling::CommitLocalParticleBatch(
         py.push_back(static_cast<amrex::ParticleReal>(py_value));
         pz.push_back(static_cast<amrex::ParticleReal>(pz_value));
         weights.push_back(static_cast<amrex::ParticleReal>(weight[i]));
+        bool seen = !counted.empty() && counted[i] != 0;
+        if (counted.empty() && m_electron_creation_bin_m > 0 && species_name == m_seed_species_name)
+            static_cast<void>(rrea::ElectronFirstPassage(seen, energy_eV[i], energy_eV[i]));
+        counted_values.push_back(seen);
     }
 
     amrex::Long global_spawn_count = static_cast<amrex::Long>(x.size());
@@ -346,6 +367,13 @@ void RreaWarpXCoupling::CommitLocalParticleBatch(
     attr_real.push_back(weights);
     int const nattr_real = append_rrea_previous_position_attributes(
         species, x, y, z, px, py, pz, attr_real);
+    if (counted.empty() && m_electron_creation_bin_m > 0 && species_name == m_seed_species_name)
+        for (std::size_t j=0; j<x.size(); ++j)
+            if (counted_values[j])
+                AccumulateElectronCreation(std::hypot(x[j],y[j]),z[j],weights[j],false);
+    if (species.HasRealComp(rrea::electron_creation_attribute))
+        attr_real[1 + species.GetRealCompIndex(rrea::electron_creation_attribute) - PIdx::nattribs]
+            = std::move(counted_values);
     amrex::Vector<amrex::Vector<int>> attr_int;
     species.AddNParticles(
         0,
@@ -380,7 +408,8 @@ void RreaWarpXCoupling::CreateLocalSecondaries(
     std::vector<amrex::Real> const& weight,
     std::vector<amrex::Real> const& energy_eV,
     int step,
-    bool population_ceiling_preflighted)
+    bool population_ceiling_preflighted,
+    std::vector<amrex::Real> const& counted)
 {
     bool const photon = species == RreaSecondarySpecies::Photon;
     bool const positron = species == RreaSecondarySpecies::Positron;
@@ -398,7 +427,7 @@ void RreaWarpXCoupling::CreateLocalSecondaries(
         photon ? m_photon_created_weight
                : (positron ? m_positron_created_weight : m_kinetic_secondary_weight),
         x_m, y_m, z_m, ux, uy, uz, weight, energy_eV,
-        step, population_ceiling_preflighted);
+        step, population_ceiling_preflighted, counted);
 }
 
 void RreaWarpXCoupling::AccumulateIonizationEvent(

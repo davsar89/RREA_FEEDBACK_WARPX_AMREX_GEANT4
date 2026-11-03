@@ -882,11 +882,14 @@ def write_parma_seed_schedule(
     stop_time_s: float,
     source_radius_m: float,
     sampling_interval_s: float | None = None,
+    append_offset: int = 0,
 ) -> tuple[float, dict]:
     """Stratified source intervals with weight = rate * interval / count.
 
     The first interval fixes weights and the stationary bath. Extensions use
     independent permutations at the same resolution, never resampling history.
+    A positive append_offset appends after that many existing pulse macros;
+    their header and rows remain untouched, and PARMA indices start there.
     Returns the scheduled weight (bath included) and its physical-rate audit.
     The driver validates the counts, times and radius.
     """
@@ -950,23 +953,32 @@ def write_parma_seed_schedule(
     stream_counts = dict.fromkeys(SPECIES, 0)
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8") as handle:
+    with path.open("a" if append_offset else "w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=SEED_SCHEDULE_FIELDS)
-        writer.writeheader()
-        macro_index = 0
+        if not append_offset:
+            writer.writeheader()
+        macro_index = append_offset
 
         def emit_row(
             name: str,
             time_s: float,
-            altitude_km: float,
-            energy_eV: float,
-            mu: float,
-            radius: float,
-            position_phi: float,
-            direction_phi: float,
-            region: str,
+            index: int,
+            block: int,
+            permutations: dict,
+            *,
+            bath: bool = False,
         ) -> None:
             nonlocal macro_index
+            q = {channel: (permutations[(name, channel)][index] + 0.5) / block
+                 for channel in _CHANNEL_SALTS}
+            sample_altitude = prepared.sample_bath_altitude if bath else prepared.sample_altitude
+            sample_energy = prepared.sample_bath_energy_eV if bath else prepared.sample_energy_eV
+            altitude_km = sample_altitude(name, q["altitude"])
+            energy_eV = sample_energy(name, q["energy"], altitude_km)
+            mu = prepared.sample_mu(q["mu"], altitude_km, energy_eV)
+            radius = source_radius_m * math.sqrt(q["radius"])
+            position_phi = 2.0 * math.pi * q["position_azimuth"]
+            direction_phi = 2.0 * math.pi * q["direction_azimuth"]
             x = radius * math.cos(position_phi)
             y = radius * math.sin(position_phi)
             z_m = altitude_km * 1000.0 - ALTITUDE_AT_Z0_M
@@ -999,7 +1011,7 @@ def write_parma_seed_schedule(
                     "represented_real_electrons": f"{weights[name]:.17e}",
                     "species_id": str(SPECIES_SEED_ID[name]),
                     "generation_id": "0",
-                    "source_region": region,
+                    "source_region": "parma_column_bath" if bath else "parma_column_cylinder",
                     "direction_model": "parma_sato2016_zenith_uniform_azimuth",
                 }
             )
@@ -1009,26 +1021,7 @@ def write_parma_seed_schedule(
         for name in SPECIES:
             block = bath_counts[name]
             for index in range(block):
-                def bq(channel: str) -> float:
-                    return (bath_perms[(name, channel)][index] + 0.5) / block
-
-                altitude_km = prepared.sample_bath_altitude(
-                    name, bq("altitude")
-                )
-                energy_eV = prepared.sample_bath_energy_eV(
-                    name, bq("energy"), altitude_km
-                )
-                emit_row(
-                    name,
-                    0.0,
-                    altitude_km,
-                    energy_eV,
-                    prepared.sample_mu(bq("mu"), altitude_km, energy_eV),
-                    source_radius_m * math.sqrt(bq("radius")),
-                    2.0 * math.pi * bq("position_azimuth"),
-                    2.0 * math.pi * bq("direction_azimuth"),
-                    "parma_column_bath",
-                )
+                emit_row(name, 0.0, index, block, bath_perms, bath=True)
         for interval in range(math.ceil(stop_time_s / sampling_interval_s)):
             stream_perms = channel_permutations(counts, interval * 0x9E3779B97F4A7C15)
             events = [
@@ -1041,25 +1034,7 @@ def write_parma_seed_schedule(
             for event_time, name, index in events:
                 if event_time >= stop_time_s:
                     continue
-                block = counts[name]
-                def sq(channel: str) -> float:
-                    return (stream_perms[(name, channel)][index] + 0.5) / block
-
-                altitude_km = prepared.sample_altitude(name, sq("altitude"))
-                energy_eV = prepared.sample_energy_eV(
-                    name, sq("energy"), altitude_km
-                )
-                emit_row(
-                    name,
-                    event_time,
-                    altitude_km,
-                    energy_eV,
-                    prepared.sample_mu(sq("mu"), altitude_km, energy_eV),
-                    source_radius_m * math.sqrt(sq("radius")),
-                    2.0 * math.pi * sq("position_azimuth"),
-                    2.0 * math.pi * sq("direction_azimuth"),
-                    "parma_column_cylinder",
-                )
+                emit_row(name, event_time, index, counts[name], stream_perms)
                 stream_counts[name] += 1
     bath_total = sum(
         bath_counts[name] * weights[name] for name in SPECIES

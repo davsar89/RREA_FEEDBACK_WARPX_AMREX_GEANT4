@@ -14,6 +14,7 @@
 // photon stores its energy in eV as |u| itself.
 
 #include "RreaParticleInteraction.H"
+#include "rrea/RreaElectronCreation.H"
 
 #include "Particles/WarpXParticleContainer.H"
 
@@ -41,6 +42,7 @@ struct RreaLiveParticle {
     std::uint64_t& idcpu;
     amrex::Long id;
     int cpu;
+    bool electron_counted = false;
 
     [[nodiscard]] RREA_HOST_DEVICE amrex::Real KineticEnergyEv() const noexcept
     {
@@ -79,6 +81,8 @@ void RreaForEachValidParticle(WarpXParticleContainer& species, Fn&& fn)
         auto* const uy = attribs[PIdx::uy].dataPtr();
         auto* const uz = attribs[PIdx::uz].dataPtr();
         auto* const w = attribs[PIdx::w].dataPtr();
+        auto* const counted = species.HasRealComp(rrea::electron_creation_attribute)
+            ? pti.GetAttribs(rrea::electron_creation_attribute).dataPtr() : nullptr;
         long const np = pti.numParticles();
         for (long ip = 0; ip < np; ++ip) {
             int const slot = static_cast<int>(ip);
@@ -90,7 +94,7 @@ void RreaForEachValidParticle(WarpXParticleContainer& species, Fn&& fn)
                 r[ip], z[ip], theta[ip], ux[ip], uy[ip], uz[ip], w[ip],
                 tile_data.idcpu(slot),
                 static_cast<amrex::Long>(particle_id),
-                static_cast<int>(tile.cpu(slot))});
+                static_cast<int>(tile.cpu(slot)), counted && counted[ip] != 0});
         }
     }
 #else
@@ -111,6 +115,7 @@ struct RreaLiveParticleLaunch {
     amrex::ParticleReal* uy;
     amrex::ParticleReal* uz;
     amrex::ParticleReal* w;
+    amrex::ParticleReal const* counted;
     Output* out;
     unsigned char* keep;
     Kernel kernel;
@@ -120,7 +125,7 @@ struct RreaLiveParticleLaunch {
         amrex::ParticleCPUWrapper cpu(idcpu);
         if(!id.is_valid())return;
         keep[i]=kernel(RreaLiveParticle{r[i],z[i],theta[i],ux[i],uy[i],uz[i],w[i],
-            idcpu,static_cast<amrex::Long>(id),static_cast<int>(cpu)},out[i]);
+            idcpu,static_cast<amrex::Long>(id),static_cast<int>(cpu),counted && counted[i] != 0},out[i]);
     }
 };
 #endif
@@ -141,12 +146,14 @@ void RreaMapLiveParticles(WarpXParticleContainer& species,bool gpu,Kernel kernel
             auto* theta=a[PIdx::theta].dataPtr();auto* ux=a[PIdx::ux].dataPtr();
             auto* uy=a[PIdx::uy].dataPtr();auto* uz=a[PIdx::uz].dataPtr();
             auto* w=a[PIdx::w].dataPtr();
+            auto* counted=species.HasRealComp(rrea::electron_creation_attribute)
+                ? pti.GetAttribs(rrea::electron_creation_attribute).dataPtr() : nullptr;
             auto const n=pti.numParticles();
             rrea::GpuVector<Output> records(static_cast<std::size_t>(n));
             rrea::GpuVector<unsigned char> accepted(static_cast<std::size_t>(n),0);
             auto* out=records.data();auto* keep=accepted.data();
             amrex::ParallelFor(n,RreaLiveParticleLaunch<decltype(tile),Output,Kernel>{
-                tile,r,z,theta,ux,uy,uz,w,out,keep,kernel});
+                tile,r,z,theta,ux,uy,uz,w,counted,out,keep,kernel});
             rrea::GpuSynchronize();
             for(amrex::Long i=0;i<n;++i)if(accepted[i])consume(records[i]);
         }

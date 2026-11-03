@@ -113,10 +113,19 @@ def read_boundary(path: Path):
     # Captures restarted before the engine trimmed its record on restore carry
     # overlapping times; keep the last record as a ROW INDEX, never a gather,
     # which would reinstate the multi-GB copy this reader exists to avoid.
-    times = np.asarray(frames[:, 0])
+    # A strided mmap column causes millions of tiny network-filesystem reads.
+    # Stream bounded 64 MiB chunks once and retain only their timestamps.
+    times = np.empty(n_frames)
+    block_rows = max(1, (64 << 20) // (frame_len * 8))
+    with path.open("rb") as handle:
+        handle.seek(56)
+        for start in range(0, n_frames, block_rows):
+            count = min(block_rows, n_frames - start)
+            block = np.fromfile(handle, dtype="<f8", count=count * frame_len)
+            times[start:start + count] = block.reshape(count, frame_len)[:, 0]
     order = np.argsort(times, kind="stable")
     rows = order[np.append(np.diff(times[order]) > 0.0, True)]
-    return nr, nz, dr, dz, z_lo, frames, frame_len, rows
+    return nr, nz, dr, dz, z_lo, frames, times[rows], rows
 
 
 def load_observer_series(capture_dir: Path, tag: str, retard_ref_m: float,
@@ -189,10 +198,30 @@ def _row_windows(data, rows, bracket, out_times):
         yield start, stop, k0, buffer[:k1 - k0]
 
 
+def _surface_series(data, rows, out_times, dt, offsets, delays, t0, cv, cd):
+    """Stage input once per block for the shared compiled retarded sum."""
+    from rrea_retarded_sum import retarded_surface_sum
+
+    def bracket(t):
+        x = np.clip((t - delays - t0) / dt, 0., len(rows) - 1.)
+        return x, np.minimum(x.astype(np.int64), len(rows) - 2)
+
+    values = np.empty((len(out_times), cv.shape[1]))
+    derivatives = np.empty_like(values)
+    started = time.time()
+    for start, stop, k0, window in _row_windows(data, rows, bracket, out_times):
+        values[start:stop], derivatives[start:stop] = retarded_surface_sum(
+            window, np.asarray(out_times[start:stop]), k0, len(rows), dt,
+            offsets, delays, t0, cv, cd)
+        _progress("surface", stop, len(out_times), started)
+    return values, derivatives
+
+
 def off_axis_fields(
     *,
     frames,
     rows=None,
+    times=None,
     nr: int,
     nz: int,
     dr: float,
@@ -206,9 +235,8 @@ def off_axis_fields(
     """Full vector Love-equivalence field at one off-axis observer.
 
     Surface geometry and retarded kernel coefficients are built once. The
-    time loop then performs only piecewise-linear retarded interpolation and
-    vector reductions. This deliberately transparent implementation is the
-    reference for any FFT-convolution accelerator.
+    shared compiled time loop performs piecewise-linear retarded interpolation
+    and vector reductions without temporary arrays per observer sample.
     """
     if azimuth_samples < 8 or azimuth_samples % 2:
         raise ValueError("azimuth_samples must be an even integer >= 8")
@@ -216,7 +244,7 @@ def off_axis_fields(
         raise ValueError("time_stride must be positive")
     data = np.asarray(frames)
     rows = np.arange(data.shape[0]) if rows is None else rows
-    times = data[rows, 0]
+    times = data[rows, 0] if times is None else times
     if times.size < 3:
         raise ValueError("at least three Huygens frames are required")
     dt = float(times[1] - times[0])
@@ -322,26 +350,11 @@ def off_axis_fields(
     observer_end = float(np.min(sample_t1 + delays_a))
     count = math.floor((observer_end - observer_start) / (dt * time_stride) + 1e-12)
     out_times = observer_start + dt * time_stride * np.arange(count + 1)
-    e_out = np.zeros((out_times.size, 3), dtype=np.float64)
-    b_out = np.zeros_like(e_out)
-
-    def bracket(t):
-        x = np.minimum((t - delays_a - sample_t0) / dt, rows.size - 1.0)
-        return x, np.clip(np.floor(x).astype(np.int64), 0, rows.size - 2)
-
-    started = time.time()
-    for start, stop, k0, window in _row_windows(data, rows, bracket, out_times):
-        for out_index in range(start, stop):
-            _progress("off-axis", out_index, out_times.size, started)
-            x, k = bracket(out_times[out_index])
-            valid = out_times[out_index] >= arrival_times
-            fraction = np.clip(x - k, 0.0, 1.0)
-            v0 = window[k - k0, offsets_a]
-            v1 = window[k - k0 + 1, offsets_a]
-            value = np.where(valid, v0 + fraction * (v1 - v0), 0.0)
-            derivative = np.where(valid, (v1 - v0) / dt, 0.0)
-            e_out[out_index] = value @ ev_a + derivative @ ed_a
-            b_out[out_index] = value @ bv_a + derivative @ bd_a
+    value, derivative = _surface_series(
+        data, rows, out_times, dt, offsets_a, delays_a, sample_t0,
+        np.column_stack((ev_a, bv_a)), np.column_stack((ed_a, bd_a)))
+    total = value + derivative
+    e_out, b_out = total[:, :3], total[:, 3:]
     metadata = {
         "dt_source_s": dt,
         "dt_observer_s": dt * time_stride,
@@ -492,26 +505,11 @@ def on_axis_longitudinal_fields(
         c_ddt[index] = ring * geom / (C * r_g)
 
     axis_t0 = np.where(on_b_axis, bt_times[0], times[0])
-    arrival_times = axis_t0 + r_geo / C
-    n_samples = len(times)
-
-    def bracket(t):
-        x = np.clip((t - r_geo / C - axis_t0) / dt, 0.0, n_samples - 1.0)
-        return x, np.minimum(x.astype(np.int64), n_samples - 2)
-
-    started = time.time()
-    out_rows = []
-    for start, stop, k0, window in _row_windows(data, rows, bracket, observer_times):
-        for index, t in enumerate(observer_times[start:stop], start):
-            _progress("on-axis", index, len(observer_times), started)
-            x, k = bracket(t)
-            f0 = window[k - k0, ring_offsets]
-            f1 = window[k - k0 + 1, ring_offsets]
-            live = t >= arrival_times
-            slope = np.where(live, (f1 - f0) / dt, 0.0)
-            value = np.where(live, f0 + (x - k) * (f1 - f0), 0.0)
-            ez_value, ez_derivative = float(c_val @ value), float(c_ddt @ slope)
-            out_rows.append((t, ez_value + ez_derivative, ez_value, ez_derivative))
+    value, derivative = _surface_series(
+        data, rows, observer_times, dt, ring_offsets, r_geo / C, axis_t0,
+        c_val[:, None], c_ddt[:, None])
+    out_rows = np.column_stack((observer_times, value[:, 0] + derivative[:, 0],
+                                value[:, 0], derivative[:, 0])).tolist()
 
     return observer_times, out_rows, {
         "surface_to_observer_delay_min_s": delay_min_s,
@@ -563,10 +561,9 @@ def main() -> int:
         else args.z0_altitude_msl_km * 1000.0,
     ) / 1000.0
 
-    nr, nz, dr, dz, z_lo, frames, _, rows = read_boundary(
+    nr, nz, dr, dz, z_lo, frames, times, rows = read_boundary(
         args.capture_dir / "rrea_em_boundary.bin"
     )
-    times = np.asarray(frames[rows, 0], dtype=np.float64)
     if times.size < 3:
         raise SystemExit("fewer than 3 boundary frames; nothing to integrate")
     dt = float(times[1] - times[0])
@@ -602,7 +599,7 @@ def main() -> int:
     if r_obs > 0.0:
         try:
             out_times, e_vec, b_vec, off_axis_meta = off_axis_fields(
-                frames=frames, rows=rows,
+                frames=frames, rows=rows, times=times,
                 nr=nr, nz=nz, dr=dr, dz=dz, z_lo=z_lo,
                 observer_r_m=r_obs, observer_z_m=z_obs,
                 azimuth_samples=args.azimuth_samples,
@@ -613,7 +610,7 @@ def main() -> int:
         quadrature_error = quadrature_b_error = None
         if args.convergence_check:
             fine_t, fine_e, fine_b, _ = off_axis_fields(
-                frames=frames, rows=rows,
+                frames=frames, rows=rows, times=times,
                 nr=nr, nz=nz, dr=dr, dz=dz, z_lo=z_lo,
                 observer_r_m=r_obs, observer_z_m=z_obs,
                 azimuth_samples=2 * args.azimuth_samples, time_stride=args.time_stride,

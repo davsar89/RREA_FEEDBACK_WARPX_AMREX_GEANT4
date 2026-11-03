@@ -734,6 +734,14 @@ void RreaWarpXCoupling::WriteCheckpoint(std::string const& dir)
     amrex::ParallelDescriptor::Barrier();
     WriteMeshFields(checkpoint_root);
     WriteRankState(checkpoint_root);
+    if (m_electron_creation_bin_m > 0) {
+        auto global = m_electron_creation.weights;
+        amrex::ParallelDescriptor::ReduceRealSum(global.data(), global.size(),
+                                               amrex::ParallelDescriptor::IOProcessorNumber());
+        if (amrex::ParallelDescriptor::IOProcessor())
+            m_electron_creation.Write(join_path(checkpoint_root, "electron_creation.bin"),
+                WarpX::GetInstance().gett_new(0), m_profile_altitude_msl_at_z0_m, global);
+    }
     WriteMetadata(checkpoint_root);
     amrex::ParallelDescriptor::Barrier();
     if (amrex::ParallelDescriptor::IOProcessor()) {

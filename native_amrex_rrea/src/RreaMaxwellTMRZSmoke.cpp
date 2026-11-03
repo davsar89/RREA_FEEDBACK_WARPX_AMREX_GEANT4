@@ -428,7 +428,7 @@ void boundary_record_restart_recovers_complete_history()
     auto const path = directory / "rrea_em_boundary.bin";
     double const times[] = {0.0, 1e-8, 2e-8, 3e-8, 4e-8};
     for (int index = 0; index < 5; ++index) {
-        std::fill(field.er.begin(), field.er.end(), 10.0 * (index + 1));
+        std::fill(field.er.begin(), field.er.end(), 10.0 * index);
         rrea::AppendMaxwellBoundaryRecord(
             field, directory.string(), times[index]);
     }
@@ -442,7 +442,7 @@ void boundary_record_restart_recovers_complete_history()
     std::ifstream record(path, std::ios::binary);
     record.seekg(56);
     double const expected_times[] = {0.0, 1e-8, 2e-8};
-    double const expected_er[] = {10.0, 20.0, 60.0};
+    double const expected_er[] = {0.0, 10.0, 60.0};
     for (int index = 0; index < 3; ++index) {
         double frame[55] = {};
         record.read(reinterpret_cast<char*>(frame), sizeof(frame));

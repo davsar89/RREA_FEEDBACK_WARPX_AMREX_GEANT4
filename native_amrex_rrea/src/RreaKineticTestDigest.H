@@ -29,6 +29,7 @@ inline void Add(Digest& d,RreaSecondaryParticle const& p) {
     d.Add(p.root_rng_particle_id);
     d.Add(p.transient_lineage);
     d.Add(p.root_species);
+    d.Add(p.electron_counted);
 }
 inline void Add(Digest& d,RreaMaterialSource const& p) {
     d.Add(p.kind);

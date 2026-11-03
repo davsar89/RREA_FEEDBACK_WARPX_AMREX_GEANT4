@@ -25,6 +25,7 @@ Scope and policy, deliberately explicit:
 
 Usage:
     python scripts/generate_rrea_fluid_closure_bundle.py [--check]
+    python scripts/generate_rrea_fluid_closure_bundle.py --excitation rates.csv --bolsig /path/to/bolsigminus
 
 --check compares parsed data rows (the '#' metadata lines are not compared),
 never file bytes.
@@ -35,8 +36,14 @@ from __future__ import annotations
 import argparse
 import csv
 import io
+import re
+import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from scipy.constants import elementary_charge, electron_mass
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -79,6 +86,137 @@ CSV_COLUMNS = (
     "relative_uncertainty_two_body",
     "source_row",
 )
+
+
+def phelps_collisions():
+    """Phelps complete sets: sigma_el = sigma_effective - sum(sigma_inelastic).
+
+    Subtract the ORIGINAL set before any C-state sensitivity. The normalized
+    three-body record is not a binary area and is excluded from this sum.
+    LXCat conventions: Pitchford et al. (2017), doi:10.1002/ppap.201600098.
+    """
+    source = (REPO / "rrea_fluid_closure/phelps_swarm.txt").read_text()
+    blocks = [(kind, header, np.loadtxt(io.StringIO(data))) for kind, header, data in
+              re.findall(r"(?ms)^(EFFECTIVE|EXCITATION|IONIZATION|ATTACHMENT)\n"
+                         r"(.*?)^-{5,}[ \t]*\n(.*?)^-{5,}[ \t]*$", source)]
+    for i, (kind, header, data) in enumerate(blocks):
+        if kind != "EFFECTIVE":
+            continue
+        gas = header.splitlines()[0]
+        inelastic = [a for k, h, a in blocks if k != "EFFECTIVE"
+                     and h.splitlines()[0].split()[0] == gas and "3-body" not in h]
+        x = np.unique(np.concatenate([data[:, 0], *[a[:, 0] for a in inelastic]]))
+        x = x[(x >= data[0, 0]) & (x <= data[-1, 0])]
+        area = np.interp(x, *data.T) - sum(
+            np.interp(x, *a.T, left=0., right=0.) for a in inelastic)
+        if np.any(area < 0):
+            raise ValueError(f"Negative elastic remainder for {gas}")
+        blocks[i] = ("ELASTIC", header, np.c_[x, area])
+    return blocks
+
+
+def excitation_rates(bolsig, *, fields, temperature, density, argon, c_scale,
+                     points, precision):
+    """BOLSIG process rates, not integrals of its truncated EEDF export.
+
+    Two-term Boltzmann model: Hagelaar & Pitchford, PSST 14, 722 (2005).
+    Phelps O2 attachment is normalized to 1 cm^-3 O2 (phelps5 notes): multiply
+    its area by n_O2/1e6, so nu_3 = k3*n_O2**2. No N2-assisted term is implied.
+    Phelps's 0.67 recommendation concerns the older Report 26. The current
+    export matches his posted table; applying it again remains a sensitivity.
+    """
+    if precision < np.finfo(float).eps:
+        raise ValueError("BOLSIG precision must not be below machine precision (07/2024 manual)")
+    fractions = np.array([.7809, .2095, argon])
+    fractions /= fractions.sum()
+    blocks = phelps_collisions()
+    lines = []
+    c_data = None
+    for kind, header, raw in blocks:
+        data = raw.copy()
+        if "3-body" in header:
+            data[:, 1] *= density * fractions[1] / 1e6
+        if header.splitlines()[0] == "N2 -> N2(C3)":
+            data[:, 1] *= c_scale
+            c_data = data
+        lines.extend([kind, header.rstrip(), "-----"])
+        lines.extend(f"{e:.12e} {a:.12e}" for e, a in data)
+        lines.extend(["-----", ""])
+    conditions = ["VAR", 0, 0, temperature, temperature, 0, 0, density,
+                  1, 1, 0, 1, 1, 0, points, 3, 200, precision, 1e-8, 2000,
+                  " ".join(map(str, fractions)), 1]
+    script = ("NOSCREEN\nREADCOLLISIONS\ncollisions.txt\nN2 O2 Ar\n0\n\nCONDITIONS\n"
+              + "\n".join(map(str, conditions)) + "\n\nRUN\n"
+              + "\n".join(map(str, fields))
+              + "\n\nSAVERESULTS\nout.dat\n1\n1\n1\n1\n0\n0\n1\n1\n\nEND\n")
+    with TemporaryDirectory(prefix="rrea_swarm_") as temporary:
+        folder = Path(temporary)
+        (folder / "collisions.txt").write_text("\n".join(lines))
+        (folder / "input.dat").write_text(script)
+        subprocess.run([str(Path(bolsig).resolve()), "input.dat"], cwd=folder,
+                       check=True, capture_output=True, text=True)
+        if not (folder / "out.dat").is_file():
+            raise RuntimeError((folder / "bolsiglog.txt").read_text())
+        output = (folder / "out.dat").read_text()
+    sections = re.split(r"^R\d+\s*$", output, flags=re.M)[1:]
+    if len(sections) != len(fields):
+        raise ValueError("BOLSIG did not return every requested field")
+    results = []
+    for en, section in zip(fields, sections, strict=True):
+        def scalar(label, section=section):
+            return float(re.findall(r"^" + re.escape(label) + r"\s+(\S+)",
+                                    section, re.M)[-1])
+        if scalar("# of iterations") >= scalar("Maximum # of iterations"):
+            raise ValueError(f"BOLSIG iteration limit at {en:g} Td")
+        rate = float(re.findall(r"^C\d+\s+N2\s+Excitation\s+11\.03 eV\s+(\S+)",
+                                section, re.M)[0])
+        eedf = np.loadtxt(io.StringIO(section.split(
+            "Energy (eV) EEDF (eV-3/2) Anisotropy")[1]))
+        maximum = scalar("Maximum energy")
+        # Numerical tail envelope for the declared Phelps C-state model:
+        # f0 <= precision*max(f0) beyond the active grid. With v=gamma*sqrt(E),
+        # delta k <= precision*max(f0)*gamma*integral E*sigma_C(E) dE.
+        # This is conditional on the decreasing source-free swarm tail, not
+        # a statement that a truncated rate or the source's 150-eV zero is exact.
+        x = np.unique(np.r_[maximum, c_data[c_data[:, 0] > maximum, 0]])
+        y = np.interp(x, *c_data.T, left=0., right=0.)
+        integral = np.sum(np.diff(x) / 6 * (
+            (2*x[:-1]+x[1:])*y[:-1] + (x[:-1]+2*x[1:])*y[1:]))
+        tail = (precision * eedf[:, 1].max()
+                * np.sqrt(2 * elementary_charge / electron_mass) * integral)
+        if not np.isfinite(rate + tail) or min(rate, tail) < 0:
+            raise ValueError("Invalid excitation rate")
+        results.append(dict(en_td=en, temperature_K=temperature,
+                            density_m3=density, argon_fraction=fractions[2],
+                            c_scale=c_scale, grid_points=points, precision=precision,
+                            k_c_m3_s=rate, tail_envelope_m3_s=tail,
+                            flux_drift_m_s=scalar("Mobility *N (1/m/V/s)")*en*1e-21,
+                            mean_energy_eV=scalar("Mean energy (eV)"),
+                            active_max_eV=maximum))
+    return results
+
+
+def write_excitation(args):
+    """One small rate table; original cross sections stay in phelps_swarm.txt."""
+    rows = []
+    for temperature in args.temperatures:
+        for density in args.densities:
+            for argon in args.argon:
+                for scale in args.c_scales:
+                    rows.extend(excitation_rates(
+                        args.bolsig, fields=args.fields, temperature=temperature,
+                        density=density, argon=argon, c_scale=scale,
+                        points=args.points, precision=args.precision))
+    with args.excitation.open("w") as stream:
+        stream.write("# Phelps/LXCat N2 O2 Ar; BOLSIG+ 07/2024, temporal growth; "
+                     "gas/excitation temperatures equal; O2-assisted attachment only.\n"
+                     "# C(v) total: sigma_C0/sigma_C in [0.545,1] is a spectral "
+                     "sensitivity, not measured vibrational branching.\n")
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows({key: format(value, ".9g") for key, value in row.items()}
+                         for row in rows)
+    print(args.excitation, len(rows), "rates", flush=True)
 
 
 def csv_text() -> str:
@@ -169,7 +307,22 @@ def parsed_rows(text: str) -> list[dict[str, str]]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--excitation", type=Path, help="Write an offline C-state rate CSV")
+    parser.add_argument("--bolsig", type=Path, help="Installed bolsigminus executable")
+    parser.add_argument("--fields", type=float, nargs="+", default=np.r_[
+        [1e-6, .1, 1, 3, 6, 10, 12, 14, 16, 18, 19], np.arange(20, 30.01, .25), [35, 40, 50, 60]])
+    parser.add_argument("--temperatures", type=float, nargs="+", default=[200, 230, 266])
+    parser.add_argument("--densities", type=float, nargs="+", default=[3.9e24, 8e24, 1.35e25])
+    parser.add_argument("--argon", type=float, nargs="+", default=[.0093])
+    parser.add_argument("--c-scales", type=float, nargs="+", default=[1., .67])
+    parser.add_argument("--points", type=int, default=800)
+    parser.add_argument("--precision", type=float, default=1e-15)
     args = parser.parse_args()
+    if args.excitation:
+        if args.bolsig is None:
+            parser.error("--excitation requires --bolsig")
+        write_excitation(args)
+        return 0
     output = BUNDLE_DIR / CSV_NAME
     if args.check:
         if not output.is_file():
@@ -177,7 +330,10 @@ def main() -> int:
             return 1
         expected = parsed_rows(csv_text())
         observed = parsed_rows(output.read_text(encoding="ascii"))
-        if observed != expected:
+        def numeric(rows):
+            return [[float(row[key]) for key in CSV_COLUMNS[:-1]] for row in rows]
+        if (len(observed) != len(expected)
+                or not np.allclose(numeric(observed), numeric(expected), rtol=5e-13, atol=0)):
             print(f"MISMATCH parsed closure rows in {output}")
             return 1
         print(f"OK closure rows and units: {output}")

@@ -12,6 +12,7 @@
 #include "rrea/RreaConstants.H"
 #include "rrea/RreaEventAccumulator.H"
 #include "rrea/RreaEventLedger.H"
+#include "rrea/RreaElectronCreation.H"
 #include "rrea/RreaInteractionTables.H"
 #include "rrea/RreaPlaneFlux.H"
 #include "rrea/RreaSeedSchedule.H"
@@ -123,7 +124,8 @@ public:
         std::vector<amrex::Real> const& weight,
         std::vector<amrex::Real> const& energy_eV,
         int step,
-        bool population_ceiling_preflighted);
+        bool population_ceiling_preflighted,
+        std::vector<amrex::Real> const& counted);
 
     void CreateLocalSecondaries(
         WarpX& warpx,
@@ -137,7 +139,13 @@ public:
         std::vector<amrex::Real> const& weight,
         std::vector<amrex::Real> const& energy_eV,
         int step = 0,
-        bool population_ceiling_preflighted = false);
+        bool population_ceiling_preflighted = false,
+        std::vector<amrex::Real> const& counted = {});
+
+    void AccumulateElectronCreation(amrex::Real r, amrex::Real z,
+                                   amrex::Real weight, bool injected) {
+        m_electron_creation.Add(r, z, weight, injected);
+    }
 
     void PreflightSecondaryBatch(
         WarpX& warpx,
@@ -313,6 +321,8 @@ private:
     // them while retaining reduced CSV output, and N > 0 sets their cadence.
     int m_mesh_diag_interval = 0;
     bool m_video_diag_enable = false;
+    amrex::Real m_electron_creation_bin_m = 0;
+    rrea::ElectronCreationMap m_electron_creation;
     int m_video_diag_nr = 0;
     int m_video_diag_nz = 0;
     amrex::Real m_video_diag_r_min_m = -std::numeric_limits<amrex::Real>::infinity();

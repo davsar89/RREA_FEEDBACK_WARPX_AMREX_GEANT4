@@ -5,19 +5,15 @@ Panels, in order: the electron source lightcurve (linear, then log) and the
 photon lightcurve, both everything above 12 km MSL, the 337.1 / 777.4 nm optical source
 rates and aircraft irradiance, the two ALOFT EFCM channels, the LIP
 field-mill panel, the ground-receiver LF and VLF waveforms, and the
-amplitude plus radiated-energy spectra -- all on one source-time axis. Row
-indices come from the PANEL_* block below; never hand-count axes[n].
+amplitude plus radiated-energy spectra. Time panels use source time; spectra
+use frequency. Row indices come from the PANEL_* constants below.
 
-The three band lightcurves need scripts/extract_rrea_band_series.py to run on
-the capture host first; the video renderer's strip draws the SAME CSVs, so the
-two products cannot disagree. The bands belong to that script's BAND_SPECIES.
+The two population series come from scripts/extract_rrea_band_series.py;
+the video strip reads the same CSVs. That script's BAND_SPECIES owns the bands.
 
-The instrument assumptions and interpretation limits are documented in
-docs/RREA_WARPX_AMREX_ARCHITECTURE_GUIDE.tex. The two rules for reading a band
-curve (population not flux; a leading zero run is an occupancy floor, not an
-empty band) ARE printed on the figure, because a reader of the PNG has only
-the PNG -- that copy is deliberate, and the guide is where the reasoning
-lives.
+Instrument assumptions and interpretation limits live in
+docs/RREA_WARPX_AMREX_ARCHITECTURE_GUIDE.tex. The figure also labels population
+versus flux and the finite-sampling interpretation of zero-valued bins.
 
 Usage:
   python3 scripts/plot_rrea_radio_multiband.py CAPTURE_DIR --output out.png
@@ -203,13 +199,11 @@ def draw_scattered_overlay(
     """
     t_us = scattered["t_s"] * 1e6 - geometric_delay_us
     # The series is uW/m^2 (scattered_irradiance); this panel reads mW/m^2.
-    lo, hi = scattered["irr337_lo"] * 1e-3, scattered["irr337_hi"] * 1e-3
-    ax.fill_between(t_us, np.clip(lo, 1e-9, None), np.clip(hi, 1e-9, None),
-                    color="#0d366b", alpha=0.55, label="337.1 nm scattered")
-    ax.plot(t_us, lo, lw=1.0, color="#0d366b")
+    ax.plot(t_us, scattered["irr337"] * 1e-3, lw=1.0, color="#0d366b",
+            label="337.1 nm scattered")
     ax.plot(t_us, scattered["irr777"] * 1e-3, lw=1.0, color="#7c1a19",
             label="777.4 nm scattered")
-    flux = np.clip(scattered["irr337_lo"], 0.0, None)
+    flux = np.clip(scattered["irr337"], 0.0, None)
     total = float(np.trapezoid(flux, t_us))
     if total <= 0.0:
         return 1.0, window_us[1]
@@ -395,15 +389,15 @@ def main() -> None:
     # (aircraft at nadir -- LIP reads the vertical field there and FEGS is
     # nadir-viewing), and the ground receiver's slant path.
     src_alt_m, efcm_r_m, efcm_zenith, efcm_label = observer_geometry(
-        optical["alt_m"], optical["r337_lo"],
+        optical["alt_m"], optical["r337"],
         args.observer_altitude_km_msl * 1e3, args.efcm_offset_km * 1e3,
     )
     _, lip_r_m, lip_zenith, lip_label = observer_geometry(
-        optical["alt_m"], optical["r337_lo"],
+        optical["alt_m"], optical["r337"],
         args.observer_altitude_km_msl * 1e3, 0.0,
     )
     _, ground_r_m, ground_zenith, _ = observer_geometry(
-        optical["alt_m"], optical["r337_lo"], 0.0, args.distance_km * 1e3,
+        optical["alt_m"], optical["r337"], 0.0, args.distance_km * 1e3,
     )
     efcm_label = f"ER-2 {efcm_label}"
     lip_label = f"ER-2 {lip_label}"
@@ -501,27 +495,28 @@ def main() -> None:
                     noun="photons", color="#2ca02c", log=True)
 
     ax = axes[PANEL_OPTICAL_RATES]
-    ax.fill_between(t_opt_us, np.clip(optical["r337_lo"], 1.0, None),
-                    np.clip(optical["r337_hi"], 1.0, None),
-                    color="#1f77b4", alpha=0.35)
-    ax.plot(t_opt_us, optical["r337_lo"], lw=1.0, color="#1f77b4",
-            label="337.1 nm N$_2$ 2P(0,0)")
+    ax.plot(t_opt_us, optical["r337"], lw=1.0, color="#1f77b4",
+            label="337.1 nm N$_2$ 2P(0,0), deposition")
+    if np.any(np.isfinite(optical["swarm"]["upper_ph_s"])):
+        ax.plot(t_opt_us, optical["swarm"]["upper_ph_s"], "--", color="0.4", lw=.7,
+                label="omitted swarm: model envelope")
     ax.fill_between(t_opt_us, np.clip(optical["r777_lo"], 1.0, None),
                     np.clip(optical["r777_hi"], 1.0, None),
                     color="#d62728", alpha=0.25)
     ax.plot(t_opt_us, optical["r777_mid"], lw=1.0, color="#d62728",
             label="777.4 nm OI (x/3)")
     ax.set_yscale("log")
-    lo_floor = max(np.max(optical["r337_hi"]) / 1e8, 1.0)
-    ax.set_ylim(bottom=lo_floor)
+    lo_floor = max(np.max(optical["r337"]) / 1e8, 1.0)
+    ax.set_ylim(lo_floor, 2*np.nanmax([optical["r337"], optical["r777_hi"],
+                                     optical["swarm"]["upper_ph_s"]]))
     ax.set_ylabel("ph/s")
     ax.legend(loc="lower right", fontsize=8, ncols=2)
-    i_opt = int(np.argmax(optical["r337_lo"]))
+    i_opt = int(np.argmax(optical["r337"]))
     ax.set_title(
         f"optical source rates (ASIM/MMIA bands; peak 337 = "
-        f"{optical['r337_lo'][i_opt]:.2g} ph/s at {t_opt_us[i_opt]:.1f} us, "
-        f"337/777 ~ {optical['r337_lo'][i_opt]/max(optical['r777_mid'][i_opt],1.0):.0f}; "
-        "degradation term + Xu-2015 field-enhancement estimate)",
+        f"{optical['r337'][i_opt]:.2g} ph/s at {t_opt_us[i_opt]:.1f} us, "
+        f"337/777 ~ {optical['r337'][i_opt]/max(optical['r777_mid'][i_opt],1.0):.0f}; "
+        f"deposition; {optical['swarm']['note']})",
         loc="left",
     )
 
@@ -536,9 +531,8 @@ def main() -> None:
         dist_m, dist_label = lip_r_m, lip_label
     irr_337 = E_PHOTON_337_J / (4.0 * math.pi * dist_m**2) * 1e3  # mW/m^2 per ph/s
     irr_777 = E_PHOTON_777_J / (4.0 * math.pi * dist_m**2) * 1e3
-    ax.fill_between(t_opt_us, np.clip(optical["r337_lo"] * irr_337, 1e-9, None),
-                    np.clip(optical["r337_hi"] * irr_337, 1e-9, None),
-                    color="#1f77b4", alpha=0.35, label="337.1 nm")
+    ax.plot(t_opt_us, optical["r337"] * irr_337,
+            color="#1f77b4", label="337.1 nm")
     ax.fill_between(t_opt_us, np.clip(optical["r777_lo"] * irr_777, 1e-9, None),
                     np.clip(optical["r777_hi"] * irr_777, 1e-9, None),
                     color="#d62728", alpha=0.25, label="777.4 nm")
@@ -568,9 +562,10 @@ def main() -> None:
     # Aircraft fields.  When the z-resolved dM/dz side-car exists, sum the
     # finite source bin by bin -- removing the (L_z/R)^2 point-dipole
     # geometry error that is of order unity at the aircraft standoff -- and
-    # gate on charge conservation: the bins must reproduce the reduced-CSV
-    # moment, or the figure refuses rather than drawing an unsupported
-    # source model. Captures without the side-car fall back to the point dipole
+    # bound its source approximation against the reduced-CSV Maxwell moment.
+    # This is not a charge-conservation identity: kinetic bins sample survivor
+    # velocities, whereas Maxwell uses step-averaged net chords. Captures
+    # without the side-car fall back to the point dipole
     # with its error quoted.
     profile_path = args.capture_dir / "rrea_video" / "current_profile.csv"
     z0_m = capture_altitude_z0_m(args.capture_dir, None)
@@ -594,7 +589,7 @@ def main() -> None:
         # grids are interpolated -- a broken bin sum is not legitimate.
         if m_ref > 0.0 and m_err > 0.01 * m_ref:
             raise SystemExit(
-                "current_profile.csv bins do not reproduce the reduced-CSV "
+                "current_profile.csv approximation differs from the Maxwell "
                 f"moment (max error {m_err:.3g} vs peak {m_ref:.3g} A*m); "
                 "refusing the finite-source model")
         # Each species' own plate field, through the SAME geometry: which

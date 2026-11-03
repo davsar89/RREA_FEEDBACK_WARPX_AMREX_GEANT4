@@ -29,7 +29,8 @@ enclosing the same physical sources.
 ## 3. Assumed zero prehistory
 
 [The reducer](../scripts/compute_rrea_em_radio.py) sets each contribution to zero
-before its first recorded E or B sample. This requires the omitted history to
+before its first recorded E or B sample. Fresh captures include the initial
+zero scattered state; older captures may start at step one. Omitted history must
 be negligible on each field's own time axis. A nonzero initial field introduces
 a discontinuity relative to that assumed history; the interval-slope operator
 does not include its impulsive derivative, and no record can recover the
@@ -67,9 +68,9 @@ The simulation is axisymmetric (`m=0`) and omits the geomagnetic field. It canno
 represent azimuthally localized avalanches, asymmetric feedback or general
 three-dimensional magnetic deflection. The radio reconstruction assumes free
 space: ground reflection, ionosphere, terrain and antenna gain are absent. For
-a receiver on flat, well-conducting ground the image doubles the field (four
-times the spectral energy), a deterministic factor to apply before comparing
-with ground measurements. At the 100 km receiver the first ionospheric hop
+a vertical-dipole far-field scenario, a perfectly conducting ground image
+doubles the vertical E and horizontal B (four times the plane-wave spectral
+energy); this is not a universal correction for arbitrary sources. At the 100 km receiver the first ionospheric hop
 arrives about 0.2-0.3 ms after the direct wave (reflection height 70-85 km,
 source near 12 km), inside a sub-millisecond event. Band and instrument filters are causal Butterworth
 responses, so filtered waveforms carry a real receiver's delay.

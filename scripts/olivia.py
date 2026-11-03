@@ -36,9 +36,7 @@ from pathlib import Path
 WHERE = ("windows" if sys.platform == "win32" else
          "wsl" if "microsoft" in platform.uname().release.lower() else "linux")
 SOCKET = "/tmp/codex_olivia_dsarria_mux"
-# One owner for the option set.  ConnectTimeout matches olivia_open_socket.sh's
-# own probe: a master that is alive but black-holed must fail, not hang, or
-# ensure_socket never reaches its reopen path.
+# ConnectTimeout bounds new connections, not remote commands on a stalled master.
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
 if WHERE == "linux":
     LOGIN = "olivia"
@@ -105,8 +103,7 @@ def socket_is_live() -> bool:
 def ensure_socket() -> None:
     """Reopen the mux socket automatically when it has dropped.
 
-    Windows and WSL only: runs the opener in automated-TOTP mode (the opener
-    exits 0 immediately when the socket is already usable). On Windows invoke
+    Windows/WSL use the automated-TOTP opener. On Windows invoke
     from PowerShell/Python, not Git Bash, to avoid rewriting the WSL socket
     path. Native Linux reopens its `ssh olivia` master through an interactive
     shell, because the login needs ~/.bashrc and a non-interactive caller has none.
@@ -182,6 +179,8 @@ CAPTURE_ANALYSIS_FILES = (
 # reduction. Probe first so a missing optional file does not fail the remote
 # archive.
 CAPTURE_OPTIONAL_FILES = (
+    "command.json",
+    "rrea_cd_plane_flux.csv",
     "rrea_video/current_profile.csv",
     "rrea_video/photon_band_series.csv",
     "rrea_video/electron_band_series.csv",
@@ -196,14 +195,9 @@ CAPTURE_OPTIONAL_FILES = (
     "rrea_video/rrea_em_observer_nadir_metadata.json",
 )
 
-# Everything scripts/run_rrea_profiled_video_capture.py demands before it will
-# resume a capture, in the layout it expects.  The driver trims the appended
-# streams back to the checkpoint's write counts, so they must arrive WITH the
-# checkpoint or the restart aborts on the first missing one. video_frames.bin
-# dominates, and its compressed size is data-dependent. There is no smaller
-# correct substitute, because the
-# engine appends blindly after a restore and a short or fabricated stream
-# silently misaligns every later frame.
+# Baseline continuation files in the layout the driver expects. Append-only
+# streams travel with the checkpoint; saved write counts and frame byte offsets
+# are checked before appending. Compressed size is data-dependent.
 RESTART_REQUIRED_FILES = (
     "command.json",
     "rrea_reduced.csv",
@@ -214,8 +208,7 @@ RESTART_REQUIRED_FILES = (
     "rrea_video/video_capture_metadata.json",
     "rrea_video/particle_moments.csv",
 )
-# Present on most captures, and wanted when they are, but a capture without
-# them still restarts.
+# Conditional files: transfer when present; the driver/engine owns requirements.
 RESTART_OPTIONAL_FILES = (
     ".rrea_run_directory.json",
     "video_render_map.json",
@@ -235,6 +228,7 @@ RESTART_OPTIONAL_FILES = (
     # at the restart time that no observer reduction can join to the first.
     "rrea_em_boundary.bin",
     "rrea_video/current_profile.csv",
+    "rrea_video/electron_creation_history.bin.gz",
     "rrea_video/electron_band_series.csv",
     "rrea_video/photon_band_series.csv",
 )
@@ -243,12 +237,10 @@ RESTART_OPTIONAL_FILES = (
 def cmd_pull_capture(args: argparse.Namespace) -> None:
     """Pull captures' compact analysis files so figures redraw without a rerun.
 
-    Only these few small files per capture are read by the plotting
-    scripts; the large per-step mesh trees are never touched.  One remote
-    tar stream per capture, gzipped on the remote side. Fixed remote
-    argument list: capture names cannot be interpolated into a shell command,
-    and the optional side-cars are selected by probing, not by letting a
-    shell glob decide.
+    Fetch band/radio CSV sidecars in one gzipped tar stream per capture.
+    Mesh-based field plots and creation maps additionally need their frame or
+    creation-history streams. Capture names are shell-quoted; optional sidecars
+    are selected by probing.
     """
     if args.list:
         print(ssh(["ls", f"{BASE}/runs"]).stdout.decode("utf-8", "replace"))

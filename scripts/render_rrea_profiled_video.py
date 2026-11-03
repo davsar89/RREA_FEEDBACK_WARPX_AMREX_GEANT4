@@ -929,20 +929,20 @@ def optical_strip_series(
         if scattered is not None:
             return (  # scattered_irradiance is uW/m^2; the strip reads mW/m^2
                 np.asarray(scattered["t_s"]) * 1.0e6,
-                np.asarray(scattered["irr337_lo"]) * 1e-3,
+                np.asarray(scattered["irr337"]) * 1e-3,
                 np.asarray(scattered["irr777"]) * 1e-3,
                 f"optical irradiance at {observer_alt_m/1e3:.0f} km MSL "
                 "(linear, cloudscat cloud transport, observer arrival time): "
-                "337.1 nm blue + 777.4 nm red",
+                "337.1 nm blue + 777.4 nm red\n" + series["swarm"]["note"],
                 "mW/m$^2$",
             )
         print("optical strip: falling back to source rates", file=sys.stderr)
     return (
         times_us,
-        np.asarray(series["r337_lo"]),
+        np.asarray(series["r337"]),
         np.asarray(series["r777_mid"]),
         "optical source rate (linear): 337.1 nm N2 2P(0,0) blue "
-        "(degradation term) + 777.4 nm OI red (x/3-band center)",
+        "(degradation term) + 777.4 nm OI red (x/3-band center)\n" + series["swarm"]["note"],
         "ph/s",
     )
 

@@ -83,9 +83,9 @@ def load_rrea_defaults(path: Path = DEFAULTS_PATH) -> dict[str, Any]:
                 f"(got {value!r})"
             )
     seed_source_model = defaults.get("seed_source_model")
-    if seed_source_model not in ("production_mono_1mev", "parma_continuous_column"):
+    if seed_source_model not in ("parma_plus_1mev_pulse", "parma_continuous_column"):
         raise SystemExit(
-            f"{path}: seed_source_model must be 'production_mono_1mev' or "
+            f"{path}: seed_source_model must be 'parma_plus_1mev_pulse' or "
             "'parma_continuous_column' (the Coleman-Dwyer campaign model is "
             "selected explicitly per run, never as a standing default)"
         )
@@ -261,7 +261,7 @@ def profiled_overrides(
     run_dir: Path,
     schedule: Path,
     e0_v_per_m: float,
-    injected_real_electrons: float,
+    injected_real_particles: float,
     region: Any,
     stop_time_s: float,
     max_step: int,
@@ -290,7 +290,7 @@ def profiled_overrides(
     split_min_weight = (
         population_split_min_weight
         if population_split_min_weight is not None
-        else injected_real_electrons / args.macro_count
+        else injected_real_particles / args.macro_count
     )
     return [
         f"rrea.case_id={case_id}",
@@ -333,7 +333,7 @@ def profiled_overrides(
         f"stop_time={stop_time_s:.17g}",
         f"warpx.const_dt={args.dt_s:.17g}",
         "my_constants.seed_macro_particle_weight="
-        f"{injected_real_electrons / args.macro_count:.17g}",
+        f"{injected_real_particles / args.macro_count:.17g}",
     ]
 
 
@@ -372,16 +372,21 @@ _GPU_RUNTIME_INTEGERS = {
 }
 _GPU_RUNTIME_ENUMS = {"rrea.kinetic_backend": {"cpu", "gpu"}}
 _ALLOWED_USER_OVERRIDE_EXACT = {
-    "warpx.verbose", *_GPU_RUNTIME_INTEGERS, *_GPU_RUNTIME_ENUMS,
+    "warpx.verbose", "rrea.electron_creation_bin_m", *_GPU_RUNTIME_INTEGERS, *_GPU_RUNTIME_ENUMS,
 }
 
 
-def _validate_gpu_runtime_override(key: str, value: str) -> None:
+def _validate_runtime_override(key: str, value: str) -> None:
     """One token only: no bare ParmParse continuation or nested override."""
     if key in _GPU_RUNTIME_ENUMS and value not in _GPU_RUNTIME_ENUMS[key]:
         raise SystemExit(f"{key} must be cpu or gpu; got {value!r}")
     if key in _GPU_RUNTIME_INTEGERS and not (value.isascii() and value.isdecimal()):
         raise SystemExit(f"{key} must be one non-negative integer; got {value!r}")
+    if key == "rrea.electron_creation_bin_m":
+        try:
+            float(value)  # One numeric token; the engine owns its physical range.
+        except ValueError:
+            raise SystemExit(f"{key} must be one number; got {value!r}") from None
 
 
 def validate_user_warpx_overrides(values: Iterable[str]) -> list[str]:
@@ -413,7 +418,7 @@ def validate_user_warpx_overrides(values: Iterable[str]) -> list[str]:
                 f"--extra-warpx-arg may not override protected production key {key!r}; "
                 "use its typed driver option"
             )
-        _validate_gpu_runtime_override(key, value.split("=", 1)[1].strip())
+        _validate_runtime_override(key, value.split("=", 1)[1].strip())
         result.append(value)
     return result
 
@@ -594,9 +599,9 @@ def rotate_checkpoints(
         (
             path
             for path in parent.glob(f"{stem}[0-9]*")
-            if path.is_dir() and settled(path)
+            if path.is_dir() and path.name[len(stem):].isdigit() and settled(path)
         ),
-        key=lambda path: path.name,
+        key=lambda path: int(path.name[len(stem):]),
     )
     for old in ready[: max(0, len(ready) - keep)]:
         shutil.rmtree(old, ignore_errors=True)

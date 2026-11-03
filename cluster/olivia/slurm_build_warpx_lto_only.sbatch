@@ -7,12 +7,14 @@
 # memory; -flto=${PARALLEL} below keeps its workers tied to
 # SLURM_CPUS_PER_TASK.
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=16G
-#SBATCH --time=02:00:00
+#SBATCH --mem=8G
+#SBATCH --qos=devel
+#SBATCH --time=00:45:00
 #SBATCH --output=rrea_cd_build_%j.out
 #SBATCH --error=rrea_cd_build_%j.err
 
 # WarpX 26.06 + AMReX 26.06 production build and physics smokes.
+# Build 2663525 used 5.5 GiB and 12 minutes; 8 GiB keeps billing at four CPUs.
 
 set -euo pipefail
 umask 027

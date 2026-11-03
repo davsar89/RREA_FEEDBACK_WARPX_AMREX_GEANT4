@@ -24,12 +24,12 @@ struct TestId {
     RREA_HOST_DEVICE operator long long()const{return *value;}
 };
 struct Particles {
-    std::array<GpuVector<double>,13> a;
+    std::array<GpuVector<double>,14> a;
     GpuVector<long long> ids;
     explicit Particles(std::size_t n):ids(n){for(auto& v:a)v.resize(n);}
     ChargedSoAView view(){return {a[0].data(),a[1].data(),a[2].data(),a[3].data(),
         a[4].data(),a[5].data(),a[6].data(),a[7].data(),a[8].data(),a[9].data(),
-        a[10].data(),a[11].data(),a[12].data()};}
+        a[10].data(),a[11].data(),a[12].data(),a[13].data()};}
 };
 struct AdvanceLive {
     ChargedSoAView soa;long long* ids;int species;
@@ -115,6 +115,10 @@ void CheckLives(KineticStep const& k) {
         for(int i=0;i<n;++i) {
             TransportSideEffects fx(k.coupling.low_cutoff);cpu(k,i,fx);
             CheckLog(k,fx);expected.push_back(MakeDigest(fx));
+            if(species==0 && original.a[10][i]*original.a[10][i]
+                +original.a[11][i]*original.a[11][i]+original.a[12][i]*original.a[12][i]
+                > std::pow(rrea::RreaElectronProperVelocityFromKineticEv(1e6),2))
+                require(reference.a[13][i]==1,"energetic live electron lost first-passage flag");
         }
 #ifdef RREA_USE_CUDA
         auto device=original;
@@ -169,6 +173,9 @@ void CheckNewborns(KineticStep const& k) {
     std::vector<RreaSecondaryParticle> survivors;
     for (int i = 0; i < n; ++i) {
         if (alive[i]) {
+            if(original[i].species==RreaSecondarySpecies::Electron
+                && original[i].kinetic_or_photon_energy_eV>=1e6)
+                require(reference[i].electron_counted,"energetic newborn lost first-passage flag");
             require(KineticFinalSurvivorValid(k, reference[i]),
                     "valid newborn rejected at final insertion");
             survivors.push_back(reference[i]);
@@ -299,6 +306,7 @@ int main(int argc,char** argv) {
         KineticStep k;k.tables=tables.View();k.step=42;k.dt_s=1e-7;k.time_s=4.2e-6;
         k.geom={{0,-800},{800,800}};k.m_config.max_subcycles=4096;
         k.coupling.seed=918273;k.coupling.low_cutoff=5e4;
+        k.coupling.electron_creation_enabled=true;
         k.coupling.moller_cutoff=5e4;k.coupling.photon_cutoff=5e4;
         k.coupling.field.field=std::as_const(field).view();
         k.coupling.field.ambient=std::as_const(ambient).view();

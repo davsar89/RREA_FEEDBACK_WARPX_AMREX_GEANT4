@@ -294,6 +294,7 @@ struct ChargedSoAView {
     amrex::ParticleReal* previous_ux;
     amrex::ParticleReal* previous_uy;
     amrex::ParticleReal* previous_uz;
+    amrex::ParticleReal* electron_counted = nullptr;
 };
 
 // One particle's state through one transport history, live or newborn.
@@ -320,6 +321,7 @@ struct ParticleHistory {
     RreaSecondarySpecies root_species = RreaSecondarySpecies::Electron;
     bool rrea_owns_escape = false;  // out: RREA, not WarpX, removes the escaper
     bool scattered = false;         // out: a photon left its straight line
+    bool electron_counted = false;
 };
 enum class HistoryEnd { Survive, Escape, Consumed };
 
@@ -544,6 +546,9 @@ struct KineticStep {
         amrex::Real const start_z = h.z_m;
         amrex::Real const residual = RreaNewbornResidualFraction(h.birth_elapsed);
         amrex::Real const budget_s = dt_s * residual;
+        if (!pos && coupling.electron_creation_enabled
+            && rrea::ElectronFirstPassage(h.electron_counted, K, K) >= 0)
+            fx.AccumulateElectronCreation(start_r, start_z, w, !h.newborn);
 
         auto rng_key = [&](std::uint64_t index, RreaRngChannel channel) {
             return RreaRngKey{coupling.RngSeed(), h.rng_particle_id,
@@ -694,6 +699,7 @@ struct KineticStep {
             // the hard-Moller mean rate for the ledger partition (electrons;
             // Bhabha stays per-event), and the C&D plane crossings.
             amrex::Real positron_loss_eV = amrex::Real(0.0);
+            PathFieldSubRange field{};
             auto apply_drag = [&](amrex::Real b, amrex::Real e, amrex::Real frozen_eV)
                 -> RreaContinuousSegmentLimit {
                 amrex::Real const K_before = K;
@@ -737,6 +743,20 @@ struct KineticStep {
                             pair_weight, w_air_eV, true, false);
                     });
                 if (!pos) {
+                    if (coupling.electron_creation_enabled && !h.electron_counted) {
+                        double const f = rrea::ElectronFirstPassageInDragSegment(
+                            h.electron_counted, K_before, plan.drag_loss_eV, field.work_eV,
+                            b, plan.effective_end_fraction,
+                            path.in_domain_begin_fraction, path.in_domain_end_fraction);
+                        if (f >= 0) {
+                            amrex::Real x, y, z;
+                            path.PointAtFullPathFraction(
+                                b + f*(plan.effective_end_fraction-b), x, y, z);
+                            if (RreaCartesianPositionInHalfOpenRzDomain(x,y,z,
+                                geom.ProbLo(0),geom.ProbHi(0),geom.ProbLo(1),geom.ProbHi(1)))
+                                fx.AccumulateElectronCreation(std::hypot(x,y), z, w);
+                        }
+                    }
                     defer_cd_electron_plane_crossings(
                         fx, coupling, tables, path, material,
                         b, plan.effective_end_fraction, w, K_before, frozen_eV,
@@ -867,7 +887,6 @@ struct KineticStep {
                     });
             };
             amrex::Real const sub_dt_s = budget_s / static_cast<amrex::Real>(substeps);
-            PathFieldSubRange field{};
             amrex::Real chord_dt_s = amrex::Real(0.0);
             auto half_kick = [&] {
                 static_cast<void>(RreaApplyChargedFieldHalfKick(
@@ -1213,7 +1232,9 @@ struct KineticStep {
         h.dir_y = soa.previous_uy[ip];
         h.dir_z = soa.previous_uz[ip];
         h.energy_eV = RreaKineticEnergyEvFromProperVelocity(h.dir_x, h.dir_y, h.dir_z);
+        h.electron_counted = soa.electron_counted && soa.electron_counted[ip] != 0;
         HistoryEnd const end = AdvanceChargedHistory(fx, h);
+        if (soa.electron_counted) soa.electron_counted[ip] = h.electron_counted;
         if (end != HistoryEnd::Consumed) {
             amrex::Real const u = rrea::RreaElectronProperVelocityFromKineticEv(h.energy_eV);
             soa.ux[ip] = static_cast<amrex::ParticleReal>(u * h.dir_x);
@@ -1299,6 +1320,7 @@ struct KineticStep {
             p.dir_x, p.dir_y, p.dir_z, p.kinetic_or_photon_energy_eV,
             p.birth_elapsed_step_fraction, p.root_rng_particle_id,
             p.transient_lineage, p.root_species};
+        h.electron_counted = p.electron_counted;
         HistoryEnd const end = p.species == RreaSecondarySpecies::Photon
             ? AdvancePhotonHistory(fx, h)
             : AdvanceChargedHistory(fx, h);
@@ -1313,6 +1335,7 @@ struct KineticStep {
         p.dir_z = h.dir_z;
         p.kinetic_or_photon_energy_eV = h.energy_eV;
         p.birth_elapsed_step_fraction = amrex::Real(1.0);
+        p.electron_counted = h.electron_counted;
         return true;
     }
 };

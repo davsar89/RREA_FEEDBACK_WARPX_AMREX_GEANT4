@@ -200,7 +200,8 @@ void LowEnergyFluidState::ValidateCarrierTransportConfig(
 void LowEnergyFluidState::PrepareExplicitCarrierTransport(
     amrex::Geometry const& geom,
     LowEnergyFluidConfig const& config,
-    amrex::MultiFab const* density_ratio)
+    amrex::MultiFab const* density_ratio,
+    double source_dt_s)
 {
     BL_PROFILE("LowEnergyFluidState::PrepareExplicitCarrierTransport");
     ValidateCarrierTransportConfig(config, true);
@@ -221,6 +222,10 @@ void LowEnergyFluidState::PrepareExplicitCarrierTransport(
     amrex::MultiFab::Copy(*m_transport_old_pos, *m_n_pos, 0, 0, 1, 1);
     amrex::MultiFab::Copy(*m_transport_old_neg, *m_n_neg, 0, 0, 1, 1);
     amrex::MultiFab::Copy(*m_transport_old_ele, *m_ne_low, 0, 0, 1, 1);
+    if (source_dt_s > 0.0) {
+        amrex::MultiFab::Saxpy(*m_transport_old_pos, source_dt_s, *m_s_positive_ion, 0, 0, 1, 0);
+        amrex::MultiFab::Saxpy(*m_transport_old_ele, source_dt_s, *m_s_low_electron, 0, 0, 1, 0);
+    }
     m_transport_old_pos->FillBoundary(geom.periodicity());
     m_transport_old_neg->FillBoundary(geom.periodicity());
     m_transport_old_ele->FillBoundary(geom.periodicity());

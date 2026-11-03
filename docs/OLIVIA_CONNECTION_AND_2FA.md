@@ -1,12 +1,15 @@
 # OLIVIA Connection and 2FA
 
 This guide covers OLIVIA host-key pinning, password + TOTP, and the reusable
-SSH socket on Windows/WSL. On native Linux none of it applies: `olivia.py`
-uses the `olivia` alias of `~/.ssh/config` (its own ControlMaster, 8 h
+SSH socket on Windows/WSL. Native Linux uses the `olivia` alias of
+`~/.ssh/config` (its own ControlMaster, 8 h
 persist) and reopens an expired master itself with `bash -ic 'ssh olivia true'`:
 the login needs `~/.bashrc`, which a non-interactive shell does not load.
-`olivia.py` picks
-the route from where it runs (`WHERE`: windows, wsl or linux). Post-connection commands are in
+`olivia.py` picks the route from where it runs (`WHERE`: windows, wsl or linux).
+An existing master can remain alive but unresponsive after a network outage;
+`ConnectTimeout` does not bound its commands. After confirming it is stalled
+and no transfer is active, `ssh -O exit olivia` lets the helper reopen it.
+Post-connection commands are in
 `docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md`.
 
 No password, TOTP seed, live six-digit code, private key, or
@@ -91,7 +94,7 @@ lives in the checkout.
 2. Pin only the verified key with `scripts/olivia_pin_hostkey.sh`.
 3. Require `StrictHostKeyChecking=yes`; the opener intentionally has no
    `accept-new` fallback.
-4. Open exactly one ControlMaster socket with `scripts/olivia_open_socket.sh`.
+4. Reuse the route-specific ControlMaster described above.
 5. No factor (seed, setup key, QR payload, or live code) is ever printed,
    logged, archived, or committed: interactive input stays silent and automated
    codes are computed in memory.

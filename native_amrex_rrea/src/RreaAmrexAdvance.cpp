@@ -646,14 +646,11 @@ void RreaAmrexAdvance::AdvanceOneStep(
     // and their gross accumulation scale remains available to that gate.
     auto& fluid = *m_fluid;
     auto const& level = m_level;
-    // A tiny non-mutating face build measures the current stiffness.  Choose
-    // enough shared fluid/Maxwell steps to meet all configured accuracy
-    // targets; the realized transport and reaction builds enforce guards.
-    fluid.ComputeConductivity(
-        config.fluid, level.density_ratio,
-        mobility_table ? m_mu_e_cell.get() : nullptr);
+    // Probe n + dt*S in existing scratch, anticipating this step's ionization
+    // without changing physical carriers. Mobilities are frozen for this
+    // estimate; the realized transport and reaction builds still enforce guards.
     fluid.PrepareExplicitCarrierTransport(
-        level.geom, config.fluid, level.density_ratio);
+        level.geom, config.fluid, level.density_ratio, dt_s);
     double constexpr probe_fraction = 1.0e-6;
     auto const probe = fluid.BuildExplicitFaceTransport(
         dt_s * probe_fraction, level.geom,
@@ -666,7 +663,7 @@ void RreaAmrexAdvance::AdvanceOneStep(
     double const full_diffusion =
         probe.max_explicit_diffusion_number / probe_fraction;
     double const full_reaction = dt_s * fluid.MaxReactionFrequency(
-        config.fluid, attachment_table ? m_nu_att_cell.get() : nullptr);
+        config.fluid, attachment_table ? m_nu_att_cell.get() : nullptr, true);
     if (!std::isfinite(full_conduction) || !std::isfinite(full_diffusion)
         || !std::isfinite(full_reaction)) {
         throw std::runtime_error("fluid/Maxwell coupling stiffness is non-finite");

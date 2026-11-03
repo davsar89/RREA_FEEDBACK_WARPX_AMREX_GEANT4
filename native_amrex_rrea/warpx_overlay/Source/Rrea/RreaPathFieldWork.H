@@ -19,19 +19,12 @@
 // nodes, which is why one pass integrates all six components and every node
 // gathers the field exactly once.
 //
-// Quadrature.  Inside one cell the gather is bilinear in (r, z) -- the
-// cell-corner reconstruction of RreaKineticFieldView::Gather, with the
-// odd-radial axis scale keeping E_r . rhat regular on axis -- and (r(l), z(l))
-// is affine along a meridional chord, so the integrand is quadratic in l and
-// the TWO-node Gauss-Legendre rule is exact there.  Two residual errors
-// remain, both far below the impulse driver's own granularity
-// (transport_max_field_impulse_fraction):
-//   * a microchord straddling a cell face samples a C0 reconstruction, giving
-//     a relative work error <= h*Delta / (50 L_E^2), about 2e-5 for a field
-//     resolved over L_E ~ 10 Delta, on the ~h/Delta fraction of microchords
-//     that straddle a face;
-//   * an azimuthal chord makes r(l) depart from affine by at most h^2/(8 r),
-//     7e-4 m for h = 0.75 m at r = 100 m, a fraction 1e-4 of a 5 m cell.
+// Quadrature. On a meridional chord within one bilinear gather patch,
+// (r(l), z(l)) is affine and the integrand is quadratic, so the two-node
+// Gauss-Legendre rule is exact. Stencil/axis transitions and azimuthal chords
+// (r = hypot(x, y), with a rotating radial direction) generally break that
+// polynomial condition. Their accuracy needs mesh/chord refinement; cubic
+// exactness alone is not a bound on the full gathered-path integral.
 //
 // Pinned by rrea_gauss_legendre2_smoke (the two-node rule's cubic exactness)
 // and rrea_charged_interleave_smoke (the half-kick consumer).

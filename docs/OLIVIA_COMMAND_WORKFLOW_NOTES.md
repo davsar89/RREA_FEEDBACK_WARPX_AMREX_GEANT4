@@ -36,7 +36,9 @@ against that commit's transport bundle.
 Submit through `cluster/olivia/submit_profiled_video.sh` or the C&D planner:
 `KEY=VALUE` arguments set the submitter (`RUN_TAG`, `WALLTIME`, `MEMORY`,
 `QOS`, `NTASKS`, `CPUS_PER_TASK`) and every other argument goes verbatim to
-the driver, whose `--help` and `RREA_RERUN_GUIDE.md` describe its flags.
+the driver, whose `--help` and `RREA_RERUN_GUIDE.md` describe its flags. Captures
+under the project's persistent `runs/` directory stay there without a duplicate
+archive; only node-local scratch captures are staged to another directory.
 
 ```text
 python scripts/olivia.py script cluster/olivia/submit_profiled_video.sh \
@@ -47,10 +49,10 @@ python scripts/olivia.py script cluster/olivia/submit_profiled_video.sh \
 ## Restart
 
 Resubmit with the same `RUN_TAG` and the same driver flags plus
-`--restart-checkpoint auto`; the submitter reuses an existing scratch
+`--restart-checkpoint auto`; the submitter reuses an existing run
 directory only for a restart. Epoch-break rules are in
 `RREA_RERUN_GUIDE.md#restart`. Check `olivia.py jobs` first: the presence of a
-scratch directory or checkpoint says nothing about whether a job is running.
+run directory or checkpoint says nothing about whether a job is running.
 For an intentional stop, confirm that a recent `rrea_checkpoint/COMPLETE`
 exists before cancelling; `auto` will select the newest complete checkpoint
 on the next submission.
@@ -59,6 +61,9 @@ on the next submission.
 
 Render and reduce on the capture host, then pull figures, CSVs and final MP4s.
 Product definitions and interpretation limits live in `RREA_RERUN_GUIDE.md`.
+Radio reduction needs NumPy and Numba; `RADIO_PYTHON` can select an environment
+such as `warpx_rrea_smoke/venv_radio/bin/python`. The observer job bounds Numba
+threads to its allocated CPUs and keeps BLAS serial.
 
 To move a run here, use `olivia.py pull-restart <run>` rather than fetching the
 checkpoint alone: the driver also requires the append-only streams it trims

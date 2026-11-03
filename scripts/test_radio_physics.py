@@ -216,7 +216,7 @@ def test_scattered_overlay_lives_on_shifted_arrival_axis() -> None:
     try:
         t_s = np.linspace(0.0, 400e-6, 137)  # != any reduced-timeline length
         flux = np.exp(-0.5 * ((t_s - 150e-6) / 40e-6) ** 2)
-        scattered = {"t_s": t_s, "irr337_lo": flux, "irr337_hi": 2.0 * flux,
+        scattered = {"t_s": t_s, "irr337": flux,
                      "irr777": 0.3 * flux}
         delay_us = 25.0
         fraction, end_us = draw_scattered_overlay(
@@ -283,8 +283,9 @@ def test_restart_overlap_keeps_the_later_record(tmp_path) -> None:
     stale[:, 1:] *= 0.5
     _pack_record(tmp_path / "rrea_em_boundary.bin",
                  np.vstack((clean[:2], stale, clean[2:])))
-    *_, frames, _, rows = read_boundary(tmp_path / "rrea_em_boundary.bin")
+    *_, frames, times, rows = read_boundary(tmp_path / "rrea_em_boundary.bin")
     assert rows.tolist() == [0, 1, 4, 5, 6]
+    np.testing.assert_allclose(times, clean[:, 0], rtol=0, atol=1e-18)
     args = dict(nr=2, nz=2, dr=10.0, dz=10.0, z_lo=0.0, observer_r_m=100.0,
                 observer_z_m=15.0, azimuth_samples=32, time_stride=1)
     times, e_dedup, b_dedup, _ = off_axis_fields(frames=frames, rows=rows, **args)
@@ -335,20 +336,19 @@ def test_off_axis_supported_end_keeps_a_constant_current(count, dt):
         assert magnetic[index, 1] == pytest.approx(expected, rel=1e-12, abs=1e-28)
 
 
-def test_off_axis_side_current_is_causal_on_the_half_step_axis() -> None:
-    # Mirrors the on-axis pin: a side ring's B ramp B_k = s max(k-10, 0),
-    # with sample k at (k-1/2)dt, first changes slope at 9.5 dt, so the field
-    # is exactly zero before 9.5 dt + R_min/c and nonzero from the first
-    # sample after. The observer height is chosen so that sample lies 0.34 dt
-    # past the front, inside the half step an integer-time B would still read
-    # as zero. Once every azimuth node is past the ramp start the derivative
+@pytest.mark.parametrize("start_step", [0, 10])
+def test_off_axis_side_current_is_causal_on_the_half_step_axis(start_step) -> None:
+    # A side-ring B ramp starts at either the first recorded interval or later,
+    # with sample k at (k-1/2)dt. The field is zero before the retarded front
+    # and nonzero within the half step an integer-time B would still read as
+    # zero. Once every azimuth node is past the ramp start the derivative
     # kernel alone survives: E_z = -(s/dt) sum_nodes (r dl / 2N) / R_node.
     nr = nz = 2
     dr = dz = 10.0
     dt, count, slope, n_phi = 1e-8, 60, 1e-12, 32
     frames = _boundary_frames(nr, nz, count, dt)
     o_side_bt = 1 + 4 * (nr + 1) + 2 * nr + nz + (nz + 1)
-    frames[:, o_side_bt] = slope * np.maximum(np.arange(count) - 10, 0)
+    frames[:, o_side_bt] = slope * np.maximum(np.arange(count) - start_step, 0)
     r_obs, z_obs = 100.0, 18.0
     times, electric, _b, meta = off_axis_fields(
         frames=frames, nr=nr, nz=nz, dr=dr, dz=dz, z_lo=0.0,
@@ -363,13 +363,13 @@ def test_off_axis_side_current_is_causal_on_the_half_step_axis() -> None:
     phi = 2.0 * np.pi * np.arange(n_phi) / n_phi
     ring_r = np.hypot(np.hypot(r_obs - r_side * np.cos(phi), r_side * np.sin(phi)),
                       z_obs)
-    front = 9.5 * dt + ring_r.min() / C
+    front = (start_step - 0.5) * dt + ring_r.min() / C
     after = times[times > front][0]
     assert front < after < front + 0.5 * dt
     assert np.all(electric[times < front] == 0.0)
     assert electric[times == after][0, 2] != 0.0
 
-    plateau = times >= 9.5 * dt + ring_r.max() / C
+    plateau = times >= (start_step - 0.5) * dt + ring_r.max() / C
     assert np.count_nonzero(plateau) > 10
     expected = -(slope / dt) * np.sum(r_side * (0.5 * dz) / (2 * n_phi) / ring_r)
     np.testing.assert_allclose(electric[plateau, 2], expected, rtol=1e-12)

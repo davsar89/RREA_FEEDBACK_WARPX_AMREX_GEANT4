@@ -1,22 +1,17 @@
 #!/usr/bin/env python3
 """Archive this project, skipping generated simulation output.
 
-Every tracked regular file, minus files above a size cut and generated-output
-trees. External submodule source is not
-copied; ``.gitmodules`` records its fork URLs, and a Git clone also
-checks out the exact gitlinks. The result contains source, decks, docs,
-configs, and the small data bundles that make a run reproducible -- not
-gigabytes of frames.
+Includes tracked regular files within the size limit; submodule sources are
+excluded. Clone with the gitlinks to obtain those dependencies. Generated
+output and credentials remain excluded by Git's tracked/ignored file selection.
 
     python MAKE_ARCHIVE.py                       # tracked-source archive
-    python MAKE_ARCHIVE.py --max-bytes 20000000  # keep bigger files
+    python MAKE_ARCHIVE.py --max-bytes 100000000  # keep bigger files
     python MAKE_ARCHIVE.py --output /tmp/x.tar.gz
     python MAKE_ARCHIVE.py --include-untracked    # add untracked, non-ignored
 
-The default size limit keeps the packed schema-6 tables and holdouts and
-skips the largest literature PDFs.  Captures, renders, builds and credentials
-are never included.  The skipped list is printed with sizes so nothing
-disappears silently.
+The default size limit keeps the packed schema-6 tables and skips the largest
+literature PDFs. Skipped files are listed with their sizes.
 """
 
 from __future__ import annotations

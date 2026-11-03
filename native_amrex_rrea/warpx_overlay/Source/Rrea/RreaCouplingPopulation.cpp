@@ -684,11 +684,13 @@ void RreaWarpXCoupling::AdaptiveResampleOneSpecies(
         amrex::Vector<amrex::ParticleReal> cpy;
         amrex::Vector<amrex::ParticleReal> cpz;
         amrex::Vector<amrex::ParticleReal> cw;
+        amrex::Vector<amrex::ParticleReal> counted;
         RreaMapLiveParticles<PopulationSplitRecord>(species,KineticGpuEnabled(),
             SplitPopulationParticle{split_min_w},[&](PopulationSplitRecord const& child) {
                 cx.push_back(child.x);cy.push_back(child.y);cz.push_back(child.z);
                 cpx.push_back(child.ux);cpy.push_back(child.uy);cpz.push_back(child.uz);
                 cw.push_back(child.weight);
+                counted.push_back(child.electron_counted);
             });
         amrex::Long global_clone_count =
             static_cast<amrex::Long>(cx.size());
@@ -704,6 +706,9 @@ void RreaWarpXCoupling::AdaptiveResampleOneSpecies(
             attr_real.push_back(cw);
             int const nattr_real = append_rrea_previous_position_attributes(
                 species, cx, cy, cz, cpx, cpy, cpz, attr_real);
+            if (species.HasRealComp(rrea::electron_creation_attribute))
+                attr_real[1 + species.GetRealCompIndex(rrea::electron_creation_attribute) - PIdx::nattribs]
+                    = std::move(counted);
             amrex::Vector<amrex::Vector<int>> attr_int;
             species.AddNParticles(
                 0,

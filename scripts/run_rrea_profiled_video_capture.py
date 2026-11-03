@@ -9,6 +9,7 @@ import csv
 import json
 import math
 import os
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -774,6 +775,8 @@ def capture_feature_overrides(
 
 
 def run_capture(args: argparse.Namespace) -> dict[str, Any]:
+    has_parma = args.seed_source_model != "coleman_dwyer_7p2mev"
+    has_pulse = args.seed_source_model == "parma_plus_1mev_pulse"
     args.warpx_exe = args.warpx_exe.expanduser().resolve()
     args.output_dir = Path(os.path.abspath(args.output_dir.expanduser()))
     args.base_input = args.base_input.expanduser().resolve()
@@ -936,20 +939,38 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         }
     else:
         seed_kwargs = {}
-    if args.seed_source_model == "parma_continuous_column":
-        case_id += f"_parma_r{args.seed_realization_id:03d}"
+    if has_parma:
+        case_id += f"_parma{'_pulse' if has_pulse else ''}_r{args.seed_realization_id:03d}"
     schedule = args.output_dir / "profiled_video_seed_schedule.csv"
     parma_table = args.output_dir / "parma_source_table.txt"
     parma_audit: dict | None = None
     sampling_interval_s = args.stop_time_s
-    if restart_chk is not None and args.seed_source_model == "parma_continuous_column":
+    if restart_chk is not None and has_parma:
+        if not parma_table.exists():
+            raise SystemExit(
+                f"restart requires the stored PARMA source table {parma_table}; "
+                "it travels with the run directory (olivia.py pull-restart)"
+            )
         previous = json.loads((args.output_dir / "command.json").read_text(encoding="utf-8"))
         previous_source = previous["metadata"]["parma_source"]
         sampling_interval_s = previous_source["sampling_interval_s"]
 
     def write_schedule(target: Path) -> float:
+        """Superpose pulse + PARMA sources; the C&D cohort remains isolated."""
         nonlocal parma_audit
-        if args.seed_source_model == "parma_continuous_column":
+        total = 0.0
+        if has_pulse or not has_parma:
+            total = write_seed_schedule(
+                target,
+                case_id=case_id,
+                injection_z_m=region.injection_z_m,
+                macro_count=args.macro_count,
+                total_weight_real_electrons=args.injected_real_electrons,
+                seed_time_window_s=args.seed_time_window_s,
+                source_radius_m=args.channel_radius_m,
+                **seed_kwargs,
+            )
+        if has_parma:
             # Fresh runs query PARMA and the drag once and store the table;
             # restarts regenerate the schedule from the stored table alone.
             table = ensure_parma_source_table(
@@ -963,43 +984,22 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
                 probe=args.warpx_exe.parent / "rrea_interaction_table_probe",
                 transport_config=transport_config,
             )
-            total, parma_audit = write_parma_seed_schedule(
+            background, parma_audit = write_parma_seed_schedule(
                 target,
                 table=table,
                 case_id=case_id,
-                macro_count=args.macro_count,
+                macro_count=(int(PARMA_CONTINUOUS_SOURCE_DEFAULTS["macro_count"])
+                             if has_pulse else args.macro_count),
                 realization_id=args.seed_realization_id,
                 stop_time_s=args.stop_time_s,
                 source_radius_m=args.parma_source_radius_m,
                 sampling_interval_s=sampling_interval_s,
+                append_offset=args.macro_count if has_pulse else 0,
             )
-            return total
-        return write_seed_schedule(
-            target,
-            case_id=case_id,
-            injection_z_m=region.injection_z_m,
-            macro_count=args.macro_count,
-            total_weight_real_electrons=args.injected_real_electrons,
-            seed_time_window_s=args.seed_time_window_s,
-            source_radius_m=args.channel_radius_m,
-            **seed_kwargs,
-        )
+            total += background
+        return total
 
-    extends_seed_schedule = False
-    if restart_chk is not None:
-        if args.seed_source_model == "parma_continuous_column" and not parma_table.exists():
-            raise SystemExit(
-                f"restart requires the stored PARMA source table {parma_table}; "
-                "it travels with the run directory (olivia.py pull-restart)"
-            )
-        # Regenerate into a scratch name and compare parsed schedule rows so
-        # physical seed drift aborts before WarpX is launched.
-        with tempfile.TemporaryDirectory(prefix="rrea_restart_seed_probe_") as scratch:
-            probe = Path(scratch) / "profiled_video_seed_schedule.csv"
-            injected = write_schedule(probe)
-            extends_seed_schedule = require_compatible_schedule(
-                probe, schedule, "seed schedule", allow_append=True)
-    else:
+    if restart_chk is None:
         # Every input is validated (profiles, above-threshold region, taper
         # fringe and closure range), so it is safe to wipe/create the output dir.
         args.output_dir = prepare_fresh_output_directory(
@@ -1007,9 +1007,6 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             run_root=args.run_root,
             overwrite=args.overwrite_output,
         )
-        injected = write_schedule(schedule)
-    # Record the full-domain worst |E|/threshold and initial E/N.
-    write_json(args.output_dir / "ambient_field_audit.json", taper_audit)
     capture_rows, render_map = build_frame_schedule(
         dt_s=args.dt_s,
         frame_interval_s=args.video_frame_interval_s,
@@ -1030,22 +1027,29 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
     )
     print(f"video capture schedule: {len(capture_rows)} frames", flush=True)
     frame_schedule = args.output_dir / "video_capture_steps.csv"
-    extends_schedule = False
-    if restart_chk is not None:
-        with tempfile.TemporaryDirectory(prefix="rrea_restart_frame_probe_") as scratch:
-            probe = Path(scratch) / "video_capture_steps.csv"
-            write_capture_schedule(probe, capture_rows)
-            extends_schedule = require_compatible_schedule(
-                probe, frame_schedule, "frame schedule", allow_append=True
-            )
-    if restart_chk is None or extends_schedule:
-        write_capture_schedule(frame_schedule, capture_rows)
-    if extends_seed_schedule:
-        write_schedule(schedule)
+    # Generate each schedule once. On restart, check both numeric prefixes
+    # before replacing either stored schedule with its validated extension.
+    with tempfile.TemporaryDirectory(prefix="rrea_schedules_") as scratch:
+        seed_probe = Path(scratch) / schedule.name
+        frame_probe = Path(scratch) / frame_schedule.name
+        injected = write_schedule(seed_probe)
+        write_capture_schedule(frame_probe, capture_rows)
+        update_seeds = update_frames = True
+        if restart_chk is not None:
+            update_seeds = require_compatible_schedule(
+                seed_probe, schedule, "seed schedule", allow_append=True)
+            update_frames = require_compatible_schedule(
+                frame_probe, frame_schedule, "frame schedule", allow_append=True)
+        if update_seeds:
+            shutil.copyfile(seed_probe, schedule)
+        if update_frames:
+            shutil.copyfile(frame_probe, frame_schedule)
+    # Record the full-domain worst |E|/threshold and initial E/N.
+    write_json(args.output_dir / "ambient_field_audit.json", taper_audit)
     video_dir = args.output_dir / "rrea_video"
     # The render map must follow an extended schedule too, or the appended
     # frames are captured into the stream and then never rendered.
-    if restart_chk is None or extends_schedule:
+    if update_frames:
         write_json(args.output_dir / "video_render_map.json", render_map)
 
     max_step = resolve_max_step(args.max_step, args.stop_time_s, args.dt_s)
@@ -1061,7 +1065,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             run_dir=args.output_dir,
             schedule=schedule,
             e0_v_per_m=e0_v_per_m,
-            injected_real_electrons=injected,
+            injected_real_particles=injected,
             region=region,
             stop_time_s=args.stop_time_s,
             max_step=max_step,
@@ -1073,7 +1077,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
                 args.population_split_min_weight
                 if args.population_split_min_weight is not None or parma_audit is None
                 else (parma_audit["physical_particles_per_s_total"] * sampling_interval_s
-                      + parma_audit["bath_injected_real_particles"]) / args.macro_count),
+                      + parma_audit["bath_injected_real_particles"]) / parma_audit["macro_count"]),
             population_ceilings=population_ceilings,
             rng_seed=args.transport_rng_seed,
         ),
@@ -1128,6 +1132,8 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             else None
         ),
         "parma_source": parma_audit,
+        "pulse_real_electrons": args.injected_real_electrons if has_pulse else 0.0,
+        "injected_real_particles": injected,
         "coleman_dwyer_reference": cd_reference,
         "frame_schedule": str(frame_schedule),
     }
@@ -1176,7 +1182,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         "max_step": max_step,
         "dt_s": args.dt_s,
         "macro_count": args.macro_count,
-        "injected_real_electrons": injected,
+        "injected_real_electrons": args.injected_real_electrons,
         "seed_time_window_s": args.seed_time_window_s,
         "population_target_electron_macros": args.population_target_electron_macros,
         "population_control_interval": args.population_control_interval,
@@ -1354,18 +1360,19 @@ def parse_args() -> argparse.Namespace:
     # Seed macro count comes from the single-source config. Population control,
     # when enabled, manages the maximum macro population independently.
     parser.add_argument("--macro-count", type=int,
-                        help="Seed macros (PARMA: per initial sampling interval; extensions keep this sampling rate)")
-    parser.add_argument("--injected-real-electrons", type=finite_float)
+                        help="Pulse macros in combined mode; PARMA macros per initial interval in PARMA-only mode. Combined background resolution comes from config/rrea_defaults.json.")
+    parser.add_argument("--injected-real-electrons", type=finite_float,
+                        help="Electron population in the one-off pulse (C&D: fixed cohort count)")
     parser.add_argument("--seed-time-window-s", type=finite_float, default=None)
     parser.add_argument(
         "--seed-source-model",
         choices=[
-            "production_mono_1mev",
+            "parma_plus_1mev_pulse",
             "parma_continuous_column",
             "coleman_dwyer_7p2mev",
         ],
         default=None,
-        help="unset resolves the seed_source_model from config/rrea_defaults.json",
+        help="PARMA background alone or with one 1 MeV pulse; C&D stays isolated. Default from config/rrea_defaults.json.",
     )
     parser.add_argument(
         "--parma-source-radius-m",
@@ -1441,6 +1448,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--channel-radius-m", type=finite_float, default=None
     )
+    parser.add_argument("--n-cell-r", type=int, default=None)
     parser.add_argument("--n-cell-z", type=int, default=None)
     parser.add_argument(
         "--allow-taper-fringe",
@@ -1567,7 +1575,8 @@ def parse_args() -> argparse.Namespace:
         args.electron_closure_table = ROOT / CAPTURE_DEFAULTS["electron_closure_table"]
     # One production geometry, derived from config/rrea_defaults.json.
     args.domain_radius_m = DOMAIN_RADIUS_M
-    args.n_cell_r = round(DOMAIN_RADIUS_M / CELL_SIZE_M)
+    if args.n_cell_r is None:
+        args.n_cell_r = round(DOMAIN_RADIUS_M / CELL_SIZE_M)
     args.field_taper_r_start_m = TAPER_START_DOMAIN_FRACTION * DOMAIN_RADIUS_M
     args.field_taper_r_end_m = DOMAIN_RADIUS_M
     # Capture the full domain and crop only while rendering. Pixel counts
@@ -1611,7 +1620,7 @@ def parse_args() -> argparse.Namespace:
         args.seed_source_model = DEFAULT_SEED_SOURCE_MODEL
     if (
         args.parma_source_radius_m is not None
-        and args.seed_source_model != "parma_continuous_column"
+        and args.seed_source_model == "coleman_dwyer_7p2mev"
     ):
         raise SystemExit(
             "--parma-source-radius-m requires the PARMA continuous source"
@@ -1719,30 +1728,21 @@ def parse_args() -> argparse.Namespace:
                     "the PARMA continuous source owns event timing (stratified "
                     "over the full run); leave --seed-time-window-s unset"
                 )
-            args.macro_count = (
-                int(PARMA_CONTINUOUS_SOURCE_DEFAULTS["macro_count"])
-                if args.macro_count is None
-                else args.macro_count
-            )
-            if args.parma_source_radius_m is None:
-                args.parma_source_radius_m = float(
-                    PARMA_CONTINUOUS_SOURCE_DEFAULTS["source_radius_m"]
-                )
-            if not 0.0 < args.parma_source_radius_m <= args.domain_radius_m:
-                raise SystemExit(
-                    f"--parma-source-radius-m {args.parma_source_radius_m} m "
-                    f"must lie in (0, domain radius {args.domain_radius_m} m]"
-                )
-            if args.transport_rng_seed is None:
-                # Mirror the C&D convention so independent source realizations
-                # never silently share transport randomness (overridable).
-                args.transport_rng_seed = 7100001 + args.seed_realization_id
+            default_macro_count = int(PARMA_CONTINUOUS_SOURCE_DEFAULTS["macro_count"])
         else:
-            args.macro_count = (
-                DEFAULT_SEED_MACRO_COUNT
-                if args.macro_count is None
-                else args.macro_count
+            default_macro_count = DEFAULT_SEED_MACRO_COUNT
+        if args.macro_count is None:
+            args.macro_count = default_macro_count
+        if args.parma_source_radius_m is None:
+            args.parma_source_radius_m = float(PARMA_CONTINUOUS_SOURCE_DEFAULTS["source_radius_m"])
+        if not 0.0 < args.parma_source_radius_m <= args.domain_radius_m:
+            raise SystemExit(
+                f"--parma-source-radius-m {args.parma_source_radius_m} m "
+                f"must lie in (0, domain radius {args.domain_radius_m} m]"
             )
+        if args.transport_rng_seed is None:
+            # Source realizations get independent transport streams (overridable).
+            args.transport_rng_seed = 7100001 + args.seed_realization_id
         args.population_target_electron_macros = (
             DEFAULT_POPULATION_TARGET_ELECTRON_MACROS
             if args.population_target_electron_macros is None
@@ -1799,11 +1799,11 @@ def parse_args() -> argparse.Namespace:
     # CAPTURE_DEFAULTS fill-in and the derivations above.
     REQUIRED_POSITIVE = (
         "cd_plane_output_interval_s", "ranks", "cpus_per_rank", "max_grid_size",
-        "macro_count", "channel_radius_m", "n_cell_z",
+        "macro_count", "channel_radius_m", "n_cell_r", "n_cell_z",
         "video_nr", "video_nz", "population_control_interval",
     )
-    # injected_real_electrons is optional-positive because the PARMA source
-    # derives it from the flux table (it stays None until schedule write).
+    # Only the pulse/cohort has a prescribed electron count; PARMA rates are
+    # derived from the table, with their combined total recorded as particles.
     OPTIONAL_POSITIVE = (
         "omp_threads", "transport_omp_threads",
         "checkpoint_interval", "injected_real_electrons",

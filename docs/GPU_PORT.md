@@ -159,8 +159,8 @@ since apparent GPU execution could otherwise mask host population work.
 
 The production driver accepts these controls, except the three arena ones, plus
 the `rrea.gpu_fluid` and `rrea.gpu_maxwell` 0/1 device switches (default 1,
-owned by `RreaGpu.H`), as separate `--extra-warpx-arg key=value` tokens; other
-`rrea.*` keys are blocked.
+owned by `RreaGpu.H`), as separate `--extra-warpx-arg key=value` tokens.
+`rrea_run_support.py` owns the allowlist, including the creation-map diagnostic.
 `rrea.kinetic_backend=cpu` selects host kinetics in a CUDA executable; the
 field/fluid paths follow their own CUDA switches. Host OpenMP serves hybrid
 and reference/fallback execution, not CUDA kernels.

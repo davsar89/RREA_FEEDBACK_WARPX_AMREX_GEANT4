@@ -48,8 +48,6 @@ CD_ALL_PHYSICS_CONFIRM_100K_IDS = tuple(range(100, 110))
 CD_ALL_PHYSICS_CONFIRM_200K_IDS = tuple(range(200, 210))
 CD_ALL_PHYSICS_10US_VIDEO_NR = 64
 CD_ALL_PHYSICS_10US_VIDEO_NZ = 128
-# C&D needs no video: one frame at t=0 and one at the stop time.
-CD_ALL_PHYSICS_10US_VIDEO_FRAME_INTERVAL_S = CD_ALL_PHYSICS_10US_STOP_TIME_S
 
 
 def cd_all_physics_cohort_name(realization_id: int, seed_count: int) -> str:

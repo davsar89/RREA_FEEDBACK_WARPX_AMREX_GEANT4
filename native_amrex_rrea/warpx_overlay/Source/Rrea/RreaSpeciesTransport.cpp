@@ -54,7 +54,9 @@ void TransportStep::TransportSpecies(
             attribs[PIdx::uy].dataPtr(), attribs[PIdx::uz].dataPtr(),
             attribs[PIdx::theta].dataPtr(),
             prev(previous.r), prev(previous.z), prev(previous.theta),
-            prev(previous.ux), prev(previous.uy), prev(previous.uz)};
+            prev(previous.ux), prev(previous.uy), prev(previous.uz),
+            particles.HasRealComp(rrea::electron_creation_attribute)
+                ? pti.GetAttribs(rrea::electron_creation_attribute).dataPtr() : nullptr};
         long const np = pti.numParticles();
         auto merge = [&](TransportSideEffects& fx) {
             pending_side_effects.AppendGroupsFrom(fx);

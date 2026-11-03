@@ -10,7 +10,8 @@
 \usepackage{array}
 \usepackage{booktabs}
 \usepackage{float}
-\usepackage{seqsplit}
+\usepackage[obeyspaces]{url}
+\usepackage{needspace}
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta,positioning,fit,calc,decorations.pathmorphing}
 \usepackage{hyperref} % last, so it patches float correctly
@@ -32,9 +33,11 @@
 \setlength{\parskip}{0.7em}
 \renewcommand{\arraystretch}{1.18}
 \emergencystretch=1.5em
-% Let long code paths break at separators (used via \path{...}):
+% Code names and paths wrap at separators:
 \def\UrlBreaks{\do\/\do\_\do\-\do\.\do\=\do\:}
-\DeclareRobustCommand{\code}[1]{\texttt{\seqsplit{#1}}}
+\DeclareRobustCommand{\code}[1]{\ifmmode\text{\ttfamily#1}\else\nolinkurl{#1}\fi}
+\AddToHook{cmd/section/before}{\Needspace{7\baselineskip}}
+\AddToHook{cmd/subsection/before}{\Needspace{6\baselineskip}}
 
 % The figures' shared colour grammar, defined ONCE: orange = RREA code,
 % blue = stock WarpX, green = the native library/fluid family.  The darker
@@ -563,9 +566,10 @@ seed electrons and positrons appear, at what energy, weight, and
 direction; the optional \code{species\_id} column routes each event to its
 container), \path{rrea.rng_seed}. The production default schedule is the
 PARMA cosmic-ray $e^-$/$e^+$ source with its $t=0$ stationary bath
-(\S\ref{sec:module-index}, Deposition and population); the mono-1-MeV pulse and the
-C\&D cohort remain selectable through
-\path{config/rrea_defaults.json} / the driver. \\
+(\S\ref{sec:module-index}, Deposition and population).
+\code{parma\_plus\_1mev\_pulse} adds one 1-MeV electron pulse to that same
+background; PARMA continues throughout the run, including after quenching.
+The C\&D cohort is separate, without PARMA. \\
 \addlinespace
 Diagnostics & \path{rrea.diag_interval}, \path{rrea.output_dir},
 \path{rrea.video_diag_*} (Section~\ref{sec:diag}). \\
@@ -668,7 +672,7 @@ loading (\path{RreaCouplingConfig.cpp}), population control
 (\path{RreaCouplingDiagnostics.cpp}), video frames
 (\path{RreaCouplingVideoFrame.cpp}), the C\&D plane stream
 (\path{RreaCouplingPlaneWriter.cpp}), checkpoint/rank-state I/O
-(\path{RreaCouplingCheckpoint.cpp}) and the charge-continuity fixture
+(\path{RreaCouplingCheckpoint.cpp}) and the continuity fixture
 (\path{RreaActualContinuityFixture.cpp}). Shared helpers sit in
 \path{RreaCouplingDetail.H}; the one rank-local sweep over live macroparticles
 (\code{RreaForEachValidParticle}, \path{RreaParticleSweep.H}) gives the
@@ -835,10 +839,10 @@ $m_ec^2/2 = 255$\,keV) must carry this caveat.
 
 The tables are computed once, for Geant4 \path{G4_AIR} at
 $\rho_0=1.20479~\mathrm{kg/m^3}$ (dry air, 20\,\textdegree C, 1~atm), the
-value the transport configuration records as \path{reference_density_kg_m3};
-it is deliberately not called ``STP'', because the density at which the RREA
-threshold and the reduced ion mobilities are quoted is a different one
-(Section~\ref{sec:cdcheck}), and every ratio in the code names its reference.
+value the transport configuration records as \path{reference_density_kg_m3}.
+It is deliberately not called ``STP'': the RREA threshold and reduced ion
+mobilities use their own reference densities (below and
+Section~\ref{sec:cdcheck}), and every ratio in the code names its reference.
 But avalanches live at thundercloud altitudes where the air is
 several times thinner, so how can one table set be correct everywhere?
 The answer is that as long as the \emph{composition} of the air is fixed
@@ -969,8 +973,11 @@ The explicit coupling reports the maximum over its internal substeps of
 \code{em\_max\_dt\_sigma\_face\_over\_eps0}, the explicit diffusion number,
 and the reaction spectral number. Targets, hard guards and the allowed substep
 range are resolved from the run configuration. The count is recomputed from all
-three stiffness estimates each outer step, without changing the particle,
-video or checkpoint timestep. The energy ledger lives on the one discrete RZ
+three stiffness estimates each outer step. The initial probe uses
+$n_e+\Delta t S_e$ and $n_++\Delta t S_+$ in existing transport scratch,
+anticipating ionization without committing carriers or changing chemistry;
+mobilities are frozen for that estimate and realized substep guards remain.
+Particle, video and checkpoint timesteps are unchanged. The energy ledger lives on the one discrete RZ
 metric of the staggered mesh (dual volumes, \path{RreaMaxwellTMRZ.H}): Joule
 work and the boundary term are bilinear means over each Amp\`ere substep, the
 boundary term being the exact discrete remainder of the summation by parts
@@ -1059,17 +1066,18 @@ separate vertical taper.
 \subsection{Residual ion drift and delayed field enhancement: the E125 pulse}
 \label{sec:ion-afterglow}
 
-The completed OLIVIA run \path{runs/e125_pulse} provides evidence that ion
+The first $500\,\mu$s of OLIVIA run \path{runs/e125_pulse} show that ion
 motion remains electrically important after the first gamma-ray pulse.
 
-This is a specific $500\,\mu$s realization (recorded source \texttt{53fecbd}), with
+The snapshot below (recorded source \texttt{53fecbd}) has
 a single initial pulse of $10^{12}$ electrons at 1~MeV, an initial peak field
 of 125~kV/m, the altitude-dependent atmosphere, and ion drift enabled. Its
 domain spans 6--16~km altitude and $r<10$~km, with
 $\Delta r=5$~m, $\Delta z=6.94$~m and $\Delta t=2.5$~ns. The assessment uses
 \path{command.json}, \path{rrea_reduced.csv}, the saved video profiles,
-\path{rrea_video/photon_band_series.csv}, and the fluid/Maxwell state in
-\path{chk200000/rrea_checkpoint}; it is not a millisecond continuation.
+\path{rrea_video/photon_band_series.csv}, and the fluid/Maxwell state saved
+at $500\,\mu$s. The optical assessment below includes the later millisecond
+continuation; the estimates in this subsection concern the earlier snapshot.
 
 The ion fluids have drift velocities $\mathbf v_\pm=\pm\mu_\pm\mathbf E$,
 with $\mu_\pm=K_\pm/\max(\rho/\rho_L,0.05)$,
@@ -1139,7 +1147,7 @@ activity, but neither a second large pulse nor attribution solely to ions.
 positron feedback; its advancing discharge front can move much faster than
 the ions. The reported 3.3~ms is the rapid field-amplification interval after
 storm charging, not a predicted recurrence period between gamma-ray pulses.
-That example reaches about 1200~kV/m sea-level equivalent. The E125 record
+That example reaches about 1200~kV/m sea-level equivalent. The E125 snapshot
 reaches about 708~kV/m equivalent, using
 $E_{\rm eq}=|E|(1.293~\mathrm{kg\,m^{-3}})/\rho$.
 The initial single-pulse source differs from Dwyer's sustained cosmic-ray
@@ -1148,9 +1156,9 @@ conventional discharge development.
 
 \textbf{Scientific conclusion.} Continued ion-driven field redistribution
 and a later gamma-ray pulse are physically plausible, but their occurrence,
-amplitude and delay are unestablished. The direct next test is a continuation
-of this same checkpoint to 3--5~ms, following the field front and gamma-ray
-production together. A matched continuation with ion drift disabled would
+amplitude and delay are unestablished by this snapshot. Later pulse-only and
+PARMA-plus-pulse records are used in the optical assessment below.
+A matched run with ion drift disabled would
 test causal attribution; spatial, timestep and macroparticle convergence are
 still needed for quantitative claims. Neither a millisecond continuation nor
 that control is part of the evidence above.
@@ -1223,7 +1231,8 @@ estimates.
 
 A Maxwell capture appends the scattered $(E_r, E_z, B_\theta)$ on a closed
 surface \textbf{inset eight cells} from the absorber to
-\path{rrea_em_boundary.bin} every step, and
+\path{rrea_em_boundary.bin} at fresh initialization (zero scattered state)
+and every completed step, and
 \path{scripts/compute_rrea_em_radio.py} propagates it to an observer by a
 retarded surface integral (Love equivalence: $\rho_s = \varepsilon_0
 \hat n\!\cdot\!\mathbf{E}$, $\mathbf{M}_s = -\hat n\times\mathbf{E}$,
@@ -1270,6 +1279,12 @@ the ALOFT EFCM (the ER-2's flat-plate electric-field-change meter) and
 nominal unit-gain fast/slow responses are instrument scenarios, not calibration.
 The evaluator stages the required chronological source brackets in one reused
 contiguous RAM slab per observer, retaining the global E/B time origins.
+The timestamp index is read once in bounded sequential chunks, avoiding
+strided network-file reads. Both observer paths use
+\code{retarded\_surface\_sum} (\path{scripts/rrea_retarded_sum.py}):
+Numba compiles the same piecewise-linear interpolation and derivative kernels,
+parallel over observer times, without fast-math reassociation. Geometry,
+azimuthal quadrature and output cadence are unchanged.
 The slab spans 4096 output samples plus their delay envelope, not the whole
 capture. The optional azimuth check compares $N$ with $2N$ for both E and B.
 This IS the source of the multiband figure's waveform and spectrum panels: a
@@ -1299,18 +1314,36 @@ render and drops a stale or missing strip rather than drawing it. The renderer
 also draws the optical source or irradiance series described below, but no
 radio waveform.
 
-\subsection{Optical emissions at 337.1\,nm and 777.4\,nm}
+For a creation map, \code{rrea.electron\_creation\_bin\_m=25} enables a
+25-m-bin weighted first-passage diagnostic at 1\,MeV. Each electron contributes
+once, at an energetic birth or its first upward crossing; numerical splits inherit the flag.
+Crossings combine field work and drag, excluding intermediate half-kick
+overshoots. Flags and cumulative grids survive restart; each captured frame
+also saves a lossless snapshot in \path{electron_creation_history.bin.gz}.
+\path{scripts/plot_rrea_electron_creation.py} plots the full accumulation and
+interval densities $[N(t_b)-N(t_a)]/\Delta V$ on a shared scale, using exact
+annular volumes $\Delta V=\pi(r_{\rm hi}^2-r_{\rm lo}^2)\Delta z$.
+Intervals are $(t_a,t_b]$, with $t_a=0$ also including initial injections.
+\par\Needspace{3\baselineskip}
+Automatic bounds divide first-passage weight approximately equally;
+\mbox{\code{--bounds-us}} \code{0,20,50,100,300,1000} snaps explicit bounds to saved frames.
+Counts include energetic injections and remain weighted Monte Carlo estimates,
+not occupancies or rates. Unequal interval durations must be considered when
+comparing activity. For a running capture, copy only the history prefix ending
+at \code{history\_bytes} in a COMPLETE checkpoint's \path{electron_creation.bin};
+the last plotted frame may precede that checkpoint by one capture interval.
+
+\subsection{Optical emissions at 337.1~nm and 777.4~nm}
 
 \path{scripts/compute_rrea_optical_emissions.py} estimates the two
 ASIM/MMIA photometer bands from a profiled production capture.
-The framework is Xu, Celestin \& Pasko, JGR
-120, 1355 (2015; repo copy \path{docs/papers/optical/optical_emissions_Xu.pdf}): the
-optical output of a TGF-scale avalanche is carried by the low-energy
-electron population, not the runaways.  Two source terms:
+It predicts deposition fluorescence and separately assesses omitted
+field-driven molecular excitation. The latter is not a multiplier on
+deposited energy or a second plotted prediction.
 
 \paragraph{Degradation term (baseline).} Every ionizing cascade
 converts a fixed fraction of the deposited energy into fluorescence,
-independent of the ambient field; this is precisely the
+measured without an applied field; the working baseline is the
 air-fluorescence yield of the cosmic-ray literature.  For the 337.1\,nm
 band (N$_2$ 2P(0,0), C$^3\Pi_u \to B^3\Pi_g$) the world average is
 $7.04 \pm 0.24$ photons/MeV at 800\,hPa, 293\,K (Rosado et al.,
@@ -1324,9 +1357,8 @@ $\sigma \propto T^{\alpha}$, with $\alpha_{337.1} = -0.36 \pm 0.08$
 measured by AIRFLY (Ave et al., \emph{Nucl.\ Instrum.\ Meth.\ A}
 \textbf{597}, 50, 2008, Table 1); the $\alpha = 0$ ($\sqrt{T}$)
 convention that paper refutes overestimates the yield at altitude by
-$\sim$8\,\% near 9\,km.  Water-vapour quenching is strong
-($P'_{\mathrm{H_2O}} = 1.28$\,hPa) but negligible above $\sim$5\,km and
-is not modelled.  The optical production rate and its source-weighted
+$\sim$8\,\% near 9\,km.  Water-vapour quenching ($P'_{\mathrm{H_2O}} = 1.28$\,hPa) is not
+modelled; this is a dry-air yield.  The optical production rate and its source-weighted
 altitude come from the engine's native cumulative ion-pair source
 (\code{ion\_pair\_source\_weight\_cumulative} and
 \code{ion\_pair\_source\_z\_weighted\_m\_cumulative}); the script exits if a
@@ -1339,31 +1371,109 @@ bremsstrahlung never enters the ion-pair tally. Soft bremsstrahlung below the
 cut is therefore also absent from the fluorescence driver; its share is printed
 alongside.
 
-\paragraph{Field-driven term (a scenario, not a bound).} Fluid electrons
-re-accelerated by the local field excite
-N$_2$(C$^3\Pi_u$) directly (threshold 11.03\,eV).  Xu et al.\ tabulate
-the \emph{total} yield per runaway electron per meter at ground
-pressure: 6.2, 10.7, 38.3 photons/m (300--430\,nm) at $E/N = 16$,
-46.5, 69.9\,Td.  At 16\,Td swarm excitation adds nothing to the
-deposition route (at the runs' 11--12\,Td the engine's deposition yield per
-runaway-metre is within 10\,\% of Xu's 16\,Td point), so the enhancement is
-Xu's own yield relative to that point, $f(E/N) = Y_\mathrm{Xu}(E/N) /
-Y_\mathrm{Xu}(16\,\mathrm{Td})$: exactly 1 at the switch-on, with the
-deposition yield carrying the absolute scale.  The script log-interpolates
-$f$ and applies it as the upper edge of the 337\,nm band, with the engine's
-realized source-weighted $E/N$ (\code{en\_td\_accel\_src\_weighted\_mean}:
-local $|E|$ and density, weighted by the ion-pair source).
+\paragraph{Swarm excitation envelope.} MCAIR is a separate experimental
+Python/Numba electron Monte Carlo used for the diagnostic comparisons below;
+those use 80:20 N$_2$/O$_2$ gas with O$_2$-assisted attachment only.
+Offline BOLSIG+ 07/2024 (Hagelaar and Pitchford, PSST 14, 722, 2005) uses the
+46 selected Phelps N$_2$/O$_2$/Ar records in
+\path{rrea_fluid_closure/phelps_swarm.txt}; the existing closure generator
+writes \path{dry_air_swarm_hybrid_v3/n2_c_excitation.csv}.
+The native process-rate output supplies $k_C$ [m$^3$/s], not an integral of
+the truncated EEDF export. The source's C-state normalization is unresolved:
+Phelps's posted notes recommend $0.67$ for the older Report 26. The export
+matches his posted table; applying that factor again remains a sensitivity.
+At 14~eV, multiplying the raw C cross section by $A_{00}\tau_C$
+gives $3.16\times10^{-21}$~m$^2$; also applying $0.67\times0.545$ gives
+$1.15\times10^{-21}$~m$^2$, near Zubek's measured 337-nm value
+$1.13\times10^{-21}$~m$^2$ (J. Phys. B 27, 573, 1994). This single-energy
+agreement does not justify an energy-independent normalization or vibrational
+fraction: Malone et al. (Phys. Rev. A 79, 032705, 2009) resolve a varying
+$v'=0$ fraction. Thus $f_{v'=0}=0.545$ and 1 remain sensitivities, not a
+measured interval; the former scales the reported envelope by 0.545. Argon is retained because its
+0.93\% abundance changes $k_C$ by 12--23\% at 16--30~Td.
+The two-term approximation is a separate model uncertainty: tail anisotropy
+$|f_1/f_0|$ reaches about 0.7 at 28~Td, and calculated drift exceeds the
+measured closure by about 2.1\%, 3.2\% and 5.6\% at 16, 20 and 28~Td.
+Numerical convergence therefore does not establish percent-level physical
+accuracy of $k_C$. The significance assessment also uses conservative
+vibrational fraction, normalization and population/field weighting.
+The Python spectroscopy owner supplies
+$b_{337}=A_{00}\tau_C/(1+P/P'(T))$ with
+$A_{00}=1.31\times10^7$~s$^{-1}$ and $\tau_C=37.1$~ns
+(Gilmore et al., J. Phys. Chem. Ref. Data 21, 1005, 1992).
+The sampled model envelope is
+$Q_{\rm sw}\le N_e\max_{E/N,N,T,\mathrm{model}}[x_{\rm N2}N k_C b_{337}]$,
+using every field knot through the next enclosing node, including interior
+maxima. Quenching of the deposition population is bounded independently.
+Convex and concave envelopes of the altitude-dependent fluorescence yield
+use the native ionization-source first moment and the recorded domain;
+positive-ion density differences are never used as source estimates.
 
-  The two edges are \emph{scenarios, not bounds}, and the error runs both
-  ways.  $f$ is convex, so evaluating it at one mean $E/N$ understates the
-  mean of $f$ over a field mixture (Jensen: a 50/50 mix of 0 and 69.9\,Td
-  gives 3.6, while $f(34.95\,\mathrm{Td}) = 1.4$).  Against that, the Xu term
-  is switched \emph{off} below Xu's own lowest RREA point: for $E/N < 16$\,Td
-  the script returns $f = 1$ exactly: no invented 0\,Td anchor, no
-  extrapolation into the unconstrained segment below Xu's table (pinned in
-  \path{test_optical_physics.py}). Whether the term contributes is therefore a
-  property of the capture's source-weighted $E/N$ history, not of the
-  configured field amplitude.
+The numerical tail is included as a conditional decreasing-tail envelope,
+not set to zero when the solver truncates below threshold. Grid refinement
+and truncation precision must converge excitation itself. Missing assessment
+columns or unsupported gas/field conditions produce \emph{swarm unassessed},
+while supported deposition fluorescence remains available. Intervals without
+deposition carry absolute swarm photons, not a ratio. The 1\% significance
+target concerns this sampled molecular model; it is not an accuracy claim
+for cross sections, temporal sampling or cloud propagation.
+
+\paragraph{Full-capture molecular assessment (27 October 2026).}
+The available records start at 0.125~$\mu$s. E120 pulse reaches 500~$\mu$s,
+E125 pulse 4051~$\mu$s, and E125 PARMA-plus-pulse 2732.5~$\mu$s; the last
+is a snapshot of a continuing run. Their sampled realized maxima are respectively
+19.625, 28.124 and 27.178~Td. The integrated sampled swarm envelopes
+are 0.035\%, 0.190\% and 0.091\% of the independently bounded deposition
+fluence. E120's entire 0.035\% is the numerical-tail allowance; the E125 and
+PARMA envelopes also include that allowance, below 0.035\% in each capture.
+Refining 800 to 1600 energy points changes $k_C$ by at most
+0.92\% at 16~Td and 0.56\% at 20--60~Td; changing precision from
+$10^{-14}$ to $10^{-15}$ changes these rates by less than 0.08\%.
+The manual prohibits sub-machine-precision settings. Fourfold temporal
+coarsening changes the largest integrated envelope by 0.34\% of itself.
+
+The relaxed-swarm assessment alone does not warrant a passive native
+optical accumulator. It does not bound field-induced changes to the
+prompt degradation spectrum: the measured deposition yield is a zero-field
+baseline. Intervals with a swarm/deposition envelope above 1\% contribute
+only $5.6\times10^{12}$ swarm photons in E125, versus
+$3.85\times10^{21}$ modeled deposition photons; their largest swarm rate is
+below $4.4\times10^{-8}$ of peak deposition. Zero-deposition intervals are
+reported separately: at most $1.8\times10^6$ photons for E120 and
+$6.0\times10^7$ for E125, within the same conditional model envelope.
+The C-state quenched lifetime is approximately 1--4~ns over this column,
+short compared with the 125-ns reduced-CSV spacing and 1-$\mu$s optical smoothing.
+
+A separate matched MCAIR prompt-cascade stress test injects 128
+field-aligned 10-keV electrons per realization into $N=8.8\times10^{24}$~m$^{-3}$,
+237-K gas, at zero field and 28~Td. Sixteen independent paired realizations,
+using the Zubek/Malone 337-nm emission response on the time-integrated
+spectra, give a $2.4\pm1.1\%$ yield increase per ion pair (95\% interval).
+Less than 0.084\% of the excitation integral weighted by the 337-nm emission
+response lies in the last 0.5--1~ns window; excited-state decay is not evolved
+in this diagnostic.
+The zero-field yield is 0.0120 unquenched photons per pair, consistent with
+the measured baseline within its uncertainty. This closes neither the
+energy-angle distribution of native condensed-loss secondaries nor the
+hybrid model's near-threshold ionization uncertainty. No field-dependent
+fluorescence correction is adopted from this stress test. The relaxed-swarm
+envelope therefore does not certify the total optical prediction to 1\%.
+The source-band pair-time-weighted mean fields in the three captures are
+11.49, 10.89 and 10.91~Td; these regional statistics are indicative, not a
+substitute for a local prompt-response model.
+
+The 1-$\mu$s source smoothing changes integrated fluorescence by less
+than $7\times10^{-6}$ relative and shifts the integrated source centroid
+by less than 0.07~m in these three records.
+
+The source-width uncertainty is larger: the native first moment bounds
+337-nm deposition totals to $[1.57,1.91]\times10^{21}$ photons for E120 and
+$[3.83,4.67]\times10^{21}$ for E125. These bounds do not reconstruct source
+positions. In the recorded 0--10~km-radius, 6--16~km-MSL domain, direct
+travel times to an overhead 20-km observer span 13.3--57.4~$\mu$s.
+Centroid propagation cannot claim percent-level pulse-shape accuracy, and
+multiple cloud scattering adds an unbounded delay tail. Positive-ion
+profiles cannot retrospectively supply the missing emission distribution.
 
 \paragraph{777.4\,nm is not a nitrogen band.} The red MMIA photometer
 line (OI $3p\,^5P \to 3s\,^5S$) comes, in a cold discharge, from
@@ -1383,12 +1493,12 @@ TALIF proxies, Niemi et al.\ 2005); quench factor $\sim 8\times10^{-3}$
   estimate rather than a leader-emission prediction.
 
 \paragraph{Optical analysis tools.} The CLI produces a three-panel figure
-(lightcurve $+$ ionization driver, source photon rates with the uncertainty
-bands, and isotropic-source irradiance at the configured observer, whose range
+(lightcurve $+$ ionization driver, source photon rates with the 777.4-nm
+scenario band, and isotropic-source irradiance at the configured observer, whose range
 for an overhead observer is derived from the capture's emission-weighted source
 altitude) plus a companion \code{.optical.csv} with key intermediates (pair
-rate, altitude, pressure, quench factors, $E/N$, enhancement factor, and band
-edges). The video renderer imports the same \code{optical\_series} calculation
+rate, altitude, pressure, quench factors, the single \code{r337} prediction
+and separate omitted-swarm envelope). The video renderer imports the same \code{optical\_series} calculation
 for its optical strip.
 
 \paragraph{Radiative transfer to the observer.} Modelled, and on by
@@ -1486,6 +1596,25 @@ model-form or numerical uncertainties.
     model-form uncertainty is room-temperature dry-air data and two lumped ion
     species in cold cloud air; above 60~Td is forbidden because the fluid has
     no impact-ionisation channel, which reaches 8\,\% of attachment there.
+    Shimamori--Fessenden (1981, doi:10.1063/1.440853) measured distinct,
+    partly opposing temperature dependences for O$_2$- and N$_2$-assisted
+    thermal attachment at $p_{\rm O2}<10$ and $p_{\rm N2}<60$~Torr.
+    Those thermal, low-partial-pressure measurements do not supply a
+    validated correction for the heated swarm in this 203--266~K column.
+    The measured room-temperature anchors are retained; MCAIR's
+    O$_2$-assisted-only channel does not replace them.
+    A matched MCAIR field-collapse diagnostic at $N=8.8\times10^{24}$~m$^{-3}$,
+    237~K (two 512-electron ensembles, 28~Td) separates momentum from energy
+    relaxation: after an abrupt switch-off the flux is consistent with zero
+    in the first 0.25-ns sample, whereas the mean energy falls below 0.04~eV
+    after 27--29~ns. After a 20-ns ramp it takes a further 24--26~ns.
+    The conservation residual is below $8\times10^{-13}$ relative.
+    These are direct kinetic histories, not energy/power estimates. They do
+    not validate a universal relaxation time or a reaction closure using
+    only mean energy. The recorded global electron-weighted fields vary on
+    scales down to 1.85~$\mu$s, but cannot resolve faster local collapse.
+    With incomplete attachment chemistry, an energy-moment correction remains
+    unsupported; the existing measured closure is retained.
   \item \textbf{Macroparticle resolution.} Source weights and the controller
     target are run inputs. Exact cell-charge constraints can leave the live
     count above target when no support group has removable null-space capacity,
@@ -1503,13 +1632,14 @@ model-form or numerical uncertainties.
     measured directly; it is radiated away rather than re-deposited as ion
     pairs. Hard-M{\o}ller secondaries
     below the table configuration's threshold are restricted stopping: straggling,
-    displaced knock-ons and their runaway-promotion probability are unconverged.
-    The \emph{transport} cutoff needs no new bundle: the tables are general
-    across cutoffs (grid floor 1~keV), so a cutoff ladder runs on one bundle and
-    one executable. The sub-cutoff band can re-accelerate into the runaway
-    population, so the cutoff is a feedback-path parameter and not merely a
-    cost knob. The selected production bundle makes the default charged
-    cutoff \textbf{1~keV}, its certified charged-energy floor.  An override cannot
+    displaced knock-ons and their runaway-promotion probability remain model
+    limits outside the 28-Td cutoff study in Section~\ref{sec:cdcheck}.
+    The \emph{transport} cutoff can vary on this bundle down to its 1~keV
+    charged-energy floor, the default. A separate state policy demotes electrons
+    at or below the hard-M\o ller threshold when $|E|\le S_{\rm ensemble}(K)$:
+    even a field-aligned electron cannot overcome the mean drag there.
+    A cutoff ladder below 50~keV therefore probes positrons and electrons in
+    stronger fields, not that already-demoted band. An override cannot
     reach this bundle's 50~keV hard-M\o ller threshold: the engine aborts unless
     the charged cutoff is strictly below the table configuration's
     \path{hard_moller_secondary_threshold_eV}, which is 50~keV, because hard
@@ -1534,12 +1664,15 @@ model-form or numerical uncertainties.
     and recorded energetic tails can enter the taper, so the fringe cannot be
     dismissed as unsampled.
   \item \textbf{Observables.} Optical irradiances are scenarios
-    conditioned on the assumed cloud top and on the emission model; 337\,nm's
-    Xu enhancement applies only where the realized source-weighted $E/N$
-    reaches its tabulated domain, and 777.4\,nm remains a leaderless cold-RREA
+    conditioned on the assumed cloud top and on the emission model; 337\,nm
+    predicts measured deposition fluorescence with a separate swarm assessment,
+    and 777.4\,nm remains a leaderless cold-RREA
     estimate. The standard waveform panels use reduced Huygens observer fields
     when available. The fallback $z$-resolved line-source model uses $dM/dz$ but
-    collapses radial currents to the axis; it is explicitly labelled. Samples
+    collapses radial currents to the axis; it is explicitly labelled. Its 1\%
+    moment check bounds a source approximation, not charge conservation:
+    kinetic bins use survivor velocities while Maxwell uses step-averaged
+    net chords, including terminal particles. Samples
     outside the supported retardation window are blanked. Independently of geometry, the EFCM prediction is conditional
     on the flat plate's along-heading orientation (Kochkin et al.\ 2021): at
     exact nadir the instrument reads zero whatever the source does, and the
@@ -1668,6 +1801,64 @@ Exact fields, durations, cohorts and eligibility rules live in
 \path{scripts/report_rrea_coleman_dwyer_production.py} performs the reduction.
 This section defines the physical observable, not a reference result.
 
+\paragraph{Hard-secondary cutoff study at 28~Td (27 October 2026).}
+The production 50-keV ensemble drag balance is 28.298~Td using the actual
+Geant4 mass-density and engine number-density conventions. The narrow gap
+to the sampled E125 maximum is not itself a convergence argument.
+Restricted ionization stopping, hard rates and secondary CDFs were therefore
+regenerated together at 50, 25 and 12.5~keV with Geant4 10.7.4.
+The partition $S_{\rm restricted}+\Sigma\langle W\rangle=S_{\rm unrestricted}$
+closes within 0.05\% for electrons and 0.5\% for positrons. These are
+numerical reference-model checks; the cut-dependent Geant4 interpolation
+also affects the low-energy positron CDF, and is not a measured spectrum.
+
+Six independent, unresampled 1000-electron cohorts per cut traverse a
+28-Td layer with a 9420--9800~m-MSL plateau and 20-m edges, retaining all
+transport and field processes. The common 9607.336--9757.336~m interior
+interval starts beyond 2.5 reference e-foldings. At 1.75~$\mu$s, after the
+primary passage and before appreciable return feedback, the measured
+signed $K\ge1$~MeV flux ratios are shown with whole-domain ionization and
+the recorded current moment $\mathcal{J}_z=\int J_z\,dV$:
+\begin{center}
+\begin{tabular}{rccc}
+\toprule
+Cut (keV) & Interior multiplication & Pairs at 2~$\mu$s ($10^{11}$)
+ & $|\int\mathcal{J}_z\,dt|$ at 2~$\mu$s ($10^{-10}$ C\,m) \\
+\midrule
+50   & $23.118\pm0.118$ & $5.160\pm0.101$ & $6.152\pm0.120$ \\
+25   & $23.093\pm0.115$ & $5.128\pm0.190$ & $6.127\pm0.222$ \\
+12.5 & $23.033\pm0.120$ & $5.031\pm0.147$ & $6.023\pm0.174$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+Intervals are 95\% Student intervals over realizations, not particle-count
+Poisson errors. The C\&D reference multiplications on this same interior
+interval are 27.605 (276~kV/m) and 26.110 (284~kV/m): the coarse-grid 50-keV run's
+logarithmic growth is respectively 0.9465 and 0.9627 of those references.
+Lowering the cut does not move this systematic difference toward either
+reference. The table uses $128\times512$ cells and 2.5-ns steps; its
+whole-domain pair/current errors are statistical only.
+
+Mesh checks at 12.5~keV used $256\times1024$ cells with 1.25-ns steps,
+then $256\times2048$ cells (4.88~m axial spacing) at the same timestep.
+From 9.77 to 4.88~m, the interior flux ratio changes by $-1.23\%$
+(0.40\% in logarithmic growth), pairs by $-0.17\%$, and integrated current
+by $+2.05\%$. The earlier check changed both spatial resolutions and the
+timestep together, changing current by 6.35\%; their effects are not isolated.
+At 4.88~m, lowering 50 to 12.5~keV changes interior multiplication
+by $+0.33\%$, pairs by $-1.49\%$, and current by $-1.06\%$. These refinement
+comparisons are single realizations; their stochastic differences are not
+pure discretization errors. All compared observables use the same physical
+planes and times, rather than the mesh-dependent end planes.
+
+The retained hard-secondary threshold is therefore 50~keV for the observed
+near-28-Td regime. No resolved cutoff effect warrants a lower threshold;
+bulk pair/current precision in this study is a few percent, not 1\%.
+This does not validate the handoff throughout the fluid table's 60-Td
+domain. The runtime charged coefficients, secondary distributions, measured
+$W$ and energetic scattering remain unchanged. The extraction tool supplies
+reference CSVs; assembling runnable bundles remains a separate manual step.
+
 %=====================================================================
 \section{Fail-Closed Operation and Focused Validation}
 \label{sec:failclosed}
@@ -1734,13 +1925,13 @@ one distinct physical GPU per rank.
 
 \begin{table}[H]
 \centering
-\caption{Measured backend performance through Round 7. Lower time is better.}
+\caption{Historical simulation timings and current radio performance. Lower time is better.}
 \label{tab:backend-baseline}
 \begingroup
 \renewcommand{\arraystretch}{1.35}
 \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llrr@{}}
 \toprule
-Machine & Resources & Time (s/step) & Speedup vs local \\
+Machine & Resources & Time (s/unit) & Relative speed \\
 \midrule
 \multicolumn{4}{@{}l}{\textit{Round 7 at \texttt{7af592c}, one/two GH200s (not remeasured on the current engine)}} \\
 Olivia & 1 GH200 + 48 host threads & 1.671 & $4.26\times$ \\
@@ -1755,6 +1946,11 @@ Olivia & 64 CPU cores & 2.184 & $3.26\times$ \\
 Olivia & 1 GH200 & 9.622 & $0.74\times$ \\
 Olivia & 2 GH200s & 6.948 & $1.02\times$ \\
 Olivia & 3 GH200s & 4.917 & $1.45\times$ \\
+\addlinespace[5pt]
+\multicolumn{4}{@{}l}{\textit{Radio, 28 October 2026: retained Numba, R9, 12 threads, s/sample}} \\
+Olivia & Ground observer & 0.017017 & --- \\
+Olivia & Aircraft observer & 0.016882 & --- \\
+Olivia & Nadir observer & 0.000899 & --- \\
 \bottomrule
 \end{tabular*}
 \endgroup
@@ -1764,8 +1960,11 @@ R7 rows: six replays each, CPU kinetics with GPU fluid/Maxwell.
 Historical rows: two replays each, one MPI rank per CPU core or GPU.
 All use the same mature checkpoint and scored steps. Ratios use the historical
 local CPU time; mixed code versions are not a current-code scaling comparison.
-The 4-GPU job was cancelled before starting because its estimated wait
-exceeded 30 minutes.
+Radio rows use R9's fully active windows, described below: staging and kernel
+time per observer sample, excluding initial input, geometry and JIT compilation.
+They are not full-run elapsed-time predictions. Simulation rows use seconds
+per timestep; radio observers have different workloads, so no cross-observer
+speedup is assigned.
 \end{minipage}
 \end{table}
 
@@ -1788,14 +1987,26 @@ a separate GPU checkpoint continued on the local CPU. Job IDs and raw evidence
 locations are in \path{../JOURNAL.md}.
 
 \paragraph{Optimization and scaling rounds.}
-Each confirmation used six adjacent, counterbalanced pairs on one allocation,
+Each R1--R7 confirmation used six adjacent, counterbalanced pairs on one allocation,
 20 steps per run with five discarded. Confidence intervals use the paired
 run log-ratios, not correlated individual steps. Round 2 holds Round 1's
 hybrid setting fixed: twelve host transport threads, GPU fluid and Maxwell.
 
+Each retained simulation round passed 76 comparisons against eight matched local CPU
+continuation seeds (1\% bulk and 5\% sampled energy-band/feedback bounds,
+paired 95\% intervals inside them), with charge continuity at most
+$2.4\times10^{-16}$ and Gauss residual $3.0\times10^{-8}$. This checks
+numerical and statistical equivalence on the sampled workload, not rare tails
+or model validity. R2 and R6 cache the last one and two valid accumulator
+boxes; recipient choice, grown-box precedence, accumulation order and RNG
+streams are unchanged. R4 changes only the transport-thread count (72 threads
+added 1.1\%). R3 (transfer-buffer reuse) and R5 (\texttt{GOMP\_SPINCOUNT=0})
+missed the 2\% gain threshold and were removed. R7 keeps one GH200 as the
+default: two GPUs gave 7.4\% more throughput for 86\% more GPU time per step.
+Profiles, replays and job IDs per round are in \path{../JOURNAL.md}.
 \begin{table}[H]
 \centering
-\caption{Optimization and scaling rounds. Times are seconds per step.}
+\caption{Optimization and scaling rounds. Times are seconds per step, except R8--R9 (per observer sample).}
 \begingroup
 \renewcommand{\arraystretch}{1.35}
 \begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}lrrrr@{}}
@@ -1809,6 +2020,10 @@ R4: host threads $12\to48$ & 2.049 & 1.802 & $1.137\times$ & [1.111, 1.164] \\
 R5: zero worker spin & 1.830 & 1.828 & $1.001\times$ & [0.988, 1.014] \\
 R6: two-entry valid-box cache & 1.868 & 1.705 & $1.095\times$ & [1.063, 1.128] \\
 R7: GH200s $1\to2$ & 1.671 & 1.556 & $1.074\times$ & [1.066, 1.083] \\
+R8: compiled radio sum & 0.30794 & 0.06159 & $5.000\times$ & --- \\
+R9: C++ ground & 0.017017 & 0.016460 & $1.034\times$ & [1.008, 1.060] \\
+R9: C++ aircraft & 0.016882 & 0.016406 & $1.027\times$ & [0.979, 1.078] \\
+R9: C++ nadir & 0.000899 & 0.000905 & $0.993\times$ & [0.973, 1.014] \\
 \bottomrule
 \end{tabular*}
 \endgroup
@@ -1816,23 +2031,26 @@ R7: GH200s $1\to2$ & 1.671 & 1.556 & $1.074\times$ & [1.066, 1.083] \\
 \begin{minipage}{\linewidth}\small
 R1, R2, R4 and R6 were kept; R3 and R5 were rejected.
 R6 saves 8.7\% of step time. R7 measures scaling; one GPU remains the default.
+R8: NumPy/1 thread to Numba/12 threads, twice on 80 samples from the first
+80000 E125 records (stride 1000), including geometry and staging but excluding
+JIT and disk input; no confidence interval. Production sampling was unchanged.
+E/B differences were below $6\times10^{-16}$ of peak; 48 checks passed. Indexing took
+84.65~s for 1179878 records; strided reads had not finished after 30 minutes.
+R9: Numba 0.63.1 before, GCC 14.2 C++/OpenMP after, with fixed node order and
+no fast-math or FMA contraction, on the same EPYC 9745 core sets. The screen used 1/4/12 threads,
+all three observers, startup/middle/end windows, stride 4 and 256 azimuth nodes
+on the $1992\times1424$ surface. Rows show 12-thread means over the fully active
+middle/end windows (256 samples each), including staging, allocation and calls.
+Six alternating pairs per window give the paired-log intervals after summing
+the two window times within each repeat. Both backends passed 56 checks;
+measured value/derivative/E/B differences were zero. Peak process RSS was
+11.6~GiB. C++ saved only 3.3\%/2.8\% for ground/aircraft and was rejected
+against the required 50\% saving; no full reruns or production C++ were added.
 Control timings differ across allocations: compare within each row, and do
 not multiply speedups or interpret these intervals as across-node uncertainty.
 \end{minipage}
 \end{table}
 
-Each retained round passed 76 comparisons against eight matched local CPU
-continuation seeds (1\% bulk and 5\% sampled energy-band/feedback bounds,
-paired 95\% intervals inside them), with charge continuity at most
-$2.4\times10^{-16}$ and Gauss residual $3.0\times10^{-8}$. This checks
-numerical and statistical equivalence on the sampled workload, not rare tails
-or model validity. R2 and R6 cache the last one and two valid accumulator
-boxes; recipient choice, grown-box precedence, accumulation order and RNG
-streams are unchanged. R4 changes only the transport-thread count (72 threads
-added 1.1\%). R3 (transfer-buffer reuse) and R5 (\texttt{GOMP\_SPINCOUNT=0})
-missed the 2\% gain threshold and were removed. R7 keeps one GH200 as the
-default: two GPUs gave 7.4\% more throughput for 86\% more GPU time per step.
-Profiles, replays and job IDs per round are in \path{../JOURNAL.md}.
 
 %=====================================================================
 \section{Physics-Module Index}\label{sec:module-index}
@@ -1849,11 +2067,11 @@ are injected into the prepared WarpX tree by
 so they are build-scale, not minutes-scale.
 
 \subsection*{Kinetic transport}
-\begin{itemize}\sloppy
+\begin{itemize}\raggedright
   \item Chord geometry (cylinder and axial-face exits, in-domain span): \path{RreaTransportPath.H}; pin: \code{rrea\_transport\_path\_smoke}
   \item Gauss--Legendre quadrature (the 2-node rule, exact for a cubic): \path{RreaGaussLegendre2.H}; pin: \code{rrea\_gauss\_legendre2\_smoke}
   \item Geometric density path ($\tau = \sigma_{\mathrm{stp}}(E)\int\chi\,\mathrm{d}\ell$ with $\chi=\rho/\rho_0$; midpoint $\chi$ over the in-domain span, relative error $\le \tfrac{1}{24}(h/H)^2$; depth-to-position inversion exact): \code{density\_path\_m} / \code{fraction\_at\_density\_path\_m} / \code{max\_uniform\_subcycle\_density\_path\_m} (\path{RreaMaterialPath.H}), with $\chi(z)$ from \code{TransportDensityView} (\path{RreaKineticEnvironment.H}, shared with the host); pin: \code{rrea\_transport\_path\_smoke} + \code{rrea\_charged\_interleave\_smoke}
-  \item Line-integral field work along a microchord ($W = q\int_a^b \mathbf E\!\cdot\!\hat d\,\mathrm{d}\ell$ and the mean $\mathbf E,\mathbf B$ from the same nodes; 2-node Gauss--Legendre over the in-domain span, exact because the gather is bilinear and the chord affine; residual bounds stated in the header): \code{path\_field\_work\_and\_average} (\path{RreaPathFieldWork.H}); pin: \code{rrea\_gauss\_legendre2\_smoke} (cubic exactness) + \code{rrea\_charged\_interleave\_smoke} (the half-kick consumer)
+  \item Line-integral field work along a microchord ($W = q\int_a^b \mathbf E\!\cdot\!\hat d\,\mathrm{d}\ell$ and mean $\mathbf E,\mathbf B$ from the same 2-node Gauss--Legendre rule; exact within one interpolation cell for a meridional chord, approximate across cell faces or along azimuthal chords): \code{path\_field\_work\_and\_average} (\path{RreaPathFieldWork.H}); pin: \code{rrea\_gauss\_legendre2\_smoke} (cubic exactness) + \code{rrea\_charged\_interleave\_smoke} (the half-kick consumer)
   \item Field half-kick + rotation: \code{RreaApplyChargedFieldHalfKick} (\path{RreaChargedInterleave.H}) + \path{RreaLorentzPush.H}; pin: \code{rrea\_charged\_interleave\_smoke} (work-only energy, zero floor, charge-sign reversal)
   \item Hazard optical depth + inversion: \code{RreaResolveRemainingSegmentHazard} (defined in \path{RreaParticleInteraction.H}, driven from \path{RreaChargedInterleave.H}); pin: \code{rrea\_charged\_interleave\_smoke}
   \item Event-interleave sequencing (midpoint first freeze, refreeze, null events): \code{RreaRunChargedEventInterleave} + \code{RreaChargedMidpointFreezeEnergy}; pin: \code{rrea\_charged\_interleave\_smoke}
@@ -1861,7 +2079,7 @@ so they are build-scale, not minutes-scale.
   \item Continuous drag + ion-pair partition (the cutoff point on the chord by exact inversion of the same density path; ion pairs at the segment midpoint): \code{RreaPlanContinuousDragSegment} $\to$ \code{RreaContinuousDragSegmentPlan} + \code{RreaPartitionContinuousIonPairs} (\path{RreaChargedInterleave.H}); pin: interleave smoke
   \item Local-energy ion-pair deposit ($N = wE/W_{\mathrm{air}}$, $W_{\mathrm{air}}=33.97$~eV, ICRU 31): \code{RreaIonPairWeightFromLocalEnergy} (\path{RreaParticleInteraction.H}); pin: \code{rrea\_secondary\_group\_smoke}
   \item GS elastic application (one unit for all charged paths, RNG-key policy): \code{apply\_gs\_elastic\_scatter} (\path{RreaKineticStep.H}); pin: the ANGLE SAMPLER it calls is pinned by \code{rrea\_scattering\_sampler\_smoke}; its application by \code{rrea\_warpx\_transport\_apply}
-  \item Charged discrete channels: phase-space gates, frozen competing rates (the STP inverse-length table where the gate is open, exactly zero elsewhere), and complete hard-M{\o}ller / hard-Bhabha / bremsstrahlung final states (sampled kinematics, parent post-state, secondary, material sources, group closure; the tracked-brems channel opens only above the photon transport cutoff, for both species); \code{RreaChargedChannelStpRate}, \code{RreaChargedCompetingStpRates}, the two-body knock-on lab angle $\cos^2\theta = T(T_0+2mc^2)/(T_0(T+2mc^2))$ for both outgoing leptons (\code{RreaMollerCosThetaLab}, \path{RreaChargedInterleave.H}), \code{RreaApplyHardMollerFinalState} / \code{RreaApplyBhabhaFinalState} / \code{RreaApplyBremsFinalState} (\path{RreaChargedFinalStates.H}); pin: \code{rrea\_charged\_interleave\_smoke} (kinematics primitives, brems recoil) + \code{rrea\_secondary\_group\_smoke} (group conservation) + \code{rrea\_warpx\_transport\_apply} (assembled step)
+  \item Charged discrete channels: phase-space gates, frozen competing rates (the STP inverse-length table where the gate is open, exactly zero elsewhere), and complete hard-M{\o}ller / hard-Bhabha / bremsstrahlung final states (sampled kinematics, parent post-state, secondary, material sources, group closure; the tracked-brems channel opens only above the photon transport cutoff, for both species); \code{RreaChargedChannelStpRate}, \code{RreaChargedCompetingStpRates}, the two-body knock-on lab angle $\cos^2\theta = T(T_0+2mc^2)/(T_0(T+2mc^2))$ for both outgoing leptons (\code{RreaMollerCosThetaLab}, \path{RreaChargedInterleave.H}), \code{RreaApplyHardMollerFinalState} / \code{RreaApplyBhabhaFinalState} / \code{RreaApplyBremsFinalState} (\path{RreaChargedFinalStates.H}); pin: \code{rrea\_charged\_interleave\_smoke} (kinematics, recoil) + \code{rrea\_scattering\_sampler\_smoke} (tracked/local brems ledger) + \code{rrea\_secondary\_group\_smoke} (group conservation) + \code{rrea\_warpx\_transport\_apply} (assembled step)
   \item Photon discrete channels: Compton, photoelectric absorption, nuclear and triplet pair production, each booking its energy flow through the one owner of the expected split, with one tracked / sub-cutoff cascade emission for Compton recoils and photoelectrons (\code{RreaEmitPhotonFreedElectron}); \code{RreaApplyComptonFinalState} / \code{RreaApplyPhotoelectricFinalState} / \code{RreaApplyPairFinalState} (\path{RreaPhotonFinalStates.H}) consuming \code{RreaComptonPhotonEnergyFlow} / \code{RreaPhotoelectricPhotonEnergyFlow} / \code{RreaPairPhotonEnergyFlow} (\path{RreaParticleInteraction.H}); pin: \code{rrea\_scattering\_sampler\_smoke} (samplers) + \code{rrea\_secondary\_group\_smoke} (group conservation) + \code{rrea\_warpx\_transport\_apply} (assembled step)
   \item Annihilation booking (in flight / at rest; tabulated in-flight rate, analytic Heitler final state \code{sample\_annihilation\_photon\_energy\_fraction}, \path{RreaInteractionPhysics.H}): \code{spawn\_positron\_annihilation} (\path{RreaKineticStep.H}); pin: \code{rrea\_scattering\_sampler\_smoke} (Heitler sampler) + \code{rrea\_warpx\_transport\_apply}
   \item Demotion gate + state policy: \code{RreaEvaluateElectronStatePolicy} (\path{RreaParticleInteraction.H}); pin: secondary-group closure smoke
@@ -1877,10 +2095,11 @@ so they are build-scale, not minutes-scale.
 \end{itemize}
 
 \subsection*{Interaction tables and samplers}
-\begin{itemize}\sloppy
+\begin{itemize}\raggedright
   \item Load + semantic validation + enum-indexed access (one \code{RreaTable} id per table, bound once by \code{BuildKineticStorage()}): \code{RreaInteractionTables::Load} (the one owner of table semantics); pin: \code{rrea\_interaction\_tables\_smoke}
   \item RREATBL container decode (header gate, named columns, un-shuffle, finiteness): \path{RreaTableContainer.H}; pin: \code{rrea\_table\_container\_smoke} + a Python round-trip pin
-  \item Log-log rate interpolation (no clamp/extrapolate): \code{RreaInteractionTable::Interpolate}; pin: endpoint/midpoint pins plus the charged-channel quarterpoint holdout replay
+  \item Log-log rate interpolation (no clamp/extrapolate): \code{RreaInteractionTable::Interpolate}; pin: endpoint/midpoint pins plus Geant4 holdouts (1\% relative error, $10^{-7}$~m$^{-1}$ absolute rate error, and $2\times10^{-12}$ relative energy uncertainty at model jumps)
+  \item Charged-ionization reference extraction: \code{secondary\_quantiles} in \path{tools/generate_charged_tables/charged_tables.cc}, $F(W)=1-\Sigma(W)/\Sigma(c)$ (eV, m$^{-1}$); pin: analytic $W^{-2}$ quantiles via \code{--self-test}.
   \item Photon channel partition: \code{SamplePhotonChannel}; pin: pinned vs \code{PhotonProcessInverseLengths}
   \item GS angle sampler (endpoints are BOUNDS): \code{sample\_gs\_angle\_cos}; pin: \code{rrea\_scattering\_sampler\_smoke}
   \item Screened-Rutherford single elastic: analytic-quantile sampler; pin: pinned to closed form
@@ -1891,11 +2110,11 @@ so they are build-scale, not minutes-scale.
   \item Photoelectric subshell + Sauter--Gavrila angle: subshell sampler + angle unit; pin: closure, K-edge, angle pins
   \item Compton (Butcher--Messel / Klein--Nishina): \code{RreaInteractionTablesView::SampleComptonKleinNishinaFinalState}; pin: analytic endpoint and KN-moment pins
   \item Annihilation spectrum (Heitler) + CM$\to$lab; pin: spectrum and final-state unit pins
-  \item Stopping/drag accessors + density-ratio scaling (every rate exactly linear in $\rho/\rho_0$; the STP bundle is frozen once per refreeze and multiplied by the geometric density path): thin table reads, linearity stated at Load; pin: quarter-point holdout replay at the table density (the scaling is one multiply)
+  \item Stopping/drag accessors + density-ratio scaling (every rate exactly linear in $\rho/\rho_0$; the STP bundle is frozen once per refreeze and multiplied by the geometric density path): thin table reads, linearity stated at Load; pin: independent Geant4 holdouts at the table density (the scaling is one multiply)
 \end{itemize}
 
 \subsection*{Field solve}
-\begin{itemize}\sloppy
+\begin{itemize}\raggedright
   \item Faraday update (RZ TM): \code{MaxwellAdvanceB} (\path{RreaMaxwellTMRZ.H}); pin: \code{rrea\_maxwell\_tm\_rz\_smoke}
   \item Amp\`ere update + material current: \code{MaxwellAdvanceE} (face currents only); pin: same (Gauss follows the continuity current; Joule/Poynting closure)
   \item Silver--M\"uller boundary: \path{RreaMaxwellTMRZ.H}; pin: measured residual in the smoke
@@ -1905,18 +2124,18 @@ so they are build-scale, not minutes-scale.
   \item Total-current assembly (fluid $+$ kinetic face current in one concatenated allreduce per substep): \code{AssembleTotalFaceCurrent} (\path{RreaAmrexAdvance.cpp}); pin: continuity gate exercises it
   \item Material-continuity cell identity and cancellation scale, $\rho^{n+1}-\rho^n+\Delta t\,\nabla\!\cdot J$ in SI: \code{EvaluateMaterialContinuity} (\path{RreaMaterialContinuity.H}), shared by the reduction and its witness; pin: \code{rrea\_gpu\_primitives\_smoke} (analytic RZ divergence, conserved state, unmatched charge, nonfinite state) + advance smoke
   \item Continuity reference priming (the seed batch's own charge enters $\rho^n$ before any particle moves, so an injection is not read as a continuity violation): \code{PrimeMaxwellContinuityReference} (\path{RreaAmrexAdvance.cpp}); pin: \code{rrea\_amrex\_advance\_smoke}
-  \item Adaptive symmetric material substeps + continuity gate (+ charge-resolution floor): \code{AdvanceOneStep} selects from conduction, diffusion and reaction stiffness, applies half-reaction/transport--Maxwell/half-reaction, and time-averages the shared currents for \code{VerifyMaterialContinuity}; pin: fluid/advance smokes (+mpi4)
+  \item Adaptive symmetric material substeps + continuity gate (+ charge-resolution floor): \code{AdvanceOneStep} selects from source-projected conduction, diffusion and reaction stiffness, applies half-reaction/transport--Maxwell/half-reaction, and time-averages the shared currents for \code{VerifyMaterialContinuity}; pin: fluid/advance smokes (including neutral source bursts, +mpi4)
   \item Energy ledger (dual-volume energy, bilinear-mean Joule, exact discrete boundary term, ambient cross-term): \code{MaxwellFieldEnergy} / \code{MaxwellJoulePower} / \code{MaxwellBoundaryPoyntingPower} (\path{RreaMaxwellTMRZ.H}), assembled in \code{AdvanceOneStep}; pin: \code{rrea\_maxwell\_tm\_rz\_smoke} (open-step identity to round-off, closed-domain conservation of the mixed-time form \code{MaxwellMixedMagneticEnergy})
   \item Gauss monitor (never a gate): \code{RecordGaussMonitor} on \code{DivergenceRZ}; pin: Maxwell smoke Gauss pin
   \item Huygens surface record + scattered-state persistence (with the cumulative signed continuity residual, optional so older checkpoints still load): \path{RreaMaxwellTMRZRecord.H}; pin: native record/restart smoke and reader-side layout pins in \path{test_delivery_physics.py}; the checkpoint reader owns the mesh check
-  \item Cell-centred commit and total-field gather (the gather forms its cell corners from the replicated Maxwell state by the same two-point face average the commit uses, so gathered $=$ committed to the last bit): \code{CommitMaxwellTotalField} (\path{RreaAmrexAdvance.cpp}) / \code{RreaKineticFieldView::Gather} (\path{RreaKineticFieldView.H}); pin: \code{rrea\_amrex\_advance\_smoke} (bilinear identity, odd-radial axis scale)
+  \item Cell-centred commit and total-field gather (the gather forms its cell corners from the replicated Maxwell state by the same two-point face average the commit uses): \code{CommitMaxwellTotalField} (\path{RreaAmrexAdvance.cpp}) / \code{RreaKineticFieldView::Gather} (\path{RreaKineticFieldView.H}); pin: \code{rrea\_amrex\_advance\_smoke} (bilinear identity, odd-radial axis scale)
   \item Particle gather stencil: \code{RreaFieldGatherStencilFor} (\path{RreaFieldGatherScalar.H}); pin: \code{rrea\_field\_gather\_stencil\_smoke}
   \item Cell-centred-to-native field handoff (nodal directions average the two bracketing cells; only physical boundaries clamp): \code{InterpolateCellCenteredToNative} (\path{RreaFieldHandoff.H}); pin: \code{rrea\_warpx\_actual\_continuity}
   \item Air density vs altitude (the ratio every rate, drag, attachment and mobility is rescaled by, \S\ref{sec:density}): \path{RreaAltitudeProfile.H}/\path{RreaAltitudeProfile.cpp}; pin: \code{rrea\_altitude\_profile\_smoke}
 \end{itemize}
 
 \subsection*{Low-energy fluid}
-\begin{itemize}\sloppy
+\begin{itemize}\raggedright
   \item Chemistry channels (exact-exponential attachment, pair-loss ODE, detachment): \code{LowEnergyFluidState} update, per-channel ODE comments; pin: \code{rrea\_low\_energy\_fluid\_smoke}
   \item Closure coefficient interpolation (piecewise log-linear in E/N, linear coefficient across a zero-onset bracket, explicit range status): \code{ElectronClosureViewT::Evaluate} (\path{RreaElectronClosure.H}), used by the host owner and device kernels; pin: \code{rrea\_gpu\_primitives\_smoke} (analytic coefficients, exact nodes, onset and range policy) + \code{rrea\_low\_energy\_fluid\_smoke}
   \item en\_table closure evaluation (E/N, hold-below, abort-above), evaluated once per substep at the end of the fluid/Maxwell substep: \code{RreaAmrexAdvance::EvaluateClosureFields} driving \code{BuildElectronClosureCellFields} + the closure formulas in \path{LowEnergyFluidState.H}; pin: face-transport + \code{rrea\_low\_energy\_fluid\_smoke}
@@ -1930,7 +2149,7 @@ so they are build-scale, not minutes-scale.
 \end{itemize}
 
 \subsection*{Deposition and population}
-\begin{itemize}\sloppy
+\begin{itemize}\raggedright
   \item Order-1 cell-centred CIC shape ($x_{\mathrm{cell}} = (x-x_{\mathrm{lo}})/\Delta x + i_{\mathrm{lo}} - \tfrac12$, support $\lfloor x_{\mathrm{cell}}\rfloor$ and the cell above): \code{cic\_axis} (\path{RreaConstants.H}), shared by the segment deposit, the event accumulator and the population supports; pin: \code{rrea\_segment\_deposition\_smoke} + \code{rrea\_event\_accumulator\_smoke}
   \item RZ zigzag segment deposition + physical metric + escape: \path{RreaSegmentDepositionRZ.H}; pin: analytic case suite + the production continuity gate
   \item CIC thinning + global survivor/candidate transaction plan (each support gives up the same fraction of its removable capacity): \path{RreaCicConservingResample.H} + \path{RreaCouplingPopulation.cpp}, with the GPU support records \code{PopulationRecordBuilder} (\path{RreaPopulationRecord.H}); pin: \code{rrea\_cic\_resample\_smoke} + \code{rrea\_population\_gpu\_smoke} + one-/four-rank continuity fixture; capacity/floor in the reduced CSV
@@ -1942,7 +2161,14 @@ so they are build-scale, not minutes-scale.
     $\dot N_s = A\int Q_s(>E_{\min},z)\,\mathrm{d}z$ per species with the
     ensemble drag $S$; PARMA at the run's own atmospheric depth; stationary
     bath $\phi_s/\beta c$ at $t=0$;
-    macros allocated $\propto\dot N_s$; Sato 2015/2016, non-commercial JAEA
+    macros allocated $\propto\dot N_s$. Combined production writes the existing
+    pulse (\code{write\_seed\_schedule}) first, then appends PARMA with disjoint macro indices. Pulse resolution
+    uses \code{--macro-count}; background resolution uses the existing PARMA
+    configuration independently. Extensions retain both initial components
+    once, their weights and the original sampling interval, adding only future
+    PARMA events. No old pulse-only checkpoint migration is provided.
+    Continuous seeds do not establish multi-pulse recurrence; field evolution
+    and feedback still determine it. Sato 2015/2016, non-commercial JAEA
     scope; fixed 2019-05-27 solar reference and the shared $e^\pm$ angular
     law are stated model limitations):
     \path{scripts/rrea_parma_source.py} (+ the thin Fortran evaluator
@@ -1958,7 +2184,8 @@ so they are build-scale, not minutes-scale.
 \end{itemize}
 
 \subsection*{Observables and analysis (Python unless noted)}
-\begin{itemize}\sloppy
+\begin{itemize}\raggedright
+  \item Unique energetic-electron first passage and weighted spatial tally (electrons): \path{RreaElectronCreation.H} (C++); pin: \code{rrea\_electron\_creation\_smoke}, shared-history tests in \code{rrea\_kinetic\_engine\_smoke}; annular-volume normalization (m$^{-3}$): \path{plot_rrea_electron_creation.py}, pinned by \path{test_delivery_physics.py}.
   \item Reduced field $E/N = |E|/(\mathrm{Td}\,\chi N_0)$: \code{reduced\_field\_td} (\path{RreaConstants.H}), used by the closure evaluation and the reduced observables; pin: \code{rrea\_reduced\_observables\_smoke}
   \item Field-based reduced observables (E/N percentiles, field fractions, conduction-current extents, one region loop): \path{RreaReducedObservables.H} (C++); pin: \code{rrea\_reduced\_observables\_smoke} vs analytic fields
   \item Fluid current moment and its $z$ profile ($\sum J_z\,\mathrm{d}V$ of the step-averaged fluid face current Maxwell receives, so fluid plus net-chord equals \code{maxwell\_jz\_moment\_A\_m}): \code{MaxwellJzMomentProfile} (\path{RreaMaxwellTMRZ.H}); pin: \code{rrea\_maxwell\_tm\_rz\_smoke} (uniform-current moment)
@@ -1967,10 +2194,13 @@ so they are build-scale, not minutes-scale.
   \item Finite-source line dipole: \code{finite\_source\_fields}; pin: runtime 1\% conservation gate
   \item On-axis retarded surface kernel: \code{on\_axis\_longitudinal\_fields} (\path{compute_rrea_em_radio.py}); pin: symmetry, causality and kernel pins in \path{test_delivery_physics.py}
   \item Off-axis Love-equivalence field: \code{off\_axis\_fields}; pin: interior static point charge vs exact Coulomb, plus symmetry/causality/convergence pins
+  \item Shared retarded interpolation and sum: \code{retarded\_surface\_sum} (\path{rrea_retarded_sum.py}), $c_0 f(t-R/c)+c_1\dot f(t-R/c)$; pin: analytic Coulomb/dipole and causal-front checks in \path{test_radio_physics.py}, and axis checks in \path{test_delivery_physics.py}
   \item Instrument responses (RC high-pass single owner, digitizer low-pass, boxcar single owner, Butterworth bands, spectra): \path{compute_rrea_radio_waveform.py} + multiband units; pin: DC-gain, Parseval and causal-Butterworth pins
   \item Resolved radio band (Yee phase error across the grid, azimuth quadrature): \code{resolved\_max\_hz} (\path{compute_rrea_em_radio.py}), caps every radio label; pin: exact Yee dispersion pin in \path{test_radio_physics.py}
   \item EFCM plate + LIP field mill: \code{efcm\_plate\_field} / \code{lip\_vertical\_field}; pin: exact-nadir-null + step-survival pins
-  \item Optical yields (FY337 quench, Xu enhancement, 777.4 chain): \path{compute_rrea_optical_emissions.py} units; pin: closed-form yield pins + no-extrapolation pin
+  \item Optical yields and C-state branching: \code{fy337\_ph\_per\_mev}, \code{photon\_probability\_337}, \code{quench\_factor\_777} in \path{compute_rrea_optical_emissions.py}; pin: absolute AIRFLY yield, branching and density limits in \path{test_optical_physics.py}. \code{native\_pair\_source\_series} (pairs/s, m) is pinned by source-moment recovery and pair-count conservation under smoothing.
+  \item Heterogeneous source-yield bounds and sampled swarm envelope: \code{source\_yield\_bounds}, \code{swarm\_emission\_envelope} (photons, ph/s); pin: positive spatial mixtures, nonmonotone rates, afterglow and missing-data checks in \path{test_optical_physics.py}
+  \item Offline molecular rates: \code{phelps\_collisions}, \code{excitation\_rates} in \path{generate_rrea_fluid_closure_bundle.py} (eV, m$^2$, m$^3$/s); pin: source thresholds/units, elastic remainder, native process rate/active domain and tail integral in \path{test_optical_physics.py}.
   \item Cloud transport coupling: \path{rrea_cloud_scattering.py} (\code{scattered\_flux}, config builder); pin: committed physical self-test + absolute-clock pin
   \item C\&D avalanche integral $N_\lambda=\int \frac{E-E_{th}\rho}{7300\,\mathrm{kV}}\,dz$: \code{estimate\_integrated\_avalanche\_lengths}; pin: closed-form slab pin in \path{test_cd_science.py}
   \item Signed plane multiplier + cohort deviations (both thresholds): report/analysis physics functions; pin: pinned in \path{test_cd_science.py}
@@ -1979,9 +2209,11 @@ so they are build-scale, not minutes-scale.
 \end{itemize}
 
 %=====================================================================
+\clearpage
 \section{Glossary}
 
 \begin{description}
+  \setlength{\itemsep}{0.3em}\setlength{\parsep}{0pt}
   \item[Avalanche length $\lambda$] Distance over which the runaway
   population multiplies by $e$; benchmarked against the Coleman--Dwyer
   formula under both threshold conventions
@@ -2007,9 +2239,10 @@ so they are build-scale, not minutes-scale.
   \item[Density scaling] Every table rate is rescaled at run time by the local
   $\rho/\rho_0$ (mean free paths $\propto \rho_0/\rho$, drags
   $\propto \rho/\rho_0$), from either a constant ratio or an altitude profile.
-  \textbf{Two different reference densities are in play} (the tabulation
-  reference and the one the RREA threshold and reduced ion mobilities use),
-  and they are not interchangeable; Sections~\ref{sec:density} and~\ref{sec:cdcheck} state them.
+  The table reference, the RREA threshold reference and the Loschmidt
+  reference for mobilities and $E/N$ are explicitly distinguished; use the
+  normalization for the quantity concerned (Sections~\ref{sec:density}
+  and~\ref{sec:cdcheck}).
   \item[Maxwell TM solve] The supported finite-speed RZ field update for
   $(E_r,E_z,B_\theta)$ with kinetic and fluid face currents
   (Section~\ref{sec:field-maxwell}).

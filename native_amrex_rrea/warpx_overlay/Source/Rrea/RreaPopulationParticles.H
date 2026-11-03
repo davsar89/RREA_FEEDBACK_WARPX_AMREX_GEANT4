@@ -44,6 +44,7 @@ struct BuildPopulationLiveRecord {
 };
 struct PopulationSplitRecord {
     amrex::ParticleReal x=0,y=0,z=0,ux=0,uy=0,uz=0,weight=0;
+    bool electron_counted=false;
 };
 struct SplitPopulationParticle {
     double minimum_weight=0;
@@ -52,7 +53,7 @@ struct SplitPopulationParticle {
         if(!split.split)return false;
         auto const w=static_cast<amrex::ParticleReal>(split.child_weight);
         p.weight=w;
-        out={p.r*std::cos(p.theta),p.r*std::sin(p.theta),p.z,p.ux,p.uy,p.uz,w};
+        out={p.r*std::cos(p.theta),p.r*std::sin(p.theta),p.z,p.ux,p.uy,p.uz,w,p.electron_counted};
         return true;
     }
 };
