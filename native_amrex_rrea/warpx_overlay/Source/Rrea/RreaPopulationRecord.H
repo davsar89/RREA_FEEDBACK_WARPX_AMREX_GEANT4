@@ -4,8 +4,8 @@
 #include "rrea/RreaConstants.H"
 #include <cmath>
 namespace rrea::warpx {
-// Cell support and phase are computed from exactly the same coordinates and
-// momentum on both backends. No alternate GPU deposition shape is introduced.
+// Cell support and phase of one macroparticle, from the coordinates and
+// momentum the deposition uses.
 struct PopulationRecordBuilder {
     double plo[2]{},dx[2]{};
     int small[2]{};

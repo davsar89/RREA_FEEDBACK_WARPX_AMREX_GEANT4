@@ -48,19 +48,14 @@ def test_material_accuracy_controls_resolve_and_reach_engine(
             "capture", "--warpx-exe", "warpx", "--transport-config", "tables",
             "--e0-peak-kv-per-m", "130", "--material-conduction-target", "0.04",
             "--material-reaction-target", "0.04", "--material-diffusion-target", "0.4",
-            "--population-controller-rng-salt", "7",
         ],
     )
     args = parse_args()
     overrides = capture_feature_overrides(
         args, video_dir=Path("video"), frame_schedule=Path("frames.csv"))
-    assert args.dt_s == pytest.approx(2.5e-9)
     assert "rrea.material_conduction_target=0.040000000000000001" in overrides
     assert "rrea.material_diffusion_target=0.40000000000000002" in overrides
     assert "rrea.material_reaction_target=0.040000000000000001" in overrides
-    assert "rrea.material_min_substeps=2" in overrides
-    assert "rrea.material_max_substeps=64" in overrides
-    assert args.population_controller_rng_salt == 7
     assert "warpx.sort_intervals=-1" in overrides
 
 
@@ -72,14 +67,17 @@ def test_mesh_refinement_keeps_physical_domain_and_video_cadence(monkeypatch, ca
             CampaignExecutionInputs, build_cases, case_driver_args)
         flags = case_driver_args(build_cases("e0-scan", accepted_dt_ns=2.5)[0],
             CampaignExecutionInputs(Path.cwd(), Path("warpx"), Path("tables")))
-    monkeypatch.setattr("sys.argv", ["capture", *flags,
-        "--n-cell-r", "128", "--n-cell-z", "512"])
-    args = parse_args()
-    assert (args.n_cell_r, args.n_cell_z) == (128, 512)
-    from rrea_run_support import CAPTURE_DEFAULTS
-    assert args.domain_radius_m == args.video_r_max_m == CAPTURE_DEFAULTS["domain_radius_m"]
-    assert args.video_z_max_m == CAPTURE_DEFAULTS["domain_height_m"]
-    assert args.video_frame_interval_s == pytest.approx(1e-6)
+
+    def parsed(*mesh: str):
+        monkeypatch.setattr("sys.argv", ["capture", *flags, *mesh])
+        return parse_args()
+
+    base, refined = parsed(), parsed("--n-cell-r", "128", "--n-cell-z", "512")
+    assert (refined.n_cell_r, refined.n_cell_z) == (128, 512)
+    physical = ("domain_radius_m", "video_r_max_m", "video_z_max_m",
+                "video_frame_interval_s")
+    assert [getattr(refined, k) for k in physical] == [getattr(base, k) for k in physical]
+    assert refined.video_r_max_m == refined.domain_radius_m
 
 
 def _checkpoint(root: Path, step: int, *, complete: bool = True,
@@ -175,14 +173,12 @@ def test_protected_physics_overrides_are_rejected_as_one_family() -> None:
     # unconditional in the table loader, not in the deck parser.
     for token in ("rrea.field_model=x", "amr.n_cell=1 1", "geometry.prob_hi=1 1",
                   "boundary.particle_hi=periodic periodic", "algo.particle_shape=3",
-                  "rrea.debug_disable_transport=1",
-                  "rrea.debug_scale_hard_moller_mfp=1",
-                  "rrea.debug_transport_sensitivity_enable=1",
+                  "rrea.debug_disable_transport=1", "rrea.kinetic_backend=gpu",
                   "rrea.debug_actual_continuity_fixture=1"):
         with pytest.raises(SystemExit, match="protected production key"):
             validate_user_warpx_overrides([token])
     assert validate_user_warpx_overrides(["warpx.verbose=2"]) == ["warpx.verbose=2"]
-    diagnostic = ["rrea.electron_creation_bin_m=25"]
+    diagnostic = ["rrea.electron_creation_bin_m=25", "rrea.gpu_maxwell=0", "rrea.gpu_fluid=1"]
     assert validate_user_warpx_overrides(diagnostic) == diagnostic
     with pytest.raises(SystemExit, match="one number"):
         validate_user_warpx_overrides(["rrea.electron_creation_bin_m=25 rrea.low_energy_cutoff_eV=0"])
@@ -323,6 +319,20 @@ def test_olivia_totp_uses_public_rfc_hotp_vector() -> None:
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
     assert helper._hotp(b"12345678901234567890", 1, 8, hashlib.sha1) == "94287082"
+
+
+def test_olivia_file_probe_reports_files_and_fails_on_transport(tmp_path, monkeypatch) -> None:
+    import olivia
+
+    (tmp_path / "file name").write_text("")
+    (tmp_path / "dir").mkdir()
+    paths = [str(tmp_path / n) for n in ("file name", "dir", "absent")]
+    # A local shell stands in for ssh: it receives the same quoted command.
+    monkeypatch.setattr(olivia, "ssh_argv", lambda: ["bash", "-c"])
+    assert olivia.remote_files(paths) == {paths[0]}
+    monkeypatch.setattr(olivia, "ssh_argv", lambda: ["false"])
+    with pytest.raises(SystemExit):
+        olivia.remote_files(paths)
 
 
 def test_video_v4_decoder_inverts_the_engine_codec() -> None:

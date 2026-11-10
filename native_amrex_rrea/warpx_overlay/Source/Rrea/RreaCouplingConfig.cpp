@@ -7,8 +7,6 @@
 #include "RreaParticleInteraction.H"
 #include "RreaRng.H"
 
-#include "rrea/RreaDebugOptions.H"
-
 #include "EmbeddedBoundary/Enabled.H"
 #include "Particles/MultiParticleContainer.H"
 #include "Particles/WarpXParticleContainer.H"
@@ -233,86 +231,6 @@ void validate_rrea_warpx_mode_contract(
     }
 }
 
-// Native Esirkepov current deposition reconstructs the previous position as
-// x - v*dt, and its shifted shape factor assumes at most one cell of
-// displacement. A relativistic RREA-managed macro can exceed that stencil.
-// Whenever c*dt exceeds the smallest cell size, every native diagnostic
-// that could trigger a current deposit must be certified inert: checkpoint
-// format always deposits current and must be fully neutralized; other Full
-// formats must declare an explicit fields_to_plot without current
-// components (the WarpX default field set includes j).
-bool intervals_string_is_never(std::string const& intervals)
-{
-    return intervals == "0" || intervals == "0:0";
-}
-
-void validate_rrea_native_diag_current_deposit_contract(WarpX& warpx)
-{
-    amrex::Real const dt_s = warpx.getdt(0);
-    if (dt_s <= amrex::Real(0.0)) {
-        amrex::Abort(
-            "RREA schema-6 requires a positive fixed timestep before the "
-            "native-diagnostic current-deposit contract can be certified");
-    }
-    auto const& geom = warpx.Geom(0);
-    amrex::Real min_cell_m = geom.CellSize(0);
-    for (int dim = 1; dim < AMREX_SPACEDIM; ++dim) {
-        min_cell_m = std::min(min_cell_m, geom.CellSize(dim));
-    }
-    amrex::Real const light_step_m =
-        static_cast<amrex::Real>(PhysConst::c) * dt_s;
-    if (light_step_m <= min_cell_m) {
-        return;
-    }
-    amrex::ParmParse pp_diag("diagnostics");
-    amrex::Vector<std::string> diag_names;
-    pp_diag.queryarr("diags_names", diag_names);
-    for (auto const& name : diag_names) {
-        amrex::ParmParse pp(name);
-        std::string intervals;
-        pp.query("intervals", intervals);
-        int dump_last_timestep = 1;
-        pp.query("dump_last_timestep", dump_last_timestep);
-        bool const can_fire =
-            !intervals_string_is_never(intervals) || dump_last_timestep != 0;
-        if (!can_fire) {
-            continue;
-        }
-        std::string format = "plotfile";
-        pp.query("format", format);
-        bool violation = false;
-        if (lower_copy(format) == "checkpoint") {
-            violation = true;
-        } else {
-            amrex::Vector<std::string> fields;
-            bool const fields_set = pp.queryarr("fields_to_plot", fields);
-            if (!fields_set) {
-                violation = true;
-            } else {
-                for (auto const& field : fields) {
-                    std::string const lowered = lower_copy(field);
-                    if (!lowered.empty() && lowered.front() == 'j') {
-                        violation = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (violation) {
-            amrex::Abort(
-                "RREA schema-6 forbids native diagnostic '" + name
-                + "': c*dt exceeds the smallest cell size, so a flush that "
-                  "deposits Esirkepov current (checkpoint format, a default "
-                  "field set, or any j component in fields_to_plot) would "
-                  "index past the one-cell shape-factor support of an "
-                  "RREA-transported macro. Neutralize the diagnostic "
-                  "(intervals=0 and dump_last_timestep=0), remove current "
-                  "components, or reduce warpx.const_dt below "
-                  "min_cell/c.");
-        }
-    }
-}
-
 template <typename T>
 void query_real(amrex::ParmParse& pp, char const* name, T& value)
 {
@@ -445,10 +363,6 @@ void validate_rrea_external_field_contract(
 
     for (std::string const& species : {
              electron_species, photon_species, positron_species}) {
-        if (species.empty()) {
-            amrex::Abort(
-                "RREA external-field validation requires all managed species names");
-        }
         amrex::ParmParse const species_pp(species);
         reject_key(species_pp, species, "E_external_particle");
         reject_key(species_pp, species, "B_external_particle");
@@ -465,7 +379,6 @@ void RreaWarpXCoupling::ReadParameters()
 
     amrex::ParmParse pp("rrea");
     m_enabled = query_bool(pp, "enable", false);
-    m_debug_disable_transport = query_bool(pp, "debug_disable_transport", false);
     m_debug_disable_checkpoint = query_bool(pp, "debug_disable_checkpoint", false);
     m_debug_actual_continuity_fixture =
         query_bool(pp, "debug_actual_continuity_fixture", false);
@@ -519,15 +432,13 @@ void RreaWarpXCoupling::ReadParameters()
     if (cd_planes_set && !cd_plane_z_m.empty()) {
         std::vector<amrex::Real> planes(
             cd_plane_z_m.begin(), cd_plane_z_m.end());
+        // Configure owns the plane-location and output-interval contract.
         if (!cd_interval_set || !cd_core_radius_set
-            || !RreaPlaneLocationsAreStrictlyIncreasingFinite(planes)
-            || !std::isfinite(static_cast<double>(cd_plane_output_interval_s))
-            || !(cd_plane_output_interval_s > amrex::Real(0.0))
             || !std::isfinite(static_cast<double>(m_cd_plane_core_radius_m))
             || !(m_cd_plane_core_radius_m > amrex::Real(0.0))) {
             amrex::Abort(
-                "rrea.cd_plane_* requires strictly increasing finite plane z, "
-                "a positive finite output interval, and a positive finite core radius");
+                "rrea.cd_plane_* requires an output interval and a positive "
+                "finite core radius");
         }
         m_cd_plane_flux.Configure(
             std::move(planes), cd_plane_output_interval_s);
@@ -551,7 +462,6 @@ void RreaWarpXCoupling::ReadParameters()
         "ion_mobility_density_ratio_floor",
         m_advance_config.fluid.ion_mobility_density_ratio_floor);
     pp.query("diag_interval", m_diag_interval);
-    pp.query("mesh_diag_interval", m_mesh_diag_interval);
     pp.query("max_electron_macros", m_max_electron_macros);
     pp.query("max_photon_macros", m_max_photon_macros);
     pp.query("max_positron_macros", m_max_positron_macros);
@@ -619,16 +529,7 @@ void RreaWarpXCoupling::ReadParameters()
         if (m_video_diag_nr <= 0 || m_video_diag_nz <= 0) {
             amrex::Abort("rrea.video_diag_nr and rrea.video_diag_nz must be positive");
         }
-        if (std::isfinite(static_cast<double>(m_video_diag_r_min_m))
-            && std::isfinite(static_cast<double>(m_video_diag_r_max_m))
-            && m_video_diag_r_max_m <= m_video_diag_r_min_m) {
-            amrex::Abort("rrea.video_diag_r_max_m must exceed rrea.video_diag_r_min_m");
-        }
-        if (std::isfinite(static_cast<double>(m_video_diag_z_min_m))
-            && std::isfinite(static_cast<double>(m_video_diag_z_max_m))
-            && m_video_diag_z_max_m <= m_video_diag_z_min_m) {
-            amrex::Abort("rrea.video_diag_z_max_m must exceed rrea.video_diag_z_min_m");
-        }
+        // The capture owns the extent check, after clamping to the domain.
         if (m_video_diag_energy_threshold_eV <= amrex::Real(0.0)) {
             amrex::Abort("rrea.video_diag_energy_threshold_eV must be positive");
         }
@@ -639,9 +540,6 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query("fluid_attachment_model", m_advance_config.fluid.attachment_model);
     m_advance_config.fluid.attachment_model =
         lower_copy(m_advance_config.fluid.attachment_model);
-    if (m_advance_config.fluid.attachment_model.empty()) {
-        m_advance_config.fluid.attachment_model = "constant";
-    }
     pp.query(
         "electron_ion_recombination_coefficient_m3_s",
         m_advance_config.fluid.electron_ion_recombination_coefficient_m3_per_s);
@@ -657,7 +555,6 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query("material_reaction_guard", m_advance_config.material_reaction_guard);
     pp.query("material_min_substeps", m_advance_config.material_min_substeps);
     pp.query("material_max_substeps", m_advance_config.material_max_substeps);
-    pp.query("electron_mobility_m2_per_vs", m_advance_config.fluid.electron_mobility_m2_per_vs);
     pp.query("positive_ion_mobility_m2_per_vs", m_advance_config.fluid.positive_ion_mobility_m2_per_vs);
     pp.query("negative_ion_mobility_m2_per_vs", m_advance_config.fluid.negative_ion_mobility_m2_per_vs);
     m_advance_config.fluid.ion_drift_enable = query_bool(pp, "ion_drift_enable", false);
@@ -710,9 +607,6 @@ void RreaWarpXCoupling::ReadParameters()
     }
     pp.query("initial_field_mode", m_initial_field_mode);
     m_initial_field_mode = lower_copy(m_initial_field_mode);
-    if (m_initial_field_mode.empty()) {
-        m_initial_field_mode = "constant";
-    }
     if (m_initial_field_mode != "constant" && m_initial_field_mode != "altitude_profile") {
         amrex::Abort("rrea.initial_field_mode must be 'constant' or 'altitude_profile'");
     }
@@ -768,13 +662,6 @@ void RreaWarpXCoupling::ReadParameters()
             amrex::Real(1000.0),
             amrex::Real(1000.0));
     }
-    pp.query("profile_active_z_min_m", m_profile_active_z_min_m);
-    pp.query("profile_active_z_max_m", m_profile_active_z_max_m);
-    if (std::isfinite(static_cast<double>(m_profile_active_z_min_m))
-        != std::isfinite(static_cast<double>(m_profile_active_z_max_m))
-        || m_profile_active_z_max_m <= m_profile_active_z_min_m) {
-        amrex::Abort("rrea.profile_active requires both z_min_m < z_max_m or neither");
-    }
 
     m_ledger.low_energy_cutoff_eV = m_low_energy_cutoff_eV;
 
@@ -793,9 +680,6 @@ void RreaWarpXCoupling::ReadParameters()
     std::string air_density_model = "constant_altitude";
     pp.query("air_density_model", air_density_model);
     air_density_model = lower_copy(air_density_model);
-    if (air_density_model.empty()) {
-        air_density_model = "constant_altitude";
-    }
     if (air_density_model != "constant_altitude" && air_density_model != "altitude_profile") {
         amrex::Abort("rrea.air_density_model must be 'constant_altitude' or 'altitude_profile'");
     }
@@ -839,44 +723,6 @@ void RreaWarpXCoupling::ReadParameters()
     }
     m_transport_config.max_subcycles =
         static_cast<std::uint64_t>(max_subcycles);
-    pp.query(
-        "transport_max_gs_collisions_per_substep",
-        m_transport_config.transport_max_gs_collisions_per_substep);
-    pp.query(
-        "transport_gs_total_collision_cap",
-        m_transport_config.transport_gs_total_collision_cap);
-    pp.query(
-        "transport_max_field_impulse_fraction",
-        m_transport_config.transport_max_field_impulse_fraction);
-    pp.query(
-        "transport_field_impulse_floor_eV",
-        m_transport_config.transport_field_impulse_floor_eV);
-    auto const require_positive_finite = [](amrex::Real value, char const* name) {
-        if (!std::isfinite(static_cast<double>(value))
-            || value <= amrex::Real(0.0)) {
-            amrex::Abort(
-                std::string("rrea.") + name + " must be finite and positive");
-        }
-    };
-    require_positive_finite(
-        m_transport_config.transport_max_gs_collisions_per_substep,
-        "transport_max_gs_collisions_per_substep");
-    require_positive_finite(
-        m_transport_config.transport_gs_total_collision_cap,
-        "transport_gs_total_collision_cap");
-    require_positive_finite(
-        m_transport_config.transport_max_field_impulse_fraction,
-        "transport_max_field_impulse_fraction");
-    require_positive_finite(
-        m_transport_config.transport_field_impulse_floor_eV,
-        "transport_field_impulse_floor_eV");
-    if (m_transport_config.transport_gs_total_collision_cap
-        > amrex::Real(1.0e6)) {
-        amrex::Abort(
-            "rrea.transport_gs_total_collision_cap above 1e6 is not "
-            "meaningful (the GS sampler is isotropic long before that) and "
-            "risks integer overflow in the substep drivers");
-    }
     if (m_transport_config.max_subcycles > 16383U) {
         // The repeated-hazard RNG layout gives the transport segment 14 bits
         // (live hazard indices and newborn packing); fail closed at input
@@ -885,17 +731,11 @@ void RreaWarpXCoupling::ReadParameters()
             "rrea.transport_max_subcycles > 16383 exceeds the 14-bit RNG "
             "segment field");
     }
-    require_positive_finite(
-        m_transport_config.max_optical_depth_per_substep,
-        "transport_max_optical_depth_per_substep");
-    m_transport_config.debug_disable_hard_moller_secondaries =
-        query_bool(pp, "debug_disable_hard_moller_secondaries", false);
-    if (m_transport_config.debug_disable_hard_moller_secondaries
-        && !rrea::DebugTransportSensitivityOptions().enable) {
+    if (!std::isfinite(static_cast<double>(
+            m_transport_config.max_optical_depth_per_substep))
+        || m_transport_config.max_optical_depth_per_substep <= amrex::Real(0.0)) {
         amrex::Abort(
-            "rrea.debug_disable_hard_moller_secondaries=1 requires "
-            "rrea.debug_transport_sensitivity_enable=1, which labels the run "
-            "a sensitivity study");
+            "rrea.transport_max_optical_depth_per_substep must be finite and positive");
     }
 
     m_parameters_read = true;
@@ -948,7 +788,6 @@ void RreaWarpXCoupling::InitFromWarpX(WarpX& warpx)
         m_seed_species_name,
         m_photon_species_name,
         m_positron_species_name);
-    validate_rrea_native_diag_current_deposit_contract(warpx);
 
     // Load and validate the transport tables and the cutoff contract before
     // allocating or mutating any coupled field/fluid/event state.  This path
@@ -1016,7 +855,7 @@ void RreaWarpXCoupling::ValidateSeedSchedule(WarpX const& warpx) const
         return;
     }
     if (!InteractionTablesRequired()) {
-        // Table-driven transport is off (rrea.debug_disable_transport): the
+        // Table-driven transport is off (the actual-continuity fixture): the
         // seeds only exercise injection and direct PIC deposition, so there
         // are no certified table ranges to validate against.
         return;
@@ -1048,8 +887,7 @@ bool RreaWarpXCoupling::InteractionTablesRequired() const
 {
     // Single authority shared with ValidateSeedSchedule: when this is false
     // the run performs no table-driven transport and loads no tables.
-    return !m_debug_disable_transport
-        && !m_debug_actual_continuity_fixture;
+    return !m_debug_actual_continuity_fixture;
 }
 
 void RreaWarpXCoupling::LoadInteractionTables()

@@ -73,5 +73,4 @@ rrea.fluid_detachment_frequency_s = 0.0
 rrea.electron_drift_enable = 0
 rrea.ion_drift_enable = 0
 rrea.diag_interval = 1
-rrea.mesh_diag_interval = 0
 rrea.output_dir = "rrea_actual_continuity_output"

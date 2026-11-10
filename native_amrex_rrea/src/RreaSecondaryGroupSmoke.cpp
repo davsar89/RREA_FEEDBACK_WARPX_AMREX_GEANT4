@@ -75,27 +75,6 @@ int main(int argc, char** argv)
         if (argc != 1) {
             throw std::runtime_error("usage: rrea_secondary_group_smoke");
         }
-        RreaSecondaryGroup pair;
-        pair.parent_key = 42;
-        pair.parent_species = RreaSecondarySpecies::Photon;
-        pair.process = RreaSecondaryProcess::PairTriplet;
-        pair.remove_parent = true;
-        pair.particles = {
-            RreaSecondaryParticle{RreaSecondarySpecies::Electron},
-            RreaSecondaryParticle{RreaSecondarySpecies::Positron},
-            RreaSecondaryParticle{RreaSecondarySpecies::Electron}};
-        pair.material_sources.push_back(RreaMaterialSource{
-            RreaMaterialSourceKind::IonizationEvent});
-        pair.ledger_entries.push_back(RreaLedgerEntry{
-            RreaLedgerOpKind::RecordPairProduction});
-        require(pair.ParticleCount(RreaSecondarySpecies::Electron) == 2,
-            "triplet group lost a correlated electron");
-        require(pair.ParticleCount(RreaSecondarySpecies::Positron) == 1,
-            "triplet group lost its positron");
-        require(pair.ParticleCount(RreaSecondarySpecies::Photon) == 0,
-            "triplet group invented a photon");
-        require(pair.material_sources.size() == 1 && pair.ledger_entries.size() == 1,
-            "group did not retain material and ledger payloads");
 
         // Locally deposited energy makes N = w E / W_air ion pairs, and
         // booking W_air per created pair returns exactly the deposited energy.
@@ -774,15 +753,10 @@ int main(int argc, char** argv)
                      PolicyCase{amrex::Real(5.0e4), amrex::Real(6.0e4), true},
                      PolicyCase{amrex::Real(5.0e4), amrex::Real(8.0e4), false},
                      PolicyCase{amrex::Real(2.0e5), amrex::Real(6.0e4), false}}) {
-                auto const live = RreaEvaluateElectronStatePolicy(
-                    c.energy, amrex::Real(1.0e3), amrex::Real(1.0e5),
-                    c.field, amrex::Real(7.0e4));
-                auto const newborn = RreaEvaluateElectronStatePolicy(
-                    c.energy, amrex::Real(1.0e3), amrex::Real(1.0e5),
-                    c.field, amrex::Real(7.0e4));
-                require(live.Demote() == c.demote
-                        && newborn.Demote() == live.Demote(),
-                    "identical live/newborn electron states diverged");
+                require(RreaEvaluateElectronStatePolicy(
+                            c.energy, amrex::Real(1.0e3), amrex::Real(1.0e5),
+                            c.field, amrex::Real(7.0e4)).Demote() == c.demote,
+                    "electron state policy misclassified a demotion state");
             }
             require(RreaLocalRunawayFieldMagnitudeGate(
                         amrex::Real(3.0), amrex::Real(4.0), amrex::Real(4.9))

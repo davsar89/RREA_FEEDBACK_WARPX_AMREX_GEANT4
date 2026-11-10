@@ -1,7 +1,7 @@
-# WarpX intentionally keeps AMReX host-side OpenMP off in CUDA builds.
-# Retain a threaded CPU reference/fallback independently of CUDA transport.
+# WarpX intentionally keeps AMReX host-side OpenMP off in CUDA builds, where
+# the kinetic transport still runs on the host: thread it independently.
 # Do not redefine AMREX_USE_OMP or change AMReX's GPU launch policy.
-option(RREA_CUDA_HOST_OMP "Thread the CUDA build's CPU reference/fallback loops" ON)
+option(RREA_CUDA_HOST_OMP "Thread the CUDA build's host kinetic transport" ON)
 if(WarpX_COMPUTE STREQUAL "CUDA" AND RREA_CUDA_HOST_OMP)
     find_package(OpenMP REQUIRED COMPONENTS CXX)
     separate_arguments(rrea_host_omp_flags NATIVE_COMMAND "${OpenMP_CXX_FLAGS}")

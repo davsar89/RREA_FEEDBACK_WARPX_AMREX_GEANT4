@@ -5,7 +5,6 @@
 // responsibilities (RreaInteractionTables.cpp). No table extrapolation
 // or process substitution is introduced by device execution.
 #include "rrea/RreaInteractionTypes.H"
-#include "rrea/RreaDebugOptions.H"
 #include "rrea/RreaUniformStream.H"
 #include <cmath>
 #include <limits>
@@ -664,7 +663,6 @@ struct RreaInteractionTablesView {
     RREA_HOST_DEVICE amrex::Real HardMollerSecondaryThresholdEv() const noexcept {return m_hard_moller_secondary_threshold_eV;}
     RREA_HOST_DEVICE amrex::Real BremsAbsoluteCutoffEv() const noexcept {return m_brems_absolute_cutoff_eV;}
     RREA_HOST_DEVICE amrex::Real WAirEvPerIonPair() const noexcept {return static_cast<amrex::Real>(mean_energy_per_ion_pair_air_eV);}
-    RREA_HOST_DEVICE RreaDebugTransportSensitivityOptions const& DebugOptions() const noexcept {return m_debug;}
     RREA_HOST_DEVICE RreaInteractionTableView const& Require(RreaTable id) const noexcept {return m_hot[static_cast<std::size_t>(id)];}
 
     RREA_HOST_DEVICE [[nodiscard]] amrex::Real ReferenceDensityKgM3() const noexcept
@@ -738,7 +736,7 @@ struct RreaInteractionTablesView {
     RREA_HOST_DEVICE amrex::Real ChargedRealizedDrag(
     bool is_positron, amrex::Real energy_eV, amrex::Real density_ratio) const;
     RREA_HOST_DEVICE amrex::Real ElectronEnsembleDrag(
-    amrex::Real energy_eV, amrex::Real density_ratio, bool hard_moller_enabled) const;
+    amrex::Real energy_eV, amrex::Real density_ratio) const;
     RREA_HOST_DEVICE amrex::Real SamplePositronBhabhaSecondaryEnergy(
     amrex::Real primary_energy_eV,
     amrex::Real cdf_u) const;
@@ -751,7 +749,6 @@ struct RreaInteractionTablesView {
     bool m_loaded=false;
     amrex::Real m_hard_moller_secondary_threshold_eV=0, m_brems_absolute_cutoff_eV=0, m_reference_density_kg_m3=0;
     RreaCertifiedEnergyRange m_charged_certified_range, m_photon_certified_range;
-    RreaDebugTransportSensitivityOptions m_debug;
     std::array<RreaInteractionTableView,static_cast<std::size_t>(RreaTable::Count)> m_hot{};
     // Slots: RreaConditionalCdf.
     std::array<KineticSpan<RreaConditionalCdfGroupView const>,4> m_conditional_cdfs{};
@@ -1342,14 +1339,12 @@ RREA_HOST_DEVICE inline amrex::Real RreaInteractionTablesView::ChargedRealizedDr
 
 // Ensemble-mean electron drag, eV/m, for force balance against |E|: the
 // realised drag plus the mean losses of the discrete channels, hard Moller
-// (when those secondaries are enabled) and tracked brems.
+// and tracked brems.
 RREA_HOST_DEVICE inline amrex::Real RreaInteractionTablesView::ElectronEnsembleDrag(
-    amrex::Real energy_eV, amrex::Real density_ratio, bool hard_moller_enabled) const
+    amrex::Real energy_eV, amrex::Real density_ratio) const
 {
     return ChargedRealizedDrag(false, energy_eV, density_ratio)
-        + (hard_moller_enabled
-           ? ElectronHardMollerEnergyLoss(energy_eV, density_ratio)
-           : amrex::Real(0.0))
+        + ElectronHardMollerEnergyLoss(energy_eV, density_ratio)
         + ElectronTrackedBremsEnergyLoss(energy_eV, density_ratio);
 }
 

@@ -3,12 +3,22 @@
 **Olivia GH200 operation:** see [OLIVIA_GPU.md](OLIVIA_GPU.md) for the
 one-to-four-GPU MPI launcher, configuration, accounting and transfers.
 
-**Record the backend actually measured.** The CUDA code defaults the custom
-fluid, Maxwell and kinetic switches to the device, but the production deck
-sets `rrea.kinetic_backend=cpu` for hybrid execution. Laptop measurements in the journal describe
-their stated configurations, not GH200 performance.
-`gpu_fluid=0` does not make every fluid operation host code: the face solver
-still uses the compiled AMReX backend.
+A CUDA build runs the custom Maxwell solver and the fluid/field coupling on
+the device. The energetic electron, positron and photon transport, the
+secondary transaction and population control always run on the host transport
+threads; there is no device kinetic path and no backend switch.
+
+**Historical:** a GPU kinetic backend (device histories, newborn waves and
+CIC support planning, selected by `rrea.kinetic_backend`) existed until
+November 2026. It never beat host kinetics at any measured scale (round R1 in
+the architecture guide) and was removed. Its code is not kept: the history was
+squashed on 2026-11-10.
+
+**Record the configuration actually measured.** The CUDA build defaults the
+fluid and Maxwell switches to the device. Laptop measurements in the journal
+describe their stated configurations, not GH200 performance. `gpu_fluid=0`
+does not make every fluid operation host code: the face solver still uses the
+compiled AMReX backend.
 
 ## Validation and performance
 
@@ -16,12 +26,12 @@ The architecture guide owns current timing tables, validation limits and the
 retained GH200 configuration (section "Execution backend and measured GPU
 scaling"); `JOURNAL.md` records retained/rejected rounds and evidence locations.
 
-CPU and CUDA run the same kinetic kernels; the native smokes exercise both
-backends. Compare backends through physical observables and their statistical
-spread, not trajectory identity: sorting can alter newborn ID assignment and
-therefore RNG realizations even when the equations are unchanged, and agreement
-on one short trajectory does not validate rare-event rates or establish
-physical accuracy.
+CPU and CUDA builds run the same kinetic code on the host. Compare builds
+through physical observables and their statistical spread, not trajectory
+identity: device reduction order changes field round-off, sorting can alter
+newborn ID assignment and therefore RNG realizations even when the equations
+are unchanged, and agreement on one short trajectory does not validate
+rare-event rates or establish physical accuracy.
 
 Profile the actual workload with Nsight or AMReX. Arena allocation counts are
 not CUDA API-call counts, and synchronization waits overlap device work.
@@ -30,51 +40,27 @@ regions may have been folded into `Other`, rather than never executed.
 
 ## Execution scope
 
-| Component | CUDA path in this source |
+| Component | Where it runs in a CUDA build |
 | --- | --- |
-| Custom RZ Maxwell solver | Field updates, absorbing boundaries, energy/Joule/Poynting reductions |
-| Low-energy carrier transport | Drift/diffusion fluxes, positivity limiting, density updates, stability and finite-state checks |
-| Electron fluid closure | Immutable numerical table view and shared interpolation evaluated in device kernels |
-| Main field/fluid coupling | Current assembly, field handoff, time averaging, continuity and Gauss reductions |
+| Custom RZ Maxwell solver | Device: field updates, absorbing boundaries, energy/Joule/Poynting reductions |
+| Low-energy carrier transport | Device: drift/diffusion fluxes, positivity limiting, density updates, stability and finite-state checks |
+| Electron fluid closure | Device: immutable numerical table view and shared interpolation |
+| Main field/fluid coupling | Device: current assembly, field handoff, time averaging, continuity and Gauss reductions |
 | Initialization | Compact host-evaluated axial/radial profiles, device mesh fill |
-| Event accumulator | Device fold from scratch arrays into mesh; event scatter remains host work |
-| Energetic electrons, positrons and photons | GPU histories, immutable table views, original samplers, field/density gather |
-| Secondary creation and newborn transport | Device history logs, count/pack, GPU newborn waves and validation; ordered deposition/ledger replay remains host work |
-| Population control | GPU live records, constrained support plans, weight/ID commit and refill; MPI routing, support ordering/capacity and insertion orchestration remain host work |
-| Checkpoints, file output and several diagnostics | Host consumers with explicit synchronization |
+| Event accumulator | Device fold from scratch arrays into mesh; event scatter is host work |
+| Energetic electrons, positrons and photons | Host: histories, newborn transport, validation and ordered replay on the transport threads |
+| Population control | Host: CIC support plans, weight/ID commit, refill and MPI routing |
+| Checkpoints, file output and diagnostics | Host consumers with explicit synchronization |
 
 The existing reaction/conductivity AMReX kernels remain in use.
 
-## GPU kinetics (`rrea.kinetic_backend=gpu`)
-
-The energetic electron, positron and photon history loops dispatch through
-`RreaKineticGpu.H`; the CPU reference calls the same `RreaKineticStep.H`
-equations with the same counter-keyed random stream, certified table ranges,
-cutoffs, material paths, field work, competing optical depths and strict guards.
-One GPU thread advances one complete history in a bounded-size batch. Each
-history builds its complete variable-length birth groups, payloads, sources,
-ledger operations and plane crossings on device; GPU waves then advance
-newborns for the remainder of their birth timestep, including their own
-secondary production. Device reductions check birth-group conservation,
-payloads and final-survivor validity before the collective commit decision.
-Population control maps live particles to canonical CIC support records on the
-GPU and runs the original stochastic null-space thinning per independent
-support, preserving the four deposited CIC moments.
-
-Birth groups are not overwritten with end-of-step survivors: birth transactions
-and insertion states have distinct roles in conservation accounting. Stable
-CPU ordering is retained where it determines lineage or transaction order.
-Population changes are not committed from an invalid device plan. This is the
-existing fail-stop collective transaction protocol, not a whole-step rollback
-after a device failure.
-
 ## Memory and ownership
 
-`RreaGpu.H` gives the standalone physics primitives a CPU path and a CUDA path.
+`RreaGpu.H` gives the field/fluid primitives a CPU path and a CUDA path.
 CUDA field/current/closure buffers use managed allocations with pointer-only
 kernel views. Host owning C++ vectors, strings, maps and configuration objects are not
 passed to device kernels. AMReX `ParallelFor` and reductions operate on the
-mesh; the custom Maxwell solver uses the same equations in both backends.
+mesh; the custom Maxwell solver uses the same equations in both builds.
 
 **Every production CUDA invocation must set this before AMReX initialization:**
 
@@ -83,31 +69,10 @@ amrex.the_arena_is_managed=1
 amrex.the_arena_init_size=0
 ```
 
-The retained host transaction, diagnostic, particle and mesh consumers make device-only allocation unsafe
-in this intermediate implementation. A startup guard rejects it rather than
-assuming that a CPU can dereference a device pointer. Component tests
-initialize their test arenas accordingly.
-
-`RreaKineticSupport.H` supplies `KineticSpan`, `KineticVector` and the
-device-callable algorithms of the shared physics. A `KineticVector` created on
-the CPU owns CPU heap memory; GPU histories use a private arena slice (13 KiB by
-default, released after packing) whose excess spills to the device heap, with
-ownership tracking keeping arena and heap deallocation distinct. Nested device
-pointers are never read or freed on the CPU. Each batch:
-
-1. constructs each log, runs its history once and counts its records in one kernel;
-2. copies counts to pinned host buffers, joins, and prefixes in history order;
-3. uploads offsets, packs into non-managed device buffers (`NonManagedDeviceVector`)
-   and destroys the nested logs in the same second kernel;
-4. copies the flat outputs to pinned host buffers, joins, and rebuilds
-   independent host-owned records for ordered replay.
-
-Counts and vector growth are checked. Exhausting the device heap traps with an
-error rather than silently dropping secondaries or truncating a history. The
-batch size bounds concurrent histories, **not the number of secondaries a
-physical history generates**; a very long history or very large support can
-still exhaust memory. Restart with a smaller batch or a larger heap after
-investigating; a failed production step is not retried.
+The host kinetic transport, transaction, diagnostic, particle and mesh
+consumers dereference the shared arrays, so device-only allocation is unsafe.
+A startup guard rejects it rather than assuming that a CPU can dereference a
+device pointer. Component tests initialize their test arenas accordingly.
 
 GPU work is joined before host consumers, host MPI collectives, checkpoint I/O,
 and disposal of temporary arrays. The coupling singleton is released before
@@ -115,55 +80,20 @@ AMReX destroys its memory arenas. These are explicit correctness boundaries,
 not a promise of overlapping CPU/GPU computation.
 
 The full-domain Maxwell arrays and current collective are still replicated
-across MPI ranks. GPU transport gathers fields directly on device, but
-host source replay, particle insertion orchestration, diagnostics and I/O can
-still move shared pages. Dynamic device allocation and divergent histories can
-also limit performance.
-
-## Precision
-
-Stored state, updates and kernel argument layouts remain binary64/integer POD.
-The CPU population reduction and selected delicate scalar calculations keep
-their local `long double` working arithmetic; device versions use binary64.
-These types never occur in shared object layouts or non-templated signatures.
-A device support plan must agree with the host capacity/rank reference, meet
-its requested reduction, preserve the four CIC moments within the stored-precision
-checks, and produce finite nonnegative weights. Rounding can select a different
-but mathematically equivalent null-space endpoint. RNG counters depend on
-logical identity, timestep, interaction index and channel, not GPU scheduling;
-the CPU tests verify invariance under reversed history order.
+across MPI ranks. The host field gather, source replay, particle insertion,
+diagnostics and I/O move shared pages between device and host.
 
 ## Runtime controls
 
-Defaults and accepted ranges are owned by `RreaKineticGpu.H` and
-`RreaPopulationGpu.H`.
-
 | Parameter | Meaning |
 | --- | --- |
-| `rrea.kinetic_backend` | `gpu` or `cpu` energetic transport and associated population paths; GPU in a CPU build is rejected. |
-| `rrea.gpu_kinetic_batch_size` | Maximum simultaneous history logs. |
-| `rrea.gpu_kinetic_heap_mib` | Requested minimum CUDA device heap, separate from AMReX arena storage. |
-| `rrea.gpu_kinetic_arena_kib` | Per-history arena capacity in KiB; 0 selects heap-only. |
-| `rrea.gpu_kinetic_arena_spill` | Permit allocations beyond the arena capacity to use the device heap; disabled, exhaustion aborts. |
-| `rrea.gpu_kinetic_arena_audit` | Print cumulative demand, pool use and spill counts; use only for attribution. |
-| `rrea.gpu_population_batch_size` | Maximum simultaneous support planners. |
-| `rrea.gpu_population_cpu_fallback` | Re-evaluate a failed device rank/moment/progress plan with the CPU reference; 0 is strict device acceptance. |
+| `rrea.gpu_maxwell` | 0/1: run the field solver on the device (default 1). |
+| `rrea.gpu_fluid` | 0/1: run the field/fluid advance on the device (default 1). |
 
-Population batches additionally target at most 262144 input records, except
-that an individual larger support is kept intact: splitting an independent
-support would change the constrained reduction and RNG order. These settings
-are starting heuristics, not measured GH200 optima. An actual numerical
-fallback emits `RREA_GPU_POPULATION_FALLBACK supports=N`; it handles a rejected
-numerical plan, not a memory fault. Record fallback counts when benchmarking,
-since apparent GPU execution could otherwise mask host population work.
-
-The production driver accepts these controls, except the three arena ones, plus
-the `rrea.gpu_fluid` and `rrea.gpu_maxwell` 0/1 device switches (default 1,
-owned by `RreaGpu.H`), as separate `--extra-warpx-arg key=value` tokens.
-`rrea_run_support.py` owns the allowlist, including the creation-map diagnostic.
-`rrea.kinetic_backend=cpu` selects host kinetics in a CUDA executable; the
-field/fluid paths follow their own CUDA switches. Host OpenMP serves hybrid
-and reference/fallback execution, not CUDA kernels.
+Both are owned by `RreaGpu.H` and ignored by a CPU build. The production
+driver accepts them as separate `--extra-warpx-arg key=value` tokens;
+`rrea_run_support.py` owns the allowlist. The driver's
+`--transport-omp-threads` sets the host kinetic thread count.
 
 ## Build on a CUDA development machine
 
@@ -190,10 +120,10 @@ sources or submit scheduler jobs.
 The builder prepares the real WarpX overlay, selects CUDA with double precision,
 disables fast math and IPO, and builds the application, native library and tests.
 Kernel-owning translation units are explicitly compiled as CUDA with C++20.
-`RREA_CUDA_HOST_OMP=ON` independently retains threading for the kinetic CPU
-reference/fallback; it does not change AMReX's GPU/OpenMP launch policy.
-The standalone builder defaults to `MPI=OFF`; see the script for its job
-limits.
+WarpX keeps AMReX's host OpenMP off in a CUDA build, so `RREA_CUDA_HOST_OMP=ON`
+is what threads the host kinetic transport there; it does not change AMReX's
+GPU/OpenMP launch policy. The standalone builder defaults to `MPI=OFF`; see
+the script for its job limits.
 
 The work tree defaults to `tmp/rrea_cuda/`. The script runs real native CTest
 cases serially, excluding the four-rank fixtures. It fails immediately on a failed build or test. Cluster submission is in
@@ -201,78 +131,41 @@ cases serially, excluding the four-rank fixtures. It fails immediately on a fail
 
 ## First execution and validation
 
-The native test wrapper supplies the managed-memory argument. For a manually
-prepared WarpX command, append it yourself, and for GPU kinetics also
-`rrea.kinetic_backend=gpu` and, for a first acceptance exercise,
-`rrea.gpu_population_cpu_fallback=0` (the runtime default is 1).
+The native test wrapper supplies the managed-memory arguments. For a manually
+prepared WarpX command, append them yourself.
 
 Use the tested short-capture command in `OLIVIA_GPU.md`, then set the
 scientifically appropriate duration, mesh and seed configuration through the
 production driver. The same guide owns GPU assignment and checkpoint transfer.
 
-Before interpreting results from this backend, run the complete native CUDA
-suite, including the real WarpX transport/continuity fixtures. The
-GPU-specific targets `rrea_kinetic_engine_smoke`, `rrea_kinetic_storage_smoke`
-and `rrea_population_gpu_smoke` contain real GPU dispatches in a CUDA build
-(complete live and newborn histories, count/pack/destruct, birth and survivor
-validation, support planning with fallback disabled, on deliberately
-non-aligned batch sizes). Run them under Compute Sanitizer. On
-the same physical problem, inspect charge/current closure, the field-energy
-ledger, carrier positivity, causal propagation, population/energy spectra,
-avalanche statistics, secondary birth timing, and mesh/timestep convergence,
-with several seeds. GPU reduction order can change roundoff; require
-physical/numerical consistency rather than byte identity. Exercise
-checkpoint/restart in both directions before relying on cross-backend
-continuation. Checkpoint transfer in both directions has been exercised at one
-to three GPUs; larger rank counts and long-run convergence remain unmeasured.
-
-## Local checks and their limits
-
-The field/fluid primitives have standalone numerical programs, run with GCC and
-with Clang address/undefined-behavior sanitizers. The kinetic runner compiles
-the actual numerical sources and production table loader without upstream
-AMReX, through the guarded scalar adapters in
-`native_amrex_rrea/tests/scalar_types/` (aliases, abort/assert helpers; no
-meshes, particle containers, launches, MPI or GPU runtime; never used by the
-CMake targets). It covers tables, samplers, live and newborn histories,
-lossless transaction packing, storage ownership, path clipping, secondary
-groups, charged interleave, CIC resampling, and a population fixture with
-degenerate geometry and routing checks.
-
-```bash
-CXX=g++ bash scripts/test_rrea_gpu_primitives.sh
-CXX=clang++ SANITIZE=1 bash scripts/test_rrea_gpu_primitives.sh
-CXX=g++ bash scripts/test_rrea_gpu_kinetics_cpu.sh
-CXX=clang++ SANITIZE=1 bash scripts/test_rrea_gpu_kinetics_cpu.sh
-CXX=clang++ BINARY64=1 bash scripts/test_rrea_gpu_kinetics_cpu.sh
-```
-
-Binary64 CPU runs exercise the device arithmetic choice but do not emulate CUDA
-math libraries or instruction rounding.
+Before interpreting results from a CUDA build, run the complete native CUDA
+suite, including the real WarpX transport/continuity fixtures;
+`rrea_gpu_primitives_smoke` and the Maxwell, fluid and advance smokes launch
+real device kernels there. On the same physical problem, inspect
+charge/current closure, the field-energy ledger, carrier positivity, causal
+propagation, population/energy spectra, avalanche statistics, secondary birth
+timing, and mesh/timestep convergence, with several seeds. GPU reduction
+order can change roundoff; require physical/numerical consistency rather than
+byte identity. Exercise checkpoint/restart in both directions before relying
+on continuation between a CPU and a CUDA build.
 
 ## Source map
 
 | File or family | Role |
 | --- | --- |
-| `include/rrea/RreaInteractionPhysics.H`, `RreaInteractionTypes.H` | Immutable numerical views and shared samplers |
-| `include/rrea/RreaKineticSupport.H` | Cross-execution scalar helpers, spans, owning scratch vectors and algorithms |
-| `include/rrea/RreaKineticFieldView.H`, `RreaFieldGatherScalar.H` | Device field gather and shared interpolation |
-| `warpx_overlay/Source/Rrea/RreaKineticStep.H` | Shared live/newborn transport equations |
-| `RreaKineticGpu.H`, `RreaKineticRecords.H` | Launches, bounded batches, device ownership and packing |
-| `RreaSecondaryCommit.cpp`, `RreaSecondaryValidation.H` | Newborn GPU waves, validation and collective transaction integration |
-| `RreaPopulationGpu.H`, `RreaPopulationRecord.H`, `RreaPopulationParticles.H` | GPU records, constrained support planning, commit/refill |
-| `RreaCouplingPopulation.cpp`, `RreaParticleSweep.H` | Production population dispatch, routing and commit integration |
-| `include/rrea/RreaCicConservingResample.H` | Shared four-moment stochastic reducer |
+| `include/rrea/RreaGpu.H` | Device/host launch helpers, managed vectors, module switches, managed-memory guard |
+| `include/rrea/RreaGpuSmoke.H` | Test-only AMReX/CUDA session for the native smokes |
+| `include/rrea/RreaMaxwellTMRZ.H`, `RreaMaxwellTMRZRecord.H` | Custom RZ Maxwell solver and its reductions |
+| `src/LowEnergyFluidState.cpp`, `LowEnergyFluidFaceTransport.cpp` | Low-energy carrier state and face transport |
+| `src/RreaAmrexAdvance.cpp`, `RreaFieldInitializer.cpp`, `RreaEventAccumulator.cpp` | Field/fluid coupling, initialization, event fold |
+| `include/rrea/RreaElectronClosure.H` | Closure table view evaluated in device kernels |
 
-References: the AMReX GPU guide
-(https://amrex-codes.github.io/amrex/docs_html/GPU.html) and the NVIDIA CUDA
-programming guide for device-heap ownership and language limits; use the
-versions matching the installed toolkit and pinned AMReX tree.
+Reference: the AMReX GPU guide
+(https://amrex-codes.github.io/amrex/docs_html/GPU.html); use the version
+matching the pinned AMReX tree.
 
-## Remaining full-device and scaling work
+## Remaining scaling work
 
-Further device-residency work includes ordered source
-and deposition replay, candidate preparation, insertion orchestration and
-support routing/ordering. A distributed Maxwell/current implementation is a
-separate multi-GPU design task. Tune queues/allocations and host-device boundaries using
-representative profiles rather than inferring performance from kernel count.
+A distributed Maxwell/current implementation is a separate multi-GPU design
+task. Tune host-device boundaries using representative profiles rather than
+inferring performance from kernel count.

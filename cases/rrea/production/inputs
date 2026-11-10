@@ -21,10 +21,6 @@ rrea.transport_max_subcycles = 8192
 rrea.transport_density_ratio = my_constants.rho_air_stp_ratio
 rrea.rng_seed = 20240623
 rrea.enable = 1
-# Deployment default for the validated RTX 4060 Ti / WSL2 configuration: GPU
-# kinetics costs +12.1 s of a 22.4 s run here and has never won at any measured
-# scale. GPU kinetics stays an explicit option and keeps its regression arm.
-rrea.kinetic_backend = cpu
 rrea.diag_interval = 167
 rrea.output_dir = "rrea_diag/production"
 rrea.acceleration_z_max_m = 400

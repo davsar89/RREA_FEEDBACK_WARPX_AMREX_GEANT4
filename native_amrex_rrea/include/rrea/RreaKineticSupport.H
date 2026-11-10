@@ -1,11 +1,9 @@
 #ifndef RREA_KINETIC_SUPPORT_H
 #define RREA_KINETIC_SUPPORT_H
 
-// Storage and algorithms for the shared charged/photon collision kernels.
-// Host-created vectors use the host heap; device-created vectors use the CUDA
-// device heap. They MUST be packed on the device before host access. Numerical
-// tables use immutable spans into managed arrays, not these owning vectors.
-// Allocation failure is fatal, never a truncated collision history.
+// Storage and algorithms for the shared charged/photon collision kernels,
+// which run on the host. Numerical tables use immutable spans into managed
+// arrays, not these owning vectors.
 #include "rrea/RreaGpu.H"
 #include <cstddef>
 #include <cstdint>
@@ -23,7 +21,7 @@ namespace rrea {
 // floating-point arithmetic. Public signatures and packed/device-shared
 // records MUST NOT depend on this alias. Helpers with wide arguments are
 // templates so their declared signatures remain identical in both passes.
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__) || defined(RREA_KINETIC_TEST_BINARY64)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 using RreaKineticWide = double;
 #else
 using RreaKineticWide = long double;
@@ -54,119 +52,35 @@ template<class T> struct KineticSpan {
     RREA_HOST_DEVICE T& back() const noexcept { return ptr[length-1]; }
 };
 
-// Explicit per-history resource. No global current allocator and no TLS.
-// A null base selects the original heap, optionally counting the monotonic
-// capacity that a pool would need. All pooled objects die before reuse.
-struct KineticArena {
-    unsigned char* base = nullptr;
-    std::size_t limit = 0, used = 0, allocations = 0;
-    bool audit = false;
-    bool allow_spill = true;
-    std::size_t pool_used = 0, spills = 0, spill_bytes = 0;
-    static constexpr std::size_t heap_offset =
-        std::numeric_limits<std::size_t>::max();
-
-    RREA_HOST_DEVICE std::size_t claim(
-        std::size_t bytes, std::size_t alignment)
-    {
-        if (!base && !audit) return heap_offset;
-        auto const max = heap_offset;
-        if (!bytes || !alignment || alignment > 256
-            || (alignment & (alignment-1)) || used > max-(alignment-1))
-            KineticFail("invalid kinetic arena allocation");
-
-        auto const demand_offset = (used+alignment-1) & ~(alignment-1);
-        if (bytes > max-demand_offset || allocations == max)
-            KineticFail("kinetic arena demand overflow");
-
-        // Hypothetical all-pool demand, including spilled allocations.
-        used = demand_offset+bytes;
-        if (audit) ++allocations;
-        if (!base) return heap_offset;
-
-        if (reinterpret_cast<std::uintptr_t>(base) & (alignment-1))
-            KineticFail("misaligned kinetic arena storage");
-        if (pool_used > limit || pool_used > max-(alignment-1))
-            KineticFail("invalid kinetic pool cursor");
-
-        auto const offset = (pool_used+alignment-1) & ~(alignment-1);
-        if (offset <= limit && bytes <= limit-offset) {
-            pool_used = offset+bytes;
-            return offset;
-        }
-
-        if (!allow_spill) {
-            printf("RREA kinetic arena exhausted: request %llu, cursor %llu, capacity %llu\n",
-                   static_cast<unsigned long long>(bytes),
-                   static_cast<unsigned long long>(pool_used),
-                   static_cast<unsigned long long>(limit));
-            KineticFail("kinetic arena exhausted; no history may be truncated");
-        }
-
-        if (spills == max || bytes > max-spill_bytes)
-            KineticFail("kinetic spill counter overflow");
-        ++spills;
-        spill_bytes += bytes;
-
-        // Preserve remaining space for subsequent smaller requests.
-        return heap_offset;
-    }
-};
-struct KineticResource { KineticArena* arena = nullptr; };
-
 template<class T> class KineticVector {
     T* p_ = nullptr;
     std::size_t n_ = 0, cap_ = 0;
-    KineticArena* arena_ = nullptr;
-    bool pooled_ = false;
-    RREA_HOST_DEVICE void release() noexcept {
-        if (!p_) return;
-        if (pooled_) {
-            // new T[capacity] constructed every slot, not just size() slots.
-            for (auto i=cap_; i>0; --i) p_[i-1].~T();
-        } else {
-            delete[] p_;
-        }
-    }
 public:
     using value_type=T;
     using iterator=T*;
     using const_iterator=T const*;
     RREA_HOST_DEVICE KineticVector() noexcept = default;
-    RREA_HOST_DEVICE explicit KineticVector(KineticResource r) noexcept
-        : arena_(r.arena) {}
-    RREA_HOST_DEVICE void bind(KineticResource r) {
-        if (p_ || n_ || cap_)
-            KineticFail("cannot rebind allocated kinetic vector");
-        arena_=r.arena;
-    }
     RREA_HOST_DEVICE explicit KineticVector(std::size_t n) { resize(n); }
     RREA_HOST_DEVICE KineticVector(std::size_t n,T const& value) { resize(n,value); }
     template<class It, std::enable_if_t<!std::is_integral_v<It>, int> = 0>
     RREA_HOST_DEVICE KineticVector(It first,It last) {
-        // Support spans and vector copies have a known size. Avoid repeated
-        // device-heap allocation/move/destruction while importing the range.
+        // Support spans and vector copies have a known size: allocate once.
         if constexpr (std::is_pointer_v<It>) {
             if(first!=last) reserve(static_cast<std::size_t>(last-first));
         }
         for (; first!=last; ++first) push_back(*first);
     }
     KineticVector(std::initializer_list<T> values) : KineticVector(values.begin(),values.end()) {}
-    RREA_HOST_DEVICE KineticVector(KineticVector const& v)
-        : arena_(v.arena_) {
+    RREA_HOST_DEVICE KineticVector(KineticVector const& v) {
         reserve(v.n_);
         for (auto const& x:v) push_back(x);
     }
     RREA_HOST_DEVICE KineticVector(KineticVector&& v) noexcept { swap(v); }
-    RREA_HOST_DEVICE ~KineticVector() { release(); }
+    RREA_HOST_DEVICE ~KineticVector() { delete[] p_; }
     RREA_HOST_DEVICE KineticVector& operator=(KineticVector const& v) {
         if(this!=&v) {
-            if (arena_!=v.arena_) {
-                KineticVector copy(v); swap(copy);
-            } else {
-                clear(); reserve(v.n_);
-                for(auto const& x:v) push_back(x);
-            }
+            clear(); reserve(v.n_);
+            for(auto const& x:v) push_back(x);
         }
         return *this;
     }
@@ -177,26 +91,13 @@ public:
         auto* p=p_; p_=v.p_; v.p_=p;
         auto n=n_; n_=v.n_; v.n_=n;
         auto c=cap_; cap_=v.cap_; v.cap_=c;
-        auto a=arena_; arena_=v.arena_; v.arena_=a;
-        auto b=pooled_; pooled_=v.pooled_; v.pooled_=b;
     }
     RREA_HOST_DEVICE void reserve(std::size_t n) {
         if(n<=cap_) return;
         if(n>std::numeric_limits<std::size_t>::max()/sizeof(T)) KineticFail("vector size overflow");
-        T* q=nullptr;
-        std::size_t offset=KineticArena::heap_offset;
-        if (arena_) offset=arena_->claim(n*sizeof(T),alignof(T));
-        bool const from_pool=offset!=KineticArena::heap_offset;
-        if (from_pool) {
-            q=reinterpret_cast<T*>(arena_->base+offset);
-            for (std::size_t i=0; i<n; ++i)
-                ::new (static_cast<void*>(q+i)) T;
-        } else {
-            q=new T[n];
-        }
-        if(!q) KineticFail("device heap exhausted; reduce kinetic batch size or increase heap bytes");
+        T* q=new T[n];
         for(std::size_t i=0;i<n_;++i) q[i]=static_cast<T&&>(p_[i]);
-        release(); p_=q; cap_=n; pooled_=from_pool;
+        delete[] p_; p_=q; cap_=n;
     }
     RREA_HOST_DEVICE std::size_t next_capacity() const {
         auto const limit=std::numeric_limits<std::size_t>::max()/sizeof(T);
@@ -323,9 +224,6 @@ RREA_HOST_DEVICE void sort(It first,It last,LessT less={}) {
     };
     for(auto start=n/2;start>0;--start) sift(start-1,n);
     for(auto end=n;end>1;--end) { kinetic::swap(first[0],first[end-1]); sift(0,end-1); }
-}
-template<class It,class Pred> RREA_HOST_DEVICE std::size_t count_if(It first,It last,Pred pred) {
-    std::size_t n=0; for(;first!=last;++first) if(pred(*first)) ++n; return n;
 }
 template<class It,class LessT=Less> RREA_HOST_DEVICE It max_element(It first,It last,LessT less={}) {
     if(first==last) return last;

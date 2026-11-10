@@ -1,5 +1,5 @@
 """Python reader of the engine's compact video frame stream, plus the
-warp-schedule and reduced-CSV helpers shared by capture, render and radio."""
+reduced-CSV helper shared by capture, render and radio."""
 
 from __future__ import annotations
 
@@ -21,53 +21,6 @@ VIDEO_V4_ITEMSIZE = 4
 # definition: every downstream label (renderer panels, figure captions) says
 # "1 MeV", so this is a constant, not a knob.
 ENERGY_THRESHOLD_EV = 1.0e6
-
-
-def parse_warp_control_points(
-    text: str, *, flag_name: str
-) -> list[tuple[float, float]]:
-    """Parse comma-separated ``sim_time_us:playback_rate_us_per_s`` points.
-
-    Shared by capture and render; ``flag_name`` selects error-message wording.
-    """
-    points: list[tuple[float, float]] = []
-    for part in text.split(","):
-        part = part.strip()
-        if not part:
-            continue
-        pieces = part.split(":")
-        if len(pieces) != 2:
-            raise SystemExit(
-                f"{flag_name} entries must be 'time_us:rate_us_per_s', got: {part!r}"
-            )
-        t_us, rate = float(pieces[0]), float(pieces[1])
-        if not (math.isfinite(t_us) and math.isfinite(rate)) or rate <= 0.0:
-            raise SystemExit(
-                f"{flag_name} rates must be finite and positive, got: {part!r}"
-            )
-        points.append((t_us, rate))
-    if not points:
-        raise SystemExit(
-            f"{flag_name} must contain at least one 'time_us:rate_us_per_s' point"
-        )
-    times = [point[0] for point in points]
-    if times != sorted(times):
-        raise SystemExit(f"{flag_name} control-point times must be ascending")
-    return points
-
-
-def warp_rate_us_per_s_at(
-    t_us: float, points: list[tuple[float, float]]
-) -> float:
-    """Piecewise-linear playback rate at ``t_us``, clamped outside the points."""
-    if t_us <= points[0][0]:
-        return points[0][1]
-    for (t0, r0), (t1, r1) in zip(points, points[1:], strict=False):
-        if t_us <= t1:
-            if t1 <= t0:
-                return r1
-            return r0 + (r1 - r0) * (t_us - t0) / (t1 - t0)
-    return points[-1][1]
 
 
 def decode_v4_frame(blob: bytes, *, expected_bytes: int) -> bytes:

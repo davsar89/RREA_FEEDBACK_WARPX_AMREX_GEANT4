@@ -307,19 +307,13 @@ private:
     // states.  Re-prime rho^n from an actual WarpX deposit after it occurs,
     // before the newly injected particles move.
     bool m_maxwell_continuity_reprime_required = true;
-    bool m_debug_disable_transport = false;
     bool m_debug_disable_checkpoint = false;
     bool m_debug_actual_continuity_fixture = false;
     bool m_actual_continuity_fixture_injected = false;
     int m_actual_continuity_fixture_steps_completed = 0;
-    amrex::Real m_profile_active_z_min_m = std::numeric_limits<amrex::Real>::quiet_NaN();
-    amrex::Real m_profile_active_z_max_m = std::numeric_limits<amrex::Real>::quiet_NaN();
     amrex::Real m_low_energy_cutoff_eV =
         std::numeric_limits<amrex::Real>::quiet_NaN();
     int m_diag_interval = 0;
-    // Mesh diagnostics are inode-heavy: -1 follows diag_interval, 0 disables
-    // them while retaining reduced CSV output, and N > 0 sets their cadence.
-    int m_mesh_diag_interval = 0;
     bool m_video_diag_enable = false;
     amrex::Real m_electron_creation_bin_m = 0;
     rrea::ElectronCreationMap m_electron_creation;
@@ -393,7 +387,6 @@ private:
     // See TransportOmpThreads().
     int m_transport_omp_threads = 0;
     amrex::Real m_transport_density_ratio = amrex::Real(1.0);
-    mutable rrea::GpuVector<amrex::Real> m_kinetic_plane_z;
     bool m_transport_density_profile_enabled = false;
     amrex::Real m_profile_altitude_msl_at_z0_m = amrex::Real(0.0);
     std::string m_initial_field_mode = "constant";

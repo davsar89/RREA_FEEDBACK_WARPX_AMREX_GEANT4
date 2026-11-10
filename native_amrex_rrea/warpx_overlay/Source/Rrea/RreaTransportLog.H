@@ -79,7 +79,6 @@ struct BasicTransportSideEffects {
     using OpKind = RreaLedgerOpKind;
     using Op = RreaLedgerEntry;
 
-    rrea::KineticResource allocation{};
     Sequence<Group> groups;
     std::uint64_t parent_key = 0;
     RreaSecondarySpecies parent_species = RreaSecondarySpecies::Electron;
@@ -108,18 +107,9 @@ struct BasicTransportSideEffects {
     // order; the step log folds into the coupling ledger once, at replay.
     rrea::RreaEventLedger tally;
 
-    RREA_HOST_DEVICE void BindGroup(Group& g) {
-        g.particles.bind(allocation);
-        g.material_sources.bind(allocation);
-        g.ledger_entries.bind(allocation);
-    }
     RREA_HOST_DEVICE explicit BasicTransportSideEffects(
-        amrex::Real low_energy_cutoff_eV = amrex::Real(0.0),
-        rrea::KineticResource resource = {})
-        : allocation(resource), groups(resource),
-          cd_electron_plane_crossings(resource)
+        amrex::Real low_energy_cutoff_eV = amrex::Real(0.0))
     {
-        BindGroup(current_group);
         tally.low_energy_cutoff_eV = low_energy_cutoff_eV;
     }
 
@@ -153,7 +143,6 @@ struct BasicTransportSideEffects {
         }
         continuous_group_index = std::numeric_limits<std::size_t>::max();
         current_group = Group{};
-        BindGroup(current_group);
         current_group.parent_key = parent_key;
         current_group.parent_species = parent_species;
         current_group.process = process;
@@ -171,7 +160,6 @@ struct BasicTransportSideEffects {
         }
         groups.push_back(std::move(current_group));
         current_group = Group{};
-        BindGroup(current_group);
         group_open = false;
     }
 
@@ -236,18 +224,6 @@ struct BasicTransportSideEffects {
             += macro_weight * energy_per_particle_eV;
     }
 
-    RREA_HOST_DEVICE void AddEscapedConservationCharge(
-        amrex::Real macro_weight,
-        amrex::Real signed_charge_e_per_particle)
-    {
-        if (!group_open) {
-            rrea::KineticFail(
-                "RREA escaped conservation charge requires an open interaction group");
-        }
-        current_group.conservation.escaped_charge_e
-            += macro_weight * signed_charge_e_per_particle;
-    }
-
     RREA_HOST_DEVICE void SetChargedEscapeConservationClosure(
         amrex::Real parent_weight,
         amrex::Real parent_kinetic_energy_eV)
@@ -261,13 +237,12 @@ struct BasicTransportSideEffects {
         // The boundary flux carries the complete charged-particle energy.
         // Parent kinetic energy is recorded separately from rest mass in the
         // closure input, so add rest mass exactly once to the escaped output.
-        AddEscapedConservationEnergy(
-            parent_weight,
-            parent_kinetic_energy_eV
-                + RreaSpeciesRestEnergyEv(current_group.parent_species));
-        AddEscapedConservationCharge(
-            parent_weight,
-            RreaSpeciesChargeE(current_group.parent_species));
+        auto& closure = current_group.conservation;
+        closure.escaped_energy_eV += parent_weight
+            * (parent_kinetic_energy_eV
+               + RreaSpeciesRestEnergyEv(current_group.parent_species));
+        closure.escaped_charge_e += parent_weight
+            * RreaSpeciesChargeE(current_group.parent_species);
         SetInteractionConservationClosure(
             parent_weight,
             parent_kinetic_energy_eV,
@@ -335,7 +310,6 @@ struct BasicTransportSideEffects {
             }
         }
         groups.emplace_back();
-        BindGroup(groups.back());
         auto& group = groups.back();
         group.parent_key = parent_key;
         group.parent_species = parent_species;

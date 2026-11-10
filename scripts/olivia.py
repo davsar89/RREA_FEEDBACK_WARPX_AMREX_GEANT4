@@ -96,6 +96,16 @@ def text(args: list[str], *, stdin: bytes | None = None) -> str:
     return ssh(args, stdin=stdin).stdout.decode("utf-8", "replace").strip()
 
 
+def remote_files(paths: list[str]) -> set[str]:
+    """Which remote paths are regular files, in one round trip.
+
+    A transport failure raises (text checks the exit code); only a file that
+    is really absent reads as absent.
+    """
+    script = 'for f; do [ -f "$f" ] && printf "%s\\n" "$f"; done; exit 0'
+    return set(text(["bash", "-c", script, "_", *paths]).splitlines())
+
+
 def socket_is_live() -> bool:
     return ssh(["true"], check=False).returncode == 0
 
@@ -247,30 +257,17 @@ def cmd_pull_capture(args: argparse.Namespace) -> None:
         return
     for capture in args.captures:
         # Accept the two explicit capture layouts; never guess beyond them.
-        remote_dir = None
-        for candidate in (f"{BASE}/runs/{capture}/capture",
-                          f"{BASE}/runs/{capture}"):
-            probe = ssh(["test", "-f", f"{candidate}/rrea_reduced.csv"],
-                        check=False)
-            if probe.returncode == 0:
-                remote_dir = candidate
-                break
+        layouts = (f"{BASE}/runs/{capture}/capture", f"{BASE}/runs/{capture}")
+        found = remote_files([f"{d}/{name}" for d in layouts for name in
+                              ("rrea_reduced.csv", *CAPTURE_OPTIONAL_FILES)])
+        remote_dir = next(
+            (d for d in layouts if f"{d}/rrea_reduced.csv" in found), None)
         if remote_dir is None:
             raise SystemExit(
                 f"no rrea_reduced.csv under {BASE}/runs/{capture} (or its "
                 f"capture/ subdirectory); check the name with --list")
-        # `test -f` returns 1 for absent; other nonzero codes are transport
-        # failures and must not be treated as missing optional files.
-        present = []
-        for name in CAPTURE_OPTIONAL_FILES:
-            probe = ssh(["test", "-f", f"{remote_dir}/{name}"], check=False)
-            if probe.returncode == 0:
-                present.append(name)
-            elif probe.returncode != 1:
-                raise SystemExit(
-                    f"{capture}: probing {name} failed with ssh exit "
-                    f"{probe.returncode} (not a missing file); refusing to "
-                    "pull a capture whose side-cars are unknown")
+        present = [name for name in CAPTURE_OPTIONAL_FILES
+                   if f"{remote_dir}/{name}" in found]
         for name in CAPTURE_OPTIONAL_FILES:
             if name not in present:
                 print(f"{capture}: no {name} (not fetched)")
@@ -324,12 +321,11 @@ def _newest_complete_checkpoint(remote_dir: str, name: str) -> str:
             (p for p in listing.splitlines() if _step(p) >= 0), key=_step, reverse=True)
     else:
         candidates = [f"{root}/{name}" for root in roots]
+    # COMPLETE is written last, so its presence is the only safe signal that
+    # the directory is not still being filled in.
+    complete = remote_files([f"{c}/rrea_checkpoint/COMPLETE" for c in candidates])
     for candidate in candidates:
-        # COMPLETE is written last, so its presence is the only safe signal
-        # that the directory is not still being filled in.
-        if ssh(["test", "-f",
-                f"{candidate}/rrea_checkpoint/COMPLETE"],
-               check=False).returncode == 0:
+        if f"{candidate}/rrea_checkpoint/COMPLETE" in complete:
             return candidate
     raise SystemExit(f"no COMPLETE chk* under {remote_dir}")
 
@@ -351,8 +347,9 @@ def _restart_plan(exists, chk: tuple[str, str],
                   ) -> list[tuple[str, str]]:
     """The artifact set the driver refuses to restart without, either direction.
 
-    `exists` tests one capture-relative file on the source side: ssh one way,
-    Path.is_file the other.  Optional files are reported, not demanded.
+    `exists` tests one capture-relative file on the source side: one batched
+    remote probe one way, Path.is_file the other.  Optional files are
+    reported, not demanded.
     """
     missing = [f for f in RESTART_REQUIRED_FILES if not exists(f)]
     if missing:
@@ -402,13 +399,11 @@ def cmd_pull_restart(args: argparse.Namespace) -> None:
     laptop -- and the engine treats a rank-count change as a restart-epoch
     deviation, so the printed resume line carries --restart-epoch-break.
     """
-    for candidate in (f"{BASE}/runs/{args.run}/capture",
-                      f"{BASE}/runs/{args.run}"):
-        if ssh(["test", "-f", f"{candidate}/command.json"],
-               check=False).returncode == 0:
-            capture_dir = candidate
-            break
-    else:
+    layouts = (f"{BASE}/runs/{args.run}/capture", f"{BASE}/runs/{args.run}")
+    found = remote_files([f"{d}/{f}" for d in layouts
+                          for f in (*RESTART_REQUIRED_FILES, *RESTART_OPTIONAL_FILES)])
+    capture_dir = next((d for d in layouts if f"{d}/command.json" in found), None)
+    if capture_dir is None:
         raise SystemExit(
             f"no capture/command.json under {BASE}/runs/{args.run}; "
             "a capture that never recorded its command cannot be restarted")
@@ -426,8 +421,7 @@ def cmd_pull_restart(args: argparse.Namespace) -> None:
             default=-1),
         chosen, dest)
     plan = _restart_plan(
-        lambda f: ssh(["test", "-f", f"{capture_dir}/{f}"],
-                      check=False).returncode == 0,
+        lambda f: f"{capture_dir}/{f}" in found,
         (f"{chk_root}/{name}/", f"{dest}/{name}/"),
         capture_dir, f"{dest}/capture", args.run)
     for source, target in plan:

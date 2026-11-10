@@ -26,7 +26,6 @@
 #include "RreaRng.H"
 #include "RreaTransportLog.H"
 
-#include "rrea/RreaDebugOptions.H"
 #include "rrea/RreaInteractionPhysics.H"
 
 
@@ -63,8 +62,7 @@ namespace rrea::warpx {
     amrex::Real hard_secondary_threshold_eV,
     amrex::Real photon_cutoff_eV,
     int channel,
-    amrex::Real energy_eV,
-    bool hard_moller_discrete_enabled = true)
+    amrex::Real energy_eV)
 {
     auto rate = [&](bool open, rrea::RreaTable table) {
         return open ? RreaFrozenStpRate(tables.Require(table).Interpolate(energy_eV))
@@ -86,8 +84,7 @@ namespace rrea::warpx {
     }
     switch (channel) {
     case 0:
-        return rate(hard_moller_discrete_enabled
-                        && RreaHardMollerChannelOpen(energy_eV, hard_secondary_threshold_eV),
+        return rate(RreaHardMollerChannelOpen(energy_eV, hard_secondary_threshold_eV),
                     rrea::RreaTable::ElectronHardMollerInverseLength);
     case 1:
         return rate(energy_eV > photon_cutoff_eV,
@@ -107,16 +104,72 @@ namespace rrea::warpx {
     bool is_positron,
     amrex::Real hard_secondary_threshold_eV,
     amrex::Real photon_cutoff_eV,
-    amrex::Real frozen_energy_eV,
-    bool hard_moller_discrete_enabled = true)
+    amrex::Real frozen_energy_eV)
 {
     std::array<amrex::Real, 3> rates{};
     for (int channel = 0; channel < 3; ++channel) {
         rates[static_cast<std::size_t>(channel)] = RreaChargedChannelStpRate(
             tables, is_positron, hard_secondary_threshold_eV, photon_cutoff_eV,
-            channel, frozen_energy_eV, hard_moller_discrete_enabled);
+            channel, frozen_energy_eV);
     }
     return rates;
+}
+
+// The two-body tail Moller and Bhabha share: opposite-azimuth lab directions
+// from RreaSampleMollerLabDirections, the parent's energy and direction
+// update, and one group holding the tracked knock-on electron.  Only the
+// material source differs (see the two callers).
+template <class Effects>
+RREA_HOST_DEVICE inline void RreaCommitKnockOnFinalState(
+    Effects& fx,
+    bool positron,
+    amrex::Real azimuth_u,
+    RreaInteractionSite const& site,
+    amrex::Real particle_weight,
+    amrex::Real secondary_energy_eV,
+    amrex::Real& kinetic_energy_eV,
+    amrex::Real& dir_x,
+    amrex::Real& dir_y,
+    amrex::Real& dir_z)
+{
+    amrex::Real const primary_before_eV = kinetic_energy_eV;
+    amrex::Real parent_dir_x = dir_x;
+    amrex::Real parent_dir_y = dir_y;
+    amrex::Real parent_dir_z = dir_z;
+    amrex::Real secondary_dir_x = dir_x;
+    amrex::Real secondary_dir_y = dir_y;
+    amrex::Real secondary_dir_z = dir_z;
+    RreaSampleMollerLabDirections(
+        dir_x, dir_y, dir_z,
+        primary_before_eV,
+        secondary_energy_eV,
+        azimuth_u,
+        parent_dir_x, parent_dir_y, parent_dir_z,
+        secondary_dir_x, secondary_dir_y, secondary_dir_z);
+    kinetic_energy_eV = rrea::kinetic::max(
+        amrex::Real(0.0), primary_before_eV - secondary_energy_eV);
+    dir_x = parent_dir_x;
+    dir_y = parent_dir_y;
+    dir_z = parent_dir_z;
+    fx.BeginGroup(positron ? RreaSecondaryProcess::HardBhabha
+                           : RreaSecondaryProcess::HardMoller);
+    fx.AddSecondary(RreaSecondarySpecies::Electron, Spawn{
+        site.x_m, site.y_m, site.z_m,
+        secondary_dir_x, secondary_dir_y, secondary_dir_z,
+        particle_weight, secondary_energy_eV, site.elapsed_step_fraction});
+    if (positron) {
+        fx.AccumulatePositiveIonSourceOnly(site.r_m, site.z_m, particle_weight);
+        fx.tally.RecordPositronBhabhaEvent(particle_weight);
+    } else {
+        fx.AccumulateIonizationEvent(
+            site.r_m, site.z_m, particle_weight, secondary_energy_eV);
+        fx.tally.RecordHardMollerEvent(particle_weight);
+    }
+    fx.tally.RecordTransportIonization(
+        particle_weight, secondary_energy_eV, false, true);
+    fx.SetInteractionConservationClosure(
+        particle_weight, primary_before_eV, kinetic_energy_eV);
+    fx.EndGroup();
 }
 
 // Moller e-e- hard knock-on: the delta-ray branch that multiplies the RREA
@@ -146,49 +199,16 @@ RREA_HOST_DEVICE inline void RreaApplyHardMollerFinalState(
     amrex::Real secondary_energy_eV = tables.SampleMollerSecondaryEnergy(
         primary_before_eV,
         RreaRng::Uniform01(rng_key(RreaRngChannel::ElectronHardMollerEnergy)));
-    auto const& sensitivity = tables.DebugOptions();
-    if (sensitivity.enable) {
-        secondary_energy_eV = secondary_threshold_eV
-            + sensitivity.hard_moller_secondary_excess_energy
-                * rrea::kinetic::max(
-                    amrex::Real(0.0),
-                    secondary_energy_eV - secondary_threshold_eV);
-    }
     secondary_energy_eV = rrea::kinetic::max(
         secondary_threshold_eV,
         rrea::kinetic::min(
             secondary_energy_eV, amrex::Real(0.5) * primary_before_eV));
-    amrex::Real parent_dir_x = dir_x;
-    amrex::Real parent_dir_y = dir_y;
-    amrex::Real parent_dir_z = dir_z;
-    amrex::Real secondary_dir_x = dir_x;
-    amrex::Real secondary_dir_y = dir_y;
-    amrex::Real secondary_dir_z = dir_z;
-    RreaSampleMollerLabDirections(
-        dir_x, dir_y, dir_z,
-        primary_before_eV,
-        secondary_energy_eV,
+    // The ionized neutral leaves an ion pair: an ionization-event source.
+    RreaCommitKnockOnFinalState(
+        fx, /*positron=*/false,
         RreaRng::Uniform01(rng_key(RreaRngChannel::ElectronHardMollerAzimuth)),
-        parent_dir_x, parent_dir_y, parent_dir_z,
-        secondary_dir_x, secondary_dir_y, secondary_dir_z);
-    kinetic_energy_eV = rrea::kinetic::max(
-        amrex::Real(0.0), primary_before_eV - secondary_energy_eV);
-    dir_x = parent_dir_x;
-    dir_y = parent_dir_y;
-    dir_z = parent_dir_z;
-    fx.BeginGroup(RreaSecondaryProcess::HardMoller);
-    fx.tally.RecordHardMollerEvent(particle_weight);
-    fx.AddSecondary(RreaSecondarySpecies::Electron, Spawn{
-        site.x_m, site.y_m, site.z_m,
-        secondary_dir_x, secondary_dir_y, secondary_dir_z,
-        particle_weight, secondary_energy_eV, site.elapsed_step_fraction});
-    fx.AccumulateIonizationEvent(
-        site.r_m, site.z_m, particle_weight, secondary_energy_eV);
-    fx.tally.RecordTransportIonization(
-        particle_weight, secondary_energy_eV, false, true);
-    fx.SetInteractionConservationClosure(
-        particle_weight, primary_before_eV, kinetic_energy_eV);
-    fx.EndGroup();
+        site, particle_weight, secondary_energy_eV,
+        kinetic_energy_eV, dir_x, dir_y, dir_z);
 }
 
 // Bhabha e+e- hard knock-on of a bound atomic electron.  Bhabha (1936)
@@ -227,36 +247,11 @@ RREA_HOST_DEVICE inline void RreaApplyBhabhaFinalState(
             && secondary_energy_eV < secondary_threshold_eV)) {
         return;
     }
-    amrex::Real parent_dir_x = dir_x;
-    amrex::Real parent_dir_y = dir_y;
-    amrex::Real parent_dir_z = dir_z;
-    amrex::Real secondary_dir_x = dir_x;
-    amrex::Real secondary_dir_y = dir_y;
-    amrex::Real secondary_dir_z = dir_z;
-    RreaSampleMollerLabDirections(
-        dir_x, dir_y, dir_z,
-        primary_before_eV,
-        secondary_energy_eV,
+    RreaCommitKnockOnFinalState(
+        fx, /*positron=*/true,
         RreaRng::Uniform01(rng_key(RreaRngChannel::PositronBhabhaAzimuth)),
-        parent_dir_x, parent_dir_y, parent_dir_z,
-        secondary_dir_x, secondary_dir_y, secondary_dir_z);
-    kinetic_energy_eV = rrea::kinetic::max(
-        amrex::Real(0.0), primary_before_eV - secondary_energy_eV);
-    dir_x = parent_dir_x;
-    dir_y = parent_dir_y;
-    dir_z = parent_dir_z;
-    fx.BeginGroup(RreaSecondaryProcess::HardBhabha);
-    fx.AddSecondary(RreaSecondarySpecies::Electron, Spawn{
-        site.x_m, site.y_m, site.z_m,
-        secondary_dir_x, secondary_dir_y, secondary_dir_z,
-        particle_weight, secondary_energy_eV, site.elapsed_step_fraction});
-    fx.AccumulatePositiveIonSourceOnly(site.r_m, site.z_m, particle_weight);
-    fx.tally.RecordTransportIonization(
-        particle_weight, secondary_energy_eV, false, true);
-    fx.tally.RecordPositronBhabhaEvent(particle_weight);
-    fx.SetInteractionConservationClosure(
-        particle_weight, primary_before_eV, kinetic_energy_eV);
-    fx.EndGroup();
+        site, particle_weight, secondary_energy_eV,
+        kinetic_energy_eV, dir_x, dir_y, dir_z);
 }
 
 // The tracked brems CDFs interpolate their group tips exactly to the primary

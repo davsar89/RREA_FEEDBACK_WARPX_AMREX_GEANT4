@@ -86,7 +86,6 @@ add_library(rrea_amrex_field_solver STATIC
     src/RreaEventAccumulator.cpp
     src/RreaFieldInitializer.cpp
     src/RreaAmrexAdvance.cpp
-    src/RreaDebugOptions.cpp
     src/RreaInteractionTables.cpp
     src/RreaSeedSchedule.cpp
     src/LowEnergyFluidState.cpp
@@ -183,48 +182,34 @@ if(RREA_AMREX_BUILD_TESTS)
         src/LowEnergyFluidFaceTransportSmoke.cpp)
     rrea_add_smoke(rrea_segment_deposition_smoke src/RreaSegmentDepositionSmoke.cpp)
     rrea_add_smoke(rrea_gpu_primitives_smoke src/RreaGpuPrimitivesSmoke.cpp)
-    rrea_add_smoke(rrea_kinetic_storage_smoke src/RreaKineticStorageSmoke.cpp)
     rrea_add_smoke(rrea_kinetic_engine_smoke src/RreaKineticEngineSmoke.cpp)
-    rrea_add_smoke(rrea_population_gpu_smoke src/RreaPopulationGpuSmoke.cpp)
     rrea_add_smoke(rrea_maxwell_tm_rz_smoke src/RreaMaxwellTMRZSmoke.cpp)
     rrea_add_smoke(rrea_amrex_advance_smoke src/RreaAmrexAdvanceSmoke.cpp)
     rrea_add_smoke(rrea_scattering_sampler_smoke src/RreaScatteringSamplerSmoke.cpp)
     rrea_add_smoke(rrea_event_accumulator_smoke src/RreaEventAccumulatorSmoke.cpp)
     rrea_add_smoke(rrea_reduced_observables_smoke src/RreaReducedObservablesSmoke.cpp)
 
+    # Smokes whose decomposition and off-rank routing paths need several ranks.
     if(AMReX_MPI AND MPIEXEC_EXECUTABLE)
-        add_test(
-            NAME rrea_low_energy_face_transport_mpi4
-            COMMAND
-                ${MPIEXEC_EXECUTABLE} --map-by :OVERSUBSCRIBE
-                ${MPIEXEC_NUMPROC_FLAG} 4
-                ${MPIEXEC_PREFLAGS}
-                $<TARGET_FILE:rrea_low_energy_face_transport_smoke>
-                ${MPIEXEC_POSTFLAGS}
-        )
-        set_tests_properties(
-            rrea_low_energy_face_transport_mpi4
-            PROPERTIES
-                ENVIRONMENT "OMP_NUM_THREADS=1"
-                PROCESSORS 4
-                TIMEOUT 120
-        )
-        add_test(
-            NAME rrea_amrex_advance_mpi4
-            COMMAND
-                ${MPIEXEC_EXECUTABLE} --map-by :OVERSUBSCRIBE
-                ${MPIEXEC_NUMPROC_FLAG} 4
-                ${MPIEXEC_PREFLAGS}
-                $<TARGET_FILE:rrea_amrex_advance_smoke>
-                ${MPIEXEC_POSTFLAGS}
-        )
-        set_tests_properties(
-            rrea_amrex_advance_mpi4
-            PROPERTIES
-                ENVIRONMENT "OMP_NUM_THREADS=1"
-                PROCESSORS 4
-                TIMEOUT 120
-        )
+        foreach(name IN ITEMS
+                rrea_low_energy_face_transport rrea_amrex_advance rrea_event_accumulator)
+            add_test(
+                NAME ${name}_mpi4
+                COMMAND
+                    ${MPIEXEC_EXECUTABLE} --map-by :OVERSUBSCRIBE
+                    ${MPIEXEC_NUMPROC_FLAG} 4
+                    ${MPIEXEC_PREFLAGS}
+                    $<TARGET_FILE:${name}_smoke>
+                    ${MPIEXEC_POSTFLAGS}
+            )
+            set_tests_properties(
+                ${name}_mpi4
+                PROPERTIES
+                    ENVIRONMENT "OMP_NUM_THREADS=1"
+                    PROCESSORS 4
+                    TIMEOUT 120
+            )
+        endforeach()
     endif()
 
     # Standalone header-only primitives (no AMReX link), so their pins run

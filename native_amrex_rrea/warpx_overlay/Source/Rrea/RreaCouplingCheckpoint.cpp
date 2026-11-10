@@ -17,7 +17,6 @@
 #include <ablastr/fields/MultiFabRegister.H>
 
 #include <AMReX_ParallelDescriptor.H>
-#include <AMReX_ParmParse.H>
 #include <AMReX_Print.H>
 #include <AMReX_Utility.H>
 #include <AMReX_VisMF.H>
@@ -47,7 +46,7 @@ int constexpr checkpoint_state_version = 3;
 
 int constexpr checkpoint_em_pic_integrator_version = 3;
 
-int constexpr checkpoint_rank_state_version = 9;
+int constexpr checkpoint_rank_state_version = 10;
 
 char constexpr checkpoint_field_handoff_version[] =
     "synchronized_order1_event_deposition_v2";
@@ -98,8 +97,6 @@ void RreaWarpXCoupling::VisitRankIntegerState(Visit&& visit) const
 #define RREA_VISIT_LEDGER_SUM(f) visit(m_ledger.f, Fold::Sum);
     RREA_LEDGER_COUNTS(RREA_VISIT_LEDGER_SUM)
     visit(m_ledger.max_transport_subcycles, Fold::Max);
-    visit(m_events ? m_events->OffrankGhostDepositCount() : 0, Fold::Sum);
-    visit(m_events ? m_events->OffrankClampCount() : 0, Fold::Sum);
     // The frame counter bumps in a collective path, in lockstep everywhere.
     visit(m_video_frame_write_count, Fold::Replicated);
     visit(static_cast<std::uint64_t>(m_next_video_frame), Fold::Replicated);
@@ -245,8 +242,6 @@ void RreaWarpXCoupling::RestoreRankState(
     RREA_LEDGER_COUNTS(RREA_RESTORE_LEDGER_COUNT)
 #undef RREA_RESTORE_LEDGER_COUNT
     m_ledger.max_transport_subcycles = next_i();
-    std::uint64_t const offrank_ghost = next_i();
-    std::uint64_t const offrank_clamp = next_i();
     m_video_frame_write_count = next_i();
     m_next_video_frame = static_cast<std::size_t>(next_i());
     m_resample_killed_count = next_i();
@@ -284,9 +279,6 @@ void RreaWarpXCoupling::RestoreRankState(
     }
     if (i != integers.size()) {
         amrex::Abort("RREA checkpoint integer registry size mismatch");
-    }
-    if (m_events) {
-        m_events->RestoreOffrankDepositCounts(offrank_ghost, offrank_clamp);
     }
 
     std::size_t r = 0;

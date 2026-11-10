@@ -10,7 +10,6 @@
 #include <AMReX_GpuLaunch.H>
 #include <AMReX_Reduce.H>
 #include <AMReX_ParallelDescriptor.H>
-#include <AMReX_ParmParse.H>
 
 #include <algorithm>
 #include <cmath>
@@ -404,120 +403,27 @@ void RreaAmrexAdvance::EvaluateClosureFields(
     // Collective gate: every rank reaches this reduction in lockstep (the
     // evaluation points are structural, not data-dependent), so an
     // above-range or invalid state aborts globally before any commit.
-    double extrema[2] = {-local.min_en_td, local.max_en_td};
-    amrex::ParallelDescriptor::ReduceRealMax(extrema, 2);
-    amrex::Long counts[3] = {
-        static_cast<amrex::Long>(local.held_below_cells),
+    double max_en_td = local.max_en_td;
+    amrex::ParallelDescriptor::ReduceRealMax(max_en_td);
+    amrex::Long counts[2] = {
         static_cast<amrex::Long>(local.above_range_cells),
         static_cast<amrex::Long>(local.invalid_cells)};
-    amrex::ParallelDescriptor::ReduceLongSum(counts, 3);
-    double active_weights[6] = {
-        local.electron_count,
-        local.held_below_electron_count,
-        local.electron_source_rate_per_s,
-        local.held_below_electron_source_rate_per_s,
-        local.electron_conductivity_proxy_m2_per_v_s,
-        local.held_below_electron_conductivity_proxy_m2_per_v_s};
-    amrex::ParallelDescriptor::ReduceRealSum(active_weights, 6);
-    double active_maxima[6] = {
-        local.max_electron_density_m3,
-        local.max_held_below_electron_density_m3,
-        local.max_electron_source_rate_m3_s,
-        local.max_held_below_electron_source_rate_m3_s,
-        local.max_electron_conductivity_proxy_per_m_v_s,
-        local.max_held_below_electron_conductivity_proxy_per_m_v_s};
-    amrex::ParallelDescriptor::ReduceRealMax(active_maxima, 6);
-    double const min_en_td = -extrema[0];
-    double const max_en_td = extrema[1];
-    int above_location[2] = {-1, -1};
-    double above_details[4] = {max_en_td, 0.0, 0.0, 0.0};
-    if (counts[1] > 0) {
-        int owner = local.max_above_range_en_td == max_en_td
-            ? amrex::ParallelDescriptor::MyProc()
-            : std::numeric_limits<int>::max();
-        amrex::ParallelDescriptor::ReduceIntMin(owner);
-        if (amrex::ParallelDescriptor::MyProc() == owner) {
-            above_location[0] = local.max_above_range_i;
-            above_location[1] = local.max_above_range_j;
-            above_details[1] = local.max_above_range_electron_density_m3;
-            above_details[2] = local.max_above_range_source_rate_m3_s;
-            above_details[3] =
-                local.max_above_range_conductivity_proxy_per_m_v_s;
-        }
-        amrex::ParallelDescriptor::Bcast(above_location, 2, owner);
-        amrex::ParallelDescriptor::Bcast(above_details, 4, owner);
-    }
-    if (counts[1] > 0 || counts[2] > 0) {
+    amrex::ParallelDescriptor::ReduceLongSum(counts, 2);
+    if (counts[0] > 0 || counts[1] > 0) {
         std::ostringstream message;
         message << std::scientific << std::setprecision(17)
                 << "electron closure range violation at " << stage
-                << ": above_range_cells=" << counts[1]
-                << ", invalid_cells=" << counts[2]
-                << ", realized_min_en_td=" << min_en_td
+                << ": above_range_cells=" << counts[0]
+                << ", invalid_cells=" << counts[1]
                 << ", realized_max_en_td=" << max_en_td
                 << ", valid=[" << config.electron_closure->MinEnTd()
                 << ", " << config.electron_closure->MaxEnTd() << "] Td";
-        if (counts[1] > 0) {
-            message << ", max_above_cell=(" << above_location[0] << ","
-                    << above_location[1] << ")"
-                    << ", max_above_electron_density_m3=" << above_details[1]
-                    << ", max_above_source_rate_m3_s=" << above_details[2]
-                    << ", max_above_electron_conductivity_S_per_m="
-                    << qe * above_details[3];
-        }
         throw std::runtime_error(message.str());
     }
-    auto const held_fraction = [](double held, double total) {
-        return total > 0.0 ? held / total : 0.0;
-    };
-    double const electron_integral_fraction =
-        held_fraction(active_weights[1], active_weights[0]);
-    double const source_integral_fraction =
-        held_fraction(active_weights[3], active_weights[2]);
-    double const conductivity_integral_fraction =
-        held_fraction(active_weights[5], active_weights[4]);
-    double const electron_peak_fraction =
-        held_fraction(active_maxima[1], active_maxima[0]);
-    double const source_peak_fraction =
-        held_fraction(active_maxima[3], active_maxima[2]);
-    double const conductivity_peak_fraction =
-        held_fraction(active_maxima[5], active_maxima[4]);
-    double const electron_fraction = std::max(
-        electron_integral_fraction, electron_peak_fraction);
-    double const source_fraction = std::max(
-        source_integral_fraction, source_peak_fraction);
-    double const conductivity_fraction = build_mobility
-        ? std::max(conductivity_integral_fraction, conductivity_peak_fraction)
-        : 0.0;
-    if (!std::isfinite(electron_fraction)
-        || !std::isfinite(source_fraction)
-        || !std::isfinite(conductivity_fraction)) {
-        throw std::runtime_error(
-            "electron closure active below-range fractions are non-finite");
-    }
-    // Below the positive proxy node the v3 table holds its physical E/N=0
-    // asymptote; retain the fractions as diagnostics, not validity warnings.
-    if (m_last_diagnostics.closure_evaluated) {
-        m_last_diagnostics.closure_min_en_td =
-            std::min(m_last_diagnostics.closure_min_en_td, min_en_td);
-        m_last_diagnostics.closure_max_en_td =
-            std::max(m_last_diagnostics.closure_max_en_td, max_en_td);
-    } else {
-        m_last_diagnostics.closure_min_en_td = min_en_td;
-        m_last_diagnostics.closure_max_en_td = max_en_td;
-        m_last_diagnostics.closure_evaluated = true;
-    }
-    m_last_diagnostics.closure_held_below_cells =
-        static_cast<long>(counts[0]);
-    m_last_diagnostics.closure_max_held_below_electron_fraction = std::max(
-        m_last_diagnostics.closure_max_held_below_electron_fraction,
-        electron_fraction);
-    m_last_diagnostics.closure_max_held_below_source_fraction = std::max(
-        m_last_diagnostics.closure_max_held_below_source_fraction,
-        source_fraction);
-    m_last_diagnostics.closure_max_held_below_conductivity_fraction = std::max(
-        m_last_diagnostics.closure_max_held_below_conductivity_fraction,
-        conductivity_fraction);
+    m_last_diagnostics.closure_max_en_td = m_last_diagnostics.closure_evaluated
+        ? std::max(m_last_diagnostics.closure_max_en_td, max_en_td)
+        : max_en_td;
+    m_last_diagnostics.closure_evaluated = true;
 }
 
 void RreaAmrexAdvance::BindKineticCurrent(
@@ -615,12 +521,7 @@ void RreaAmrexAdvance::AdvanceOneStep(
 
     m_last_diagnostics.max_normalized_reaction_charge_residual = 0.0;
     m_last_diagnostics.closure_evaluated = false;
-    m_last_diagnostics.closure_min_en_td = 0.0;
     m_last_diagnostics.closure_max_en_td = 0.0;
-    m_last_diagnostics.closure_held_below_cells = 0;
-    m_last_diagnostics.closure_max_held_below_electron_fraction = 0.0;
-    m_last_diagnostics.closure_max_held_below_source_fraction = 0.0;
-    m_last_diagnostics.closure_max_held_below_conductivity_fraction = 0.0;
     m_last_diagnostics.maxwell_charge_continuity_max_relative = 0.0;
     m_last_diagnostics.maxwell_charge_continuity_max_abs_e_per_cell = 0.0;
     m_last_diagnostics.maxwell_max_dt_sigma_face_over_eps0 = 0.0;

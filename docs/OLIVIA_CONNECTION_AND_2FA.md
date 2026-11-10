@@ -66,8 +66,10 @@ known_hosts           out-of-band-verified server key
 
 Use mode `0700` for the directory and `0600` for the files; the helpers read
 only these paths (or an explicit `OLIVIA_*_FILE`/`OLIVIA_KNOWN_HOSTS`
-override). Windows drvfs mode bits are not an access-control boundary, so none
-lives in the checkout.
+override). Windows drvfs mode bits are not an access-control boundary, so no
+credential file belongs in the checkout folder. `.gitignore` lists the old
+names (`olivia.env`, `QR_olivia_ssh.jpg`, `OLIVIA_SECRETS.enc`,
+`REMOTE_OLIVIA.md`) only as a backstop against committing a stray copy.
 
 ## Authentication components (what the scripts do)
 

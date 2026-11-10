@@ -35,7 +35,7 @@ namespace rrea {
 // working type explicitly so rank tolerances use the ACTUAL arithmetic, not
 // the host long-double epsilon accidentally folded into a device constant.
 // Stored weights and the final deposited-moment guard remain binary64.
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__) || defined(RREA_CIC_TEST_BINARY64) || defined(RREA_KINETIC_TEST_BINARY64)
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 using RreaCicWide=double;
 #else
 using RreaCicWide=long double;
@@ -433,7 +433,7 @@ struct BasicGlobalCicPlan {
     }
 };
 using RreaGlobalCicPlan=BasicGlobalCicPlan<std::vector>;
-using RreaDeviceGlobalCicPlan=BasicGlobalCicPlan<rrea::KineticVector>;
+using RreaKineticGlobalCicPlan=BasicGlobalCicPlan<rrea::KineticVector>;
 
 
 RREA_HOST_DEVICE inline std::uint64_t RreaGlobalCicSupportKey(
@@ -523,13 +523,13 @@ inline bool RreaRoundAndVerifyCicWeights(
 // temporaries until the StoredReal rounding and the four deposited moments
 // have been rechecked.
 template <typename StoredReal,typename UniformDraw>
-RREA_HOST_DEVICE RreaDeviceGlobalCicPlan RreaPlanGlobalCicThinning(
+RREA_HOST_DEVICE RreaKineticGlobalCicPlan RreaPlanGlobalCicThinning(
     rrea::KineticVector<RreaGlobalCicParticle> const& input,
     std::size_t target_count,
     std::uint64_t stream_key,
     UniformDraw&& draw) noexcept
 {
-    RreaDeviceGlobalCicPlan plan;
+    RreaKineticGlobalCicPlan plan;
     for (auto const& particle : input) {
         if (!std::isfinite(particle.fraction_r)
             || !std::isfinite(particle.fraction_z)

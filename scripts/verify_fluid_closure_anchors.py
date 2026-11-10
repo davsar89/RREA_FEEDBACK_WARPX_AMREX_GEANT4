@@ -1,9 +1,9 @@
-#!/usr/bin/env python3
-"""Check the active low-energy closure against published dry-air swarm data.
+"""Published dry-air swarm data anchoring the active low-energy closure.
 
 Production reads mobility, tensor diffusion and attachment from the zero--60
-Td hybrid dry-air bundle; this checks the shipped table against cited source
-rows using unit-explicit conversions.
+Td hybrid dry-air bundle, which scripts/generate_rrea_fluid_closure_bundle.py
+builds from these rows; scripts/test_transport_physics.py checks the shipped
+table against them using unit-explicit conversions.
 
 REFERENCE values are cited measurements; DERIVED values are recomputed here.
 The primary source is J. de Urquijo, O. Gonzalez-Magana, E. Basurto and
@@ -12,20 +12,13 @@ Its dry-air flux data extend down to 3 Td.  The low-field extension uses Hegerbe
 Reid's measured dry-air drift velocities, Milloy et al.'s zero-field mobility,
 Shimamori--Hatano's thermal attachment, Morrow--Lowke's attachment fit, and
 Dutton's diffusion data.
-
-Usage:
-    python scripts/verify_fluid_closure_anchors.py
 """
 
 from __future__ import annotations
 
-import csv
 import math
-from pathlib import Path
 
 from rrea_profiled_atmosphere import N_LOSCHMIDT_M3
-
-REPO = Path(__file__).resolve().parent.parent
 
 # --------------------------------------------------------------------------
 # REFERENCE -- published, cited, taken as true.
@@ -337,107 +330,3 @@ def de_urquijo_row(en_td: float) -> tuple[float, float, float]:
         if td == en_td:
             return derived_coefficients(td, w_u, eta_u)
     raise KeyError(f"{en_td} Td is not a de Urquijo dry-air node")
-
-
-def _read_closure_rows() -> dict[float, dict[str, str]]:
-    path = (
-        REPO
-        / "rrea_fluid_closure"
-        / "dry_air_swarm_hybrid_v3"
-        / "electron_flux_mobility_attachment_diffusion.csv"
-    )
-    with path.open(newline="", encoding="ascii") as handle:
-        data = [line for line in handle if line.strip() and not line.startswith("#")]
-    return {float(row["en_td"]): row for row in csv.DictReader(data)}
-
-
-def main() -> int:
-    rows = _read_closure_rows()
-    failures: list[str] = []
-    checks = 0
-
-    def check(en_td: float, column: str, expected: float, source: str) -> None:
-        nonlocal checks
-        if en_td > CLOSURE_MAX_EN_TD:
-            return
-        checks += 1
-        row = rows.get(en_td)
-        if row is None:
-            failures.append(f"{source}: missing {en_td:g} Td row")
-            return
-        observed = float(row[column])
-        if not math.isclose(observed, expected, rel_tol=2.0e-12, abs_tol=1.0e-30):
-            failures.append(
-                f"{source}: {en_td:g} Td {column}={observed:.12g}, "
-                f"expected {expected:.12g}"
-            )
-
-    for en_td, drift_units in HEGERBERG_REID_DRY_AIR_DRIFT:
-        check(
-            en_td,
-            "flux_drift_velocity_m_per_s",
-            drift_units * 1.0e3,
-            "Hegerberg-Reid Table 1",
-        )
-
-    for en_td, drift_units in DE_URQUIJO_DRY_AIR_DRIFT:
-        check(
-            en_td,
-            "flux_drift_velocity_m_per_s",
-            drift_units * 1.0e3,
-            "de Urquijo Table 2",
-        )
-
-    for en_td, eta_units in DE_URQUIJO_DRY_AIR_ATTACHMENT:
-        check(
-            en_td,
-            "eta_over_n2_cm5",
-            eta_units * 1.0e-39,
-            "de Urquijo Table 5",
-        )
-
-    for en_td, nd_l_units in DE_URQUIJO_DRY_AIR_LONGITUDINAL_DIFFUSION:
-        check(
-            en_td,
-            "longitudinal_diffusion_ref_m2_per_s",
-            nd_l_units * 1.0e21 / LOSCHMIDT_CM3 * 1.0e-4,
-            "de Urquijo Table 3",
-        )
-
-    for en_td, dt_over_mu_v in DUTTON_DRY_AIR_TRANSVERSE_DIFFUSION_TO_MOBILITY:
-        if en_td > CLOSURE_MAX_EN_TD:
-            continue
-        row = rows.get(en_td)
-        if row is None:
-            failures.append(f"Dutton Table 2.19: missing {en_td:g} Td row")
-            continue
-        checks += 1
-        observed = (
-            float(row["transverse_diffusion_ref_m2_per_s"])
-            / float(row["reduced_flux_mobility_ref_m2_per_v_s"])
-        )
-        if not math.isclose(
-            observed, dt_over_mu_v, rel_tol=2.0e-12, abs_tol=1.0e-30
-        ):
-            failures.append(
-                f"Dutton Table 2.19: {en_td:g} Td D_T/mu={observed:.12g}, "
-                f"expected {dt_over_mu_v:.12g}"
-            )
-
-    if min(rows) != ZERO_FIELD_PROXY_TD or max(rows) != CLOSURE_MAX_EN_TD:
-        failures.append(
-            f"closure range is {min(rows):g}--{max(rows):g} Td, "
-            f"expected {ZERO_FIELD_PROXY_TD:g}--{CLOSURE_MAX_EN_TD:g} Td"
-        )
-    if float(rows[7.0]["longitudinal_diffusion_ref_m2_per_s"]) <= 0.0:
-        failures.append("excluded nonphysical 7 Td diffusion zero was retained")
-
-    if failures:
-        print("\n".join(f"FAIL {failure}" for failure in failures))
-        return 1
-    print(f"OK {checks} published dry-air anchors across {len(rows)} closure rows")
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

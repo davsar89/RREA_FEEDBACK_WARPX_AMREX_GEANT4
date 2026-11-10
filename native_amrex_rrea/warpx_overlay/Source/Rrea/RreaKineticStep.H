@@ -124,8 +124,7 @@ RREA_HOST_DEVICE inline void defer_cd_electron_plane_crossings(
     amrex::Real particle_weight,
     amrex::Real kinetic_energy_before_segment_eV,
     amrex::Real stopping_energy_eV,
-    amrex::Real segment_drag_loss_eV,
-    bool hard_moller_discrete_enabled)
+    amrex::Real segment_drag_loss_eV)
 {
     if (!coupling.CdPlaneDiagnosticsEnabled() || !(end_fraction > begin_fraction)) {
         return;
@@ -171,9 +170,7 @@ RREA_HOST_DEVICE inline void defer_cd_electron_plane_crossings(
                     field.er_v_per_m,
                     field.ez_v_per_m,
                     tables.ElectronEnsembleDrag(
-                        kinetic_energy_at_crossing_eV,
-                        density_ratio,
-                        hard_moller_discrete_enabled));
+                        kinetic_energy_at_crossing_eV, density_ratio));
             }
             effects.DeferCdElectronPlaneCrossing(
                 plane_index,
@@ -541,7 +538,6 @@ struct KineticStep {
         amrex::Real const cutoff_eV = coupling.LowEnergyCutoffEv();
         amrex::Real const hard_threshold_eV = coupling.HardMollerSecondaryThresholdEv();
         amrex::Real const photon_cutoff_eV = coupling.PhotonCutoffEv();
-        bool const hard_moller_enabled = !m_config.debug_disable_hard_moller_secondaries;
         std::uint64_t const created = h.newborn ? kRreaSegmentChannelCreated : 0U;
         RreaNormalizeDirection(h.dir_x, h.dir_y, h.dir_z);
         // Net-chord start: every terminal books its charge segment from here.
@@ -581,8 +577,7 @@ struct KineticStep {
                 std::hypot(field.er_v_per_m, field.ez_v_per_m),
                 tables.ElectronEnsembleDrag(
                     rrea::kinetic::max(K, cutoff_eV),
-                    coupling.TransportDensityRatioAtZ(z),
-                    hard_moller_enabled));
+                    coupling.TransportDensityRatioAtZ(z)));
         };
 
         std::uint64_t substeps = 1;
@@ -661,8 +656,7 @@ struct KineticStep {
                 amrex::Real const density_path = density_path_m(
                     di, dp, dp.in_domain_begin_fraction, dp.in_domain_end_fraction) / span;
                 auto const stp = RreaChargedCompetingStpRates(
-                    tables, pos, hard_threshold_eV, photon_cutoff_eV, K,
-                    hard_moller_enabled);
+                    tables, pos, hard_threshold_eV, photon_cutoff_eV, K);
                 amrex::Real const total_stp = stp[0] + stp[1] + stp[2];
                 bool violation = false;
                 substeps = selected_material_subcycles(
@@ -802,7 +796,7 @@ struct KineticStep {
                     defer_cd_electron_plane_crossings(
                         fx, coupling, tables, path, material,
                         b, plan.effective_end_fraction, w, K_before, frozen_eV,
-                        plan.drag_loss_eV, hard_moller_enabled);
+                        plan.drag_loss_eV);
                 }
                 K = plan.reaches_cutoff
                     ? cutoff_eV
@@ -836,7 +830,7 @@ struct KineticStep {
                     [&](amrex::Real frozen_eV, amrex::Real tb, amrex::Real te) {
                         auto const stp = RreaChargedCompetingStpRates(
                             tables, pos, hard_threshold_eV, photon_cutoff_eV,
-                            frozen_eV, hard_moller_enabled);
+                            frozen_eV);
                         total_stp = stp[0] + stp[1] + stp[2];
                         amrex::Real const segment_path = density_path_m(material, path, tb, te);
                         std::array<amrex::Real, 3> const taus{
@@ -885,7 +879,7 @@ struct KineticStep {
                     [&](int channel, amrex::Real energy_eV) {
                         return RreaChargedChannelStpRate(
                             tables, pos, hard_threshold_eV, photon_cutoff_eV,
-                            channel, energy_eV, hard_moller_enabled) > amrex::Real(0.0);
+                            channel, energy_eV) > amrex::Real(0.0);
                     },
                     [&](int channel, amrex::Real) {
                         RreaInteractionSite const site{ex, ey, ez, er, event_elapsed};

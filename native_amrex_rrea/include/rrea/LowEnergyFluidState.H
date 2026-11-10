@@ -128,35 +128,12 @@ struct LowEnergyFluidConfig {
 
 // Rank-local realized-E/N accounting from one closure cell-field build.
 // Callers reduce across ranks and must abort on above_range/invalid before
-// committing any state.  Integrated and peak activity measures distinguish
-// quiet cells below a table endpoint from active plasma.  The production v3
-// endpoint is the measured zero-field asymptote, so holding it is physical;
-// the fractions remain useful for tables whose endpoint is not an asymptote.
-// The conductivity proxy omits qe because it cancels in held/total ratios.
+// committing any state.  Below the table the production v3 endpoint is the
+// measured zero-field asymptote, so holding it is physical and not counted.
 struct LowEnergyClosureFieldDiagnostics {
-    double min_en_td = std::numeric_limits<double>::max();
     double max_en_td = 0.0;
-    long held_below_cells = 0;
     long above_range_cells = 0;
     long invalid_cells = 0;
-    double max_above_range_en_td = -1.0;
-    int max_above_range_i = -1;
-    int max_above_range_j = -1;
-    double max_above_range_electron_density_m3 = 0.0;
-    double max_above_range_source_rate_m3_s = 0.0;
-    double max_above_range_conductivity_proxy_per_m_v_s = 0.0;
-    double electron_count = 0.0;
-    double held_below_electron_count = 0.0;
-    double electron_source_rate_per_s = 0.0;
-    double held_below_electron_source_rate_per_s = 0.0;
-    double electron_conductivity_proxy_m2_per_v_s = 0.0;
-    double held_below_electron_conductivity_proxy_m2_per_v_s = 0.0;
-    double max_electron_density_m3 = 0.0;
-    double max_held_below_electron_density_m3 = 0.0;
-    double max_electron_source_rate_m3_s = 0.0;
-    double max_held_below_electron_source_rate_m3_s = 0.0;
-    double max_electron_conductivity_proxy_per_m_v_s = 0.0;
-    double max_held_below_electron_conductivity_proxy_per_m_v_s = 0.0;
 };
 
 // Closure evaluation from the complete cell-centered field magnitude
@@ -169,9 +146,9 @@ struct LowEnergyClosureFieldDiagnostics {
 // components (Drr, Drz, Dzz); at exactly zero field it becomes D_T I because
 // no preferred direction exists.  No mobility floor enters E/N: chi is
 // validated positive and a nonpositive/nonfinite chi or field is counted in
-// diagnostics.invalid_cells.  Optional electron-density and source fields
-// supply activity weights for the counted lower-asymptote hold; they do not
-// alter either coefficient.  Outputs need >= 1 ghost cell; valid cells are
+// diagnostics.invalid_cells, as is a nonfinite value of the optional
+// electron-density or source field; neither alters a coefficient.
+// Outputs need >= 1 ghost cell; valid cells are
 // written and FillBoundary supplies the rest, so the face-transport stencil
 // never reads fabricated out-of-domain physics.
 void BuildElectronClosureCellFields(

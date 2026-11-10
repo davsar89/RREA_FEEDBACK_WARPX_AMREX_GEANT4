@@ -103,65 +103,12 @@ void RreaForEachValidParticle(WarpXParticleContainer& species, Fn&& fn)
 #endif
 }
 
-// Named functor: nvcc extended-lambda restriction (see RreaKineticGpu.H).
-#if defined(RREA_USE_CUDA) && defined(WARPX_DIM_RZ)
-template<class Tile,class Output,class Kernel>
-struct RreaLiveParticleLaunch {
-    Tile tile;
-    amrex::ParticleReal* r;
-    amrex::ParticleReal* z;
-    amrex::ParticleReal* theta;
-    amrex::ParticleReal* ux;
-    amrex::ParticleReal* uy;
-    amrex::ParticleReal* uz;
-    amrex::ParticleReal* w;
-    amrex::ParticleReal const* counted;
-    Output* out;
-    unsigned char* keep;
-    Kernel kernel;
-    AMREX_GPU_DEVICE void operator()(amrex::Long i) const noexcept {
-        auto& idcpu=tile.idcpu(static_cast<int>(i));
-        amrex::ParticleIDWrapper<> id(idcpu);
-        amrex::ParticleCPUWrapper cpu(idcpu);
-        if(!id.is_valid())return;
-        keep[i]=kernel(RreaLiveParticle{r[i],z[i],theta[i],ux[i],uy[i],uz[i],w[i],
-            idcpu,static_cast<amrex::Long>(id),static_cast<int>(cpu),counted && counted[i] != 0},out[i]);
-    }
-};
-#endif
-// Map a live particle into a plain record on its execution device. The host
-// consumes only those records, never the underlying particle arrays. Output
-// order follows tile/slot order, so RNG identities and insertion order remain
-// stable. The CUDA launch resides in a free function: this is also usable from
-// private coupling methods without NVCC extended-lambda access restrictions.
+// Map each live particle into a plain record and hand the accepted ones to
+// the consumer, in tile/slot order, so RNG identities and insertion order are
+// stable.
 template<class Output,class Kernel,class Consume>
-void RreaMapLiveParticles(WarpXParticleContainer& species,bool gpu,Kernel kernel,Consume consume)
+void RreaMapLiveParticles(WarpXParticleContainer& species,Kernel kernel,Consume consume)
 {
-#if defined(RREA_USE_CUDA) && defined(WARPX_DIM_RZ)
-    if(gpu) {
-        for(WarpXParIter pti(species,0);pti.isValid();++pti) {
-            auto const tile=pti.GetParticleTile().getParticleTileData();
-            auto& a=pti.GetAttribs();
-            auto* r=a[PIdx::r].dataPtr();auto* z=a[PIdx::z].dataPtr();
-            auto* theta=a[PIdx::theta].dataPtr();auto* ux=a[PIdx::ux].dataPtr();
-            auto* uy=a[PIdx::uy].dataPtr();auto* uz=a[PIdx::uz].dataPtr();
-            auto* w=a[PIdx::w].dataPtr();
-            auto* counted=species.HasRealComp(rrea::electron_creation_attribute)
-                ? pti.GetAttribs(rrea::electron_creation_attribute).dataPtr() : nullptr;
-            auto const n=pti.numParticles();
-            rrea::GpuVector<Output> records(static_cast<std::size_t>(n));
-            rrea::GpuVector<unsigned char> accepted(static_cast<std::size_t>(n),0);
-            auto* out=records.data();auto* keep=accepted.data();
-            amrex::ParallelFor(n,RreaLiveParticleLaunch<decltype(tile),Output,Kernel>{
-                tile,r,z,theta,ux,uy,uz,w,counted,out,keep,kernel});
-            rrea::GpuSynchronize();
-            for(amrex::Long i=0;i<n;++i)if(accepted[i])consume(records[i]);
-        }
-        return;
-    }
-#else
-    amrex::ignore_unused(gpu);
-#endif
     RreaForEachValidParticle(species,[&](RreaLiveParticle const& p) {
         Output result{};
         if(kernel(p,result))consume(result);

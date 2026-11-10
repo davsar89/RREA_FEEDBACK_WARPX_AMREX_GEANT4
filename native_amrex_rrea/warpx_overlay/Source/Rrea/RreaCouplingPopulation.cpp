@@ -6,7 +6,6 @@
 #include "RreaCouplingDetail.H"
 #include "RreaParticleInteraction.H"
 #include "RreaParticleSweep.H"
-#include "RreaPopulationGpu.H"
 #include "RreaPopulationRecord.H"
 #include "RreaPopulationParticles.H"
 #include "RreaRng.H"
@@ -246,14 +245,14 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
         }
         std::vector<rrea::RreaGlobalCicParticle> local;
         auto const& pending_removals = removed_parent_keys[removal_index];
-        rrea::GpuVector<std::uint64_t> sorted_removals(
+        std::vector<std::uint64_t> sorted_removals(
             pending_removals.begin(),pending_removals.end());
         std::sort(sorted_removals.begin(),sorted_removals.end());
         BuildPopulationLiveRecord const build_live{record,
             {sorted_removals.data(),sorted_removals.size()}};
         RreaMapLiveParticles<PopulationLiveRecord>(
             warpx.GetPartContainer().GetParticleContainerFromName(species_name),
-            KineticGpuEnabled(),build_live,[&](PopulationLiveRecord const& p) {
+            build_live,[&](PopulationLiveRecord const& p) {
                 local.push_back(p.particle);
                 auto const weight=static_cast<amrex::ParticleReal>(p.particle.weight);
                 result.live.push_back(LiveSlot{p.particle.stable_id,p.idcpu,p.weight,
@@ -320,8 +319,6 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
             while (end < owned.size()
                    && owned[end].support_r == owned[begin].support_r
                    && owned[end].support_z == owned[begin].support_z) ++end;
-            // Topology/capacity remains a host extended-precision reference.
-            // GPU plans must agree with it before any weights are committed.
             auto const support=rrea::KineticSpan<rrea::RreaGlobalCicParticle const>{
                 owned.data()+begin,end-begin};
             std::size_t const capacity=rrea::RreaCicResampleRemovalCapacity(support);
@@ -437,28 +434,34 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
 
         std::vector<std::vector<rrea::RreaGlobalCicUpdate>> updates_to_source(ranks);
         amrex::Long owner_removed = 0;
-        std::vector<PopulationSupportRequest> support_requests;
-        support_requests.reserve(groups.size());
+        // Each support is reduced on its own: splitting one would change its
+        // four CIC constraints and the RNG order.
+        auto population_rng = [&](std::uint64_t group, std::size_t reduction) {
+            return RreaAdaptiveResampleCicUniform(
+                m_rng_seed, group ^ m_population_controller_rng_salt,
+                static_cast<std::uint64_t>(step), reduction, rng_species);
+        };
         for (auto const& group : groups) {
-            auto const found=request_by_support.find(std::make_pair(
-                group.summary.support_r,group.summary.support_z));
-            support_requests.push_back({group.begin,group.end,
-                static_cast<std::size_t>(found->second.request),
-                static_cast<std::size_t>(group.summary.capacity),
-                static_cast<std::size_t>(group.summary.floor)});
+            auto const request = static_cast<std::size_t>(request_by_support.find(
+                std::make_pair(group.summary.support_r,group.summary.support_z))
+                ->second.request);
+            if (request == 0) continue;
+            std::vector<rrea::RreaGlobalCicParticle> input(
+                owned.begin()+static_cast<std::ptrdiff_t>(group.begin),
+                owned.begin()+static_cast<std::ptrdiff_t>(group.end));
+            auto const plan=rrea::RreaPlanGlobalCicThinning<amrex::ParticleReal>(
+                input,input.size()-request,stream_key,population_rng);
+            if (plan.status!=rrea::RreaGlobalCicPlanStatus::Ready
+                || plan.capacity!=group.summary.capacity
+                || plan.geometric_floor!=group.summary.floor
+                || plan.removed<request || plan.removed>plan.capacity
+                || plan.updates.size()!=input.size()) {
+                amrex::Abort("adaptive_resample_v1 owner rejected a support plan");
+            }
+            owner_removed+=static_cast<amrex::Long>(plan.removed);
+            for(auto const& update:plan.updates)
+                updates_to_source[update.source_rank].push_back(update);
         }
-        PopulationRandomStream population_rng{m_rng_seed,
-            m_population_controller_rng_salt,static_cast<std::uint64_t>(step),rng_species};
-        ExecutePopulationSupportPlans(owned,support_requests,stream_key,population_rng,
-            [&](PopulationPlanResult const& plan,
-                rrea::KineticSpan<rrea::RreaGlobalCicUpdate const> updates) {
-                if(plan.removed>static_cast<std::size_t>(
-                    std::numeric_limits<amrex::Long>::max()-owner_removed))
-                    amrex::Abort("adaptive_resample_v1 removal count overflow");
-                owner_removed+=static_cast<amrex::Long>(plan.removed);
-                for(auto const& update:updates)
-                    updates_to_source[update.source_rank].push_back(update);
-            });
         amrex::Long planned_removed = owner_removed;
         amrex::ParallelDescriptor::ReduceLongSum(planned_removed);
         result.global.removed = static_cast<std::size_t>(planned_removed);
@@ -565,22 +568,10 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
     auto apply = [&](ChargedPlan& plan,
                      WarpXParticleContainer& species) {
         bool invalidated=plan.local_live_removed>0;
-#ifdef RREA_USE_CUDA
-        if(KineticGpuEnabled()) {
-            rrea::GpuVector<PopulationWeightCommit> live;
-            live.reserve(plan.live.size());
-            for (auto const& slot : plan.live) {
-                live.push_back({slot.idcpu, slot.weight, slot.planned_weight});
-            }
-            rrea::GpuFor(GpuModule::Always, live.size(), ApplyPopulationWeightCommit{live.data()});
-        } else
-#endif
-        {
-            for(auto const& slot:plan.live) {
-                *slot.weight=slot.planned_weight;
-                if(slot.planned_weight==0.0) {
-                    amrex::ParticleIDWrapper<> id(*slot.idcpu);id.make_invalid();
-                }
+        for(auto const& slot:plan.live) {
+            *slot.weight=slot.planned_weight;
+            if(slot.planned_weight==0.0) {
+                amrex::ParticleIDWrapper<> id(*slot.idcpu);id.make_invalid();
             }
         }
         for (auto const& slot : plan.staged) {
@@ -685,7 +676,7 @@ void RreaWarpXCoupling::AdaptiveResampleOneSpecies(
         amrex::Vector<amrex::ParticleReal> cpz;
         amrex::Vector<amrex::ParticleReal> cw;
         amrex::Vector<amrex::ParticleReal> counted;
-        RreaMapLiveParticles<PopulationSplitRecord>(species,KineticGpuEnabled(),
+        RreaMapLiveParticles<PopulationSplitRecord>(species,
             SplitPopulationParticle{split_min_w},[&](PopulationSplitRecord const& child) {
                 cx.push_back(child.x);cy.push_back(child.y);cz.push_back(child.z);
                 cpx.push_back(child.ux);cpy.push_back(child.uy);cpz.push_back(child.uz);

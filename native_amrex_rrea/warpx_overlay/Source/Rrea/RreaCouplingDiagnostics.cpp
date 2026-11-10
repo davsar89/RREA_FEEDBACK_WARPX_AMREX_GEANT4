@@ -17,7 +17,6 @@
 #include <AMReX_Loop.H>
 #include <AMReX_MFIter.H>
 #include <AMReX_ParallelDescriptor.H>
-#include <AMReX_ParmParse.H>
 #include <AMReX_Print.H>
 #include <AMReX_Utility.H>
 
@@ -39,7 +38,6 @@
 
 namespace rrea::warpx {
 
-using detail::collective_create_dir_all;
 using detail::global_count_sum;
 using detail::global_vector_max;
 using detail::global_vector_sum;
@@ -47,13 +45,6 @@ using detail::join_path;
 using detail::photon_species_energy;
 
 namespace {
-
-std::string step_dir_name(int step)
-{
-    std::ostringstream stream;
-    stream << "step" << std::setw(6) << std::setfill('0') << step;
-    return stream.str();
-}
 
 using rrea::csv_text::split_csv_line;
 
@@ -297,43 +288,6 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
     amrex::Real const n_positron_real = particle_weight_stats[2].total_weight;
     amrex::Real const max_ne_low = max_field(fluid.LowElectronDensity());
     amrex::Real const max_sigma = max_field(fluid.Conductivity());
-    auto const& field_init = m_advance_config.field_initializer;
-    amrex::Real const e0_abs = std::abs(field_init.ez_acceleration_v_per_m);
-    // The field_fraction_*_accel_region columns cover only where the ambient
-    // field is imposed: the profile-active band when an altitude profile is
-    // loaded (else z <= acceleration_z_max_m), inside the taper core.  The
-    // taper fade and the profile's vertical nulls are ~0-ambient geometry from
-    // t=0, so including them floors min/p10 and reads as instant screening.
-    bool const profile_band_valid =
-        std::isfinite(static_cast<double>(m_profile_active_z_min_m))
-        && std::isfinite(static_cast<double>(m_profile_active_z_max_m))
-        && m_profile_active_z_max_m > m_profile_active_z_min_m;
-    auto const field_metrics = acceleration_field_metrics_rz(
-        *m_level.efield_z,
-        geom0,
-        e0_abs,
-        profile_band_valid ? m_profile_active_z_min_m : amrex::Real(0.0),
-        profile_band_valid ? m_profile_active_z_max_m
-                           : amrex::Real(field_init.acceleration_z_max_m),
-        field_init.TaperActive()
-            ? amrex::Real(field_init.taper_r_start_m)
-            : std::numeric_limits<amrex::Real>::infinity());
-    // Realized E/N over the same acceleration region as the field-fraction
-    // columns; always on so the production closure band stays visible.
-    auto const en_metrics = en_td_region_metrics_rz(
-        *m_level.efield_x,
-        *m_level.efield_z,
-        m_level.density_ratio,
-        amrex::Real(m_advance_config.fluid.transport_density_ratio),
-        fluid.LowElectronDensity(),
-        m_events->LowElectronSourceRate(),
-        geom0,
-        profile_band_valid ? m_profile_active_z_min_m : amrex::Real(0.0),
-        profile_band_valid ? m_profile_active_z_max_m
-                           : amrex::Real(field_init.acceleration_z_max_m),
-        field_init.TaperActive()
-            ? amrex::Real(field_init.taper_r_start_m)
-            : std::numeric_limits<amrex::Real>::infinity());
     double fluid_unlimited_outgoing_cfl = 0.0;
     double fluid_min_outflow_scale = 1.0;
     double fluid_limited_outflow_fraction = 0.0;
@@ -412,13 +366,6 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
         {"N_positron_real", n_positron_real},
         {"rho_fluid_C", rho_fluid_c},
         {"max_ne_low", max_ne_low},
-        {"field_fraction_mean_accel_region", field_metrics.mean_fraction},
-        {"field_fraction_min_accel_region", field_metrics.min_fraction},
-        {"field_fraction_p10_accel_region", field_metrics.p10_fraction},
-        {"field_fraction_max_accel_region", field_metrics.max_fraction},
-        {"fraction_acceleration_volume_below_half_field",
-         field_metrics.fraction_below_half},
-        {"acceleration_volume_m3", field_metrics.volume_m3},
         {"max_sigma", max_sigma}};
     columns.reserve(columns.size() + 128);
     // Global vertical current moments [A*m] for offline radio-waveform
@@ -533,68 +480,17 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
     columns.emplace_back(
         "photon_continuous_soft_brems_energy_eV",
         m_ledger.photon_continuous_soft_brems_energy_eV, true);
-    // Realized reduced-field columns (see en_td_region_metrics_rz): three
-    // weightings plus the de Urquijo certified-range occupation fractions.
-    columns.emplace_back("en_td_accel_min", en_metrics.min_en_td);
-    columns.emplace_back("en_td_accel_max", en_metrics.max_en_td);
-    {
-        static constexpr std::array<char const*, 3> channel_names = {
-            "vol", "ne_low", "src"};
-        static constexpr std::array<char const*, 3> quantile_names = {
-            "p10", "p50", "p90"};
-        for (std::size_t channel = 0; channel < channel_names.size();
-             ++channel) {
-            columns.emplace_back(
-                std::string("en_td_accel_") + channel_names[channel]
-                    + "_weighted_mean",
-                en_metrics.weighted_mean_en_td[channel]);
-            for (std::size_t q = 0; q < quantile_names.size(); ++q) {
-                columns.emplace_back(
-                    std::string("en_td_accel_") + channel_names[channel]
-                        + "_" + quantile_names[q],
-                    en_metrics.p10_p50_p90[channel][q]);
-            }
-        }
-    }
-    columns.emplace_back(
-        "en_td_accel_vol_frac_below_3td", en_metrics.vol_frac_below_3td);
-    columns.emplace_back(
-        "en_td_accel_vol_frac_above_30td", en_metrics.vol_frac_above_30td);
-    columns.emplace_back(
-        "en_td_accel_ne_low_frac_below_3td", en_metrics.ne_frac_below_3td);
     if (m_advance_config.electron_closure != nullptr
         && m_advance_config.electron_closure->Loaded()) {
-        // Whole-domain realized range and held-cell count from the en_table
-        // evaluations the step actually consumed (see
-        // RreaAmrexAdvanceDiagnostics); above-range/invalid states abort, so
-        // their absence here is load-bearing, not optimistic.
+        // Whole-domain maximum E/N over the en_table evaluations the step
+        // consumed (see RreaAmrexAdvanceDiagnostics); the optical emission
+        // chain reads it.  Above-range or invalid states abort.
         auto const& advance_diag = m_advance->LastDiagnostics();
-        columns.emplace_back(
-            "closure_realized_min_en_td",
-            advance_diag.closure_evaluated
-                ? static_cast<amrex::Real>(advance_diag.closure_min_en_td)
-                : std::numeric_limits<amrex::Real>::quiet_NaN());
         columns.emplace_back(
             "closure_realized_max_en_td",
             advance_diag.closure_evaluated
                 ? static_cast<amrex::Real>(advance_diag.closure_max_en_td)
                 : std::numeric_limits<amrex::Real>::quiet_NaN());
-        columns.emplace_back(
-            "closure_held_below_cells",
-            static_cast<amrex::Real>(
-                advance_diag.closure_held_below_cells));
-        columns.emplace_back(
-            "closure_held_below_electron_fraction",
-            static_cast<amrex::Real>(
-                advance_diag.closure_max_held_below_electron_fraction));
-        columns.emplace_back(
-            "closure_held_below_source_fraction",
-            static_cast<amrex::Real>(
-                advance_diag.closure_max_held_below_source_fraction));
-        columns.emplace_back(
-            "closure_held_below_conductivity_fraction",
-            static_cast<amrex::Real>(
-                advance_diag.closure_max_held_below_conductivity_fraction));
     }
 
     if (m_population_ceiling_policy == "adaptive_resample_v1") {
@@ -853,20 +749,6 @@ void RreaWarpXCoupling::WriteDiagnostics(
 {
     if (!m_initialized) {
         return;
-    }
-    // Mesh trees are inode-heavy (one file per box per field), so
-    // rrea.mesh_diag_interval decouples them
-    // from the reduced-CSV cadence.  -1: every diag write; 0 (default): never;
-    // N > 0: only when step % N == 0.
-    bool const write_mesh_tree =
-        m_mesh_diag_interval < 0
-        || (m_mesh_diag_interval > 0 && step % m_mesh_diag_interval == 0);
-    if (write_mesh_tree) {
-        std::string const diag_root = join_path(dir, "rrea_diag");
-        collective_create_dir_all(diag_root);
-        std::string const step_root = join_path(diag_root, step_dir_name(step));
-        WriteMeshFields(step_root);
-        WriteMetadata(step_root);
     }
     AppendReducedDiagnostics(dir, step, time_s);
 }

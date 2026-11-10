@@ -1,8 +1,8 @@
 #ifndef RREA_SMOKE_DOMAIN_H
 #define RREA_SMOKE_DOMAIN_H
 
-// The AMReX smokes' RZ test domain: cells [offset, offset + n) in r and z
-// spanning the physical box [0, r_max] x [0, z_max].
+// The AMReX smokes' RZ test domain: cells [0, n) in r and z spanning the
+// physical box [0, r_max] x [0, z_max].
 
 #include <AMReX_BoxArray.H>
 #include <AMReX_DistributionMapping.H>
@@ -18,12 +18,12 @@ struct TestDomain {
 
 inline amrex::Geometry MakeRzGeometry(
     int nr, int nz, double r_max_m, double z_max_m,
-    bool periodic_z = false, int index_offset = 0)
+    bool periodic_z = false)
 {
-    amrex::IntVect const lo(index_offset);
-    amrex::IntVect hi(index_offset);
-    hi[0] = index_offset + nr - 1;
-    hi[1] = index_offset + nz - 1;
+    amrex::IntVect const lo(0);
+    amrex::IntVect hi(0);
+    hi[0] = nr - 1;
+    hi[1] = nz - 1;
     amrex::RealBox real_box;
     real_box.setLo(0, 0.0);
     real_box.setHi(0, r_max_m);
@@ -37,10 +37,9 @@ inline amrex::Geometry MakeRzGeometry(
 // max_box <= 0 keeps the domain as one box.
 inline TestDomain MakeRzDomain(
     int nr, int nz, double r_max_m, double z_max_m, int max_box = 8,
-    bool periodic_z = false, int index_offset = 0)
+    bool periodic_z = false)
 {
-    auto const geom =
-        MakeRzGeometry(nr, nz, r_max_m, z_max_m, periodic_z, index_offset);
+    auto const geom = MakeRzGeometry(nr, nz, r_max_m, z_max_m, periodic_z);
     amrex::BoxArray ba(geom.Domain());
     if (max_box > 0) {
         ba.maxSize(max_box);

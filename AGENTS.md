@@ -2,7 +2,8 @@
 
 This is experimental RREA/TGF discharge physics. Prioritize physical
 understanding and trustworthy numbers; choose one best-supported path and
-execute it. This file is the project agent policy. Procedures are indexed by
+execute it. This file is the project agent policy, for every agent tool: put
+project rules here, never in a project `CLAUDE.md`. Procedures are indexed by
 `docs/README.md`; do not duplicate them here.
 
 ## Physics and validation
@@ -35,15 +36,17 @@ execute it. This file is the project agent policy. Procedures are indexed by
   requested. Preserve unrelated user changes and act autonomously within scope.
 - Prefer deletion, derivation and consolidation. Changes should be net
   non-increasing in source lines unless scientifically necessary with no simpler
-  implementation. Avoid speculative wrappers, defensive scaffolding,
-  configuration mirrors and duplicate validators; prune trackers and procedures.
+  implementation. Avoid speculative wrappers and defensive scaffolding; prune
+  trackers and procedures.
 - No manifest inventories, file-hash pins, report authentication, certificates,
-  report approval/progression workflows,
-  or byte-identical regression gates. Git history is the archive. A run may record
-  its resolved configuration and commit for interpretation, never as acceptance.
-- Use proportionate tests of physical and operational behavior, not identities
-  of paths, machines, launchers, rank counts or serialized bytes.
+  approval/progression workflows or byte-identical regression gates. Tests are
+  proportionate and check physical and operational behavior, not identities of
+  paths, machines, launchers or rank counts. Git history is the archive. A run
+  may record its resolved configuration and commit for interpretation, never
+  as acceptance.
 - At most 8 agents total, including the main agent and every nested sub-agent.
+  Sub-agents run on the latest Opus (`model: "opus"`) at `xhigh` reasoning
+  effort, whatever the main session model; never Fable, Sonnet or Haiku.
 
 ## Products
 
@@ -76,19 +79,17 @@ execute it. This file is the project agent policy. Procedures are indexed by
   than two hours; check current scheduler limits before submission.
 - Size OLIVIA RAM requests from measured peak usage plus modest headroom.
   Check memory-based CPU billing so excess requested RAM does not waste quota.
-- Check `uname -r` before OLIVIA access and use `scripts/olivia.py`, which picks
-  the route. Native Linux uses the `ssh olivia` ControlMaster; reopen an expired
-  master with `bash -ic 'ssh olivia true'`, never ask the user to log in.
-  Windows/WSL uses the mux socket from `scripts/olivia_open_socket.sh`.
-  Connection details belong in `docs/OLIVIA_CONNECTION_AND_2FA.md`.
+- Reach OLIVIA only through `scripts/olivia.py`: it picks the route (Windows,
+  WSL or native Linux) and reopens a dropped session itself. Never ask the user
+  to log in. Connection details belong in `docs/OLIVIA_CONNECTION_AND_2FA.md`.
 
 ## Checkpoints and continuation
 
-- Checkpoints must move between OLIVIA and the laptop. Use
-  `--restart-epoch-break` when rank count or engine changes; paths may all differ.
-  Compare regenerated artifacts numerically with tight tolerances, allowing
-  platform-libm rounding, never byte-exactly. Keep `core.autocrlf=false`;
-  rejecting a restart because a path or launcher flag changed is a bug.
+- Checkpoints must move between OLIVIA and the laptop; rejecting a restart
+  because a path or launcher flag changed is a bug. Use `--restart-epoch-break`
+  when rank count or engine changes. Compare regenerated artifacts numerically
+  with tight tolerances, allowing platform-libm rounding. Keep
+  `core.autocrlf=false`.
 - Fetch a whole continuation with `olivia.py pull-restart`: checkpoints and
   append-only streams are both required.
 - A running simulation need not delay a rebuild, format migration or resource

@@ -3,7 +3,6 @@
 #include "rrea/RreaCsvTextUtil.H"
 #include "rrea/RreaTableContainer.H"
 #include "rrea/RreaConstants.H"
-#include "rrea/RreaDebugOptions.H"
 
 #include <AMReX.H>
 
@@ -952,47 +951,26 @@ void RreaInteractionTables::Load(std::string const& config_path)
         std::string const table_kind = json_string_or_empty(object, "table_kind");
         if (table_kind == "gs_angle_cdf_2d"
             || table_kind == "wentzel_vi_angle_cdf_2d") {
+            // GS below the transition energy, WentzelVI above it, one table
+            // per species; the name must match the species and the kind.
             auto angle = load_gs_angle_table(config_dir, object);
-            if (table_name == "electron_gs_angle_cdf_air") {
-                if (table_kind != "gs_angle_cdf_2d") {
-                    throw std::runtime_error(
-                        "electron GS angle table has the wrong table_kind");
-                }
-                require_scattering_table_contract(
-                    object, kOption4GsBranch, kOption4GsModel,
-                    m_charged_certified_range.min_eV, gs_wentzel_transition_energy_eV);
-                electron_gs_angle = std::move(angle);
-            } else if (table_name == "positron_gs_angle_cdf_air") {
-                if (table_kind != "gs_angle_cdf_2d") {
-                    throw std::runtime_error(
-                        "positron GS angle table has the wrong table_kind");
-                }
-                require_scattering_table_contract(
-                    object, kOption4GsBranch, kOption4GsModel,
-                    m_charged_certified_range.min_eV, gs_wentzel_transition_energy_eV);
-                positron_gs_angle = std::move(angle);
-            } else if (table_name == "electron_wentzel_vi_angle_cdf_air") {
-                if (table_kind != "wentzel_vi_angle_cdf_2d") {
-                    throw std::runtime_error(
-                        "WentzelVI angle tables need table_kind wentzel_vi_angle_cdf_2d");
-                }
-                require_scattering_table_contract(
-                    object, kOption4WentzelBranch, kOption4WentzelModel,
-                    gs_wentzel_transition_energy_eV, m_charged_certified_range.max_eV);
-                electron_wentzel_angle = std::move(angle);
-            } else if (table_name == "positron_wentzel_vi_angle_cdf_air") {
-                if (table_kind != "wentzel_vi_angle_cdf_2d") {
-                    throw std::runtime_error(
-                        "WentzelVI angle tables need table_kind wentzel_vi_angle_cdf_2d");
-                }
-                require_scattering_table_contract(
-                    object, kOption4WentzelBranch, kOption4WentzelModel,
-                    gs_wentzel_transition_energy_eV, m_charged_certified_range.max_eV);
-                positron_wentzel_angle = std::move(angle);
-            } else {
+            bool const gs = table_kind == "gs_angle_cdf_2d";
+            bool const positron = table_name.rfind("positron_", 0) == 0;
+            if (table_name != std::string(positron ? "positron" : "electron")
+                    + (gs ? "_gs_angle_cdf_air" : "_wentzel_vi_angle_cdf_air")) {
                 throw std::runtime_error(
-                    "Unexpected elastic angle CDF table: " + table_name);
+                    "Unexpected elastic angle CDF table " + table_name
+                    + " of table_kind " + table_kind);
             }
+            require_scattering_table_contract(
+                object,
+                gs ? kOption4GsBranch : kOption4WentzelBranch,
+                gs ? kOption4GsModel : kOption4WentzelModel,
+                gs ? m_charged_certified_range.min_eV : gs_wentzel_transition_energy_eV,
+                gs ? gs_wentzel_transition_energy_eV : m_charged_certified_range.max_eV);
+            (gs ? (positron ? positron_gs_angle : electron_gs_angle)
+                : (positron ? positron_wentzel_angle : electron_wentzel_angle))
+                = std::move(angle);
             continue;
         }
         if (table_name == "electron_elastic_mfp_air" || table_name == "positron_elastic_mfp_air") {
@@ -1264,41 +1242,6 @@ void RreaInteractionTables::Load(std::string const& config_path)
         throw std::runtime_error(
             "schema-6 photoelectric subshell CDF must cover the photon certified range");
     }
-    // Explicit validation sensitivities warp the loaded tables ONCE, here, after
-    // every certification check has run on the pristine data, so the
-    // per-particle accessors carry no debug branch.  Production leaves the study
-    // disabled and this block is a no-op.  A mean-free-path scale enters as its
-    // reciprocal on the stored inverse length: the accessor forms 1/(sigma*rho),
-    // so dividing sigma by the factor is the same product.  Scaling the column
-    // rather than one accessor means every consumer of that rate -- the
-    // transport coefficients and the discrete-channel drag included -- sees the
-    // same scaled process.
-    auto const& sensitivity = DebugTransportSensitivityOptions();
-    if (sensitivity.enable) {
-        // Spell the element type once: a braced-init-list range needs a
-        // deducible type, and EDG will not take it from a leading explicit
-        // entry the way GCC does.
-        using ScaledColumn = std::pair<char const*, amrex::Real>;
-        ScaledColumn const scaled_columns[] = {
-            {"electron_collision_stopping_air",
-             sensitivity.electron_collision_loss},
-            {"electron_hard_moller_inverse_length_air",
-             amrex::Real(1.0) / sensitivity.hard_moller_mfp},
-            {"electron_soft_radiative_stopping_air",
-             sensitivity.soft_radiative_drag},
-            {"positron_soft_radiative_stopping_air",
-             sensitivity.soft_radiative_drag}};
-        for (auto const& [name, factor] : scaled_columns) {
-            auto& table = m_tables.at(name);
-            for (auto& value : table.values) {
-                value *= factor;
-            }
-            table.Finalize();
-        }
-        for (auto& mfp : m_electron_elastic_mfp.elastic_mfp_m_stp) {
-            mfp *= sensitivity.electron_wentzel_mfp;
-        }
-    }
     m_loaded = true;
     BuildKineticStorage();
 }
@@ -1496,7 +1439,6 @@ void RreaInteractionTables::BuildKineticStorage()
     v.m_gs_few_collision_threshold=m_gs_few_collision_threshold;
     v.m_gs_isotropic_above_n=m_gs_isotropic_above_n;
     v.m_gs_wentzel_transition_energy_eV=m_gs_wentzel_transition_energy_eV;
-    v.m_debug=DebugTransportSensitivityOptions();
     std::size_t hot_index=0;
 #define RREA_BUILD_VIEW(id,name) { auto const& t=Require(name); v.m_hot[hot_index++]={t.mode,s.Keep(t.energy_eV),s.Keep(t.values),s.Keep(t.log_energy),s.Keep(t.log_values)}; }
     RREA_HOT_TABLES(RREA_BUILD_VIEW)

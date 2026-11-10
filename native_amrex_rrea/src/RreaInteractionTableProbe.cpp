@@ -31,7 +31,7 @@ int main(int argc, char** argv)
         }
         std::cout << std::setprecision(17);
         for (double const energy_eV : energies_eV) {
-            std::cout << "drag_eV_per_m=" << view.ElectronEnsembleDrag(energy_eV, 1.0, true)
+            std::cout << "drag_eV_per_m=" << view.ElectronEnsembleDrag(energy_eV, 1.0)
                       << "\nannihilation_per_m=" << view.Require(
                              rrea::RreaTable::PositronAnnihilationInverseLength)
                              .Interpolate(energy_eV) << "\n";

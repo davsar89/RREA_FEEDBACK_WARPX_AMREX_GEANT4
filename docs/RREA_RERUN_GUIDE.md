@@ -161,7 +161,8 @@ engine does not invent values between diagnostic rows.
 CPU nodes. It keeps its fixed field grid, 10 us observation window, complete-realization statistics,
 all-physics interactions and separate seed cohorts. The planner selects cases;
 the driver derives and validates the C&D seeds, transport RNG seed and
-population ceilings.
+population ceilings. A stopped case resumes by resubmitting its plan record's
+`sbatch_command_shell` with `--restart-checkpoint auto` appended.
 
 The observable is defined in the architecture guide (C&D check); a completed
 endpoint also reports the 8/9/10 us downstream-flux growth and measured

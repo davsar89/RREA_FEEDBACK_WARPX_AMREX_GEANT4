@@ -59,7 +59,8 @@ public:
     amrex::MultiFab const& LowElectronSourceRate() const { return m_fields[0]; }
     amrex::MultiFab const& PositiveIonSourceRate() const { return m_fields[1]; }
 
-    // Rank-local counters for order-1 contributions missing every valid box.
+    // Rank-local counters for order-1 contributions missing every valid box,
+    // the smoke's witness of which route a deposit took.
     // ghost = landed in a grow cell and was routed to the owner by the
     // SumBoundary in NormalizeAndSync; clamp-counter = beyond even the grown
     // boxes and deferred for collective routing to the true owning cell.
@@ -70,13 +71,6 @@ public:
     std::uint64_t OffrankClampCount() const noexcept
     {
         return m_offrank_clamp_count;
-    }
-    void RestoreOffrankDepositCounts(
-        std::uint64_t ghost_count,
-        std::uint64_t clamp_count) noexcept
-    {
-        m_offrank_ghost_deposit_count = ghost_count;
-        m_offrank_clamp_count = clamp_count;
     }
 
 private:

@@ -80,18 +80,15 @@ class CampaignCase:
     dt_ns: float
     realization_id: int
     seed_count: int
-    restart_checkpoint: str | None = None
-    output_case_id: str | None = None
     seed_escalation_reason: str | None = None
-    scratch_out: str | None = None
-    attempt_history: tuple[str, ...] = ()
 
 
 def _number_label(value: float) -> str:
     return f"{value:g}".replace(".", "p")
 
 
-def _validate_remote_root(path: Path) -> PurePosixPath:
+def _validate_remote_root(path: Path, option: str = "--remote-root") -> PurePosixPath:
+    """An absolute, non-root POSIX path that is also safe in Slurm --export."""
     text = str(path).replace("\\", "/")
     pure = PurePosixPath(text)
     if (
@@ -100,27 +97,8 @@ def _validate_remote_root(path: Path) -> PurePosixPath:
         or ".." in pure.parts
         or any(character in text for character in (",", "\n", "\r", "\x00"))
     ):
-        raise ValueError("--remote-root must be an absolute, non-root POSIX path")
+        raise ValueError(f"{option} must be an absolute, non-root POSIX path")
     return pure
-
-
-def _resolve_existing_remote_file(path: Path, *, option: str) -> PurePosixPath:
-    """Return the canonical target path recorded by the production runner."""
-
-    pure = _validate_remote_root(path)
-    try:
-        resolved = Path(str(pure)).resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise ValueError(f"{option} cannot be resolved: {pure}: {exc}") from exc
-    if not resolved.is_file():
-        raise ValueError(f"{option} is not a regular file: {resolved}")
-    return _validate_remote_root(resolved)
-
-
-def _validate_export_value(name: str, value: str) -> str:
-    if any(character in value for character in (",", "\n", "\r", "\x00")):
-        raise ValueError(f"{name} contains a character unsafe for Slurm --export")
-    return value
 
 
 def _execution_inputs_from_args(
@@ -134,9 +112,9 @@ def _execution_inputs_from_args(
     )
     if args.warpx_exe is None:
         raise ValueError("--warpx-exe (or RREA_WARPX_EXE) is required for a plan")
-    warpx_exe = _resolve_existing_remote_file(args.warpx_exe, option="--warpx-exe")
-    transport_config = _resolve_existing_remote_file(
-        args.transport_config, option="--transport-config")
+    # The driver checks that both files exist where the job runs.
+    warpx_exe = _validate_remote_root(args.warpx_exe, "--warpx-exe")
+    transport_config = _validate_remote_root(args.transport_config, "--transport-config")
     return CampaignExecutionInputs(
         repo_root=repo_root,
         warpx_exe=warpx_exe,
@@ -174,17 +152,12 @@ def _case(
     dt_ns: float,
     realization_id: int,
     seed_count: int = CD_INITIAL_SEED_COUNT,
-    restart_checkpoint: str | None = None,
-    output_case_id: str | None = None,
     seed_escalation_reason: str | None = None,
-    scratch_out: str | None = None,
-    attempt_history: tuple[str, ...] = (),
 ) -> CampaignCase:
     prefix = {
         "dt-matrix": "dt",
         "e0-scan": "scan",
         "stats-escalation": "stats",
-        "restart-resume": "restart",
     }[stage]
     case_id = (
         f"{prefix}_cd_e{_number_label(e0_kv_per_m)}_"
@@ -199,11 +172,7 @@ def _case(
         dt_ns=dt_ns,
         realization_id=realization_id,
         seed_count=seed_count,
-        restart_checkpoint=restart_checkpoint,
-        output_case_id=output_case_id,
         seed_escalation_reason=seed_escalation_reason,
-        scratch_out=scratch_out,
-        attempt_history=attempt_history,
     )
 
 
@@ -278,54 +247,6 @@ def build_cases(
     return cases
 
 
-def build_restart_resume_cases(
-    resume_document: dict,
-    *,
-    selected_case_ids: tuple[str, ...],
-) -> list[CampaignCase]:
-    records = {
-        record["case_id"]: record
-        for record in resume_document.get("cases", [])
-        if isinstance(record, dict) and isinstance(record.get("case_id"), str)
-    }
-    if len(set(selected_case_ids)) != len(selected_case_ids):
-        raise ValueError("--resume-case-id values must be unique")
-    missing = sorted(set(selected_case_ids) - set(records))
-    if missing:
-        raise ValueError(f"restart source plan lacks case ids: {missing}")
-    cases = []
-    for source_id in selected_case_ids:
-        record = records[source_id]
-        source_environment = record.get("environment")
-        if not isinstance(source_environment, dict):
-            raise ValueError(f"{source_id}: source plan lacks its environment")
-        scratch_out = source_environment.get("PROFILED_VIDEO_SCRATCH_OUT")
-        if not isinstance(scratch_out, str):
-            raise ValueError(f"{source_id}: source plan lacks exact scratch output")
-        scratch_path = _validate_remote_root(Path(scratch_out))
-        prior_history = record.get("attempt_history", [])
-        if not isinstance(prior_history, (list, tuple)) or any(
-            not isinstance(item, str) or not item
-            for item in prior_history
-        ):
-            raise ValueError(f"{source_id}: invalid attempt history")
-        cases.append(
-            _case(
-                stage="restart-resume",
-                e0_kv_per_m=float(record["e0_kv_per_m"]),
-                dt_ns=float(record["dt_ns"]),
-                realization_id=int(record["realization_id"]),
-                seed_count=int(record.get("seed_count", CD_INITIAL_SEED_COUNT)),
-                restart_checkpoint="auto",
-                output_case_id=str(record.get("output_case_id") or source_id),
-                seed_escalation_reason=record.get("seed_escalation_reason"),
-                scratch_out=str(scratch_path),
-                attempt_history=tuple(prior_history) + (source_id,),
-            )
-        )
-    return cases
-
-
 def case_environment(
     case: CampaignCase,
     *,
@@ -335,15 +256,10 @@ def case_environment(
 ) -> dict[str, str]:
     """The sbatch's own environment: where it runs and where the case lives."""
     remote_root_posix = _validate_remote_root(remote_root)
-    output_case_id = case.output_case_id or case.case_id
     environment = {
         "REMOTE_ROOT": str(remote_root_posix),
-        "PROFILED_VIDEO_SCRATCH_OUT": (
-            case.scratch_out
-            if case.scratch_out is not None
-            else str(
-                remote_root_posix / "runs/rrea_cd_campaign_work" / campaign_id / output_case_id
-            )
+        "PROFILED_VIDEO_SCRATCH_OUT": str(
+            remote_root_posix / "runs/rrea_cd_campaign_work" / campaign_id / case.case_id
         ),
     }
     if execution_inputs is not None:
@@ -377,8 +293,6 @@ def case_driver_args(
         args.append("--cd-seed-escalation-200k")
     if case.seed_escalation_reason:
         args += ["--cd-seed-escalation-reason", case.seed_escalation_reason]
-    if case.restart_checkpoint is not None:
-        args += ["--restart-checkpoint", case.restart_checkpoint]
     return args
 
 
@@ -397,9 +311,7 @@ def sbatch_command(
     )
     # An explicit export list prevents an unrelated login-shell RREA_*, OMP_*,
     # or AMReX control from silently changing a planned campaign case.
-    export_text = ",".join(
-        f"{key}={_validate_export_value(key, value)}" for key, value in sorted(environment.items())
-    )
+    export_text = ",".join(f"{key}={value}" for key, value in sorted(environment.items()))
     job_name = f"rrea_{case.case_id}"[:128]
     return [
         "sbatch",
@@ -423,8 +335,6 @@ def _campaign_case_record(
     remote_root: Path,
     execution_inputs: CampaignExecutionInputs,
 ) -> dict:
-    case_fields = asdict(case)
-    case_fields["attempt_history"] = list(case.attempt_history)
     command = sbatch_command(
         case,
         campaign_id=campaign_id,
@@ -432,7 +342,7 @@ def _campaign_case_record(
         execution_inputs=execution_inputs,
     )
     return {
-        **case_fields,
+        **asdict(case),
         "environment": case_environment(
             case,
             campaign_id=campaign_id,
@@ -452,7 +362,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "dt-matrix",
             "e0-scan",
             "stats-escalation",
-            "restart-resume",
         ],
         required=True,
     )
@@ -465,8 +374,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=("Explicit 2.5 ns / 2^n rung; repeat as needed. Defaults to 2.5, 1.25, and 0.625 ns."),
     )
     parser.add_argument("--target-e0-kv-per-m", type=float)
-    parser.add_argument("--resume-plan", type=Path)
-    parser.add_argument("--resume-case-id", action="append")
     parser.add_argument("--realization-id", action="append", type=int)
     parser.add_argument(
         "--case-id",
@@ -528,38 +435,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("stats-escalation requires --target-e0-kv-per-m")
     if args.stage != "stats-escalation" and args.target_e0_kv_per_m is not None:
         parser.error("--target-e0-kv-per-m applies only to stats-escalation")
-    if args.stage == "restart-resume":
-        if (
-            args.resume_plan is None
-            or not args.resume_case_id
-        ):
-            parser.error("restart-resume requires --resume-plan and --resume-case-id")
-    elif any(
-        value is not None
-        for value in (
-            args.resume_plan,
-            args.resume_case_id,
-        )
-    ):
-        parser.error("restart options apply only to restart-resume")
-    if args.stage == "restart-resume" and any(
-        value is not None
-        for value in (
-            args.realization_id,
-            args.e0_kv_per_m,
-            args.case_id,
-            args.seed_escalation_reason,
-        )
-    ):
-        parser.error("restart-resume selects cases only through --resume-case-id")
     if args.output_json is None and args.stage == "stats-escalation":
         parser.error("stats-escalation requires an explicit unique --output-json")
     if args.output_json is None:
         args.output_json = (
             ROOT / "runs_rrea/campaign_plans" / f"{args.campaign_id}_{args.stage}.json"
         )
-    if args.resume_plan is not None and args.output_json.resolve() == args.resume_plan.resolve():
-        parser.error("--output-json must differ from the --resume-plan it resumes")
     return args
 
 
@@ -567,75 +448,52 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
         execution_inputs = _execution_inputs_from_args(args)
-    except (OSError, ValueError) as exc:
+    except ValueError as exc:
         raise SystemExit(str(exc)) from exc
-    resume_document: dict | None = None
-    if args.resume_plan is not None:
-        try:
-            resume_raw = args.resume_plan.read_bytes()
-        except OSError as exc:
-            raise SystemExit(f"cannot read --resume-plan: {exc}") from exc
-        try:
-            resume_document = json.loads(resume_raw)
-        except json.JSONDecodeError as exc:
-            raise SystemExit(f"restart source plan is invalid JSON: {exc}") from exc
-        if not isinstance(resume_document, dict):
-            raise SystemExit("restart source plan must contain one JSON object")
-        if (
-            resume_document.get("format") != CAMPAIGN_PLAN_FORMAT
-            or resume_document.get("campaign_scope") != CD_ALL_PHYSICS_10US_SCOPE
-        ):
-            raise SystemExit("restart source plan is not a C&D campaign plan")
     realization_ids = tuple(args.realization_id) if args.realization_id is not None else None
     resource_limited_e0 = set(args.resource_limited_e0)
     try:
-        if args.stage == "restart-resume":
-            cases = build_restart_resume_cases(
-                resume_document,
-                selected_case_ids=tuple(args.resume_case_id),
-            )
-        else:
-            cases = build_cases(
-                args.stage,
-                accepted_dt_ns=args.accepted_dt_ns,
-                dt_rungs_ns=(tuple(args.dt_rung_ns) if args.dt_rung_ns is not None else None),
-                target_e0_kv_per_m=args.target_e0_kv_per_m,
-                seed_escalation_reason=args.seed_escalation_reason,
-            )
-            if resource_limited_e0:
-                cases = [c for c in cases if c.e0_kv_per_m not in resource_limited_e0]
-            if realization_ids is not None:
-                selected_realizations = set(realization_ids)
-                available_realizations = {case.realization_id for case in cases}
-                missing_realizations = sorted(selected_realizations - available_realizations)
-                if missing_realizations:
-                    raise ValueError(
-                        "selected realization IDs are absent from this stage/cohort: "
-                        f"{missing_realizations}"
-                    )
-                cases = [case for case in cases if case.realization_id in selected_realizations]
-            if args.e0_kv_per_m is not None:
-                selected_e0 = set(args.e0_kv_per_m)
-                available_e0 = {case.e0_kv_per_m for case in cases}
-                missing_e0 = sorted(selected_e0 - available_e0)
-                if missing_e0:
-                    raise ValueError(f"selected E0 values are absent from this stage: {missing_e0}")
-                cases = [case for case in cases if case.e0_kv_per_m in selected_e0]
-            if args.case_id is not None:
-                selected_case_ids = set(args.case_id)
-                available_case_ids = {case.case_id for case in cases}
-                missing_case_ids = sorted(selected_case_ids - available_case_ids)
-                if missing_case_ids:
-                    raise ValueError(
-                        "selected case IDs are absent after cohort/E0 selection: "
-                        f"{missing_case_ids}"
-                    )
-                cases = [case for case in cases if case.case_id in selected_case_ids]
-            if not cases:
+        cases = build_cases(
+            args.stage,
+            accepted_dt_ns=args.accepted_dt_ns,
+            dt_rungs_ns=(tuple(args.dt_rung_ns) if args.dt_rung_ns is not None else None),
+            target_e0_kv_per_m=args.target_e0_kv_per_m,
+            seed_escalation_reason=args.seed_escalation_reason,
+        )
+        if resource_limited_e0:
+            cases = [c for c in cases if c.e0_kv_per_m not in resource_limited_e0]
+        if realization_ids is not None:
+            selected_realizations = set(realization_ids)
+            available_realizations = {case.realization_id for case in cases}
+            missing_realizations = sorted(selected_realizations - available_realizations)
+            if missing_realizations:
                 raise ValueError(
-                    "selection contains no cases after the E119 resource exclusion"
+                    "selected realization IDs are absent from this stage/cohort: "
+                    f"{missing_realizations}"
                 )
-    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            cases = [case for case in cases if case.realization_id in selected_realizations]
+        if args.e0_kv_per_m is not None:
+            selected_e0 = set(args.e0_kv_per_m)
+            available_e0 = {case.e0_kv_per_m for case in cases}
+            missing_e0 = sorted(selected_e0 - available_e0)
+            if missing_e0:
+                raise ValueError(f"selected E0 values are absent from this stage: {missing_e0}")
+            cases = [case for case in cases if case.e0_kv_per_m in selected_e0]
+        if args.case_id is not None:
+            selected_case_ids = set(args.case_id)
+            available_case_ids = {case.case_id for case in cases}
+            missing_case_ids = sorted(selected_case_ids - available_case_ids)
+            if missing_case_ids:
+                raise ValueError(
+                    "selected case IDs are absent after cohort/E0 selection: "
+                    f"{missing_case_ids}"
+                )
+            cases = [case for case in cases if case.case_id in selected_case_ids]
+        if not cases:
+            raise ValueError(
+                "selection contains no cases after the E119 resource exclusion"
+            )
+    except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     case_records = [
         _campaign_case_record(

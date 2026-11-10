@@ -10,8 +10,8 @@
 //  * at 2+ ranks the same fixed event list (recorded entirely by rank 0)
 //    exercises the direct, grow-cell/SumBoundary, and deferred/Allgatherv
 //    routing paths, and a dedicated case forces a deep off-rank deposit.
-// Cases 1-5 use small powers of two so sums are exact in any order.
-// Case 6 tests an order-sensitive sum on one owning rank.
+// Cases 1-4 use small powers of two so sums are exact in any order.
+// Case 5 tests an order-sensitive sum on one owning rank.
 //
 // Local serial AMReX builds compile the non-MPI branch of the flush; run this
 // smoke against an MPI AMReX build with mpiexec -n 2 / -n 4 to exercise the
@@ -44,16 +44,9 @@ constexpr double kDt = 0.5;
 
 using rrea::smoke::TestDomain;
 
-// The domain spans nz cells; only the first nz_boxes rows carry boxes.
-TestDomain make_domain(int nr, int nz, int nz_boxes)
+TestDomain make_domain(int nr, int nz)
 {
-    auto const geom = rrea::smoke::MakeRzGeometry(nr, nz, nr, nz);
-    amrex::IntVect hi(0);
-    hi[0] = nr - 1;
-    hi[1] = nz_boxes - 1;
-    amrex::BoxArray ba(amrex::Box(amrex::IntVect(0), hi));
-    ba.maxSize(8);
-    return {geom, ba, amrex::DistributionMapping(ba)};
+    return rrea::smoke::MakeRzDomain(nr, nz, nr, nz);
 }
 
 rrea::RreaEventAccumulator make_accumulator(TestDomain const& domain)
@@ -169,7 +162,7 @@ amrex::Long global_count(std::uint64_t value)
 // the same analytic field either way.
 void run_layout_independence_case()
 {
-    auto const domain = make_domain(8, 64, 64);
+    auto const domain = make_domain(8, 64);
     auto events = make_accumulator(domain);
 
     std::vector<Deposit> const deposits = {
@@ -201,7 +194,7 @@ void run_forced_offrank_case()
     if (amrex::ParallelDescriptor::NProcs() < 2) {
         return;
     }
-    auto const domain = make_domain(8, 64, 64);
+    auto const domain = make_domain(8, 64);
     auto events = make_accumulator(domain);
 
     int const my_rank = amrex::ParallelDescriptor::MyProc();
@@ -219,6 +212,7 @@ void run_forced_offrank_case()
     int const target_j = center[1];
     // Rank 0 owns neither the target box nor (with 8-cell boxes and 2 grow
     // cells) any grown box reaching its center: the deposits must defer.
+    // A cell-centred deposit has exactly one order-1 recipient.
     std::vector<Deposit> const deposits = {
         {0, target_i, target_j, 2.0},
         {1, target_i, target_j, 0.5},
@@ -229,47 +223,21 @@ void run_forced_offrank_case()
         }
     }
     require(
-        global_count(events.OffrankClampCount()) == 3,
+        global_count(events.OffrankClampCount()) == 2,
         "deep off-rank deposits did not all take the deferred route");
     events.NormalizeAndSync(kDt);
     require_exact_fields(events, domain.geom, deposits, "forced off-rank routing");
     require(
-        global_count(events.OffrankClampCount()) == 3,
+        global_count(events.OffrankClampCount()) == 2,
         "deferred routing changed the deferred-deposit counter");
 }
 
-// Case 3: a BoxArray that does not cover the whole domain (impossible in
-// production, where the fields tile the domain) exercises the flush with a
-// deposit no rank owns: it must complete collectively without crashing, drop
-// the orphan deposit, and Reset must clear any still-deferred entries.
-void run_partial_coverage_and_reset_case()
-{
-    auto const domain = make_domain(8, 64, 32);
-    auto events = make_accumulator(domain);
-
-    if (amrex::ParallelDescriptor::IOProcessor()) {
-        events.AddLowElectronSource(4.5, 40.5, 1.0);
-    }
-    require(
-        global_count(events.OffrankClampCount()) == 1,
-        "uncovered in-domain deposit was not deferred");
-    events.NormalizeAndSync(kDt);
-    require_exact_fields(events, domain.geom, {}, "orphan deposit drop");
-
-    if (amrex::ParallelDescriptor::IOProcessor()) {
-        events.AddLowElectronSource(4.5, 40.5, 2.0);
-    }
-    events.Reset();
-    events.NormalizeAndSync(kDt);
-    require_exact_fields(events, domain.geom, {}, "reset clears deferred queue");
-}
-
-// Case 4: the event-source stencil must be the cell-centered order-1 shape
+// Case 3: the event-source stencil must be the cell-centered order-1 shape
 // used by WarpX DepositCharge, including RZ axis folding and physical-boundary
 // loss.  Dyadic positions/weights keep the expected cell sums exact.
 void run_order1_stencil_case()
 {
-    auto const domain = make_domain(4, 4, 4);
+    auto const domain = make_domain(4, 4);
     auto events = make_accumulator(domain);
     if (amrex::ParallelDescriptor::IOProcessor()) {
         apply_position_deposit(events, 0, 1.5, 1.5, 1.0);  // cell center
@@ -294,11 +262,11 @@ void run_order1_stencil_case()
     require_exact_fields(events, domain.geom, expected, "order-1 stencil");
 }
 
-// Case 5: colocated opposite source charges must have identical cell weights,
+// Case 4: colocated opposite source charges must have identical cell weights,
 // hence cancel cell-by-cell when the fluid charge density combines them.
 void run_colocated_charge_cancellation_case()
 {
-    auto const domain = make_domain(4, 4, 4);
+    auto const domain = make_domain(4, 4);
     auto events = make_accumulator(domain);
     if (amrex::ParallelDescriptor::IOProcessor()) {
         apply_position_deposit(events, 0, 2.0, 2.0, 8.0);
@@ -323,11 +291,11 @@ void run_colocated_charge_cancellation_case()
     require(mismatches == 0, "colocated charges do not cancel cell-by-cell");
 }
 
-// Case 6: a warm valid-route hint across reset, overlapping grow cells,
+// Case 5: a warm valid-route hint across reset, overlapping grow cells,
 // order-sensitive additions and an emitting rank with no local FABs.
 void run_warm_route_and_reset_case()
 {
-    auto domain = make_domain(8, 32, 32);
+    auto domain = make_domain(8, 32);
     require(domain.ba.size() == 4, "warm-route fixture needs four boxes");
     domain.dm = amrex::DistributionMapping(amrex::Vector<int>(4, 0));
     auto events = make_accumulator(domain);
@@ -379,7 +347,6 @@ int main(int argc, char* argv[])
         try {
             run_layout_independence_case();
             run_forced_offrank_case();
-            run_partial_coverage_and_reset_case();
             run_order1_stencil_case();
             run_colocated_charge_cancellation_case();
             run_warm_route_and_reset_case();

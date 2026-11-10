@@ -10,8 +10,8 @@ import olivia
 def test_remote_checkpoint_requires_complete_in_either_layout(monkeypatch, layout):
     ready = f"/runs/example{layout}/chk000120"
     monkeypatch.setattr(olivia, "text", lambda args: ready + "\n/runs/example/capture/chk000240")
-    monkeypatch.setattr(olivia, "ssh", lambda args, **kw: SimpleNamespace(
-        returncode=0 if args[-1] == ready + "/rrea_checkpoint/COMPLETE" else 1))
+    monkeypatch.setattr(olivia, "remote_files", lambda paths: {
+        p for p in paths if p == ready + "/rrea_checkpoint/COMPLETE"})
     assert olivia._newest_complete_checkpoint("/runs/example", "auto") == ready
     assert olivia._newest_complete_checkpoint("/runs/example", "chk000120") == ready
     with pytest.raises(SystemExit):
@@ -33,6 +33,7 @@ def _local_run(tmp_path, monkeypatch, checkpoints, remote_listing=""):
     copied = []
     monkeypatch.setattr(olivia, "text", lambda args: remote_listing)
     monkeypatch.setattr(olivia, "ssh", lambda *a, **kw: SimpleNamespace(returncode=0))
+    monkeypatch.setattr(olivia, "remote_files", set)
     monkeypatch.setattr(olivia, "_rsync", lambda source, target: copied.append((source, target)))
     return copied
 

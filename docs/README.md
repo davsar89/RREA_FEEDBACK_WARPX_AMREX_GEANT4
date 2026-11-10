@@ -1,8 +1,8 @@
 # Live documentation
 
 This directory keeps only documentation needed to understand, reproduce, and
-operate the current implementation. Git history is the archive for completed
-reviews, migration plans, benchmark narratives, and superseded runbooks.
+operate the current implementation. Completed reviews, migration plans,
+benchmark narratives and superseded runbooks are not kept here.
 
 The repository root carries `JOURNAL.md`, the chronological record of
 campaigns: what was tried, what it measured, and what was rejected. These
@@ -10,8 +10,8 @@ documents say what the code is; the journal says how it got there.
 
 ## Canonical documents
 
-- `GPU_PORT.md`: experimental hybrid CUDA execution and build, the GPU
-  energetic-transport and population machinery and its controls.
+- `GPU_PORT.md`: experimental hybrid CUDA execution and build: device
+  Maxwell and fluid/field kernels with host kinetics, and their controls.
 - `RREA_WARPX_AMREX_ARCHITECTURE_GUIDE.tex`: current physics/software
   architecture, including its source-defined data-flow diagram.
 - `rrea_pic_explainer.tex`: narrative explainer of how RREA with feedback is

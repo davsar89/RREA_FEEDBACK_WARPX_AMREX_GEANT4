@@ -11,7 +11,6 @@
 #include <AMReX_GpuLaunch.H>
 #include <AMReX_Reduce.H>
 #include <AMReX_ParallelDescriptor.H>
-#include <AMReX_ParmParse.H>
 
 #include <algorithm>
 #include <array>
@@ -28,39 +27,16 @@ namespace {
 
 // Reduction layout shared by the closure kernel's success/invalid exits.
 using ClosureOps = amrex::ReduceOps<
-    amrex::ReduceOpMin, amrex::ReduceOpMax, amrex::ReduceOpSum,
-    amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpMax,
-    amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum,
-    amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum,
-    amrex::ReduceOpMax, amrex::ReduceOpMax, amrex::ReduceOpMax,
-    amrex::ReduceOpMax, amrex::ReduceOpMax, amrex::ReduceOpMax>;
-using ClosureData = amrex::ReduceData<
-    double, double, long, long, long, double,
-    double, double, double, double, double, double,
-    double, double, double, double, double, double>;
+    amrex::ReduceOpMax, amrex::ReduceOpSum, amrex::ReduceOpSum>;
+using ClosureData = amrex::ReduceData<double, long, long>;
 using ClosureTuple = typename ClosureData::Type;
 
 RREA_HOST_DEVICE ClosureTuple closure_tuple(LowEnergyClosureFieldDiagnostics const& diagnostics)
 {
     return {
-        diagnostics.min_en_td,
         diagnostics.max_en_td,
-        diagnostics.held_below_cells,
         diagnostics.above_range_cells,
-        diagnostics.invalid_cells,
-        diagnostics.max_above_range_en_td,
-        diagnostics.electron_count,
-        diagnostics.held_below_electron_count,
-        diagnostics.electron_source_rate_per_s,
-        diagnostics.held_below_electron_source_rate_per_s,
-        diagnostics.electron_conductivity_proxy_m2_per_v_s,
-        diagnostics.held_below_electron_conductivity_proxy_m2_per_v_s,
-        diagnostics.max_electron_density_m3,
-        diagnostics.max_held_below_electron_density_m3,
-        diagnostics.max_electron_source_rate_m3_s,
-        diagnostics.max_held_below_electron_source_rate_m3_s,
-        diagnostics.max_electron_conductivity_proxy_per_m_v_s,
-        diagnostics.max_held_below_electron_conductivity_proxy_per_m_v_s};
+        diagnostics.invalid_cells};
 }
 
 // One RZ cell's volume and face areas (radial faces 2 pi r dz, axial faces
@@ -105,16 +81,6 @@ FluidRzMetric fluid_metric(amrex::Geometry const& geom)
 {
     return {geom.ProbLo(0), geom.CellSize(0), geom.CellSize(1),
             geom.Domain().smallEnd(0)};
-}
-
-// The detailed above-range report is an exceptional host read of one cell,
-// not a full-grid copy. This also works with a non-managed AMReX arena.
-double host_cell(amrex::Array4<amrex::Real const> const& a, int i, int j, int k)
-{
-    amrex::Real value;
-    auto const* ptr = &a(i, j, k);
-    amrex::Gpu::copy(amrex::Gpu::deviceToHost, ptr, ptr + 1, &value);
-    return static_cast<double>(value);
 }
 
 } // namespace
@@ -965,7 +931,6 @@ void BuildElectronClosureCellFields(
     amrex::MultiFab* electron_diffusion_tensor_cell,
     LowEnergyClosureFieldDiagnostics& diagnostics)
 {
-    auto const metric = fluid_metric(geom);
     auto const closure_view = closure.View();
     bool const write_mobility = mu_e_cell != nullptr;
     bool const write_attachment = nu_att_cell != nullptr;
@@ -1084,82 +1049,17 @@ void BuildElectronClosureCellFields(
             double const en_td = reduced_field_td(e_mag, chi);
             RreaClosureRangeStatus status{};
             auto const coefficients = closure_view.Evaluate(en_td, status);
-            bool const held_below =
-                status == RreaClosureRangeStatus::HeldBelow;
-            switch (status) {
-            case RreaClosureRangeStatus::HeldBelow:
-                ++diagnostics.held_below_cells;
-                break;
-            case RreaClosureRangeStatus::AboveRange:
-                ++diagnostics.above_range_cells;
-                break;
-            case RreaClosureRangeStatus::Invalid:
+            if (status == RreaClosureRangeStatus::Invalid) {
                 ++diagnostics.invalid_cells;
                 clear_outputs();
                 return closure_tuple(diagnostics);
-            case RreaClosureRangeStatus::InRange:
-                break;
             }
-            diagnostics.min_en_td = std::min(diagnostics.min_en_td, en_td);
+            if (status == RreaClosureRangeStatus::AboveRange) {
+                ++diagnostics.above_range_cells;
+            }
             diagnostics.max_en_td = std::max(diagnostics.max_en_td, en_td);
             double const local_mu =
                 static_cast<double>(coefficients.k0_flux_ref_m2_per_vs) / chi;
-            double const volume = metric.CellVolume(i);
-            double const electron_count =
-                std::max(electron_value, 0.0) * volume;
-            double const source_rate =
-                std::max(source_value, 0.0) * volume;
-            double const conductivity_proxy = local_mu * electron_count;
-            double const electron_density_positive =
-                std::max(electron_value, 0.0);
-            double const source_rate_density =
-                std::max(source_value, 0.0);
-            double const conductivity_proxy_density =
-                local_mu * electron_density_positive;
-            if (status == RreaClosureRangeStatus::AboveRange
-                && en_td > diagnostics.max_above_range_en_td) {
-                diagnostics.max_above_range_en_td = en_td;
-                diagnostics.max_above_range_i = i;
-                diagnostics.max_above_range_j = j;
-                diagnostics.max_above_range_electron_density_m3 =
-                    electron_density_positive;
-                diagnostics.max_above_range_source_rate_m3_s =
-                    source_rate_density;
-                diagnostics.max_above_range_conductivity_proxy_per_m_v_s =
-                    conductivity_proxy_density;
-            }
-            diagnostics.electron_count += electron_count;
-            diagnostics.electron_source_rate_per_s += source_rate;
-            diagnostics.electron_conductivity_proxy_m2_per_v_s +=
-                conductivity_proxy;
-            diagnostics.max_electron_density_m3 = std::max(
-                diagnostics.max_electron_density_m3,
-                electron_density_positive);
-            diagnostics.max_electron_source_rate_m3_s = std::max(
-                diagnostics.max_electron_source_rate_m3_s,
-                source_rate_density);
-            diagnostics.max_electron_conductivity_proxy_per_m_v_s = std::max(
-                diagnostics.max_electron_conductivity_proxy_per_m_v_s,
-                conductivity_proxy_density);
-            if (held_below) {
-                diagnostics.held_below_electron_count += electron_count;
-                diagnostics.held_below_electron_source_rate_per_s +=
-                    source_rate;
-                diagnostics.held_below_electron_conductivity_proxy_m2_per_v_s +=
-                    conductivity_proxy;
-                diagnostics.max_held_below_electron_density_m3 = std::max(
-                    diagnostics.max_held_below_electron_density_m3,
-                    electron_density_positive);
-                diagnostics.max_held_below_electron_source_rate_m3_s =
-                    std::max(
-                        diagnostics.max_held_below_electron_source_rate_m3_s,
-                        source_rate_density);
-                diagnostics.max_held_below_electron_conductivity_proxy_per_m_v_s =
-                    std::max(
-                        diagnostics
-                            .max_held_below_electron_conductivity_proxy_per_m_v_s,
-                        conductivity_proxy_density);
-            }
             if (write_mobility) {
                 mu(i, j, k) = static_cast<amrex::Real>(local_mu);
             }
@@ -1196,109 +1096,9 @@ void BuildElectronClosureCellFields(
     // completed; the host folds merge into the caller's diagnostics.
     auto const values = data.value();
     if (have_local_cells) {
-        diagnostics.min_en_td = std::min(diagnostics.min_en_td, amrex::get<0>(values));
-        diagnostics.max_en_td = std::max(diagnostics.max_en_td, amrex::get<1>(values));
-        diagnostics.held_below_cells += amrex::get<2>(values);
-        diagnostics.above_range_cells += amrex::get<3>(values);
-        diagnostics.invalid_cells += amrex::get<4>(values);
-        diagnostics.electron_count += amrex::get<6>(values);
-        diagnostics.held_below_electron_count += amrex::get<7>(values);
-        diagnostics.electron_source_rate_per_s += amrex::get<8>(values);
-        diagnostics.held_below_electron_source_rate_per_s += amrex::get<9>(values);
-        diagnostics.electron_conductivity_proxy_m2_per_v_s += amrex::get<10>(values);
-        diagnostics.held_below_electron_conductivity_proxy_m2_per_v_s += amrex::get<11>(values);
-        diagnostics.max_electron_density_m3 = std::max(
-            diagnostics.max_electron_density_m3, amrex::get<12>(values));
-        diagnostics.max_held_below_electron_density_m3 = std::max(
-            diagnostics.max_held_below_electron_density_m3, amrex::get<13>(values));
-        diagnostics.max_electron_source_rate_m3_s = std::max(
-            diagnostics.max_electron_source_rate_m3_s, amrex::get<14>(values));
-        diagnostics.max_held_below_electron_source_rate_m3_s = std::max(
-            diagnostics.max_held_below_electron_source_rate_m3_s, amrex::get<15>(values));
-        diagnostics.max_electron_conductivity_proxy_per_m_v_s = std::max(
-            diagnostics.max_electron_conductivity_proxy_per_m_v_s, amrex::get<16>(values));
-        diagnostics.max_held_below_electron_conductivity_proxy_per_m_v_s = std::max(
-            diagnostics.max_held_below_electron_conductivity_proxy_per_m_v_s, amrex::get<17>(values));
-        double const above_max = amrex::get<5>(values);
-        if (above_max > diagnostics.max_above_range_en_td) {
-            // Second pass, entered only when this invocation raises the
-            // above-range maximum, so ordinary in-range runs allocate nothing
-            // here. Ties go to the first qualifying tile, then the first cell
-            // in (k,j,i) order.
-            bool located = false;
-            int wi = 0;
-            int wj = 0;
-            int wk = 0;
-            double witness_chi = scalar_density_ratio;
-            double witness_ev = 0.0;
-            double witness_sv = 0.0;
-            for (amrex::MFIter mfi(efield_z_cell, closure_iter_info);
-                 mfi.isValid() && !located; ++mfi) {
-                auto const bx = mfi.tilebox();
-                auto const er = efield_x_cell.const_array(mfi);
-                auto const ez = efield_z_cell.const_array(mfi);
-                auto const den = density_ratio
-                    ? density_ratio->const_array(mfi)
-                    : amrex::Array4<amrex::Real const>{};
-                bool const has_density = density_ratio != nullptr;
-                auto const ne = electron_density
-                    ? electron_density->const_array(mfi)
-                    : amrex::Array4<amrex::Real const>{};
-                auto const source = electron_source_rate
-                    ? electron_source_rate->const_array(mfi)
-                    : amrex::Array4<amrex::Real const>{};
-                bool const has_electron_density = electron_density != nullptr;
-                bool const has_electron_source = electron_source_rate != nullptr;
-                auto const lo = bx.smallEnd();
-                auto const len = bx.length();
-                amrex::ReduceOps<amrex::ReduceOpMin> location_op;
-                amrex::ReduceData<amrex::Long> location_data(location_op);
-                using Location = typename decltype(location_data)::Type;
-                location_op.eval(bx, location_data,
-                    [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Location {
-                    double const chi = has_density ? static_cast<double>(den(i,j,k))
-                                                   : scalar_density_ratio;
-                    double const mag = std::hypot(static_cast<double>(er(i,j,k)),
-                                                 static_cast<double>(ez(i,j,k)));
-                    double const ev = has_electron_density ? static_cast<double>(ne(i,j,k)) : 0.0;
-                    double const sv = has_electron_source ? static_cast<double>(source(i,j,k)) : 0.0;
-                    double const en = reduced_field_td(mag, chi);
-                    if (chi > 0.0 && std::isfinite(chi) && std::isfinite(mag)
-                        && std::isfinite(ev) && std::isfinite(sv) && en == above_max) {
-                        amrex::Long q = i - lo[0];
-                        q += static_cast<amrex::Long>(len[0]) * (j - lo[1]);
-                        return {q};
-                    }
-                    return {std::numeric_limits<amrex::Long>::max()};
-                });
-                auto q = amrex::get<0>(location_data.value());
-                if (q == std::numeric_limits<amrex::Long>::max()) {
-                    continue;
-                }
-                wi = lo[0] + static_cast<int>(q % len[0]);
-                q /= len[0];
-                wj = lo[1] + static_cast<int>(q % len[1]);
-                q /= len[1];
-                witness_chi = has_density ? host_cell(den, wi, wj, wk) : scalar_density_ratio;
-                witness_ev = has_electron_density
-                    ? std::max(host_cell(ne, wi, wj, wk), 0.0) : 0.0;
-                witness_sv = has_electron_source
-                    ? std::max(host_cell(source, wi, wj, wk), 0.0) : 0.0;
-                located = true;
-            }
-            if (!located) {
-                throw std::runtime_error("cannot locate the above-range closure cell");
-            }
-            RreaClosureRangeStatus status;
-            auto const coeff = closure.Evaluate(above_max, status);
-            diagnostics.max_above_range_en_td = above_max;
-            diagnostics.max_above_range_i = wi;
-            diagnostics.max_above_range_j = wj;
-            diagnostics.max_above_range_electron_density_m3 = witness_ev;
-            diagnostics.max_above_range_source_rate_m3_s = witness_sv;
-            diagnostics.max_above_range_conductivity_proxy_per_m_v_s =
-                static_cast<double>(coeff.k0_flux_ref_m2_per_vs) / witness_chi * witness_ev;
-        }
+        diagnostics.max_en_td = std::max(diagnostics.max_en_td, amrex::get<0>(values));
+        diagnostics.above_range_cells += amrex::get<1>(values);
+        diagnostics.invalid_cells += amrex::get<2>(values);
     }
     for (amrex::MultiFab* field : {mu_e_cell, nu_att_cell}) {
         if (field != nullptr) {

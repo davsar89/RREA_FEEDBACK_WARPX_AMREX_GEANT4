@@ -1171,9 +1171,7 @@ that control is part of the evidence above.
   \item[Reduced CSV (\code{rrea\_reduced.csv})] One row every
   \path{rrea.diag_interval} steps with core volume-integrated quantities and
   configuration-dependent extras: species populations and physical weights, fluid totals,
-  peak conductivity, field-fraction statistics (the
-  \path{field_fraction_*_accel_region} columns span the profile-active band
-  inside the taper core; a channel-local field needs the frame stream), per-channel interaction
+  peak conductivity, per-channel interaction
   counters, and the energy/charge ledger totals, among them
   \path{em_charge_continuity_signed_accum_e}, the running signed continuity
   residue. Global-population, optical-source and gate diagnostics read this file.
@@ -1273,9 +1271,10 @@ integral off axis: it makes the field values $\phi$-independent, while the
 observer distance and hence the retarded time are not. The series is
 truncated to the window every quadrature node can answer from the record,
 because extrapolating past the last recorded frame would invent a boundary
-source and an artificial pulse tail. It writes $\mathbf E$, $\mathbf B$ and
-$\mathbf S=\mathbf E\times\mathbf B/\mu_0$ in free space. No ground image,
-ionosphere, terrain or antenna gain is applied. A geometric projection onto
+source and an artificial pulse tail. It writes the in-plane $E_x$ and $E_z$
+in free space ($E_y$ vanishes by symmetry). No ground image,
+ionosphere, terrain or antenna gain is applied. The multiband figure's
+geometric projection onto
 the ALOFT EFCM (the ER-2's flat-plate electric-field-change meter) and
 nominal unit-gain fast/slow responses are instrument scenarios, not calibration.
 The evaluator stages the required chronological source brackets in one reused
@@ -1567,7 +1566,13 @@ model-form or numerical uncertainties.
     field gives a 1-MeV gyroradius of ${\sim}95$~m, comparable to an avalanche
     length. This is
     a model-form limitation of the $m=0$ geometry, not an assumed-small
-    correction.
+    correction. The open walls (outer $r$ and both $z$ faces) are first-order
+    Silver--M\"uller, exact only at normal incidence: a plane wave arriving at
+    angle $\theta$ from the wall normal is reflected with amplitude
+    $(1-\cos\theta)/(1+\cos\theta)$, 17\,\% at $45^\circ$. The native Maxwell
+    smoke measures 0.76\,\% residual field energy after an outgoing pulse. A
+    wall at distance $d$ returns its reflection to the source after $2d/c$;
+    its size in a production run has not been measured.
   \item \textbf{Temporal discretisation.}  The charged transport is
     first order in the macro step: the microchord drifts on the
     pre-kick direction, and hazards, drag and Goudsmit--Saunderson
@@ -1602,6 +1607,12 @@ model-form or numerical uncertainties.
     mean deflection is 1.00--1.07 of the chain at 0.15--5~GeV. The elastic
     transport inverse length in the coefficient table is the screened-Rutherford
     first moment without the Mott ratio; the engine does not read it.
+    The tail law sets the avalanche multiplication: in the Coleman--Dwyer
+    check column ($E_0=90$~kV/m, 2.5~ns, three realizations) the plane
+    multiplier is 13.68 with the Mott ratio, 1.096 of the 276~kV/m reference
+    and 1.65 of the 284~kV/m one; with the bare screened-Rutherford tail it
+    was 11.15 (0.893 and 1.35). Multiplications and feedback onsets recorded
+    before the Mott ratio belong to the earlier tail.
   \item \textbf{Low-energy fluid closure.} Production uses the dry-air
     \code{en\_table\_flux\_v1} mobility/diffusion tensor and
     \code{en\_table\_attachment\_v1} attachment from
@@ -1940,33 +1951,39 @@ Invalid inputs and failed numerical invariants stop the affected operation:
   physical process. Independent anchors include the ESTAR stopping-power
   comparison in \path{native_amrex_rrea/src/RreaScatteringSamplerSmoke.cpp} and
   the primary-source fluid-closure checks in
-  \path{scripts/verify_fluid_closure_anchors.py}. C\&D results run the real
+  \path{scripts/test_transport_physics.py}. C\&D results run the real
   profiled production path; reduced probes remain component tests.
 \end{itemize}
 
 %=====================================================================
 \section{Execution backend and measured GPU scaling}\label{sec:gpu-scaling}
 
-The experimental CUDA path shares the CPU physics primitives. Kinetic
-histories, field/fluid updates and population kernels have device paths;
-ordered source replay, insertion and MPI orchestration still involve the host.
-Some Maxwell arrays and work remain replicated. On Olivia, one MPI process
-owns each GH200, including within a single node. The Olivia wrapper defaults to
-GPU kinetics, fluid and Maxwell, but the production deck and the retained GH200
-layout run kinetics on the host (\code{rrea.kinetic\_backend=cpu}, 48 transport
-threads) with GPU fluid and Maxwell. See \path{GPU_PORT.md} for implementation limits and
-\path{OLIVIA_GPU.md} for build, launch, configuration and transfer commands.
+The experimental CUDA build shares the CPU physics primitives. Only the
+Maxwell solver and the field/fluid updates have device paths; kinetic
+histories, secondary transactions, population control, ordered source replay,
+insertion and MPI orchestration always run on the host. Some Maxwell arrays
+and work remain replicated. On Olivia, one MPI process owns each GH200,
+including within a single node; the retained GH200 layout runs 48 host
+transport threads with GPU fluid and Maxwell. See \path{GPU_PORT.md} for
+implementation limits and \path{OLIVIA_GPU.md} for build, launch,
+configuration and transfer commands.
+
+\paragraph{Historical: GPU kinetics (removed November 2026).}
+A device kinetic backend existed in the engine until it was removed. In
+September 2026 it took 9.62, 6.95
+and 4.92~s per step on one, two and three GH200s for the workload below,
+against 1.87~s on 32 CPU cores, and round R1 was 11\% faster with host
+kinetics on the same GH200. It never beat host kinetics at any measured scale.
+These numbers describe code that no longer exists and is not archived.
 
 \paragraph{Measured workload (19 September 2026).}
-Historical baseline: branch \code{gpu-cuda}, numerical source \code{c77e83b}, double precision,
-CUDA 12.6 and OpenMPI 5.0.3. Replay from \code{chk042480} used the same seed
+Historical baseline: the engine of that date, double precision
+and OpenMPI 5.0.3. Replay from \code{chk042480} used the same seed
 schedule, $2000\times1000$ mesh, $\Delta t=2.5$~ns and peak ambient field
-120~kV/m. Every GPU count used the same MPI+CUDA executable, one host thread
-per rank, managed memory, sorting/tiling disabled and ordinary reduced
+120~kV/m, with sorting/tiling disabled and ordinary reduced
 output; no video frame was due. Two 20-step replays per count excluded the
 first five steps, timing steps 42486--42500. Each simulation occupied one
-node; different counts used different nodes. CUDA device identities confirmed
-one distinct physical GPU per rank.
+node; different counts used different nodes.
 
 \begin{table}[H]
 \centering
@@ -1988,10 +2005,6 @@ Olivia & 16 CPU cores & 3.491 & $2.04\times$ \\
 Olivia & 32 CPU cores & 1.866 & $3.81\times$ \\
 Olivia & 64 CPU cores & 2.184 & $3.26\times$ \\
 \addlinespace[5pt]
-Olivia & 1 GH200 & 9.622 & $0.74\times$ \\
-Olivia & 2 GH200s & 6.948 & $1.02\times$ \\
-Olivia & 3 GH200s & 4.917 & $1.45\times$ \\
-\addlinespace[5pt]
 \multicolumn{4}{@{}l}{\textit{Radio, 28 October 2026: retained Numba, R9, 12 threads, s/sample}} \\
 Olivia & Ground observer & 0.017017 & --- \\
 Olivia & Aircraft observer & 0.016882 & --- \\
@@ -2001,8 +2014,8 @@ Olivia & Nadir observer & 0.000899 & --- \\
 \endgroup
 \par\medskip
 \begin{minipage}{\linewidth}\small
-R7 rows: six replays each, CPU kinetics with GPU fluid/Maxwell.
-Historical rows: two replays each, one MPI rank per CPU core or GPU.
+R7 rows: six replays each, host kinetics with GPU fluid/Maxwell.
+Historical rows: two replays each, one MPI rank per CPU core.
 All use the same mature checkpoint and scored steps. Ratios use the historical
 local CPU time; mixed code versions are not a current-code scaling comparison.
 Radio rows use R9's fully active windows, described below: staging and kernel
@@ -2015,20 +2028,12 @@ speedup is assigned.
 
 Historical rows: the local CPU is a Ryzen 9 7900 under WSL2; Olivia CPU rows
 used one AMD EPYC 9745 node, one MPI rank per allocated core and GCC 14.2;
-GPU rows used GCC 13.3. They are practical backend comparisons, including host
+the GH200 rows used GCC 13.3. They are practical comparisons, including host
 architecture and compiler differences, not isolated accelerator ratios.
 64 cores took 17\% more time per step than 32 (node placement was not held
-fixed), and two and three GPUs reached 69\% and 65\% efficiency. Short windows
+fixed). Short windows
 and different nodes limit precision; these are not whole-discharge
-projections or evidence of linear scaling.
-
-At step 42500, the six GPU replays had 497535--497742 native particles,
-field fraction 0.859948, relative Gauss residual about $3.00\times10^{-8}$
-and charge-continuity residual $1.20$--$1.68\times10^{-16}$. These support
-comparable workload and short-run numerical consistency, not full physical
-validity or convergence. The production builds passed 28 local native checks
-and 25 CUDA checks. CPU-to-GPU restart was exercised by these replays;
-a separate GPU checkpoint continued on the local CPU. Job IDs and raw evidence
+projections or evidence of linear scaling. Job IDs and raw evidence
 locations are in \path{../JOURNAL.md}.
 
 \paragraph{Optimization and scaling rounds.}
@@ -2074,7 +2079,8 @@ R9: C++ nadir & 0.000899 & 0.000905 & $0.993\times$ & [0.973, 1.014] \\
 \endgroup
 \par\medskip
 \begin{minipage}{\linewidth}\small
-R1, R2, R4 and R6 were kept; R3 and R5 were rejected.
+R1, R2, R4 and R6 were kept; R3 and R5 were rejected. R1's ``before'' is the
+GPU kinetic backend, since removed.
 R6 saves 8.7\% of step time. R7 measures scaling; one GPU remains the default.
 R8: NumPy/1 thread to Numba/12 threads, twice on 80 samples from the first
 80000 E125 records (stride 1000), including geometry and staging but excluding
@@ -2124,7 +2130,7 @@ so they are build-scale, not minutes-scale.
   \item Continuous drag + ion-pair partition (the cutoff point on the chord by exact inversion of the same density path; ion pairs at the segment midpoint): \code{RreaPlanContinuousDragSegment} $\to$ \code{RreaContinuousDragSegmentPlan} + \code{RreaPartitionContinuousIonPairs} (\path{RreaChargedInterleave.H}); pin: interleave smoke
   \item Local-energy ion-pair deposit ($N = wE/W_{\mathrm{air}}$, $W_{\mathrm{air}}=33.97$~eV, ICRU 31): \code{RreaIonPairWeightFromLocalEnergy} (\path{RreaParticleInteraction.H}); pin: \code{rrea\_secondary\_group\_smoke}
   \item GS elastic application (one unit for all charged paths, once per continuous leg with $n=\int\chi\,dl/\lambda_{el}(K^*)$ at the leg's frozen energy $K^*$, RNG-key policy; below ten collisions a Poisson number of \code{ElasticCollisionLaw} proposals): \code{apply\_gs\_elastic\_scatter} (\path{RreaKineticStep.H}); pin: the ANGLE SAMPLER it calls is pinned by \code{rrea\_scattering\_sampler\_smoke}; its application by \code{rrea\_kinetic\_engine\_smoke} (deflection independent of the collision cap; single-collision and table branches agree) + \code{rrea\_warpx\_transport\_apply}
-  \item Charged discrete channels: phase-space gates, frozen competing rates (the STP inverse-length table where the gate is open, exactly zero elsewhere), and complete hard-M{\o}ller / hard-Bhabha / bremsstrahlung final states (sampled kinematics, parent post-state, secondary, material sources, group closure; the tracked-brems channel opens only above the photon transport cutoff, for both species); \code{RreaChargedChannelStpRate}, \code{RreaChargedCompetingStpRates}, the two-body knock-on lab angle $\cos^2\theta = T(T_0+2mc^2)/(T_0(T+2mc^2))$ for both outgoing leptons (\code{RreaMollerCosThetaLab}, \path{RreaChargedInterleave.H}), \code{RreaApplyHardMollerFinalState} / \code{RreaApplyBhabhaFinalState} / \code{RreaApplyBremsFinalState} (\path{RreaChargedFinalStates.H}); pin: \code{rrea\_charged\_interleave\_smoke} (kinematics, recoil) + \code{rrea\_scattering\_sampler\_smoke} (tracked/local brems ledger) + \code{rrea\_secondary\_group\_smoke} (group conservation) + \code{rrea\_warpx\_transport\_apply} (assembled step)
+  \item Charged discrete channels: phase-space gates, frozen competing rates (the STP inverse-length table where the gate is open, exactly zero elsewhere), and complete hard-M{\o}ller / hard-Bhabha / bremsstrahlung final states (sampled kinematics, parent post-state, secondary, material sources, group closure; the tracked-brems channel opens only above the photon transport cutoff, for both species); \code{RreaChargedChannelStpRate}, \code{RreaChargedCompetingStpRates}, the two-body knock-on lab angle $\cos^2\theta = T(T_0+2mc^2)/(T_0(T+2mc^2))$ for both outgoing leptons (\code{RreaMollerCosThetaLab}, \path{RreaChargedInterleave.H}), \code{RreaApplyHardMollerFinalState} / \code{RreaApplyBhabhaFinalState} (sharing the two-body tail \code{RreaCommitKnockOnFinalState}) / \code{RreaApplyBremsFinalState} (\path{RreaChargedFinalStates.H}); pin: \code{rrea\_charged\_interleave\_smoke} (kinematics, recoil) + \code{rrea\_scattering\_sampler\_smoke} (tracked/local brems ledger) + \code{rrea\_secondary\_group\_smoke} (group conservation) + \code{rrea\_warpx\_transport\_apply} (assembled step)
   \item Photon discrete channels: Compton, photoelectric absorption, nuclear and triplet pair production, each booking its energy flow through the one owner of the expected split, with one tracked / sub-cutoff cascade emission for Compton recoils and photoelectrons (\code{RreaEmitPhotonFreedElectron}); \code{RreaApplyComptonFinalState} / \code{RreaApplyPhotoelectricFinalState} / \code{RreaApplyPairFinalState} (\path{RreaPhotonFinalStates.H}) consuming \code{RreaComptonPhotonEnergyFlow} / \code{RreaPhotoelectricPhotonEnergyFlow} / \code{RreaPairPhotonEnergyFlow} (\path{RreaParticleInteraction.H}); pin: \code{rrea\_scattering\_sampler\_smoke} (samplers) + \code{rrea\_secondary\_group\_smoke} (group conservation) + \code{rrea\_warpx\_transport\_apply} (assembled step)
   \item Annihilation booking (in flight / at rest; tabulated in-flight rate, analytic Heitler final state \code{sample\_annihilation\_photon\_energy\_fraction}, \path{RreaInteractionPhysics.H}): \code{spawn\_positron\_annihilation} (\path{RreaKineticStep.H}); pin: \code{rrea\_scattering\_sampler\_smoke} (Heitler sampler) + \code{rrea\_warpx\_transport\_apply}
   \item Demotion gate + state policy: \code{RreaEvaluateElectronStatePolicy} (\path{RreaParticleInteraction.H}); pin: secondary-group closure smoke
@@ -2135,7 +2141,7 @@ so they are build-scale, not minutes-scale.
   \item Secondary-group charge/energy ledger: \path{RreaParticleInteraction.H} group validation; pin: \code{rrea\_secondary\_group\_smoke}
   \item Transport transaction log (ordered replay for material sources, charged deposits, the Compton/photoelectric/pair records and positron annihilation; associative scalar tallies in a per-chunk \code{RreaEventLedger} folded once by \code{RreaFoldEventLedger}): \path{RreaTransportLog.H} + \path{RreaEventLedger.H}; pin: \code{rrea\_warpx\_transport\_apply} + \code{rrea\_warpx\_actual\_continuity}
   \item Counter-based RNG streams (one \code{splitmix64} mixer, \path{RreaKineticSupport.H}, behind the counter RNG, the rejection-sampler stream and the CIC support keys): \path{RreaRng.H} / \path{RreaUniformStream.H}; pin: \code{rrea\_rng\_endpoint\_smoke}
-  \item Species transport phases (one tile loop for electrons, positrons and photons: GPU batch or host chunks, side effects merged in chunk order): \code{TransportStep::TransportSpecies} (\path{RreaSpeciesTransport.cpp}); pin: \code{rrea\_warpx\_transport\_apply} + \code{rrea\_warpx\_actual\_continuity}
+  \item Species transport phases (one tile loop for electrons, positrons and photons: 64-particle chunks on the host transport threads, side effects merged in chunk order): \code{TransportStep::TransportSpecies} (\path{RreaSpeciesTransport.cpp}); pin: \code{rrea\_warpx\_transport\_apply} + \code{rrea\_warpx\_actual\_continuity}
   \item Secondary transaction commit (collective charge/energy closure of every staged group, then the newborn advance and the terminal writeback): \code{TransportStep::DrainAndCommitSecondaries} (\path{RreaSecondaryCommit.cpp}); pin: \code{rrea\_secondary\_group\_smoke} + \code{rrea\_warpx\_actual\_continuity}
   \item Per-step Monte Carlo entry point (builds the \code{TransportStep} context, runs the four phases in order): \code{RreaParticleInteraction::Apply} (\path{RreaParticleInteraction.cpp}); pin: \code{rrea\_warpx\_transport\_apply}
 \end{itemize}
@@ -2189,7 +2195,7 @@ so they are build-scale, not minutes-scale.
   \item FV update + positivity/outflow limiter: \code{ApplyExplicitCarrierTransport}; pin: same (limited-fraction diagnostics)
   \item Conductivity assembly: \code{ComputeConductivity}; pin: fluid smoke
   \item Mobility law (\code{absolute} vs \code{reduced\_stp\_density\_scaled}, and the conversion between the table density ratio $\rho/\rho_0$ and the reduced-mobility ratio $\rho/\rho_L$): \code{MobilityLaw} / \code{resolve\_mobility\_law} (\path{LowEnergyFluidState.H}) and \code{RreaWarpXCoupling::MobilityDensityRatio} (\path{RreaWarpXCoupling.cpp}), with $\rho_L = n_L M_{\mathrm{air}}/N_A$ derived in \path{RreaConstants.H}; model strings and mobility values are validated once, by \code{LowEnergyFluidState::ValidateCarrierTransportConfig}; pin: \code{rrea\_low\_energy\_fluid\_smoke} + \code{rrea\_low\_energy\_face\_transport\_smoke}
-  \item en\_table closure \emph{bundle} anchoring (zero-field--60~Td mobility, diffusion and two-/three-body attachment): \path{scripts/generate_rrea_fluid_closure_bundle.py} + \path{scripts/verify_fluid_closure_anchors.py}; pin: primary-source anchor check over the shipped CSV
+  \item en\_table closure \emph{bundle} anchoring (zero-field--60~Td mobility, diffusion and two-/three-body attachment): \path{scripts/generate_rrea_fluid_closure_bundle.py} from the source rows in \path{scripts/verify_fluid_closure_anchors.py}; pin: primary-source anchor check over the shipped CSV in \path{test_transport_physics.py}
   \item Vacuum/subnormal rule: \path{LowEnergyFluidState.H} (bounded-freeze statement); pin: \code{run\_transport\_vacuum\_and\_seam\_test} in \code{rrea\_low\_energy\_face\_transport\_smoke}
   \item Reaction charge audit: in-update audit (throws at $512\varepsilon$); pin: fluid smoke
 \end{itemize}
@@ -2198,7 +2204,7 @@ so they are build-scale, not minutes-scale.
 \begin{itemize}\raggedright
   \item Order-1 cell-centred CIC shape ($x_{\mathrm{cell}} = (x-x_{\mathrm{lo}})/\Delta x + i_{\mathrm{lo}} - \tfrac12$, support $\lfloor x_{\mathrm{cell}}\rfloor$ and the cell above): \code{cic\_axis} (\path{RreaConstants.H}), shared by the segment deposit, the event accumulator and the population supports; pin: \code{rrea\_segment\_deposition\_smoke} + \code{rrea\_event\_accumulator\_smoke}
   \item RZ zigzag segment deposition + physical metric + escape: \path{RreaSegmentDepositionRZ.H}; pin: analytic case suite + the production continuity gate
-  \item CIC thinning + global survivor/candidate transaction plan (each support gives up the same fraction of its removable capacity): \path{RreaCicConservingResample.H} + \path{RreaCouplingPopulation.cpp}, with the GPU support records \code{PopulationRecordBuilder} (\path{RreaPopulationRecord.H}); pin: \code{rrea\_cic\_resample\_smoke} + \code{rrea\_population\_gpu\_smoke} + one-/four-rank continuity fixture; capacity/floor in the reduced CSV
+  \item CIC thinning + global survivor/candidate transaction plan (each support gives up the same fraction of its removable capacity): \path{RreaCicConservingResample.H} + \path{RreaCouplingPopulation.cpp}, with the support records \code{PopulationRecordBuilder} (\path{RreaPopulationRecord.H}); pin: \code{rrea\_cic\_resample\_smoke} + one-/four-rank continuity fixture; capacity/floor in the reduced CSV
   \item Population action selector + adaptive split (each split moves exactly half the parent weight to a clone, so $E[w]$ and the deposited cell charges are preserved): \code{RreaAdaptiveResampleAction} / \code{RreaAdaptiveResampleSplitOutcome} (\path{RreaRng.H}), applied in \path{RreaCouplingPopulation.cpp}; pin: \code{rrea\_rng\_endpoint\_smoke}
   \item RZ shell volume $V = \pi(r_{\mathrm{out}}^2 - r_{\mathrm{in}}^2)\Delta z$, both radii clamped to the axis: \code{rrea::rz\_shell\_volume} (\path{RreaConstants.H}), the one owner for the reduced observables, the event accumulator, the fluid face transport, the Maxwell metric and the video frame; pin: \code{rrea\_event\_accumulator\_smoke} + \code{rrea\_reduced\_observables\_smoke}
   \item Seed injection window/momentum: \path{RreaSeedSchedule.H}; pin: \code{rrea\_seed\_schedule\_smoke}
@@ -2242,15 +2248,15 @@ so they are build-scale, not minutes-scale.
     + \path{test_cd_science.py} (source radius at the taper's threshold crossing)
   \item Strict ceilings are memory backstops, not a physical process: a collective preflight in the coupling (in a unit-weight C\&D run an abort is itself a result, electron count above five times the 276 reference)
   \item Plane-flux observable: \path{RreaPlaneFlux.H}; pin: transport-path smoke + report-side pins
-  \item Event-source shell-volume normalization + off-box deposit routing (per-thread scratch FABs folded into the fields once per step by \code{FoldScratchIntoFields}, then beyond-ghost deposits routed to their exact owning cells in one collective flush): \path{RreaEventAccumulator.H} + \path{native_amrex_rrea/src/RreaEventAccumulator.cpp}; pin: \code{rrea\_event\_accumulator\_smoke}
+  \item Event-source shell-volume normalization + off-box deposit routing (per-thread scratch FABs folded into the fields once per step by \code{FoldScratchIntoFields}, then beyond-ghost deposits routed to their exact owning cells in one collective flush): \path{RreaEventAccumulator.H} + \path{native_amrex_rrea/src/RreaEventAccumulator.cpp}; pin: \code{rrea\_event\_accumulator\_smoke} (+mpi4 for the off-rank route)
   \item Video-frame binning (the five display arrays resampled onto the fixed $n_r\times n_z$ grid on the same shell volume, then float32/shuffle/deflate): \path{RreaCouplingVideoFrame.cpp} + \path{RreaVideoFrameCodec.H}; pin: \path{scripts/test_driver_restart_safety.py} (the v4 stream contract)
 \end{itemize}
 
 \subsection*{Observables and analysis (Python unless noted)}
 \begin{itemize}\raggedright
   \item Unique energetic-electron first passage and weighted spatial tally (electrons): \path{RreaElectronCreation.H} (C++); pin: \code{rrea\_electron\_creation\_smoke}, shared-history tests in \code{rrea\_kinetic\_engine\_smoke}; annular-volume normalization (m$^{-3}$): \path{plot_rrea_electron_creation.py}, pinned by \path{test_delivery_physics.py}.
-  \item Reduced field $E/N = |E|/(\mathrm{Td}\,\chi N_0)$: \code{reduced\_field\_td} (\path{RreaConstants.H}), used by the closure evaluation and the reduced observables; pin: \code{rrea\_reduced\_observables\_smoke}
-  \item Field-based reduced observables (E/N percentiles, field fractions, conduction-current extents, one region loop): \path{RreaReducedObservables.H} (C++); pin: \code{rrea\_reduced\_observables\_smoke} vs analytic fields
+  \item Reduced field $E/N = |E|/(\mathrm{Td}\,\chi N_0)$: \code{reduced\_field\_td} (\path{RreaConstants.H}), used by the closure evaluation; pin: \code{rrea\_low\_energy\_fluid\_smoke} (closure builder at a manufactured $E/N$)
+  \item Field-based reduced observables (conduction-current extents, RZ cell volume, one region loop): \path{RreaReducedObservables.H} (C++); pin: \code{rrea\_reduced\_observables\_smoke} vs analytic fields
   \item Fluid current moment and its $z$ profile ($\sum J_z\,\mathrm{d}V$ of the step-averaged fluid face current Maxwell receives, so fluid plus net-chord equals \code{maxwell\_jz\_moment\_A\_m}): \code{MaxwellJzMomentProfile} (\path{RreaMaxwellTMRZ.H}); pin: \code{rrea\_maxwell\_tm\_rz\_smoke} (uniform-current moment)
   \item Species moments (M(t), dM/dz, energy census): coupling species sweeps (WarpX-bound); pin: \code{rrea\_segment\_deposition\_smoke} pins deposited current moment $= q w \Delta r/\mathrm{d}t$ against the net chord
   \item Retarded Hertzian-dipole terms (D\&C eq.~12 is the companion $\mathbf B$) + charge moment: \code{dipole\_field\_terms} / \code{cumulative\_charge\_moment}; pin: EFCM-null + LIP-step pins

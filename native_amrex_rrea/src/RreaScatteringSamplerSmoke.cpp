@@ -1272,7 +1272,7 @@ int main(int argc, char** argv)
             double const discrete =
                 tables.View().ElectronHardMollerEnergyLoss(e_eV, 1.0);
             double const total =
-                tables.View().ElectronEnsembleDrag(e_eV, 1.0, true);
+                tables.View().ElectronEnsembleDrag(e_eV, 1.0);
             if (total < best_kv_per_m) {
                 best_kv_per_m = total;
                 best_energy_mev = e_eV * 1.0e-6;

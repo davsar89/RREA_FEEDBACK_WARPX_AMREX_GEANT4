@@ -42,9 +42,8 @@ ez_retarded_derivative_kernel_v_per_m (all retarded time-derivative 1/R
 kernels). The last two columns sum to the total; neither is labelled
 "radiation" on the symmetry axis.
 
-With --observer-offset-km, the output instead contains Cartesian E, B and
-Poynting vectors plus the geometric plate-normal field and optional nominal
-unit-gain EFCM fast/slow responses.
+With --observer-offset-km, the output instead contains the in-plane E_x and
+E_z; E_y vanishes by symmetry.
 """
 
 from __future__ import annotations
@@ -60,8 +59,7 @@ from pathlib import Path
 import numpy as np
 
 from compute_rrea_optical_emissions import capture_altitude_z0_m
-from compute_rrea_radio_waveform import rc_highpass
-from rrea_run_support import C, MU0
+from rrea_run_support import C
 
 MAGIC = 0x52454D42
 VERSION = 4
@@ -542,14 +540,6 @@ def main() -> int:
     parser.add_argument("--azimuth-samples", type=int, default=256)
     parser.add_argument("--time-stride", type=int, default=1)
     parser.add_argument("--convergence-check", action="store_true")
-    parser.add_argument(
-        "--efcm-nominal", action="store_true",
-        help="append unit-gain nominal 100 us / 150 ms EFCM high-pass channels",
-    )
-    parser.add_argument(
-        "--plate-azimuth-deg", type=float, default=0.0,
-        help="horizontal plate-normal azimuth from the source-observer plane",
-    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args()
 
@@ -623,29 +613,10 @@ def main() -> int:
                 float(np.max(np.linalg.norm(base - fine, axis=1)))
                 / max(float(np.max(np.linalg.norm(fine, axis=1))), 1.0e-300)
                 for base, fine in ((e_vec, fine_e), (b_vec, fine_b)))
-        poynting = np.cross(e_vec, b_vec) / MU0
-        plate_angle = math.radians(args.plate_azimuth_deg)
-        plate_field = (
-            math.cos(plate_angle) * e_vec[:, 0]
-            + math.sin(plate_angle) * e_vec[:, 1]
-        )
-        dt_observer = float(out_times[1] - out_times[0]) if out_times.size > 1 else 0.0
-        if args.efcm_nominal and dt_observer > 0.0:
-            efcm_fast = rc_highpass(plate_field, 100.0e-6, dt_observer)
-            efcm_slow = rc_highpass(plate_field, 150.0e-3, dt_observer)
-        else:
-            efcm_fast = np.full_like(plate_field, np.nan)
-            efcm_slow = np.full_like(plate_field, np.nan)
         out_path = args.out or (args.capture_dir / "rrea_em_off_axis.csv")
-        matrix = np.column_stack((
-            out_times, e_vec, b_vec, poynting,
-            plate_field, efcm_fast, efcm_slow))
         np.savetxt(
-            out_path, matrix, delimiter=",", comments="",
-            header=("time_s,ex_v_per_m,ey_v_per_m,ez_v_per_m,"
-                    "bx_T,by_T,bz_T,sx_w_per_m2,sy_w_per_m2,sz_w_per_m2,"
-                    "plate_normal_e_v_per_m,efcm_fast_nominal_v_per_m,"
-                    "efcm_slow_nominal_v_per_m"),
+            out_path, np.column_stack((out_times, e_vec[:, 0], e_vec[:, 2])),
+            delimiter=",", comments="", header="time_s,ex_v_per_m,ez_v_per_m",
         )
         # First-order Silver-Mueller absorption is imperfect; the native smoke
         # measures the residual, and late-time waveform content carries it.
@@ -664,8 +635,6 @@ def main() -> int:
             "ionosphere": False,
             "instrument_calibration": "none",
             "absorber_residual_note": absorber_note,
-            "nominal_efcm_enabled": args.efcm_nominal,
-            "plate_azimuth_deg": args.plate_azimuth_deg,
             "azimuth_convergence_relative_e_error": quadrature_error,
             "azimuth_convergence_relative_b_error": quadrature_b_error,
             "record_mesh": [nr, nz, dr, dz],

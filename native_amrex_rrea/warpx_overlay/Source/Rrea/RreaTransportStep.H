@@ -28,7 +28,6 @@
 #include "RreaTransportLog.H"
 #include "RreaWarpXCoupling.H"
 
-#include "rrea/RreaDebugOptions.H"
 #include "rrea/RreaInteractionTables.H"
 #include "rrea/RreaLorentzPush.H"
 #include "rrea/RreaSeedSchedule.H"
@@ -40,7 +39,6 @@
 #include <AMReX.H>
 #include <AMReX_MFIter.H>
 #include <AMReX_ParallelDescriptor.H>
-#include <AMReX_ParmParse.H>
 #include <AMReX_Print.H>
 
 #include <algorithm>

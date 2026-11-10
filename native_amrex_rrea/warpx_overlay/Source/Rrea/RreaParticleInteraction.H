@@ -730,22 +730,10 @@ struct BasicSecondaryGroup {
     Sequence<RreaMaterialSource> material_sources;
     Sequence<RreaLedgerEntry> ledger_entries;
     RreaInteractionConservationClosure conservation;
-
-    [[nodiscard]] RREA_HOST_DEVICE std::uint64_t ParticleCount(
-        RreaSecondarySpecies species) const noexcept
-    {
-        return static_cast<std::uint64_t>(rrea::kinetic::count_if(
-            particles.begin(), particles.end(),
-            [species](RreaSecondaryParticle const& particle) {
-                return particle.species == species;
-            }));
-    }
 };
 
-// Numeric transactions use the same owning container on both execution
-// spaces. This also avoids instantiating __host__ __device__ templates with
-// std::vector in a CUDA host-reference build. Ownership stays on the space in
-// which each object was constructed; device logs are explicitly packed.
+// Numeric transactions own their records in KineticVector: a CUDA build
+// compiles these __host__ __device__ templates, which std::vector cannot enter.
 using RreaSecondaryGroup = BasicSecondaryGroup<rrea::KineticVector>;
 
 template<class Group>
@@ -1406,7 +1394,6 @@ RreaClassifyBremsEnergyDisposition(
 struct RreaParticleInteractionConfig {
     amrex::Real max_optical_depth_per_substep = 0.05;
     std::uint64_t max_subcycles = 256;
-    bool debug_disable_hard_moller_secondaries = false;
     // Transport owns the interleaved field, drag, discrete-hazard, and GS
     // sequence; newborns advance through the residual time of their birth step.
     // Substep drivers beyond the hazard-tau refinement: cap GS collisions

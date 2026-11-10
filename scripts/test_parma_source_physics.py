@@ -5,15 +5,16 @@ Q(>E) = chi (phi(E) S - B(>E)) (including the unit conversions) is verified
 against its closed form per species, with and without the engine's own hard
 events B; macro allocation
 between the species is proportional to physical rate; every sampling channel
-is checked against its own constructed CDF as an exact stratified quantile
-set per species; grids are compared with doubled resolution; identical local
-inputs generate deterministic output.
+is an exact stratified quantile set per species of a CDF built here from the
+table, independently of the sampler; grids are compared with doubled
+resolution; a longer schedule regenerates the shorter one as its prefix.
 """
 
 from __future__ import annotations
 
 import json
 import math
+from bisect import bisect_right
 from pathlib import Path
 
 import pytest
@@ -80,6 +81,19 @@ def synthetic_table(
         density_ratio=[1.0 for _ in altitude_km],
         hard_births_cm3_s={name: [row[name] for row in births] for name in births[0]},
     )
+
+
+def piecewise_linear_cdf(x: list[float], density: list[float], value: float) -> float:
+    """Forward CDF at value of a density linear between the nodes x."""
+    cumulative = [0.0]
+    for i in range(1, len(x)):
+        cumulative.append(
+            cumulative[-1] + 0.5 * (density[i] + density[i - 1]) * (x[i] - x[i - 1]))
+    k = min(max(bisect_right(x, value) - 1, 0), len(x) - 2)
+    t = (value - x[k]) / (x[k + 1] - x[k])
+    partial = (density[k] * t + 0.5 * (density[k + 1] - density[k]) * t * t) * (
+        x[k + 1] - x[k])
+    return (cumulative[k] + partial) / cumulative[-1]
 
 
 def read_schedule(path: Path) -> list[dict]:
@@ -241,7 +255,8 @@ def test_every_channel_is_an_exact_stratified_quantile_set(tmp_path):
         ang_fn=lambda m, e, a: 1.0 + 0.5 * m,
     )
     n = 512
-    stop_time_s = 2.0e-4
+    # Short enough that the t=0 bath gets macros of its own (none at 2e-4 s).
+    stop_time_s = 1.0e-7
     radius_m = 2000.0
     path = tmp_path / "schedule.csv"
     _, audit = write_parma_seed_schedule(
@@ -257,17 +272,16 @@ def test_every_channel_is_an_exact_stratified_quantile_set(tmp_path):
     counts = audit["species_macro_counts"]
     bath_counts = audit["bath_macro_counts"]
     assert len(rows) == n + sum(bath_counts.values())
+    assert min(bath_counts.values()) > 0
     prepared = PreparedParmaSource(table)
+    altitude_lo, altitude_hi = table.altitude_km[0], table.altitude_km[-1]
     for name in ("electron", "positron"):
-        for region, block, altitude_cdf, energy_cdf in (
-            (
-                "parma_column_cylinder", counts[name],
-                prepared.altitude_cdf, prepared.energy_cdf_at_node,
-            ),
-            (
-                "parma_column_bath", bath_counts[name],
-                prepared.bath_altitude_cdf, prepared.bath_energy_cdf_at_node,
-            ),
+        # Stream: the birth density q(E); bath: n = phi/(beta c), c cancels.
+        bath_density = [phi / relativistic_beta(e) for phi, e in
+                        zip(table.species_spec(name)[0], table.energy_eV)]
+        for region, block, energy_density in (
+            ("parma_column_cylinder", counts[name], prepared.production[name][0]),
+            ("parma_column_bath", bath_counts[name], bath_density),
         ):
             block_rows = [
                 r for r in rows
@@ -291,26 +305,29 @@ def test_every_channel_is_an_exact_stratified_quantile_set(tmp_path):
                 assert times == sorted(times)
                 for got, want in zip(times, expected):
                     assert math.isclose(got, want, rel_tol=1e-12)
+            # Altitude-independent rate: uniform in altitude.
             assert_quantiles(
                 [
-                    altitude_cdf(
-                        name, (float(r["z_m"]) + ALTITUDE_AT_Z0_M) / 1000.0
-                    )
+                    ((float(r["z_m"]) + ALTITUDE_AT_Z0_M) / 1000.0 - altitude_lo)
+                    / (altitude_hi - altitude_lo)
                     for r in block_rows
                 ],
                 "altitude",
             )
             assert_quantiles(
                 [
-                    energy_cdf(name, 0, float(r["kinetic_energy_eV"]))
+                    piecewise_linear_cdf(
+                        table.energy_eV, energy_density,
+                        float(r["kinetic_energy_eV"]))
                     for r in block_rows
                 ],
                 "energy",
             )
+            # Angular law 1 + mu/2 on [-1, 1]: CDF ((mu + 1) + (mu^2 - 1)/4) / 2.
             assert_quantiles(
                 [
-                    prepared.mu_cdf_at_node(0, 0, -float(r["uz"]))
-                    for r in block_rows
+                    ((mu + 1.0) + 0.25 * (mu * mu - 1.0)) / 2.0
+                    for mu in (-float(r["uz"]) for r in block_rows)
                 ],
                 "mu",
             )
@@ -518,7 +535,7 @@ def test_grid_refinement_converges_sub_percent():
             )
 
 
-def test_generation_is_deterministic_and_echo_fails_closed(tmp_path):
+def test_stored_table_reloads_and_echo_fails_closed(tmp_path):
     table = synthetic_table(
         electron_fn=lambda e, a: 1.0e6 / e,
         positron_fn=lambda e, a: 0.3e6 / e,
@@ -538,18 +555,6 @@ def test_generation_is_deterministic_and_echo_fails_closed(tmp_path):
     assert loaded.electron_spec_cm2_s_mev == table.electron_spec_cm2_s_mev
     assert loaded.positron_spec_cm2_s_mev == table.positron_spec_cm2_s_mev
     assert loaded.angular == table.angular
-    first, second = tmp_path / "a.csv", tmp_path / "b.csv"
-    for path in (first, second):
-        write_parma_seed_schedule(
-            path,
-            table=loaded,
-            case_id="determinism",
-            macro_count=64,
-            realization_id=7,
-            stop_time_s=2.0e-4,
-            source_radius_m=2000.0,
-        )
-    assert first.read_bytes() == second.read_bytes()
     with pytest.raises(SystemExit, match="latitude_deg"):
         ensure_parma_source_table(
             stored,

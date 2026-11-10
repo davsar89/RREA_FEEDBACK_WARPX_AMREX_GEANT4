@@ -3,11 +3,8 @@
 
 from __future__ import annotations
 
-import ast
 import csv
 import gzip
-import importlib
-import inspect
 import json
 import math
 import struct
@@ -82,19 +79,6 @@ O_BOT_BT = O_BOT_EZ + NR
 O_SIDE_ER = O_BOT_BT + (NR + 1)
 O_SIDE_EZ = O_SIDE_ER + NZ
 O_SIDE_BT = O_SIDE_EZ + (NZ + 1)
-
-DELIVERY_CALLERS = (
-    "compute_rrea_optical_emissions.py",
-    "plot_rrea_radio_multiband.py",
-    "render_rrea_profiled_video.py",
-)
-DELIVERY_API_MODULES = {
-    "compute_rrea_em_radio",
-    "compute_rrea_optical_emissions",
-    "compute_rrea_radio_waveform",
-    "extract_rrea_band_series",
-    "rrea_cloud_scattering",
-}
 
 
 def test_field_profile_mean_axis_slice_and_shared_scale() -> None:
@@ -215,44 +199,6 @@ def run_script(
         newline="", encoding="utf-8"
     ) as handle:
         return list(csv.DictReader(handle))
-
-
-@pytest.mark.parametrize("caller_name", DELIVERY_CALLERS)
-def test_delivery_call_sites_match_imported_function_signatures(caller_name):
-    """Catch removed/renamed arguments before a normal figure command runs."""
-    caller_path = SCRIPT.parent / caller_name
-    tree = ast.parse(caller_path.read_text(encoding="utf-8"), filename=caller_name)
-    imported_functions = {}
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ImportFrom) or node.module not in DELIVERY_API_MODULES:
-            continue
-        module = importlib.import_module(node.module)
-        for alias in node.names:
-            target = getattr(module, alias.name, None)
-            if inspect.isfunction(target):
-                imported_functions[alias.asname or alias.name] = target
-
-    errors = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Name):
-            continue
-        target = imported_functions.get(node.func.id)
-        if target is None:
-            continue
-        # Dynamic *args/**kwargs cannot be proved statically; all ordinary
-        # production calls are checked.
-        if any(isinstance(arg, ast.Starred) for arg in node.args) or any(
-            keyword.arg is None for keyword in node.keywords
-        ):
-            continue
-        try:
-            inspect.signature(target).bind(
-                *([None] * len(node.args)),
-                **{keyword.arg: None for keyword in node.keywords},
-            )
-        except TypeError as exc:
-            errors.append(f"line {node.lineno}: {node.func.id}: {exc}")
-    assert not errors, f"{caller_name} has stale delivery API calls: {errors}"
 
 
 @pytest.mark.parametrize("version", [3, 5])

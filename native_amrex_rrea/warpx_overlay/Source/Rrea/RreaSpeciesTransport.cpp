@@ -1,12 +1,11 @@
 // The electron, positron and photon transport phases: one tile loop for all
-// three.  Each tile runs its histories as a GPU batch when GPU kinetics is on,
-// otherwise in 64-particle chunks on the scoped host transport threads.  Every
-// chunk logs its side effects, and they are merged in chunk order after the
+// three.  Each tile runs its histories in 64-particle chunks on the scoped host
+// transport threads (also in a CUDA build: only fields and fluid run on the
+// device).  Every chunk logs its side effects, and they are merged in chunk order after the
 // loop, so the replay is deterministic whatever the thread count; the
 // collective cap check runs before any of it is committed.
 
 #include "RreaTransportStep.H"
-#include "RreaKineticGpu.H"
 #include <AMReX_Particle.H>
 
 #if defined(AMREX_USE_OMP) || defined(RREA_USE_HOST_OMP)
@@ -63,21 +62,6 @@ void TransportStep::TransportSpecies(
             invalidated = invalidated || fx.invalidated;
             repositioned = repositioned || fx.repositioned;
         };
-#ifdef RREA_USE_CUDA
-        if (KineticGpuEnabled()) {
-            auto const tile_data = tile.getParticleTileData();
-            RunKineticGpuHistories(kernel, np,
-                [=] AMREX_GPU_DEVICE(KineticStep const& k, long ip,
-                                     TransportSideEffects& fx) noexcept {
-                    auto& idcpu = tile_data.idcpu(static_cast<int>(ip));
-                    amrex::ParticleIDWrapper<> id(idcpu);
-                    amrex::ParticleCPUWrapper cpu(idcpu);
-                    history(k, fx, soa, ip, id, static_cast<int>(cpu));
-                },
-                [&](long, TransportSideEffects& fx) { merge(fx); });
-            continue;
-        }
-#endif
         constexpr long chunk_size = 64;
         long const n_chunks = (np + chunk_size - 1) / chunk_size;
         std::vector<TransportSideEffects> chunk_fx(

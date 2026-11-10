@@ -1,12 +1,8 @@
 #include "RreaKineticStep.H"
-#include "RreaKineticRecords.H"
 #include "RreaSecondaryValidation.H"
-#include "RreaKineticTestDigest.H"
 #include "rrea/RreaInteractionTables.H"
 #include "rrea/RreaGpuSmoke.H"
-#ifdef RREA_USE_CUDA
-#  include "RreaKineticGpu.H"
-#endif
+#include "rrea/RreaSmokeRequire.H"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -18,7 +14,6 @@ namespace {
 using namespace rrea;
 using namespace rrea::warpx;
 using namespace rrea::smoke;
-using namespace rrea::smoke::kinetic_test;
 struct TestId {
     long long* value;
     RREA_HOST_DEVICE bool is_valid()const{return *value>0;}
@@ -51,39 +46,35 @@ struct AdvanceNewborn {
 std::array<std::size_t,13> processes{};
 std::size_t total_groups=0,total_payloads=0,total_ops=0;
 void CheckLog(KineticStep const& k,TransportSideEffects const& fx) {
-    auto counts=CountKineticRecords(fx);
-    // Pack two records with nonzero offsets to exercise segmented output.
-    auto total=AddKineticCounts(counts,counts);
-    GpuVector<PackedSecondaryGroup> g(total.groups);
-    GpuVector<RreaSecondaryParticle> p(total.particles);
-    GpuVector<RreaMaterialSource> s(total.sources);
-    GpuVector<RreaLedgerEntry> o(total.operations);
-    GpuVector<DeferredCdElectronPlaneCrossing> planes(total.planes);
-    PackedKineticBuffers buffers{g.data(),p.data(),s.data(),o.data(),planes.data()};
-    PackKineticRecords(fx,{},buffers);PackKineticRecords(fx,counts,buffers);
-    std::vector<PackedSecondaryGroup> hg(g.begin(),g.end());
-    std::vector<RreaSecondaryParticle> hp(p.begin(),p.end());
-    std::vector<RreaMaterialSource> hs(s.begin(),s.end());
-    std::vector<RreaLedgerEntry> ho(o.begin(),o.end());
-    std::vector<DeferredCdElectronPlaneCrossing> hplanes(planes.begin(),planes.end());
-    for(auto& group:hg) {
-        group.particles.ptr=nullptr; group.material_sources.ptr=nullptr; group.ledger_entries.ptr=nullptr;
-    }
-    PackedKineticBuffers relocated{hg.data(),hp.data(),hs.data(),ho.data(),hplanes.data()};
-    auto restored=UnpackKineticRecords({fx.tally,fx.invalidated,fx.repositioned},counts,counts,relocated);
-    Compare(MakeDigest(restored),MakeDigest(fx));
-    for(auto const& group:restored.groups) {
+    require(!fx.group_open,"unfinished kinetic transaction");
+    for(auto const& group:fx.groups) {
         auto errors=ValidateKineticGroup(k,group);
         for(int j=0;j<4;++j)require(errors[j]==0,"group validation category "+std::to_string(j)+
             " process "+std::to_string(static_cast<int>(group.process)));
         ++processes[static_cast<int>(group.process)];
+        total_payloads+=group.particles.size();total_ops+=group.ledger_entries.size();
     }
-#ifdef RREA_USE_CUDA
-    for (auto const errors : ValidateKineticGroups(k, fx)) {
-        require(errors == 0, "device group validator rejected a valid transaction");
+    total_groups+=fx.groups.size();
+}
+// What a replayed history must reproduce: a secondary's state, and a log's
+// process sequence with every secondary it created.
+void Append(std::vector<double>& out,RreaSecondaryParticle const& p) {
+    out.insert(out.end(),{static_cast<double>(p.species),p.x_m,p.y_m,p.z_m,p.dir_x,p.dir_y,p.dir_z,
+        p.weight,p.kinetic_or_photon_energy_eV,p.birth_elapsed_step_fraction,
+        static_cast<double>(p.electron_counted)});
+}
+std::vector<double> Record(TransportSideEffects const& fx) {
+    std::vector<double> record{static_cast<double>(fx.invalidated),static_cast<double>(fx.repositioned)};
+    for(auto const& g:fx.groups) {
+        record.push_back(static_cast<double>(g.process));
+        for(auto const& p:g.particles)Append(record,p);
     }
-#endif
-    total_groups+=counts.groups;total_payloads+=counts.particles;total_ops+=counts.operations;
+    return record;
+}
+void RequireSame(std::vector<double> const& actual,std::vector<double> const& expected) {
+    require(actual.size()==expected.size(),"reordered history record length mismatch");
+    for(std::size_t i=0;i<actual.size();++i)
+        require_close_rel(actual[i],expected[i],1e-12,"reordered history record");
 }
 void Fill(Particles& p,KineticStep const& k,int species) {
     double const energies[]={1.1e3,6e4,5e5,5e6,5e7,5e8};
@@ -112,34 +103,25 @@ void CheckLives(KineticStep const& k) {
     for(int species=0;species<3;++species) {
         Particles reference(n);Fill(reference,k,species);
         auto const original=reference;
-        std::vector<Digest> expected;
+        std::vector<std::vector<double>> expected;
         AdvanceLive cpu{reference.view(),reference.ids.data(),species};
         for(int i=0;i<n;++i) {
             TransportSideEffects fx(k.coupling.low_cutoff);cpu(k,i,fx);
-            CheckLog(k,fx);expected.push_back(MakeDigest(fx));
+            CheckLog(k,fx);expected.push_back(Record(fx));
             if(species==0 && original.a[10][i]*original.a[10][i]
                 +original.a[11][i]*original.a[11][i]+original.a[12][i]*original.a[12][i]
                 > std::pow(rrea::RreaElectronProperVelocityFromKineticEv(1e6),2))
                 require(reference.a[13][i]==1,"energetic live electron lost first-passage flag");
         }
-#ifdef RREA_USE_CUDA
-        auto device=original;
-        AdvanceLive gpu{device.view(),device.ids.data(),species};
-        RunKineticGpuHistories(k,n,gpu,[&](long i,auto const& fx) {
-            CheckLog(k,fx);Compare(MakeDigest(fx),expected[i],2e-8);
-        });
-        require(device.ids==reference.ids,"live particle identity mismatch");
-        for(std::size_t a=0;a<device.a.size();++a)for(int i=0;i<n;++i)
-            require_close_rel(device.a[a][i],reference.a[a][i],2e-8,"live particle state");
-#else
-        // A second execution verifies that storage and batch scheduling do not
-        // feed back into the counter-keyed random stream.
+        // A second execution in reverse order verifies that the order the
+        // transport threads take the histories in does not feed back into the
+        // counter-keyed random stream.
         auto repeated=original;AdvanceLive repeat{repeated.view(),repeated.ids.data(),species};
         for(int i=n-1;i>=0;--i){TransportSideEffects fx(k.coupling.low_cutoff);repeat(k,i,fx);
-            Compare(MakeDigest(fx),expected[i]);}
+            RequireSame(Record(fx),expected[i]);}
         require(repeated.ids==reference.ids,"reordered history identity mismatch");
-        require(repeated.a==reference.a,"reordered history state mismatch");
-#endif
+        for(std::size_t a=0;a<repeated.a.size();++a)for(int i=0;i<n;++i)
+            require_close_rel(repeated.a[a][i],reference.a[a][i],1e-12,"reordered history state");
     }
 }
 void CheckNewborns(KineticStep const& k) {
@@ -155,23 +137,16 @@ void CheckNewborns(KineticStep const& k) {
         p.root_rng_particle_id=100000+i;p.transient_lineage=2+i;
     }
     auto const original=reference;
-    std::vector<Digest> expected;
+    std::vector<std::vector<double>> expected;
     AdvanceNewborn cpu{reference.data(),alive.data()};
     for(int i=0;i<n;++i){TransportSideEffects fx(k.coupling.low_cutoff);cpu(k,i,fx);
-        CheckLog(k,fx);expected.push_back(MakeDigest(fx));}
-#ifdef RREA_USE_CUDA
-    auto device=original;GpuVector<int> gpu_alive(n);
-    RunKineticGpuHistories(k,n,AdvanceNewborn{device.data(),gpu_alive.data()},
-        [&](long i,auto const& fx){CheckLog(k,fx);Compare(MakeDigest(fx),expected[i],2e-8);});
-    require(gpu_alive==alive,"newborn survivor mask mismatch");
-    for(int i=0;i<n;++i){Digest a,b;Add(a,device[i]);Add(b,reference[i]);Compare(a,b,2e-8);}
-#else
+        CheckLog(k,fx);expected.push_back(Record(fx));}
     auto repeated=original;GpuVector<int> repeat_alive(n);
     AdvanceNewborn repeat{repeated.data(),repeat_alive.data()};
     for(int i=n-1;i>=0;--i){TransportSideEffects fx(k.coupling.low_cutoff);repeat(k,i,fx);
-        Compare(MakeDigest(fx),expected[i]);Digest a,b;Add(a,repeated[i]);Add(b,reference[i]);Compare(a,b);}
+        RequireSame(Record(fx),expected[i]);
+        std::vector<double> a,b;Append(a,repeated[i]);Append(b,reference[i]);RequireSame(a,b);}
     require(repeat_alive==alive,"reordered newborn survivor mismatch");
-#endif
     std::vector<RreaSecondaryParticle> survivors;
     for (int i = 0; i < n; ++i) {
         if (alive[i]) {
@@ -184,22 +159,12 @@ void CheckNewborns(KineticStep const& k) {
         }
     }
     require(!survivors.empty(), "newborn fixture produced no final survivors");
-#ifdef RREA_USE_CUDA
-    require(ValidateKineticSurvivors(k, survivors) == 0,
-            "device survivor validator rejected valid newborns");
-#endif
     auto invalid = survivors.front();
     invalid.weight = std::numeric_limits<amrex::Real>::quiet_NaN();
     require(!KineticFinalSurvivorValid(k, invalid), "NaN survivor weight accepted");
-    survivors.push_back(invalid);
     invalid = survivors.front();
     invalid.z_m = k.geom.ProbHi(1);
     require(!KineticFinalSurvivorValid(k, invalid), "half-open upper boundary accepted");
-    survivors.push_back(invalid);
-#ifdef RREA_USE_CUDA
-    require(ValidateKineticSurvivors(k, survivors) == 2,
-            "device survivor validator did not count invalid payloads");
-#endif
 }
 // Physical pins of the one charged history, independent of the random draws.
 std::array<std::size_t,13> Processes(TransportSideEffects const& fx) {
@@ -322,44 +287,11 @@ void CheckHistoryPins(KineticStep k) {
 }
 int main(int argc,char** argv) {
     rrea::smoke::GpuSession session;
-    if(argc!=2 && argc!=3 && argc!=4){
-        std::cerr
-            << "usage: rrea_kinetic_engine_smoke "
-            << "<transport_physics.json> [arena_KiB] [spill_0_or_1]\n";
+    if(argc!=2){
+        std::cerr << "usage: rrea_kinetic_engine_smoke <transport_physics.json>\n";
         return 2;
     }
     try {
-        int arena_kib=0;
-        if (argc>=3) {
-            std::string const arg(argv[2]);
-            std::size_t parsed=0;
-            arena_kib=std::stoi(arg,&parsed);
-            require(
-                parsed==arg.size()
-                    && arena_kib>=0 && arena_kib<=1048576,
-                "invalid arena KiB argument");
-        }
-        int arena_spill=1;
-        if (argc==4) {
-            std::string const value(argv[3]);
-            require(
-                value=="0" || value=="1",
-                "spill flag must be 0 or 1");
-            arena_spill=value=="1" ? 1 : 0;
-        }
-#ifndef RREA_USE_CUDA
-        require(
-            arena_kib==0 && arena_spill==1,
-            "arena test requires the CUDA smoke executable");
-#endif
-#ifdef RREA_USE_CUDA
-        amrex::ParmParse pp("rrea");pp.add("kinetic_backend",std::string("gpu"));
-        pp.add("gpu_kinetic_batch_size",67); // deliberately crosses batch boundaries
-        pp.add("gpu_kinetic_arena_kib",arena_kib);
-        pp.add("gpu_kinetic_arena_audit",1);
-        pp.add("gpu_kinetic_arena_spill",arena_spill);
-        ConfigureKineticGpu();
-#endif
         rrea::RreaInteractionTables tables;tables.Load(argv[1]);
         rrea::MaxwellTMRZ field;field.nr=8;field.nz=16;field.dr=100;field.dz=100;field.z_lo=-800;field.resize();
         auto ambient=field;std::fill(ambient.ez.begin(),ambient.ez.end(),-1e4);
@@ -378,11 +310,7 @@ int main(int argc,char** argv) {
                  <<" payloads="<<total_payloads<<" operations="<<total_ops
                  <<"\nhistory pins passed (substep parity, exit before demotion)\nprocess counts:";
         for(std::size_t i=0;i<processes.size();++i)std::cout<<' '<<i<<':'<<processes[i];
-#ifdef RREA_USE_CUDA
-        std::cout<<"\nreal CUDA history/pack/validation parity passed\n";
-#else
-        std::cout<<"\nCPU shared-history/reordering/pack/validation tests passed (NO CUDA execution)\n";
-#endif
+        std::cout<<"\nhistory reordering and group validation passed\n";
         return 0;
     }catch(std::exception const& e){std::cerr<<"kinetic smoke: "<<e.what()<<'\n';return 1;}
 }

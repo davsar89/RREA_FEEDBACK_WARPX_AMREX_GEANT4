@@ -252,7 +252,6 @@ def profiled_overrides(
     schedule: Path,
     e0_v_per_m: float,
     injected_real_particles: float,
-    region: Any,
     stop_time_s: float,
     max_step: int,
     transport_config: Path,
@@ -269,14 +268,6 @@ def profiled_overrides(
     resulting observables stay in their callers.  This function owns only the
     realistic profile/mesh/time/population controls.
     """
-    profile_bounds = []
-    if region is not None:
-        active_min = max(0.0, region.bottom_altitude_m - ALTITUDE_AT_Z0_M)
-        active_max = min(DOMAIN_HEIGHT_M, region.top_altitude_m - ALTITUDE_AT_Z0_M)
-        profile_bounds = [
-            f"rrea.profile_active_z_min_m={active_min:.17g}",
-            f"rrea.profile_active_z_max_m={active_max:.17g}",
-        ]
     split_min_weight = (
         population_split_min_weight
         if population_split_min_weight is not None
@@ -303,9 +294,7 @@ def profiled_overrides(
         ),
         f"rrea.population_controller_rng_salt={population_controller_rng_salt}",
         *([f"rrea.rng_seed={rng_seed}"] if rng_seed is not None else []),
-        *profile_bounds,
         f"rrea.diag_interval={args.diag_interval}",
-        "rrea.mesh_diag_interval=0",
         f"rrea.output_dir={run_dir}",
         "diag0.fields_to_plot=none",
         "diag0.write_species=0",
@@ -349,27 +338,17 @@ _PROTECTED_PREFIXES = (
     "chk.",
     "my_constants.",
 )
-# Execution-only controls for the experimental CUDA backend (the engine owns
-# their ranges). Physics/model, cutoffs, geometry and population policy remain
-# protected below.
-_GPU_RUNTIME_INTEGERS = {
-    "rrea.gpu_kinetic_batch_size",
-    "rrea.gpu_kinetic_heap_mib",
-    "rrea.gpu_population_batch_size",
-    "rrea.gpu_population_cpu_fallback",
-    "rrea.gpu_maxwell",
-    "rrea.gpu_fluid",
-}
-_GPU_RUNTIME_ENUMS = {"rrea.kinetic_backend": {"cpu", "gpu"}}
+# Execution-only 0/1 device switches of the CUDA field/fluid modules (the
+# engine owns their range). Physics/model, cutoffs, geometry and population
+# policy remain protected below.
+_GPU_RUNTIME_INTEGERS = {"rrea.gpu_maxwell", "rrea.gpu_fluid"}
 _ALLOWED_USER_OVERRIDE_EXACT = {
-    "warpx.verbose", "rrea.electron_creation_bin_m", *_GPU_RUNTIME_INTEGERS, *_GPU_RUNTIME_ENUMS,
+    "warpx.verbose", "rrea.electron_creation_bin_m", *_GPU_RUNTIME_INTEGERS,
 }
 
 
 def _validate_runtime_override(key: str, value: str) -> None:
     """One token only: no bare ParmParse continuation or nested override."""
-    if key in _GPU_RUNTIME_ENUMS and value not in _GPU_RUNTIME_ENUMS[key]:
-        raise SystemExit(f"{key} must be cpu or gpu; got {value!r}")
     if key in _GPU_RUNTIME_INTEGERS and not (value.isascii() and value.isdecimal()):
         raise SystemExit(f"{key} must be one non-negative integer; got {value!r}")
     if key == "rrea.electron_creation_bin_m":

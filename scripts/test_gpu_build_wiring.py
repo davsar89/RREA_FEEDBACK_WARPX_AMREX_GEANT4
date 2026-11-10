@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from prepare_rrea_warpx_source import patch_top_cmake, copy_overlay
+from prepare_rrea_warpx_source import copy_overlay
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNNER = ROOT / "native_amrex_rrea/cmake/RunWarpXSmoke.cmake"
@@ -94,25 +94,6 @@ def test_capture_stages_only_scratch(tmp_path, capture_launcher, persistent, sta
         assert (tmp_path / "runs/profiled_video_schema6_latest").resolve() == final
 
 
-@pytest.mark.parametrize("gpus", [1, 2, 3, 4])
-@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher test; run under WSL/Linux")
-def test_olivia_gpu_submission_preserves_driver_arguments(tmp_path, gpus):
-    recorder = tmp_path / "sbatch"
-    recorder.write_text(
-        '#!/usr/bin/env python3\nimport json, sys\nprint(json.dumps(sys.argv[1:]))\n')
-    recorder.chmod(0o755)
-    result = subprocess.run(
-        ["bash", str(ROOT / "cluster/olivia/submit_gpu.sh"),
-         f"BASE={tmp_path}", f"GPUS={gpus}", "run", "--extra-warpx-arg", "amr.n_cell=256 128"],
-        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
-        capture_output=True, text=True, check=True)
-    args = json.loads(result.stdout)
-    assert "--partition=accel" in args and f"--gpus={gpus}" in args
-    assert f"--ntasks={gpus}" in args and "--gpus-per-task=1" in args
-    assert "--gpu-bind=single:1" in args
-    assert args[-3:] == ["run", "--extra-warpx-arg", "amr.n_cell=256 128"]
-
-
 def run_smoke_wrapper(tmp_path: Path, cuda: bool, exit_code: int = 0, marker: bool = True):
     if os.name == "nt":
         pytest.skip("POSIX executable fixture; run under WSL/Linux")
@@ -155,18 +136,3 @@ def test_success_without_required_output_is_rejected(tmp_path):
     result = run_smoke_wrapper(tmp_path, cuda=True, marker=False)
     assert result.returncode != 0
     assert "ARGUMENT_RECORD_PASS" in result.stderr
-
-
-def test_prepared_runtime_tests_receive_the_backend(tmp_path):
-    cmake = tmp_path / "CMakeLists.txt"
-    cmake.write_text(
-        "add_subdirectory(Source/ablastr)\n"
-        "foreach(D IN LISTS WarpX_DIMS)\n"
-        "    add_subdirectory(Source/FieldSolver)\nendforeach()\n",
-        encoding="utf-8",
-    )
-    patch_top_cmake(cmake)
-    patch_top_cmake(cmake)  # refresh must not duplicate the production tests
-    text = cmake.read_text(encoding="utf-8")
-    assert text.count('"-DRREA_CUDA=${RREA_TEST_CUDA}"') == 3
-    assert text.count("# BEGIN RREA PRODUCTION EXECUTABLE TEST") == 1

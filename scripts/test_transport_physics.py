@@ -198,6 +198,34 @@ def test_fluid_closure_primary_source_sentinels() -> None:
     assert all(td not in attachment for td in (3.3, 3.6, 4.5, 5.5, 6.5))
 
 
+def test_fluid_closure_carries_every_printed_source_value() -> None:
+    """Each cited row up to the closure ceiling, converted here unit by unit."""
+    a = closure_anchors
+    rows = {float(row["en_td"]): row for row in _closure_rows()}
+    nd_to_m2_s = 1.0e21 / a.LOSCHMIDT_CM3 * 1.0e-4  # 1e21 cm^-1 s^-1 -> m^2/s
+    anchors = [
+        *((td, "flux_drift_velocity_m_per_s", w * 1.0e3)  # 1e5 cm/s -> m/s
+          for td, w in (*a.HEGERBERG_REID_DRY_AIR_DRIFT, *a.DE_URQUIJO_DRY_AIR_DRIFT)),
+        *((td, "eta_over_n2_cm5", eta * 1.0e-39)
+          for td, eta in a.DE_URQUIJO_DRY_AIR_ATTACHMENT),
+        *((td, "longitudinal_diffusion_ref_m2_per_s", nd * nd_to_m2_s)
+          for td, nd in a.DE_URQUIJO_DRY_AIR_LONGITUDINAL_DIFFUSION),
+    ]
+    for td, column, expected in anchors:
+        if td <= a.CLOSURE_MAX_EN_TD:
+            assert float(rows[td][column]) == pytest.approx(
+                expected, rel=2e-12, abs=0.0), (td, column)
+    for td, ratio in a.DUTTON_DRY_AIR_TRANSVERSE_DIFFUSION_TO_MOBILITY:
+        if td <= a.CLOSURE_MAX_EN_TD:
+            row = rows[td]
+            assert float(row["transverse_diffusion_ref_m2_per_s"]) / float(
+                row["reduced_flux_mobility_ref_m2_per_v_s"]) == pytest.approx(
+                ratio, rel=2e-12, abs=0.0), td
+    assert max(rows) == a.CLOSURE_MAX_EN_TD
+    # The source's nonphysical 7 Td longitudinal-diffusion zero is excluded.
+    assert float(rows[7.0]["longitudinal_diffusion_ref_m2_per_s"]) > 0.0
+
+
 def test_fluid_closure_rows_are_positive_and_ordered() -> None:
     rows = _closure_rows()
     en = [float(row["en_td"]) for row in rows]

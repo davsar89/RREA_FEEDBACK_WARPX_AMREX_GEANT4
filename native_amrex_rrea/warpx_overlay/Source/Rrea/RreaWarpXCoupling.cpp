@@ -23,7 +23,6 @@
 #include <AMReX_GpuLaunch.H>
 #include <AMReX_MFIter.H>
 #include <AMReX_ParallelDescriptor.H>
-#include <AMReX_ParmParse.H>
 #include <AMReX_Print.H>
 
 #include <algorithm>
@@ -97,15 +96,10 @@ amrex::Real RreaWarpXCoupling::TransportReferenceDensityKgM3() const
 KineticEnvironment RreaWarpXCoupling::KineticView() const
 {
     auto const& planes=CdPlaneZ();
-    if(m_kinetic_plane_z.size()!=planes.size()
-       || !std::equal(planes.begin(),planes.end(),m_kinetic_plane_z.begin())) {
-        rrea::GpuSynchronize();
-        m_kinetic_plane_z.assign(planes.begin(),planes.end());
-    }
     KineticEnvironment result;
     if(m_advance)result.field=m_advance->KineticFieldView();
     result.density=TransportDensity();
-    result.planes={m_kinetic_plane_z.data(),m_kinetic_plane_z.size()};
+    result.planes={planes.data(),planes.size()};
     result.seed=m_rng_seed;
     result.low_cutoff=LowEnergyCutoffEv();
     result.moller_cutoff=m_interaction_tables.HardMollerSecondaryThresholdEv();
@@ -248,7 +242,7 @@ void RreaWarpXCoupling::AfterParticlePushBeforeBoundaries(
     }
     RefreshDensityRatioFields();
     ResetNetChordStep(warpx, dt_s);
-    if (!m_debug_disable_transport && m_air_interaction) {
+    if (m_air_interaction) {
         ABLASTR_PROFILE("RreaWarpXCoupling::PostPushTransport");
         if (m_debug_actual_continuity_fixture) {
             RunActualContinuityFixtureStep(warpx, step);

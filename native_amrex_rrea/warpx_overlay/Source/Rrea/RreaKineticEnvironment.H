@@ -31,7 +31,6 @@ struct KineticEnvironment {
     amrex::Real low_cutoff=0, moller_cutoff=0, photon_cutoff=0;
     bool planes_enabled=false;
     bool electron_creation_enabled=false;
-    rrea::KineticResource allocation{};
     RREA_HOST_DEVICE std::uint64_t RngSeed() const {return seed;}
     RREA_HOST_DEVICE amrex::Real LowEnergyCutoffEv() const {return low_cutoff;}
     RREA_HOST_DEVICE amrex::Real HardMollerSecondaryThresholdEv() const {return moller_cutoff;}

@@ -1,4 +1,4 @@
-"""Compact-current-moment radio estimate from a profiled-video capture.
+"""Compact-current-moment radio library for the multiband and optical figures.
 
 Method (Dwyer & Cummer, JGR 118, 3769, 2013, doi:10.1002/jgra.50188; repo
 copy docs/papers/tgf_radio_dwyer_cummer.pdf): in the compact electric-dipole
@@ -7,10 +7,10 @@ M(t) = integral Jz dV [A*m]. Its radiation field is
 
     E_theta(R, theta, t) = mu0 * sin(theta) / (4 pi R) * dM/dt  (retarded).
 
-The optional --ground-image applies the far-field PEC factor of two
-(their section 8); free space is the default. dipole_field_terms() also
-provides the Coulomb/induction terms. Finite-source effects require the
-z-resolved or full Huygens reductions used by plot_rrea_radio_multiband.py.
+An image_factor of 2 applies the far-field PEC ground image (their
+section 8). dipole_field_terms() also provides the Coulomb/induction terms.
+Finite-source effects require the z-resolved or full Huygens reductions used
+by plot_rrea_radio_multiband.py.
 
 The current capture contract records the current moments every diagnostic
 interval in global_jz_kinetic_e_A_m (all kinetic electrons),
@@ -30,7 +30,6 @@ waveform error.
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import math
 from pathlib import Path
@@ -305,8 +304,8 @@ def rc_highpass(x: np.ndarray, tau_s: float, dt_s: float) -> np.ndarray:
     offset or initialization step already present at t = 0 is deliberately
     suppressed. This instrument-model convention is independent of the selected
     source model.
-    Single owner for every instrument high-pass (the multiband EFCM panels and
-    compute_rrea_em_radio.py --efcm-nominal); do not reimplement the recursion.
+    Single owner for every instrument high-pass (the multiband EFCM panels);
+    do not reimplement the recursion.
     """
     alpha = tau_s / (tau_s + dt_s)
     y = np.empty_like(x)
@@ -658,8 +657,8 @@ def spectral_energy_density(
 def figure_argument_parser(
     description: str, *, smooth_us_default: float
 ) -> argparse.ArgumentParser:
-    """Common CLI preamble of the three figure scripts (radio, multiband,
-    optical): positional capture dir, output PNG, smoothing.  Script-specific
+    """Common CLI preamble of the multiband and optical figure scripts:
+    positional capture dir, output PNG, smoothing.  Script-specific
     flags -- including the sparse-frame floor, which only the two scripts that
     read particle_moments.csv need -- are added by the caller."""
     parser = argparse.ArgumentParser(description=description)
@@ -688,148 +687,3 @@ def add_cloud_arguments(parser: argparse.ArgumentParser) -> None:
              "per case)",
     )
 
-
-def main() -> None:
-    parser = figure_argument_parser(
-        __doc__.splitlines()[0], smooth_us_default=0.5
-    )
-    parser.add_argument("--min-frame-macros", type=int, default=10)
-    parser.add_argument("--distance-km", type=float, default=100.0)
-    parser.add_argument("--zenith-deg", type=float, default=90.0)
-    parser.add_argument("--ground-image", dest="ground_image", action="store_true", default=False)
-    parser.add_argument("--no-ground-image", dest="ground_image", action="store_false")
-    parser.add_argument("--band", type=float, nargs=2, default=[1e3, 5e5], metavar=("F_LO", "F_HI"))
-    parser.add_argument("--full-field", action="store_true",
-                        help="also plot electrostatic + induction terms")
-    args = parser.parse_args()
-
-    series = current_moment_series(args.capture_dir, args.min_frame_macros)
-    t_u = series["t_s"]
-    dt = series["dt_s"]
-    m_moment = series["m_moment"]
-    reduced = series["reduced"]
-    print(f"current-moment source: exact -- {series['label']}")
-
-    i_peak = int(np.argmax(reduced["n_ge1MeV"]))
-    n_peak = reduced["n_ge1MeV"][i_peak]
-    pos_ratio = reduced["n_positron"][i_peak] / max(n_peak, 1.0)
-    sub_ratio = (reduced["n_kinetic"][i_peak] - n_peak) / max(n_peak, 1.0)
-    print(f"at N>=1MeV peak: positron/electron = {pos_ratio:.2e}, sub-MeV/ge-1MeV = {sub_ratio:.2f}")
-
-    zenith_rad = math.radians(args.zenith_deg)
-    distance_m = args.distance_km * 1e3
-    context = source_context(series, distance_m, zenith_rad)
-    print(context["summary"])
-
-    m_smooth = boxcar(m_moment, dt, args.smooth_us * 1e-6)
-    image = 2.0 if args.ground_image else 1.0
-    terms = dipole_field_terms(m_smooth, dt, distance_m, zenith_rad, image)
-    e_raw = terms["e_theta"]
-    e_band = butterworth_filter(e_raw, dt, args.band[0], args.band[1])
-    freq, spec = amplitude_spectrum(e_raw, dt)
-    dmdt = np.gradient(m_smooth, dt)
-
-    print(
-        f"|E| peak = {np.max(np.abs(e_raw)):.2f} V/m at R={args.distance_km:.0f} km, "
-        f"theta={args.zenith_deg:.0f} deg, image x{image:.0f}. Dwyer & Cummer 2013: "
-        "~14 kA*km for the relativistic-feedback model (Fig B1; their lightning-"
-        "source models reach 50-100+), peak current ~10-100 kA (section 13); the "
-        "two measured LF events give ~0.45-1.2 V/m at 470-500 km (Figs 8-9, E = cB "
-        "from 1.5/4 nT) after sensor response and ground-wave attenuation, so that "
-        "amplitude is not a raw radiation field"
-    )
-
-    # --- outputs --------------------------------------------------------------
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    csv_path = args.output.with_suffix(".waveform.csv")
-    comps = series["components"]
-    with csv_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(
-            ["t_s", "M_Am", "M_smooth_Am", "dMdt_Am_per_s",
-             "E_raw_Vpm", "E_band_Vpm", "M_kinetic_e_Am",
-             "M_fluid_Am", "M_positron_Am"]
-        )
-        for i in range(len(t_u)):
-            writer.writerow(
-                [f"{t_u[i]:.9e}", f"{m_moment[i]:.6e}", f"{m_smooth[i]:.6e}",
-                 f"{dmdt[i]:.6e}", f"{e_raw[i]:.6e}", f"{e_band[i]:.6e}",
-                 f"{comps['kinetic_e'][i]:.6e}",
-                 f"{comps['fluid'][i]:.6e}",
-                 f"{comps['positron'][i]:.6e}"]
-            )
-
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    t_us = t_u * 1e6
-    fig, axes = plt.subplots(3, 1, figsize=(11.0, 12.5), dpi=180)
-    ax = axes[0]
-    ax.plot(t_us, m_moment / 1e6, lw=0.9, color="#1f77b4", label=f"M(t): {series['label']}")
-    ax.plot(t_us, comps["kinetic_e"] / 1e6, lw=0.7, ls="--", color="#ff7f0e",
-            label="kinetic e-")
-    ax.plot(t_us, comps["fluid"] / 1e6, lw=0.7, ls="--", color="#2ca02c",
-            label="fluid conduction")
-    ax.plot(t_us, comps["positron"] / 1e6, lw=0.7, ls=":", color="#d62728",
-            label="positrons")
-    ax.set_ylabel("current moment (kA km)")
-    ax.legend(loc="lower left", fontsize=8)
-    ax.set_title("Vertical current moment (negative: upward electrons, conventional current down)")
-
-    ax = axes[1]
-    ax.plot(t_us, e_raw, lw=0.7, color="#d62728", label="E_theta, all terms (raw)")
-    ax.plot(t_us, e_band, lw=0.9, color="#2ca02c",
-            label=f"band {args.band[0]/1e3:.0f}-{args.band[1]/1e3:.0f} kHz")
-    if args.full_field:
-        ax.plot(t_us, terms["e_theta_static"], lw=0.7, ls="--",
-                label="electrostatic term")
-        ax.plot(t_us, terms["e_theta_induction"], lw=0.7, ls=":",
-                label="induction term")
-    ax.set_ylabel(r"$E_\theta$ (V/m)")
-    ax.legend(loc="upper left", fontsize=8)
-    ax.set_title(
-        rf"$E_\theta$ at R={args.distance_km:.0f} km, $\theta$={args.zenith_deg:.0f}$^\circ$"
-        rf"{', PEC ground image x2' if args.ground_image else ''} "
-        rf"(source time; add R/c = {distance_m/C_LIGHT*1e6:.0f} $\mu$s; "
-        r"ground receiver sees $E_z \approx -E_\theta$)"
-    )
-
-    ax = axes[2]
-    positive = freq > 0
-    ax.loglog(freq[positive], np.maximum(spec[positive], 1e-30), lw=0.8, color="#9467bd")
-    for f_edge in args.band:
-        ax.axvline(f_edge, color="grey", ls="--", lw=0.7)
-    ax.axvline(0.5 / dt, color="red", ls=":", lw=0.8)
-    ax.text(0.5 / dt, ax.get_ylim()[0], " Nyquist", fontsize=7, color="red",
-            rotation=90, va="bottom")
-    ax.set_xlabel("frequency (Hz)")
-    ax.set_ylabel("spectral amplitude (V/m/Hz)")
-    ax.set_title("Amplitude spectrum (unwindowed)")
-
-    for ax in axes[:2]:
-        ax.set_xlabel(r"source time ($\mu$s)")
-        ax.grid(alpha=0.2)
-    axes[2].grid(alpha=0.2, which="both")
-    caveats = (
-        "Source: recorded per-step current moments (kinetic e- incl. sub-MeV, "
-        "positrons, fluid conduction incl. ion drift). Remaining approximations: "
-        "free-space compact current-dipole field (static, induction, radiation), "
-        "no ionosphere; ground image only with --ground-image; "
-        f"point-dipole error (L/R)^2 = {context['dipole_error']:.3g}. "
-        "Amplitudes scale with this run's seed normalization: "
-        f"implied N_re = {context['n_re']:.2e} = {context['n_re_ratio']:.2g}x the "
-        "average-TGF value. Method: Dwyer & Cummer, JGR 2013, "
-        "doi:10.1002/jgra.50188."
-    )
-    fig.text(0.01, 0.005, caveats, fontsize=6.5, va="bottom")
-    fig.tight_layout(rect=(0, 0.02, 1, 1))
-    fig.savefig(args.output)
-    plt.close(fig)
-    print(f"Wrote {args.output}")
-    print(f"Wrote {csv_path}")
-
-
-if __name__ == "__main__":
-    main()

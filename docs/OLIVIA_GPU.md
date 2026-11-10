@@ -49,10 +49,9 @@ time: the production count over a short interval makes the weights tiny.
 The diagnostic interval is shorter than the 40-step run so the reduced CSV
 needed by analysis and capture continuation is produced.
 The wrapper sets the managed arena and defaults host transport threads to the
-allocated CPUs; an explicit transport-thread argument overrides this. The deck selects host kinetics and the
-engine defaults field and fluid updates to the GPU. Pass
-`--extra-warpx-arg rrea.kinetic_backend=gpu` for device kinetics. It uses one
-GPU by default. Set `GPUS=2`, `GPUS=3` or `GPUS=4` before `run` to
+allocated CPUs; an explicit transport-thread argument overrides this. Kinetics
+always run on those host threads; the engine defaults field and fluid updates
+to the GPU. It uses one GPU by default. Set `GPUS=2`, `GPUS=3` or `GPUS=4` before `run` to
 use that many MPI ranks and GPUs on the same node. Slurm binds one GPU per
 rank (`--gpus-per-task=1 --gpu-bind=single:1`); the driver launches the engine
 with `srun` and PMIx. GPU count does not change the physical mesh or timestep.

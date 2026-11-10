@@ -4,26 +4,6 @@
 #include "RreaPopulationRecord.H"
 #include "RreaRng.H"
 namespace rrea::warpx {
-// Namespace-scope POD and functor keep local host plan types out of CUDA
-// kernel signatures and avoid nested extended-lambda capture restrictions.
-struct PopulationWeightCommit {
-    std::uint64_t* idcpu = nullptr;
-    amrex::ParticleReal* weight = nullptr;
-    amrex::ParticleReal planned_weight = 0;
-};
-struct ApplyPopulationWeightCommit {
-    PopulationWeightCommit const* records = nullptr;
-    RREA_HOST_DEVICE void operator()(std::size_t i) const noexcept {
-        auto const& record = records[i];
-        *record.weight = record.planned_weight;
-        if (record.planned_weight == 0) {
-            amrex::ParticleIDWrapper<> id(*record.idcpu);
-            id.make_invalid();
-        }
-    }
-};
-static_assert(std::is_trivially_copyable_v<PopulationWeightCommit>);
-
 struct PopulationLiveRecord {
     rrea::RreaGlobalCicParticle particle;
     std::uint64_t* idcpu=nullptr;

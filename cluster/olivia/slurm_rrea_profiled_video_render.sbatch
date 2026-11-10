@@ -55,7 +55,6 @@ python3 scripts/extract_rrea_band_series.py "${RENDER_INPUT_DIR}"
 # shellcheck disable=SC2086
 python3 scripts/render_rrea_profiled_video.py "${RENDER_INPUT_DIR}" \
     --output-dir "${RENDER_OUTPUT_DIR}" \
-    --jobs "${SLURM_CPUS_PER_TASK:-4}" \
     ${RENDER_EXTRA_ARGS:-}
 
 find "${RENDER_OUTPUT_DIR}" -name '*.mp4' -size +0 | sort

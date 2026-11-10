@@ -1,5 +1,4 @@
 #include "RreaTransportStep.H"
-#include "RreaKineticGpu.H"
 
 #include <utility>
 
@@ -19,11 +18,6 @@ void RreaParticleInteraction::Apply(
     amrex::Real dt_s)
 {
     RequireHybridManagedMemory();
-    if (KineticGpuEnabled()) {  // also rejects gpu on a CPU build
-#ifdef RREA_USE_CUDA
-        ConfigureKineticGpu();
-#endif
-    }
     TransportStep ctx{
         warpx, coupling, tables, m_config, step, time_s, dt_s, warpx.Geom(0)};
 #if defined(WARPX_DIM_RZ)

@@ -63,19 +63,18 @@ photon/positron feedback and field coupling remain enabled.
 
 The repository keeps one schema-6 profiled-atmosphere production path. Its run
 geometry, schedule, population policy and CPU-node layout are owned by
-`config/rrea_defaults.json`; Git history holds superseded implementations.
+`config/rrea_defaults.json`; superseded implementations are not kept.
 `submit_profiled_video.sh` and the Coleman-Dwyer planner target Olivia (project
 nn9526k) CPU nodes; `submit_gpu.sh` targets its GH200 nodes, whose retained
 layout is the explicit command in `docs/OLIVIA_GPU.md`.
 
 ## Experimental CUDA backend
 
-The experimental CUDA backend has field/fluid kernels, energetic
-electron/positron/photon histories, secondary newborn transport and
-population kernels; MPI routing, ordered deposition/ledger replay and
-insertion stay on the host. See
-[`docs/GPU_PORT.md`](docs/GPU_PORT.md) for kinetic scope, ownership, runtime
-controls, building, acceptance and reproducible CPU checks.
+The experimental CUDA build runs the Maxwell and fluid/field kernels on the
+device; energetic electron/positron/photon transport, secondary transactions
+and population control always run on the host. See
+[`docs/GPU_PORT.md`](docs/GPU_PORT.md) for scope, ownership, runtime
+controls, building and acceptance.
 
 ## Project contract
 

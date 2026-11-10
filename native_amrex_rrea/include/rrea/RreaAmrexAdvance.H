@@ -63,22 +63,11 @@ struct RreaAmrexAdvanceConfig {
 
 struct RreaAmrexAdvanceDiagnostics {
     double max_normalized_reaction_charge_residual = 0.0;
-    // Realized-E/N accounting when an en_table_* closure evaluated this call:
-    // min/max span the chemistry field and all fluid/Maxwell substeps;
-    // held_below_cells is the LAST evaluation's count of the declared
-    // hold-lowest-node policy.  Above-range or invalid states abort before
-    // any commit, so they never appear here.
+    // Largest realized E/N when an en_table_* closure evaluated this call,
+    // over the chemistry field and all fluid/Maxwell substeps.  Above-range
+    // or invalid states abort before any commit, so they never appear here.
     bool closure_evaluated = false;
-    double closure_min_en_td = 0.0;
     double closure_max_en_td = 0.0;
-    long closure_held_below_cells = 0;
-    // Maximum over every closure evaluation in the step.  Each category is
-    // itself max(volume-integrated held/total, held peak/global peak), so a
-    // compact but locally dominant screened core cannot hide in a whole-
-    // domain integral.
-    double closure_max_held_below_electron_fraction = 0.0;
-    double closure_max_held_below_source_fraction = 0.0;
-    double closure_max_held_below_conductivity_fraction = 0.0;
     // eps0-Gauss residual is MONITORED, never gated: the fail-closed
     // material-continuity check below keeps its initial value invariant
     // because discrete div(curl) vanishes, and the current-free seed

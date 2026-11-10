@@ -46,11 +46,7 @@ from rrea_cd_physics import (
     cd_seed_design,
     cd_transport_rng_seed,
 )
-from rrea_video_stream import (
-    parse_warp_control_points,
-    warp_rate_us_per_s_at,
-    ENERGY_THRESHOLD_EV,
-)
+from rrea_video_stream import ENERGY_THRESHOLD_EV
 from rrea_parma_source import (
     ensure_parma_source_table,
     write_parma_seed_schedule,
@@ -534,8 +530,6 @@ def build_frame_schedule(
     dt_s: float,
     frame_interval_s: float,
     final_time_s: float,
-    warp_capture_points: list[tuple[float, float]] | None = None,
-    warp_capture_fps: float = 12.0,
     retained_rows: list[dict[str, Any]] | None = None,
     append_after_step: int = 0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -566,42 +560,9 @@ def build_frame_schedule(
                 "captured_time_s": actual_time_s,
             }
         )
-    if warp_capture_points:
-        # Extra capture times paced by the cinematic playback schedule so the
-        # time-warped render has real physical states wherever it dwells
-        # (instead of long cross-fades between sparse uniform frames). These
-        # frames are captured but are not part of the uniform frame grid.
-        final_step = int(round(final_time_s / dt_s))
-        t_us = 0.0
-        final_us = final_time_s * 1.0e6
-        while t_us < final_us:
-            rate = warp_rate_us_per_s_at(t_us, warp_capture_points)
-            t_us += max(rate / warp_capture_fps, dt_s * 1.0e6)
-            step = max(
-                1,
-                min(int(round(t_us * 1.0e-6 / dt_s)), max(1, final_step)),
-            )
-            if step not in by_step:
-                by_step[step] = {
-                    "capture_index": len(by_step),
-                    "step": step,
-                    "target_time_s": step * dt_s,
-                }
-            if len(by_step) > 6000:
-                raise SystemExit(
-                    "warp capture schedule exceeds 6000 frames; raise the "
-                    "--warp-capture-spec rates or lower --warp-capture-fps"
-                )
-    capture_rows = sorted(by_step.values(), key=lambda row: row["step"])
-    # Renumber via an old->new map in two passes: in-place matching corrupts
-    # frame mappings when insertion order differs from step order (old and
-    # new index values collide once extra warp frames interleave).
-    old_to_new: dict[int, int] = {}
-    for index, row in enumerate(capture_rows):
-        old_to_new[int(row["capture_index"])] = index
-        row["capture_index"] = index
-    for frame in frames:
-        frame["capture_index"] = old_to_new[int(frame["capture_index"])]
+    # Steps rise with frame_index, so insertion order is step order and
+    # capture_index is already each row's position.
+    capture_rows = list(by_step.values())
     if retained_rows:
         # A restart may change future snapshot spacing, never stored states
         # or their indices. New times remain on the requested t=0 grid.
@@ -699,26 +660,13 @@ def capture_feature_overrides(
         f"rrea.field_taper_r_start_m={args.field_taper_r_start_m:.17g}",
         f"rrea.field_taper_r_end_m={args.field_taper_r_end_m:.17g}",
         "rrea.ion_drift_enable=1",
-        f"rrea.ion_mobility_model={args.ion_mobility_model}",
-        f"rrea.positive_ion_reduced_mobility_stp_m2_per_vs={args.positive_ion_reduced_mobility_stp_m2_per_vs:.17g}",
-        f"rrea.negative_ion_reduced_mobility_stp_m2_per_vs={args.negative_ion_reduced_mobility_stp_m2_per_vs:.17g}",
-        f"rrea.ion_mobility_density_ratio_floor={args.ion_mobility_density_ratio_floor:.17g}",
-        f"rrea.ion_drift_cfl={args.ion_drift_cfl:.17g}",
         f"rrea.electron_mobility_model={ELECTRON_MOBILITY_MODEL}",
         f"rrea.fluid_attachment_model={FLUID_ATTACHMENT_MODEL}",
-        # Chemistry channels (see LowEnergyFluidState.cpp): effective O4+
-        # electron-ion loss, separate ion-ion loss, and detachment.
-        f"rrea.electron_ion_recombination_coefficient_m3_s={args.electron_ion_recombination_coefficient_m3_s:.17g}",
-        f"rrea.ion_ion_recombination_coefficient_m3_s={args.ion_ion_recombination_coefficient_m3_s:.17g}",
-        f"rrea.fluid_detachment_frequency_s={args.detachment_frequency_s:.17g}",
-        f"rrea.material_conduction_target={args.material_conduction_target:.17g}",
-        f"rrea.material_conduction_guard={args.material_conduction_guard:.17g}",
-        f"rrea.material_diffusion_target={args.material_diffusion_target:.17g}",
-        f"rrea.material_diffusion_guard={args.material_diffusion_guard:.17g}",
-        f"rrea.material_reaction_target={args.material_reaction_target:.17g}",
-        f"rrea.material_reaction_guard={args.material_reaction_guard:.17g}",
-        f"rrea.material_min_substeps={args.material_min_substeps}",
-        f"rrea.material_max_substeps={args.material_max_substeps}",
+        *(
+            f"rrea.{key}={getattr(args, name):.17g}" if kind is finite_float
+            else f"rrea.{key}={getattr(args, name)}"
+            for name, key, kind in FLUID_KNOBS
+        ),
         # One semantic table owns mobility, attachment and diffusion.
         *(
             [
@@ -1025,12 +973,6 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             if args.video_capture_final_time_s is not None
             else args.stop_time_s
         ),
-        warp_capture_points=(
-            parse_warp_control_points(args.warp_capture_spec, flag_name="--warp-capture-spec")
-            if args.warp_capture_spec
-            else None
-        ),
-        warp_capture_fps=args.warp_capture_fps,
         retained_rows=(read_csv_rows(args.output_dir / "video_capture_steps.csv")
                        if restart_chk is not None else None),
         append_after_step=(int(restart_chk.name[3:]) if restart_chk is not None else 0),
@@ -1076,7 +1018,6 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             schedule=schedule,
             e0_v_per_m=e0_v_per_m,
             injected_real_particles=injected,
-            region=region,
             stop_time_s=args.stop_time_s,
             max_step=max_step,
             transport_config=transport_config,
@@ -1231,28 +1172,6 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         "video_z_min_m": args.video_z_min_m,
         "video_z_max_m": args.video_z_max_m,
         "video_dir": str(video_dir),
-        "ion_mobility_model": args.ion_mobility_model,
-        "positive_ion_reduced_mobility_stp_m2_per_vs": args.positive_ion_reduced_mobility_stp_m2_per_vs,
-        "negative_ion_reduced_mobility_stp_m2_per_vs": args.negative_ion_reduced_mobility_stp_m2_per_vs,
-        "ion_mobility_density_ratio_floor": args.ion_mobility_density_ratio_floor,
-        "ion_drift_cfl": args.ion_drift_cfl,
-        "electron_mobility_model": ELECTRON_MOBILITY_MODEL,
-        "fluid_attachment_model": FLUID_ATTACHMENT_MODEL,
-        "electron_ion_recombination_coefficient_m3_s": (
-            args.electron_ion_recombination_coefficient_m3_s
-        ),
-        "ion_ion_recombination_coefficient_m3_s": (
-            args.ion_ion_recombination_coefficient_m3_s
-        ),
-        "detachment_frequency_s": args.detachment_frequency_s,
-        "material_conduction_target": args.material_conduction_target,
-        "material_conduction_guard": args.material_conduction_guard,
-        "material_diffusion_target": args.material_diffusion_target,
-        "material_diffusion_guard": args.material_diffusion_guard,
-        "material_reaction_target": args.material_reaction_target,
-        "material_reaction_guard": args.material_reaction_guard,
-        "material_min_substeps": args.material_min_substeps,
-        "material_max_substeps": args.material_max_substeps,
         "electron_closure_table": (
             str(args.electron_closure_table)
             if args.electron_closure_table is not None
@@ -1288,6 +1207,33 @@ def require_together(args: argparse.Namespace, flag: str, reason: str) -> None:
 # frequency nu(E/N, rho).
 ELECTRON_MOBILITY_MODEL = "en_table_flux_v1"
 FLUID_ATTACHMENT_MODEL = "en_table_attachment_v1"
+# Ion drift, lumped dry-air chemistry (effective O4+ electron-ion loss,
+# separate ion-ion loss, detachment; see LowEnergyFluidState.cpp) and the
+# material-update accuracy controls: (driver option, engine key, type).
+# Defaults come from config/rrea_defaults.json capture_defaults, late-resolved
+# after parsing; the attempt record keeps the resolved values.
+FLUID_KNOBS = (
+    ("ion_mobility_model", "ion_mobility_model", str),
+    ("positive_ion_reduced_mobility_stp_m2_per_vs",
+     "positive_ion_reduced_mobility_stp_m2_per_vs", finite_float),
+    ("negative_ion_reduced_mobility_stp_m2_per_vs",
+     "negative_ion_reduced_mobility_stp_m2_per_vs", finite_float),
+    ("ion_mobility_density_ratio_floor", "ion_mobility_density_ratio_floor", finite_float),
+    ("ion_drift_cfl", "ion_drift_cfl", finite_float),
+    ("electron_ion_recombination_coefficient_m3_s",
+     "electron_ion_recombination_coefficient_m3_s", finite_float),
+    ("ion_ion_recombination_coefficient_m3_s",
+     "ion_ion_recombination_coefficient_m3_s", finite_float),
+    ("detachment_frequency_s", "fluid_detachment_frequency_s", finite_float),
+    ("material_conduction_target", "material_conduction_target", finite_float),
+    ("material_conduction_guard", "material_conduction_guard", finite_float),
+    ("material_diffusion_target", "material_diffusion_target", finite_float),
+    ("material_diffusion_guard", "material_diffusion_guard", finite_float),
+    ("material_reaction_target", "material_reaction_target", finite_float),
+    ("material_reaction_guard", "material_reaction_guard", finite_float),
+    ("material_min_substeps", "material_min_substeps", int),
+    ("material_max_substeps", "material_max_substeps", int),
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -1492,21 +1438,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--video-frame-interval-s", type=finite_float, default=None,
                         help="capture spacing from t=0; restarts retain prior frames and change only future spacing")
     parser.add_argument(
-        "--warp-capture-spec",
-        help="Optional cinematic-playback control points "
-        "('sim_time_us:playback_rate_us_per_s', comma-separated, same format "
-        "as the renderer's --warp-spec). Adds capture frames paced so the "
-        "time-warped render has real physical states wherever it dwells.",
-    )
-    parser.add_argument(
-        "--warp-capture-fps",
-        type=finite_float,
-        default=None,
-        help="Capture-frame rate (per second of warped video) for "
-        "--warp-capture-spec; 12 halves the data of the 24 fps playback while "
-        "keeping interpolation gaps invisible.",
-    )
-    parser.add_argument(
         "--extra-warpx-arg",
         action="append",
         default=[],
@@ -1524,38 +1455,11 @@ def parse_args() -> argparse.Namespace:
         help="COMPLETE checkpoints to retain while running (config default).",
     )
     parser.add_argument("--low-energy-cutoff-eV", type=finite_float)
-    parser.add_argument(
-        "--ion-mobility-model",
-        choices=["absolute", "reduced_stp_density_scaled"],
-        default=None,
-    )
-    parser.add_argument("--positive-ion-reduced-mobility-stp-m2-per-vs", type=finite_float, default=None)
-    parser.add_argument("--negative-ion-reduced-mobility-stp-m2-per-vs", type=finite_float, default=None)
-    parser.add_argument("--ion-mobility-density-ratio-floor", type=finite_float, default=None)
-    parser.add_argument("--ion-drift-cfl", type=finite_float, default=None)
-    # Ion-ion recombination (exact pair-loss update in the engine) and
-    # collisional detachment.  Defaults come from config/rrea_defaults.json:
-    # Room-temperature lumped dry-air chemistry: O4+ is the effective
-    # positive-ion proxy for electron-ion loss; ion-ion loss remains separate.
-    parser.add_argument(
-        "--electron-ion-recombination-coefficient-m3-s",
-        type=finite_float,
-        default=None,
-    )
-    parser.add_argument(
-        "--ion-ion-recombination-coefficient-m3-s",
-        type=finite_float,
-        default=None,
-    )
-    parser.add_argument("--detachment-frequency-s", type=finite_float, default=None)
-    parser.add_argument("--material-conduction-target", type=finite_float, default=None)
-    parser.add_argument("--material-conduction-guard", type=finite_float, default=None)
-    parser.add_argument("--material-diffusion-target", type=finite_float, default=None)
-    parser.add_argument("--material-diffusion-guard", type=finite_float, default=None)
-    parser.add_argument("--material-reaction-target", type=finite_float, default=None)
-    parser.add_argument("--material-reaction-guard", type=finite_float, default=None)
-    parser.add_argument("--material-min-substeps", type=int, default=None)
-    parser.add_argument("--material-max-substeps", type=int, default=None)
+    for name, _key, kind in FLUID_KNOBS:
+        parser.add_argument(
+            f"--{name.replace('_', '-')}", type=kind, default=None,
+            choices=(["absolute", "reduced_stp_density_scaled"]
+                     if name == "ion_mobility_model" else None))
     parser.add_argument("--electron-closure-table", type=Path, default=None)
     args = parser.parse_args()
     # Late resolution from the single source (config/rrea_defaults.json):
@@ -1564,18 +1468,8 @@ def parse_args() -> argparse.Namespace:
     for key in (
         "dt_s", "stop_time_s", "n_cell_z",
         "channel_radius_m", "seed_time_window_s", "diag_interval",
-        "video_frame_interval_s", "warp_capture_fps",
-        "ion_mobility_model",
-        "positive_ion_reduced_mobility_stp_m2_per_vs",
-        "negative_ion_reduced_mobility_stp_m2_per_vs",
-        "ion_mobility_density_ratio_floor", "ion_drift_cfl",
-        "electron_ion_recombination_coefficient_m3_s",
-        "ion_ion_recombination_coefficient_m3_s", "detachment_frequency_s",
-        "material_conduction_target", "material_conduction_guard",
-        "material_diffusion_target", "material_diffusion_guard",
-        "material_reaction_target", "material_reaction_guard",
-        "material_min_substeps", "material_max_substeps",
-        "checkpoint_keep",
+        "video_frame_interval_s", "checkpoint_keep",
+        *(name for name, _key, _kind in FLUID_KNOBS),
     ):
         if getattr(args, key) is None:
             setattr(args, key, CAPTURE_DEFAULTS[key])

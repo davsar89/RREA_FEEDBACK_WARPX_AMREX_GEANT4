@@ -1,5 +1,5 @@
 #include "RreaTransportStep.H"
-#include "RreaKineticGpu.H"
+#include "RreaSecondaryValidation.H"
 
 #if defined(AMREX_USE_OMP) || defined(RREA_USE_HOST_OMP)
 #include <omp.h>
@@ -23,8 +23,12 @@ void TransportStep::DrainAndCommitSecondaries()
           // contract, [3] finite charge/energy residual violation.
           std::array<amrex::Long, 4> global_transaction_validation_errors{
               0, 0, 0, 0};
-          global_transaction_validation_errors =
-              ValidateKineticGroups(kinetic,pending_side_effects);
+          for (auto const& group : pending_side_effects.groups) {
+              auto const errors = ValidateKineticGroup(kinetic, group);
+              for (std::size_t j = 0; j < errors.size(); ++j) {
+                  global_transaction_validation_errors[j] += errors[j];
+              }
+          }
 
           amrex::ParallelDescriptor::ReduceLongSum(
             global_transaction_validation_errors.data(),
@@ -49,31 +53,12 @@ void TransportStep::DrainAndCommitSecondaries()
           }
         };
 
-        std::vector<amrex::Real> spawn_x;
-        std::vector<amrex::Real> spawn_y;
-        std::vector<amrex::Real> spawn_z;
-        std::vector<amrex::Real> spawn_ux;
-        std::vector<amrex::Real> spawn_uy;
-        std::vector<amrex::Real> spawn_uz;
-        std::vector<amrex::Real> spawn_weight;
-        std::vector<amrex::Real> spawn_energy;
-        std::vector<amrex::Real> spawn_counted;
-        std::vector<amrex::Real> photon_x;
-        std::vector<amrex::Real> photon_y;
-        std::vector<amrex::Real> photon_z;
-        std::vector<amrex::Real> photon_ux;
-        std::vector<amrex::Real> photon_uy;
-        std::vector<amrex::Real> photon_uz;
-        std::vector<amrex::Real> photon_weight;
-        std::vector<amrex::Real> photon_energy;
-        std::vector<amrex::Real> positron_x;
-        std::vector<amrex::Real> positron_y;
-        std::vector<amrex::Real> positron_z;
-        std::vector<amrex::Real> positron_ux;
-        std::vector<amrex::Real> positron_uy;
-        std::vector<amrex::Real> positron_uz;
-        std::vector<amrex::Real> positron_weight;
-        std::vector<amrex::Real> positron_energy;
+        // Surviving payload columns per species, in species_index order;
+        // only electrons carry the counted flag.
+        struct Columns {
+            std::vector<amrex::Real> x, y, z, ux, uy, uz, weight, energy, counted;
+        };
+        std::array<Columns, 3> spawned;
         std::array<amrex::Long, 3> local_removals{0, 0, 0};
         std::array<std::vector<std::uint64_t>, 3> removed_parent_keys;
         auto species_index = [](RreaSecondarySpecies species) -> std::size_t {
@@ -89,29 +74,14 @@ void TransportStep::DrainAndCommitSecondaries()
         // below, which uses a strictly stronger predicate.  A rank-local abort
         // here would deadlock the ReduceLongSum that scan performs.
         auto append_surviving_particle = [&](RreaSecondaryParticle const& particle) {
-            switch (particle.species) {
-            case RreaSecondarySpecies::Electron:
-                spawn_x.push_back(particle.x_m); spawn_y.push_back(particle.y_m);
-                spawn_z.push_back(particle.z_m); spawn_ux.push_back(particle.dir_x);
-                spawn_uy.push_back(particle.dir_y); spawn_uz.push_back(particle.dir_z);
-                spawn_weight.push_back(particle.weight);
-                spawn_energy.push_back(particle.kinetic_or_photon_energy_eV);
-                spawn_counted.push_back(particle.electron_counted);
-                break;
-            case RreaSecondarySpecies::Photon:
-                photon_x.push_back(particle.x_m); photon_y.push_back(particle.y_m);
-                photon_z.push_back(particle.z_m); photon_ux.push_back(particle.dir_x);
-                photon_uy.push_back(particle.dir_y); photon_uz.push_back(particle.dir_z);
-                photon_weight.push_back(particle.weight);
-                photon_energy.push_back(particle.kinetic_or_photon_energy_eV);
-                break;
-            case RreaSecondarySpecies::Positron:
-                positron_x.push_back(particle.x_m); positron_y.push_back(particle.y_m);
-                positron_z.push_back(particle.z_m); positron_ux.push_back(particle.dir_x);
-                positron_uy.push_back(particle.dir_y); positron_uz.push_back(particle.dir_z);
-                positron_weight.push_back(particle.weight);
-                positron_energy.push_back(particle.kinetic_or_photon_energy_eV);
-                break;
+            auto& c = spawned[species_index(particle.species)];
+            c.x.push_back(particle.x_m); c.y.push_back(particle.y_m);
+            c.z.push_back(particle.z_m); c.ux.push_back(particle.dir_x);
+            c.uy.push_back(particle.dir_y); c.uz.push_back(particle.dir_z);
+            c.weight.push_back(particle.weight);
+            c.energy.push_back(particle.kinetic_or_photon_energy_eV);
+            if (particle.species == RreaSecondarySpecies::Electron) {
+                c.counted.push_back(particle.electron_counted);
             }
         };
         // Build and exhaust the deterministic FIFO before population preflight.
@@ -154,10 +124,7 @@ void TransportStep::DrainAndCommitSecondaries()
             TransportSideEffects effects;
             bool survives = true;
         };
-        std::size_t newborn_batch_size=1024;
-#ifdef RREA_USE_CUDA
-        if(KineticGpuEnabled())newborn_batch_size=static_cast<std::size_t>(ConfigureKineticGpu().batch);
-#endif
+        constexpr std::size_t newborn_batch_size=1024;
         std::vector<NewbornResult> results;
 #if defined(AMREX_USE_OMP) || defined(RREA_USE_HOST_OMP)
         int const transport_num_threads =
@@ -170,28 +137,6 @@ void TransportStep::DrainAndCommitSecondaries()
                 newborn_batch_size, transient_work.size() - cursor);
             results.assign(count, NewbornResult{
                 TransportSideEffects{coupling.LowEnergyCutoffEv()}, true});
-#ifdef RREA_USE_CUDA
-            if(KineticGpuEnabled()) {
-                rrea::GpuVector<RreaSecondaryParticle> work(
-                    transient_work.begin()+cursor,transient_work.begin()+cursor+count);
-                rrea::GpuVector<int> live(count,1);
-                auto* payload=work.data();auto* survives=live.data();
-                RunKineticGpuHistories(kinetic,static_cast<long>(count),
-                    [=] AMREX_GPU_DEVICE(KineticStep const& k,long i,TransportSideEffects& fx) noexcept {
-                        auto& particle=payload[i];
-                        if(!k.TransientEnergyIsCertified(particle))
-                            rrea::KineticFail("transient FIFO particle outside certified energy range");
-                        if(particle.birth_elapsed_step_fraction<amrex::Real(1.0))
-                            survives[i]=k.AdvanceNewborn(particle,fx);
-                    },
-                    [&](long i,TransportSideEffects& fx) {
-                        results[i].effects=std::move(fx);
-                        results[i].survives=survives[i]!=0;
-                    });
-                std::copy(work.begin(),work.end(),transient_work.begin()+cursor);
-            } else
-#endif
-            {
 #if defined(AMREX_USE_OMP) || defined(RREA_USE_HOST_OMP)
             int const batch_num_threads =
                 std::min(transport_num_threads, static_cast<int>(count));
@@ -212,7 +157,6 @@ void TransportStep::DrainAndCommitSecondaries()
                         kinetic.AdvanceNewborn(particle, result.effects);
                 }
             }
-            }
             for (std::size_t i = 0; i < count; ++i) {
                 RreaSecondaryParticle particle =
                     std::move(transient_work[cursor + i]);
@@ -223,13 +167,6 @@ void TransportStep::DrainAndCommitSecondaries()
                         child.root_species = particle.root_species;
                         child.transient_lineage = allocate_lineage(
                             child.root_rng_particle_id, child.root_species);
-                        if (transient_work.size()
-                            >= static_cast<std::size_t>(
-                                std::numeric_limits<amrex::Long>::max())) {
-                            amrex::Abort(
-                                "RREA transient FIFO size overflow; the "
-                                "uncommitted transaction is rejected");
-                        }
                         transient_work.push_back(child);
                     }
                 }
@@ -246,8 +183,9 @@ void TransportStep::DrainAndCommitSecondaries()
         // Immutable group payloads retain birth-state products for the
         // conservation ledgers.  Validate the separate final-insertion list
         // at its transported endpoint before preflight mutates any container.
-        amrex::Long final_survivor_errors = ValidateKineticSurvivors(
-            Kinetic(),final_survivors);
+        amrex::Long final_survivor_errors = std::count_if(
+            final_survivors.begin(), final_survivors.end(),
+            [&](auto const& p) { return !KineticFinalSurvivorValid(kinetic, p); });
         amrex::ParallelDescriptor::ReduceLongSum(final_survivor_errors);
         if (final_survivor_errors != 0) {
             amrex::Abort(
@@ -307,69 +245,35 @@ void TransportStep::DrainAndCommitSecondaries()
         // collective: a rank that skips it never meets the ranks that entered it.
         // Reduce all three species in one call, before any of them branches, so a
         // species can never be reduced from inside another species' branch.
-        auto& electron_container = warpx.GetPartContainer()
-            .GetParticleContainerFromName(coupling.ElectronSpeciesName());
-        auto& photon_container = warpx.GetPartContainer()
-            .GetParticleContainerFromName(coupling.PhotonSpeciesName());
-        auto& positron_container = warpx.GetPartContainer()
-            .GetParticleContainerFromName(coupling.PositronSpeciesName());
+        constexpr std::array<RreaSecondarySpecies, 3> species_order{
+            RreaSecondarySpecies::Electron, RreaSecondarySpecies::Photon,
+            RreaSecondarySpecies::Positron};
+        std::array<WarpXParticleContainer*, 3> const containers{
+            &warpx.GetPartContainer().GetParticleContainerFromName(coupling.ElectronSpeciesName()),
+            &warpx.GetPartContainer().GetParticleContainerFromName(coupling.PhotonSpeciesName()),
+            &warpx.GetPartContainer().GetParticleContainerFromName(coupling.PositronSpeciesName())};
+        bool const invalidated[3] = {
+            invalidated_particles, invalidated_photons, invalidated_positrons};
         int repositioned_any[3] = {
             repositioned_electrons ? 1 : 0,
             repositioned_photons ? 1 : 0,
             repositioned_positrons ? 1 : 0};
         amrex::ParallelDescriptor::ReduceIntMax(repositioned_any, 3);
         // Redistribute also drops invalid particles.
-        if (repositioned_any[0] != 0) {
-            electron_container.Redistribute();
-        } else if (invalidated_particles) {
-            electron_container.deleteInvalidParticles();
+        for (std::size_t s = 0; s < 3; ++s) {
+            if (repositioned_any[s] != 0) {
+                containers[s]->Redistribute();
+            } else if (invalidated[s]) {
+                containers[s]->deleteInvalidParticles();
+            }
         }
-        if (repositioned_any[1] != 0) {
-            photon_container.Redistribute();
-        } else if (invalidated_photons) {
-            photon_container.deleteInvalidParticles();
+        for (std::size_t s = 0; s < 3; ++s) {
+            auto const& c = spawned[s];
+            coupling.CreateLocalSecondaries(
+                warpx, species_order[s], c.x, c.y, c.z, c.ux, c.uy, c.uz,
+                c.weight, c.energy, step,
+                /*population_ceiling_preflighted=*/true, c.counted);
         }
-        if (repositioned_any[2] != 0) {
-            positron_container.Redistribute();
-        } else if (invalidated_positrons) {
-            positron_container.deleteInvalidParticles();
-        }
-        coupling.CreateLocalSecondaries(
-            warpx, RreaSecondarySpecies::Electron,
-            spawn_x,
-            spawn_y,
-            spawn_z,
-            spawn_ux,
-            spawn_uy,
-            spawn_uz,
-            spawn_weight,
-            spawn_energy,
-            step,
-            /*population_ceiling_preflighted=*/true, spawn_counted);
-        coupling.CreateLocalSecondaries(
-            warpx, RreaSecondarySpecies::Photon,
-            photon_x,
-            photon_y,
-            photon_z,
-            photon_ux,
-            photon_uy,
-            photon_uz,
-            photon_weight,
-            photon_energy,
-            step,
-            /*population_ceiling_preflighted=*/true);
-        coupling.CreateLocalSecondaries(
-            warpx, RreaSecondarySpecies::Positron,
-            positron_x,
-            positron_y,
-            positron_z,
-            positron_ux,
-            positron_uy,
-            positron_uz,
-            positron_weight,
-            positron_energy,
-            step,
-            /*population_ceiling_preflighted=*/true);
         pending_side_effects.ReplayInto(coupling);
         if (has_plane_crossings) {
             coupling.CommitPreparedCdElectronPlaneCrossings(

@@ -41,11 +41,11 @@ namespace rrea {
 // Which mesh modules actually execute on the device. Managed-memory migration
 // can make a device path a net loss, and the only way to learn which module
 // earns its place is to switch them independently and measure. Kernels tagged
-// Always (the GPU primitive smokes and the population weight commit) are what the device path is tested with,
+// Always (the GPU primitive smokes) are what the device path is tested with,
 // so they do not follow the switches.
 //   rrea.gpu_maxwell=0|1   field solver          (default 1)
 //   rrea.gpu_fluid=0|1     field/fluid advance   (default 1)
-// The particle side keeps its own rrea.kinetic_backend.
+// The kinetic transport always runs on the host.
 // Switching a module off also removes its per-launch synchronization.
 // Record the selected modules when measuring; scope and results are in
 // docs/GPU_PORT.md.

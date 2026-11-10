@@ -36,8 +36,8 @@ RREA_HOST_DEVICE inline bool KineticFinalSurvivorValid(
             context.geom.ProbLo(0),context.geom.ProbHi(0),
             context.geom.ProbLo(1),context.geom.ProbHi(1));
 }
-// The same complete group validator is used by CPU and CUDA. Only the global
-// MPI decision remains on the host, before any material/ledger commit.
+// The complete group validator; the global MPI decision follows it, before
+// any material/ledger commit.
 template<class Group>
 RREA_HOST_DEVICE std::array<amrex::Long,4> ValidateKineticGroup(
     KineticStep const& context,Group const& group) {

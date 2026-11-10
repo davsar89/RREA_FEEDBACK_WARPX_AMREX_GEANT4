@@ -4,6 +4,119 @@ Chronological record of campaigns. What the code *is* lives in `docs/`; this
 file records what was tried, what it measured, and what was rejected, so a
 later session does not repeat a dead end. Newest first.
 
+Commit hashes quoted in entries up to and including 2026-11-10 belong to a
+history that was squashed to ten dated commits on that day; they no longer
+resolve and serve only as labels.
+
+## 2026-11-10: De-bloat after the 2026-11-09 review
+
+Code removed with no intended change to any number. Against 2973eb0, without
+this journal and the PDFs: about 7,300 lines out and 2,300 in (engine 3,490
+out, scripts and cluster 3,550 out), physics fixes of the same plan included.
+
+| commit | removed |
+|---|---|
+| 0b66bb6 | C&D report gates, recommendation and status classification |
+| ed2426e | debug transport-sensitivity knobs (the driver already refused them) |
+| 054c9b4 | diagnostics nothing read: reduced CSV 139 -> 111 columns, EM observer CSV down to time, Ex, Ez; rank-state version 9 -> 10 |
+| 0ad0ce7 | GPU kinetic backend; kinetics are host-only, device Maxwell and fluid stay |
+| 1c649af, 3c17e94, 31500a0 | inert deck checks, seven keys nothing set, copy-paste (Moller/Bhabha tail, angle tables, secondary buffers), non-production smoke states |
+| 3212330 .. dd3a3f2 | renderer time warp, previews and row layout; driver knob table; campaign restart stage; uncalled CLIs; per-file ssh probes |
+
+How each step was checked: clean WSL production build, ctest, pytest, and the
+E125 production launch (6 ranks, 100 steps, restart to 150, and once with the
+population target at 40000 so thinning fires) against the previous engine.
+Every surviving reduced-CSV cell is identical in every step. The video of the
+E130 200 us archive is pixel-identical over all 201 frames and the multiband
+figure of the E120 capture is pixel-identical. ctest went 29 -> 28 and pytest
+155 -> 136, by removed GPU, launcher-identity, byte-identity and lint tests.
+
+Found on the way:
+- The event-accumulator off-rank case returned early on one rank, so it had
+  never run; on 4 ranks it expected 3 deferred deposits where the code makes
+  2 (a leftover of the removed negative-ion source). Now registered at 4 ranks.
+- The closure-anchor verifier compared attachment values of order 1e-38 with
+  an absolute tolerance of 1e-30, so that column always passed. It is now
+  relative (2e-12) and does match.
+- The PARMA quantile test drew zero bath macros. It now draws 59 and 20.
+
+Consequences: checkpoints written before 054c9b4 and PARMA tables before V4
+are refused. The closure abort no longer names its worst cell. The campaign
+planner no longer checks that the executable exists; the driver does at job
+start. The E130 archive's EM boundary record is version 3, which the current
+radio reduction refuses, so its radio figure cannot be regenerated.
+
+Not done: the CUDA build ran one local host-kinetics capture after 0ad0ce7
+(a different realization from the matched CPU run, bulk within 1e-4 to 1e-2
+at step 100) but was not rebuilt after the later engine commits, and GH200
+was not built. `KineticVector` and the host/device annotations remain. The QR
+and migration code in `olivia_askpass.py` stays: it may be the live TOTP
+path. The WarpX string-patcher is unchanged.
+
+## 2026-11-10: Coleman-Dwyer E90 across the scattering changes
+
+E0 = 90 kV/m, dt 2.5 ns, seed 100000, plane multiplier of electrons >= 1 MeV,
+the same realizations on each engine (OLIVIA `rrea_cd_campaign_work/gsfix_*`).
+References: M276 = 12.4847, M284 = 8.2814.
+
+| engine | r00 | r01 | r02 | geometric mean | M/M276 | M/M284 |
+|---|---|---|---|---|---|---|
+| 99df6fb, before | 11.1681 | 11.1816 | 11.1101 | 11.1532 | 0.893 | 1.347 |
+| 0b66bb6, leg-energy scattering + analytic tail | 11.1367 | | | | 0.892 | 1.345 |
+| 50cdaca, Mott ratio | 13.7275 | 13.6609 | 13.6431 | 13.6771 | 1.096 | 1.651 |
+
+Scattering each leg at its own energy does not move M: -0.28% on one
+realization, inside the 0.3% scatter between realizations. The Mott ratio
+raises it by 22.9%, 22.2% and 22.8% on the three paired realizations.
+
+Why 23% from a law that lowers the first moment per collision by 3-7%: at
+2.5 ns an electron has 100-350 elastic collisions per step in this column
+(lambda_el = 1.0 mm at 1 MeV and STP), so the Geant4 angle table does nearly
+all the scattering, and the table did not change. What changed is the tail
+beyond its first node, the 1/256 most deflected histories per substep, which
+is where the Mott ratio acts (R = 1 - beta^2 = 0.11 at 180 degrees and 1 MeV).
+Bare screened Rutherford there overshot the table's own first node (table over
+chain 0.88 and 0.84 at 32 and 100 collisions, 1.03 and 1.01 with the ratio),
+so the engine had been scattering harder than the Geant4 model it tabulates.
+
+In the exponent ln M goes 2.412 -> 2.616, +8.5%. Read through the
+Coleman-Dwyer form (ln M 2.524 at 276 and 2.114 at 284 kV/m, interpolated
+linearly; an inference, not a second measurement) the engine's effective
+threshold moves from 278.2 to 274.2 kV/m, about 1 kV/m of E0 at this column's
+density. 276 fits better than 284 before and after; the engine was 11% under
+it and is now 10% over. Every multiplication and feedback onset recorded
+before 50cdaca belongs to the earlier law.
+
+## 2026-11-10: PARMA seed radius from the field; E125 pair
+
+The source cylinder had a 2 km default (the flat-field core). It is now the
+outermost radius where the ambient |E| reaches the local threshold, at least
+the taper start (ed29da5): 2.0 km below threshold, 4.63 km at 90, 5.71 km at
+125 and 5.79 km at 130 kV/m, to one 42 m scan step. At 125 kV/m the bath and
+stream are 8.15 times those of a 2 km source and uniform in area (schedule of
+a short production launch; its restart kept the stored radius).
+
+Pair at E0 = 125 kV/m, same realization, 100k macros over 12 us, OLIVIA
+(`runs/scratch_seedradius_e125_derived_ed29da5`, `..._r2km_ed29da5`, 1.7 h
+and 58 billing hours each). Electrons >= 1 MeV, derived over 2 km:
+
+| t (us) | 0.5 | 2 | 4 | 6 | 7 | 8 | 9 | 10 | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ratio | 7.35 | 4.49 | 3.40 | 3.03 | 2.98 | 3.07 | 3.14 | 2.96 | 2.64 | 2.32 |
+
+It starts at the bath ratio, holds near 3.0 from 6 to 10 us and is still
+falling at 12 us (4.4e10 electrons in the 2 km run, still growing 10% per
+0.5 us), so the asymptote is not reached; the review's estimate was 2.5.
+Positrons go 8.2 -> 2.8. The rms radius of the fluid current is 1.41-1.51 km
+with the 2 km source and falls from 3.8 to 2.34 km with the derived one, a
+broadside radial corner c/(2 pi rms_r) of 31.5 against 20.4 kHz at 12 us
+(estimate: 34 -> about 20). Inferred, not tested: the outer shell has a
+shorter super-threshold column and saturates first, while the core keeps
+growing. Both runs hold a checkpoint at 12 us.
+
+Not changed: the default of 100k PARMA macros now covers 8 times the area, so
+the core gets an eighth of the seed macros it had.
+
 ## 2026-11-10: PARMA stream minus the engine's own knock-ons
 
 The stream was chi phi S, every birth that holds phi against slowing down, but

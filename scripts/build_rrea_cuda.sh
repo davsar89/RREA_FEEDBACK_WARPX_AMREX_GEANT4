@@ -70,5 +70,5 @@ ctest --test-dir "$BUILD" --output-on-failure -j 1 -R '^rrea' -E mpi4
 printf '\nHybrid CUDA build and selected native tests completed.\n'
 printf 'Executable directory: %s/bin\n' "$BUILD"
 printf 'Runtime requirement: amrex.the_arena_is_managed=1\n'
-printf 'CUDA collision histories, newborn transport, and CIC support planning are enabled.\n'
-printf 'MPI/transaction orchestration, ordered source replay, and I/O remain host work.\n'
+printf 'Maxwell and fluid/field kernels run on the device; kinetic transport,\n'
+printf 'population control, MPI orchestration and I/O are host work.\n'

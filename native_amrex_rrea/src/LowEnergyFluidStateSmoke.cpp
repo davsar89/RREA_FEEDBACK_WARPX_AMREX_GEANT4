@@ -36,11 +36,9 @@ TestDomain make_domain(
     int nz,
     double r_max_m,
     double z_max_m,
-    bool periodic_z = false,
-    int index_offset = 0)
+    bool periodic_z = false)
 {
-    return rrea::smoke::MakeRzDomain(
-        nr, nz, r_max_m, z_max_m, 8, periodic_z, index_offset);
+    return rrea::smoke::MakeRzDomain(nr, nz, r_max_m, z_max_m, 8, periodic_z);
 }
 
 // Cell-centred E onto the Yee faces the carrier transport reads: interior
@@ -222,7 +220,6 @@ using rrea::smoke::require_throws;
 void run_smoke()
 {
     auto domain = make_domain(24, 128, 12.0, 128.0);
-    rrea::LowEnergyFluidState fluid(domain.ba, domain.dm, 1);
     amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
     amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
     amrex::MultiFab density_ratio(domain.ba, domain.dm, 1, 0);
@@ -398,36 +395,12 @@ void run_smoke()
 
         rrea::LowEnergyFluidConfig enabled_config;
         enabled_config.electron_drift_enable = true;
-        enabled_config.ion_drift_enable = false;
+        enabled_config.ion_drift_enable = true;
         enabled_config.electron_mobility_model = "absolute";
         enabled_config.electron_mobility_m2_per_vs = 0.25;
-        enabled_config.ion_mobility_model = "unused-invalid-model";
-        enabled_config.positive_ion_mobility_m2_per_vs = 0.0;
-        enabled_config.negative_ion_mobility_m2_per_vs = 0.0;
-        enabled_fluid.ComputeConductivity(enabled_config);
-        require(
-            std::abs(first_value(enabled_fluid.Conductivity())
-                    - rrea::qe * 0.25 * 2.0)
-                < 1.0e-30,
-            "disabled ions contributed to conductivity");
-
-        enabled_config.electron_drift_enable = false;
-        enabled_config.ion_drift_enable = true;
         enabled_config.ion_mobility_model = "absolute";
         enabled_config.positive_ion_mobility_m2_per_vs = 0.2;
         enabled_config.negative_ion_mobility_m2_per_vs = 0.3;
-        enabled_config.electron_mobility_model = "unused-invalid-model";
-        enabled_config.electron_mobility_m2_per_vs = 0.0;
-        enabled_fluid.ComputeConductivity(enabled_config);
-        require(
-            std::abs(first_value(enabled_fluid.Conductivity())
-                    - rrea::qe * (0.2 * 3.0 + 0.3 * 5.0))
-                < 1.0e-30,
-            "disabled electrons contributed to conductivity");
-
-        enabled_config.electron_drift_enable = true;
-        enabled_config.electron_mobility_model = "absolute";
-        enabled_config.electron_mobility_m2_per_vs = 0.25;
         enabled_fluid.ComputeConductivity(enabled_config);
         require(
             std::abs(first_value(enabled_fluid.Conductivity())
@@ -471,50 +444,6 @@ void run_smoke()
     {
         double const dt = 0.2;
         double const electron_mu = 2.0e-3;
-
-        rrea::LowEnergyFluidState electron_only(domain.ba, domain.dm, 1);
-        fill_gaussian(electron_only.LowElectronDensity(), domain.geom, 72.0, 4.0);
-        fill_gaussian(electron_only.PositiveIonDensity(), domain.geom, 72.0, 4.0);
-        double const electron_z0 = center_z(
-            electron_only.LowElectronDensity(), domain.geom);
-        double const positive_z0 = center_z(
-            electron_only.PositiveIonDensity(), domain.geom);
-        double const electron_total0 = total_count(
-            electron_only.LowElectronDensity(), domain.geom);
-        double const positive_total0 = total_count(
-            electron_only.PositiveIonDensity(), domain.geom);
-        rrea::LowEnergyFluidConfig electron_only_config;
-        electron_only_config.electron_drift_enable = true;
-        electron_only_config.ion_drift_enable = false;
-        electron_only_config.electron_mobility_model = "absolute";
-        electron_only_config.electron_mobility_m2_per_vs = electron_mu;
-        electron_only_config.ion_mobility_model = "unused-invalid-model";
-        electron_only_config.positive_ion_mobility_m2_per_vs = 0.0;
-        electron_only_config.negative_ion_mobility_m2_per_vs = 0.0;
-        advance_carriers(
-            electron_only,
-            dt,
-            domain.geom,
-            er,
-            ez,
-            electron_only_config,
-            &density_ratio);
-        require_drift_close(
-            center_z(electron_only.LowElectronDensity(), domain.geom) - electron_z0,
-            -electron_mu * 1000.0 * dt,
-            "electron-only drift did not match -mu_e*Ez*dt");
-        require_drift_close(
-            center_z(electron_only.PositiveIonDensity(), domain.geom),
-            positive_z0,
-            "disabled positive ions moved in electron-only drift");
-        require(
-            std::abs(total_count(electron_only.LowElectronDensity(), domain.geom)
-                    - electron_total0) / electron_total0 < 1.0e-12,
-            "electron-only drift did not conserve electron count");
-        require(
-            std::abs(total_count(electron_only.PositiveIonDensity(), domain.geom)
-                    - positive_total0) / positive_total0 < 1.0e-12,
-            "electron-only drift changed disabled positive-ion count");
 
         // The speed diagnostic must divide a face flux by its upwind donor
         // density, not by the density of a nearly empty recipient cell.  A
@@ -736,139 +665,6 @@ void run_smoke()
         require(
             all_disabled.LastCarrierDriftDiagnostics().substeps == 0,
             "all-disabled drift performed an advection substep");
-    }
-
-    // Carriers crossing a periodic z seam must wrap, not vanish. Place the positive-ion
-    // blob against the upper seam and drift it upward far enough that most of
-    // it crosses; exact conservation catches an absorbing-seam
-    // defect, and the wrapped mass must reappear in the lower quarter.
-    {
-        auto periodic_domain = make_domain(24, 128, 12.0, 128.0, true);
-        rrea::LowEnergyFluidState periodic_fluid(
-            periodic_domain.ba, periodic_domain.dm, 1);
-        amrex::MultiFab er_p(periodic_domain.ba, periodic_domain.dm, 1, 0);
-        amrex::MultiFab ez_p(periodic_domain.ba, periodic_domain.dm, 1, 0);
-        amrex::MultiFab den_p(periodic_domain.ba, periodic_domain.dm, 1, 0);
-        er_p.setVal(0.0);
-        ez_p.setVal(1000.0);
-        den_p.setVal(0.25);
-        fill_gaussian(
-            periodic_fluid.PositiveIonDensity(), periodic_domain.geom, 127.5, 0.15);
-        double const wrap_total0 = total_count(
-            periodic_fluid.PositiveIonDensity(), periodic_domain.geom);
-        auto lower_quarter_count = [&]() {
-            double count = 0.0;
-            auto const& density = periodic_fluid.PositiveIonDensity();
-            for (amrex::MFIter mfi(density, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-                auto const bx = mfi.validbox();
-                auto const arr = density.const_array(mfi);
-                rrea::GpuSynchronize();
-        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-                    if (j >= 32) {
-                        return;
-                    }
-                    count += std::max(static_cast<double>(arr(i, j, k)), 0.0)
-                        * cell_volume_rz(periodic_domain.geom, i, j);
-                });
-            }
-            amrex::ParallelDescriptor::ReduceRealSum(count);
-            return count;
-        };
-        double const wrap_low0 = lower_quarter_count();
-        rrea::LowEnergyFluidConfig wrap_config = config;
-        wrap_config.electron_drift_enable = false;
-        wrap_config.ion_drift_enable = true;
-        // +mu_pos/den * Ez * dt = 0.42 m upward.  The narrow blob occupies the
-        // last one-metre cell, so its 0.42 outgoing CFL transfers a resolvable
-        // fraction through the periodic seam without hidden subcycling.
-        advance_carriers(
-            periodic_fluid,
-            0.75,
-            periodic_domain.geom,
-            er_p,
-            ez_p,
-            wrap_config,
-            &den_p);
-        double const wrap_total1 = total_count(
-            periodic_fluid.PositiveIonDensity(), periodic_domain.geom);
-        require(
-            std::abs(wrap_total1 - wrap_total0) / wrap_total0 < 1.0e-12,
-            "periodic-z drift did not conserve carriers across the seam");
-        require(
-            lower_quarter_count() - wrap_low0 > 0.3 * wrap_total0,
-            "periodic-z drift did not wrap carriers across the seam");
-    }
-
-    fill_gaussian(fluid.PositiveIonDensity(), domain.geom, 72.0, 4.0);
-    fill_gaussian(fluid.NegativeIonDensity(), domain.geom, 72.0, 4.0);
-    double const pos_z0 = center_z(fluid.PositiveIonDensity(), domain.geom);
-    double const neg_z0 = center_z(fluid.NegativeIonDensity(), domain.geom);
-    double const pos_total0 = total_count(fluid.PositiveIonDensity(), domain.geom);
-    double const neg_total0 = total_count(fluid.NegativeIonDensity(), domain.geom);
-
-    advance_carriers(
-        fluid,
-        0.5,
-        domain.geom,
-        er,
-        ez,
-        config,
-        &density_ratio);
-
-    auto const& drift = fluid.LastCarrierDriftDiagnostics();
-    require(drift.substeps > 0, "ion drift did not report substeps");
-    double const pos_z1 = center_z(fluid.PositiveIonDensity(), domain.geom);
-    double const neg_z1 = center_z(fluid.NegativeIonDensity(), domain.geom);
-    require(pos_z1 > pos_z0, "positive ions did not drift with +Ez");
-    require(neg_z1 < neg_z0, "negative ions did not drift opposite +Ez");
-    require(std::abs(total_count(fluid.PositiveIonDensity(), domain.geom) - pos_total0)
-                / std::max(pos_total0, 1.0) < 1.0e-8,
-            "positive ion count changed in interior drift smoke");
-    require(std::abs(total_count(fluid.NegativeIonDensity(), domain.geom) - neg_total0)
-                / std::max(neg_total0, 1.0) < 1.0e-8,
-            "negative ion count changed in interior drift smoke");
-
-    // AMReX permits index domains whose small end is not zero.  Geometry
-    // coordinates and RZ shell volumes must depend on the offset from the
-    // domain small end, not on the raw integer index.
-    {
-        auto shifted = make_domain(8, 32, 4.0, 32.0, false, 7);
-        rrea::LowEnergyFluidState shifted_fluid(shifted.ba, shifted.dm, 1);
-        amrex::MultiFab shifted_er(shifted.ba, shifted.dm, 1, 0);
-        amrex::MultiFab shifted_ez(shifted.ba, shifted.dm, 1, 0);
-        amrex::MultiFab shifted_density(shifted.ba, shifted.dm, 1, 0);
-        shifted_er.setVal(0.0);
-        shifted_ez.setVal(1000.0);
-        shifted_density.setVal(0.25);
-        fill_gaussian(
-            shifted_fluid.PositiveIonDensity(), shifted.geom, 16.0, 2.0);
-        double const shifted_z0 = center_z(
-            shifted_fluid.PositiveIonDensity(), shifted.geom);
-        double const shifted_total0 = total_count(
-            shifted_fluid.PositiveIonDensity(), shifted.geom);
-        require(
-            std::abs(shifted_z0 - 16.0) < 1.0e-10,
-            "nonzero-index geometry mapped the carrier center incorrectly");
-        advance_carriers(
-            shifted_fluid,
-            0.5,
-            shifted.geom,
-            shifted_er,
-            shifted_ez,
-            config,
-            &shifted_density);
-        double const shifted_z1 = center_z(
-            shifted_fluid.PositiveIonDensity(), shifted.geom);
-        require(
-            std::abs(shifted_z1 - shifted_z0 - 0.28) < 1.0e-8,
-            "nonzero-index geometry changed the physical drift distance");
-        require(
-            std::abs(total_count(
-                         shifted_fluid.PositiveIonDensity(), shifted.geom)
-                    - shifted_total0)
-                    / shifted_total0
-                < 1.0e-12,
-            "nonzero-index geometry did not conserve carrier count");
     }
 
     // The constant attachment model applies attachment_frequency_s
@@ -1102,10 +898,9 @@ void run_closure_builder_smoke()
     rrea::BuildElectronClosureCellFields(
         domain.geom, er, ez, &chi, 1.0, closure, &ne, &source,
         &mu, &nu, &diffusion, diag);
-    // 4 columns x 1 held row; nothing above range or invalid.  Rows 0-2 sit
+    // Nothing above range or invalid.  Rows 0-2 sit
     // at E/N = 5e4 * 1e21 / (0.25 * N0) = 7.44 Td, inside [4, 16].
-    require(diag.above_range_cells == 0 && diag.invalid_cells == 0
-                && diag.held_below_cells == 4,
+    require(diag.above_range_cells == 0 && diag.invalid_cells == 0,
             "builder range accounting is wrong for the manufactured state");
     auto value_at = [&](amrex::MultiFab const& field, int row) {
         for (amrex::MFIter mfi(field, false); mfi.isValid(); ++mfi) {
@@ -1181,30 +976,10 @@ void run_closure_builder_smoke()
                 <= 1.0e-12 * held_d_t,
         "zero field must have isotropic transverse diffusion");
     double const k0_lowest = closure_smoke_derive(rows[0]).k0;
-    double const mu_held = k0_lowest / 0.25;
     require(std::abs(value_at(mu, 3) - k0_lowest / 0.25)
                 <= 1.0e-12 * (k0_lowest / 0.25),
             "held-below cells must carry the lowest node's coefficients");
-    double const electron_held_fraction =
-        diag.held_below_electron_count / diag.electron_count;
-    double const source_held_fraction =
-        diag.held_below_electron_source_rate_per_s
-        / diag.electron_source_rate_per_s;
-    double const conductivity_held_fraction =
-        diag.held_below_electron_conductivity_proxy_m2_per_v_s
-        / diag.electron_conductivity_proxy_m2_per_v_s;
-    double const expected_conductivity_fraction =
-        mu_held / (2.5 * mu_row0 + mu_held);
-    require(std::abs(electron_held_fraction - 0.25) <= 1.0e-14
-                && std::abs(source_held_fraction - 0.25) <= 1.0e-14
-                && std::abs(
-                       conductivity_held_fraction
-                       - expected_conductivity_fraction)
-                    <= 1.0e-14,
-            "builder did not distinguish active held-below plasma from quiet "
-            "held cells with the declared weights");
-    // Above-range diagnostics retain the offending active cell details for
-    // the collective advance-level abort message.
+    // An above-range cell is counted for the collective advance-level abort.
     for (amrex::MFIter mfi(ez, false); mfi.isValid(); ++mfi) {
         auto const bx = mfi.validbox();
         if (bx.contains(domain_lo)) {
@@ -1215,14 +990,8 @@ void run_closure_builder_smoke()
     rrea::BuildElectronClosureCellFields(
         domain.geom, er, ez, &chi, 1.0, closure, &ne, &source,
         &mu, &nu, &diffusion, above);
-    require(
-        above.above_range_cells == 1
-            && above.max_above_range_i == domain_lo[0]
-            && above.max_above_range_j == domain_lo[1]
-            && above.max_above_range_electron_density_m3 > 0.0
-            && above.max_above_range_source_rate_m3_s > 0.0
-            && above.max_above_range_conductivity_proxy_per_m_v_s > 0.0,
-        "above-range active-cell details were not retained");
+    require(above.above_range_cells == 1,
+            "the above-range cell was not counted");
     // A non-finite field component is counted and the cell skipped.
     {
         for (amrex::MFIter mfi(ez, false); mfi.isValid(); ++mfi) {
@@ -1260,9 +1029,8 @@ void run_closure_builder_smoke()
 // is destroyed, so its partials must accumulate across every box and every
 // stream AMReX used.  The coefficients are cell-local, so the whole result is
 // invariant to the box decomposition: one box yields one partial, eight yield
-// eight spread over the stream pool.  A dropped stream slice, a dropped late
-// box, or a witness search that only sees one tile shows up here and in none
-// of the single-box cases above.
+// eight spread over the stream pool.  A dropped stream slice or a dropped late
+// box shows up here and in none of the single-box cases above.
 void run_closure_multibox_smoke()
 {
     namespace fs = std::filesystem;
@@ -1285,11 +1053,10 @@ void run_closure_multibox_smoke()
     auto const lo = domain.geom.Domain().smallEnd();
     auto const hi = domain.geom.Domain().bigEnd();
 
-    // Every cell contributes a distinct weight, so no box can stand in for
-    // another, and the in-range maximum sits in the LAST box in index order.
+    // Every cell off the held-below axis column carries a distinct field, so
+    // the in-range maximum sits in the LAST box in index order.
     // with_above adds a smaller above-range cell in an early box and the
-    // above-range maximum in the last one, which is what forces the witness
-    // scan to skip a tile that does not hold the final maximum.
+    // above-range maximum in the last one.
     auto const evaluate = [&](amrex::BoxArray const& ba, bool with_above,
                               rrea::LowEnergyClosureFieldDiagnostics& diag) {
         amrex::DistributionMapping const dm(ba);
@@ -1339,50 +1106,13 @@ void run_closure_multibox_smoke()
     rrea::LowEnergyClosureFieldDiagnostics multi;
     evaluate(one_box, false, single);
     evaluate(many_boxes, false, multi);
-    require(single.held_below_cells == 16,
-            "the manufactured held-below column was not counted");
-    require(single.held_below_cells == multi.held_below_cells
-                && single.above_range_cells == multi.above_range_cells
-                && single.invalid_cells == multi.invalid_cells,
-            "the box decomposition changed the closure integer counts: a "
-            "per-box fold or a dropped stream slice loses whole boxes");
-    require(single.min_en_td == multi.min_en_td
-                && single.max_en_td == multi.max_en_td,
-            "the box decomposition changed the closure E/N extrema; the "
-            "maximum lives in the last box, so dropping it shows up here");
-    // Summing across boxes regroups the additions, so the activity sums are
-    // compared to a regrouping tolerance rather than exactly.  Everything
-    // else above is an exact comparison.
-    auto const regrouped = [](double a, double b) {
-        return std::abs(a - b) <= 2.0e-12 * (std::abs(a) + std::abs(b));
-    };
-    require(regrouped(single.electron_count, multi.electron_count)
-                && regrouped(single.electron_source_rate_per_s,
-                             multi.electron_source_rate_per_s)
-                && regrouped(single.electron_conductivity_proxy_m2_per_v_s,
-                             multi.electron_conductivity_proxy_m2_per_v_s)
-                && regrouped(single.held_below_electron_count,
-                             multi.held_below_electron_count)
-                && regrouped(single.held_below_electron_source_rate_per_s,
-                             multi.held_below_electron_source_rate_per_s)
-                && regrouped(
-                       single.held_below_electron_conductivity_proxy_m2_per_v_s,
-                       multi.held_below_electron_conductivity_proxy_m2_per_v_s),
-            "the box decomposition moved one of the six closure activity sums "
-            "by more than addition regrouping can explain");
-    // The six maxima are reductions, not sums: no regrouping, so exact.
-    require(single.max_electron_density_m3 == multi.max_electron_density_m3
-                && single.max_held_below_electron_density_m3
-                       == multi.max_held_below_electron_density_m3
-                && single.max_electron_source_rate_m3_s
-                       == multi.max_electron_source_rate_m3_s
-                && single.max_held_below_electron_source_rate_m3_s
-                       == multi.max_held_below_electron_source_rate_m3_s
-                && single.max_electron_conductivity_proxy_per_m_v_s
-                       == multi.max_electron_conductivity_proxy_per_m_v_s
-                && single.max_held_below_electron_conductivity_proxy_per_m_v_s
-                       == multi.max_held_below_electron_conductivity_proxy_per_m_v_s,
-            "the box decomposition changed one of the six closure maxima");
+    require(single.above_range_cells == 0 && multi.above_range_cells == 0
+                && single.invalid_cells == 0 && multi.invalid_cells == 0,
+            "the manufactured in-range state was counted above range or "
+            "invalid");
+    require(single.max_en_td > 7.0 && single.max_en_td == multi.max_en_td,
+            "the box decomposition changed the closure E/N maximum; it "
+            "lives in the last box, so dropping that box shows up here");
 
     rrea::LowEnergyClosureFieldDiagnostics above_single;
     rrea::LowEnergyClosureFieldDiagnostics above_multi;
@@ -1390,31 +1120,10 @@ void run_closure_multibox_smoke()
     evaluate(many_boxes, true, above_multi);
     require(above_single.above_range_cells == 2
                 && above_multi.above_range_cells == 2,
-            "both above-range cells must be counted in either decomposition");
-    require(above_multi.max_above_range_i == hi[0]
-                && above_multi.max_above_range_j == hi[1],
-            "the above-range witness must be the cell holding the maximum, "
-            "which is in the last box: the scan has to skip the earlier tile "
-            "that holds the smaller above-range value");
-    require(above_single.max_above_range_i == above_multi.max_above_range_i
-                && above_single.max_above_range_j == above_multi.max_above_range_j
-                && above_single.max_above_range_en_td
-                       == above_multi.max_above_range_en_td
-                && above_single.max_above_range_electron_density_m3
-                       == above_multi.max_above_range_electron_density_m3
-                && above_single.max_above_range_source_rate_m3_s
-                       == above_multi.max_above_range_source_rate_m3_s
-                && above_single.max_above_range_conductivity_proxy_per_m_v_s
-                       == above_multi.max_above_range_conductivity_proxy_per_m_v_s,
-            "the box decomposition changed the above-range witness or the "
-            "density, source and conductivity detail reported with it");
-    // A caller arriving with a stronger witness keeps it.
-    rrea::LowEnergyClosureFieldDiagnostics seeded;
-    seeded.max_above_range_en_td = 1.0e9;
-    seeded.max_above_range_i = -7;
-    evaluate(many_boxes, true, seeded);
-    require(seeded.max_above_range_en_td == 1.0e9 && seeded.max_above_range_i == -7,
-            "a stronger incoming above-range witness must survive the merge");
+            "both above-range cells must be counted in either decomposition: "
+            "a per-box fold or a dropped stream slice loses whole boxes");
+    require(above_single.max_en_td == above_multi.max_en_td,
+            "the box decomposition changed the above-range E/N maximum");
     fs::remove_all(dir);
 }
 

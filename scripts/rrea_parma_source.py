@@ -304,22 +304,7 @@ def query_parma_table(
     )
     if result.returncode != 0:
         raise SystemExit(f"PARMA adapter failed: {result.stderr.strip()}")
-    tokens = result.stdout.split()
-    cursor = 0
-
-    def take(count: int) -> list[str]:
-        nonlocal cursor
-        chunk = tokens[cursor:cursor + count]
-        if len(chunk) != count:
-            raise SystemExit("PARMA adapter output truncated")
-        cursor += count
-        return chunk
-
-    def expect(label: str) -> None:
-        got = take(1)[0]
-        if got != label:
-            raise SystemExit(f"PARMA adapter output: expected {label}, got {got}")
-
+    take, expect = _token_reader(result.stdout.split(), "PARMA adapter output")
     expect("PARMA_QUERY_V2")
     expect("SOLAR")
     solar_date = "-".join(f"{int(v):02d}" for v in take(3))
@@ -430,22 +415,32 @@ def write_parma_source_table(table: ParmaSourceTable, path: Path) -> None:
     path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
 
-def load_parma_source_table(path: Path) -> ParmaSourceTable:
-    tokens = path.read_text(encoding="utf-8").split()
+def _token_reader(tokens: list[str], source: str):
+    """take(count) and expect(label) over one whitespace-token stream."""
     cursor = 0
 
     def take(count: int) -> list[str]:
         nonlocal cursor
         chunk = tokens[cursor:cursor + count]
         if len(chunk) != count:
-            raise SystemExit(f"{path}: truncated PARMA source table")
+            raise SystemExit(f"{source}: truncated")
         cursor += count
         return chunk
 
-    def scalar(name: str) -> str:
+    def expect(label: str) -> None:
         got = take(1)[0]
-        if got != name:
-            raise SystemExit(f"{path}: expected {name}, got {got}")
+        if got != label:
+            raise SystemExit(f"{source}: expected {label}, got {got}")
+
+    return take, expect
+
+
+def load_parma_source_table(path: Path) -> ParmaSourceTable:
+    take, expect = _token_reader(
+        path.read_text(encoding="utf-8").split(), f"{path} (PARMA source table)")
+
+    def scalar(name: str) -> str:
+        expect(name)
         return take(1)[0]
 
     def block(name: str) -> list[float]:
@@ -629,17 +624,6 @@ def _invert_piecewise_linear_density(
     return x[k] + min(max(t, 0.0), 1.0) * dx
 
 
-def _forward_piecewise_linear_cdf(
-    x: list[float], y: list[float], cumulative: list[float], value: float
-) -> float:
-    total = cumulative[-1]
-    k = min(max(bisect_right(x, value) - 1, 0), len(x) - 2)
-    t = (value - x[k]) / (x[k + 1] - x[k])
-    y0, y1 = y[k], y[k + 1]
-    partial = (y0 * t + 0.5 * (y1 - y0) * t * t) * (x[k + 1] - x[k])
-    return (cumulative[k] + partial) / total
-
-
 class PreparedParmaSource:
     """CDF machinery precomputed from one stored table (single owner).
 
@@ -712,39 +696,6 @@ class PreparedParmaSource:
             for plane in table.angular
         ]
         self._log_ang_energy = [math.log(e) for e in table.angular_energy_eV]
-
-    # -- forward CDFs (exposed for the committed marginal tests) ----------
-    def altitude_cdf(self, species: str, altitude_km: float) -> float:
-        return _forward_piecewise_linear_cdf(
-            self.table.altitude_km, self.production_rate[species],
-            self._altitude_cumulative[species], altitude_km,
-        )
-
-    def energy_cdf_at_node(self, species: str, iz: int, energy_eV: float) -> float:
-        return _forward_piecewise_linear_cdf(
-            self._energy_mev, self.production[species][iz],
-            self._energy_cumulative[species][iz], energy_eV / 1.0e6,
-        )
-
-    def mu_cdf_at_node(self, iz: int, ie: int, mu: float) -> float:
-        return _forward_piecewise_linear_cdf(
-            self.table.mu, self.table.angular[iz][ie],
-            self._mu_cumulative[iz][ie], mu,
-        )
-
-    def bath_altitude_cdf(self, species: str, altitude_km: float) -> float:
-        return _forward_piecewise_linear_cdf(
-            self.table.altitude_km, self.bath_density_cm3[species],
-            self._bath_altitude_cumulative[species], altitude_km,
-        )
-
-    def bath_energy_cdf_at_node(
-        self, species: str, iz: int, energy_eV: float
-    ) -> float:
-        return _forward_piecewise_linear_cdf(
-            self._energy_mev, self._bath_density[species][iz],
-            self._bath_energy_cumulative[species][iz], energy_eV / 1.0e6,
-        )
 
     # -- inversions -------------------------------------------------------
     def sample_altitude(self, species: str, q: float) -> float:
