@@ -23,6 +23,7 @@ from render_rrea_profiled_video import (
     field_profile_curves,
     field_profile_x_max,
     shared_strip_time_limits_us,
+    smooth2d,
 )
 from rrea_run_support import C, EPS0
 from plot_rrea_electron_creation import load_creation_map, accumulation_panels
@@ -116,6 +117,11 @@ def test_field_profile_mean_axis_slice_and_shared_scale() -> None:
     )
     np.testing.assert_allclose(symmetric_mean, radial_mean)
     np.testing.assert_array_equal(symmetric_axis, axis_slice)
+
+
+def test_smoothing_does_not_darken_the_axis_or_the_edges() -> None:
+    # r = 0 is a symmetry axis: a uniform field must stay uniform there.
+    np.testing.assert_allclose(smooth2d(np.full((6, 9), 3.0), 0.7), 3.0)
 
 
 def test_field_profile_scale_covers_late_axis_peak() -> None:

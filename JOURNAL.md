@@ -4,6 +4,136 @@ Chronological record of campaigns. What the code *is* lives in `docs/`; this
 file records what was tried, what it measured, and what was rejected, so a
 later session does not repeat a dead end. Newest first.
 
+## 2026-11-10: PARMA stream minus the engine's own knock-ons
+
+The stream was chi phi S, every birth that holds phi against slowing down, but
+the engine makes part of them itself: the bath's hard Moller and hard Bhabha
+knock-ons were born twice, and positrons annihilated in flight were not
+replaced. The stream is now the external remainder,
+Q_s(>E) = chi [phi_s S - B_s(>E)], with
+B_-(>E) = int phi_- Sigma_M(>E; E') dE' + int phi_+ Sigma_B(>E; E') dE' and
+B_+(>E) = -int_E phi_+ Sigma_ann dE'. Sigma(>T; E') = Sigma_hard(E') [1 - F(T|E')]
+is `HardKnockOnInverseLengthAbove`, read off the quantile function the samplers
+draw from: within 0.8% of the analytic Moller and Bhabha CDFs over 0.3-100 MeV
+(sampler smoke). The source table (V4) stores B per altitude; a V3 table is
+refused, so a PARMA capture starts from zero.
+
+Size at 11 km: B_- is 0.63 / 0.35 / 0.10 / 0.014 of phi_- S at 0.1 / 1 / 10 /
+100 MeV (0.60-0.66 at 100 keV over 6-16 km), a third to two fifths of it
+Bhabha; annihilation adds 0.15 / 0.13 / 0.07 / 0.03 of phi_+ S. Default column:
+electrons 4.54e13 -> 1.66e13 per s, positrons 9.24e11 -> 1.07e12 per s, bath
+unchanged. Q stays positive and non-increasing at all 29 altitudes.
+
+Field-off control repeated with the same arguments (50cdaca plus this change,
+`~/rrea_runs/parma_e0_control_knockon`), ratio to the t = 0 bath at 0.125 /
+0.5 / 1 / 2.5 / 5 us, before -> after:
+electrons >= 100 keV 1.140 / 1.194 / 1.241 / 1.303 / 1.503 -> 0.997 / 1.007 /
+1.009 / 1.154 / 1.294; electrons >= 1 MeV 1.051 / 1.096 / 1.169 / 1.199 /
+1.391 -> 1.000 / 0.991 / 0.989 / 1.131 / 1.289; positrons >= 100 keV 0.997 /
+0.956 / 0.941 / 1.068 / 1.214 -> 1.002 / 1.018 / 1.021 / 1.082 / 1.199.
+The step is gone: the ten rows to 1.25 us average 1.000 / 0.993 / 1.017 (were
+1.203 / 1.119 / 0.960), one seed, rows scattering 1%. Engine tallies of the
+first 0.5 us against the kernel's rates for the bath: hard Moller 1.00 (23349
+events), Bhabha 1.03 (11787), annihilation in flight 71 against 80.
+
+The photon cascade is not subtracted and remains: flat to 1.2 us, then 8% per
+us (positrons 5%). Tallied pair births times one residence time (0.60 us,
+least squares over the 40 rows) reproduce the positron excess to 1.7% rms and
+its mean to 1.25 us, +1.8% against +1.7% measured; the old run has no such fit
+(-4.0% against +1.4%). Electron births by photons are tallied only at all
+energies. That shape with a fitted share and residence time leaves 1.7% rms
+(>= 100 keV) and 1.8% (>= 1 MeV); a free step fits -2.1% and -2.5% at 1.5%
+rms, where the old run gives +15.7% and +11.3%. One seed does not resolve a
+2% step. Not measured: the column has no inflow through its 16 km face, which
+acts with that sign.
+
+Correction to the entry of 2026-11-09: the double count was not only the fast
+step. The kernel alone (CSDA, no cascade) puts the old run at 1.145 / 1.053 /
+0.991 at 0.125 us (measured 1.140 / 1.051 / 0.997) and at 1.204 / 1.111 / 0.953
+by 2.5 us, knock-ons above 10 MeV taking microseconds to stop.
+
+Left as they were: S is the electron ensemble drag for both species; phi S
+stands in for the rate at which hard Moller (within 0.7% of phi S over
+0.2-100 MeV, computed from the kernel) and bremsstrahlung (not computed) drop
+primaries through E.
+
+## 2026-11-10: Mott ratio and nuclear-size limit in elastic scattering
+
+The Geant4 Goudsmit-Saunderson table carries the Mott correction; the
+single-collision sampler (legs under ten collisions) and the tail beyond the
+table's first node were bare screened Rutherford. Test: Poisson chains of
+single collisions against the table at its own quantiles (0.1, 1, 10 MeV;
+n = 10, 32, 100; both species; a numpy analysis, not kept). The body (u >= 1/4)
+agrees to 1% for either law, so the tables' lambda_el and eta are Geant4's
+collision parameters. At the most deflected node the table holds 0.71-0.89 of
+the screened-Rutherford chain's histories for n >= 32 at 0.1 and 1 MeV, and
+0.88-1.13 of the chain with the McKinley-Feshbach ratio
+R = 1 - beta^2 s^2 +- pi Z alpha beta s (1 - s), Z = 7.56. Mean over the six
+energy and species cases, the node itself known to 6% per case: 0.97 / 0.88 /
+0.84 of the bare chain at n = 10 / 32 / 100, and 1.05 / 1.03 / 1.01 with the
+ratio. The n = 10 node alone does not separate the two laws.
+
+That law now drives both branches (`ElasticCollisionLaw`). Its first moment per
+collision against screened Rutherford: electrons 0.972 / 0.931 / 0.940 at
+0.1 / 1 / 7.2 MeV, positrons 0.948 / 0.900 / 0.916. Table mean deflection
+against the law's chain is 0.97-1.04 (was 0.92-1.03 against the bare chain);
+five of the six n = 10 rows read 2-4% high, table noise in the node that
+scales the tail. Engine pin at 1 MeV: single collisions give 1.2% more
+-ln<cos> than the table branch with 640k electrons, as the sampler smoke
+predicts (table 1.0% under the chain at n = 16).
+
+Correction to the entry below: the WentzelVI table is not in excess. Above
+100 MeV the tables' lambda_el is the WentzelVI transport mean free path times
+the unrestricted G1, while that model scatters only up to
+1 - cos = 3283 MeV^2 / (pc)^2 (nuclear size). The true collision count is
+G1(2)/G1(x_max) = 1.14-1.64 times n over 0.13-10 GeV; chains with that count
+and cut reproduce the table's three outermost nodes to 0.94-1.09. The excess
+came from the tail of the entry below running to backscatter. Mean deflection
+is now 1.00-1.07 of the chain. WentzelVI samples an exponential core, so its
+exceedance runs from 24% under the exact convolution at the 1/16 quantile to
+25% over it at the median; the table reproduces that and is left alone.
+
+The transport inverse length in the coefficient table is the bare
+screened-Rutherford moment; nothing in the engine reads it. Captures continued
+across this commit need `--restart-epoch-break`.
+
+## 2026-11-09: Elastic scattering at the leg energy; single-scatter tail
+
+Review finding: Goudsmit-Saunderson deflection was applied once per substep at
+the post-drag energy. Measured in `rrea_kinetic_engine_smoke` (100 keV, 120
+collisions, 40k electrons): -ln<cos> was 0.452 in one substep against 0.382 in
+eight, 18% apart, so about +4% scattering power at the production cap of 32
+collisions per substep, and invisible to a dt scan. Scattering now belongs to
+each event-free leg at the leg's frozen (midpoint) energy: 0.370 against 0.371.
+The old code fails the new pin.
+
+The angle sampler's tail below its first node (the 1/256 most deflected
+histories) was a power law through two nodes, clamped at backscatter. It now
+keeps the screened-Rutherford shape through the first node. The smoke's
+integrator was also wrong there (uniform midpoints on a 1/u tail) and is fixed.
+Mean deflection against the single-scatter chain, n = 10/40/160 collisions:
+0.1-7.2 MeV 0.92-1.03 (was 0.85-1.04 with slope errors to 0.14, now <= 0.05);
+0.15-5 GeV 1.17-1.66 at every n (was 0.93-1.43 at random, slope errors to
+0.29). Found, not changed: the Geant4 GS table carries the Mott suppression
+(its first node implies 0.70-0.90 of the chain's collisions at 1 MeV, n >= 40)
+while the single-collision sampler, the tail and the tabulated transport mean
+free path do not; and the WentzelVI table above 100 MeV holds 1.2-1.7 times
+the chain's collisions at its first node, which the old tail hid. Both are in
+the guide's limitations. Captures continued across this commit need
+`--restart-epoch-break`.
+
+PARMA field-off control (E0 = 0, default profile, 100k macros per interval,
+5 us, engine 99df6fb, `~/rrea_runs/parma_e0_control_e789181`), populations
+against the t = 0 bath of the seed schedule. Nothing is stationary. Electrons
+step up within 0.125 us to 1.14 (>= 100 keV) and 1.05 (>= 1 MeV), then rise
+about 7% per us to 1.50 and 1.39 at 5 us; positrons dip to 0.94 and reach 1.21.
+The fast step is the knock-on double count (born sub-MeV, short-lived). The
+slow rise follows the photons: there is no photon bath, so their number grows
+linearly from zero (4.5e7 at 5 us, slope down only 10%), and photon-seeded
+electron births grow as t^2 and by 5 us equal the PARMA stream (4.8e7 against
+4.5e7 per us). The 5 us excess is a lower bound on a long run. Compare with the
+t = 0 bath, not the first CSV row.
+
 ## 2026-10-28: Energetic-electron first-passage map
 
 The history-enabled production build passed 29 native and 25 delivery tests;

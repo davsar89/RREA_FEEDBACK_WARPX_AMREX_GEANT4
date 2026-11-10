@@ -1312,12 +1312,6 @@ RreaInteractionTable const& RreaInteractionTables::Require(std::string const& na
     return it->second;
 }
 
-amrex::Real RreaInteractionTables::ProbeTableValue(
-    std::string const& name, amrex::Real energy_eV) const
-{
-    return Require(name).Interpolate(energy_eV);
-}
-
 RreaPhotoelectricFinalState RreaInteractionTables::SamplePhotoelectricFinalState(
     amrex::Real photon_energy_eV,
     amrex::Real cdf_u) const

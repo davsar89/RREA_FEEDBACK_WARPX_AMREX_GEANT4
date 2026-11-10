@@ -161,10 +161,12 @@ def smooth2d(values: np.ndarray, sigma: float) -> np.ndarray:
         return values
     kernel = gaussian_kernel1d(sigma)
     radius = kernel.size // 2
-    # Separable convolution, zero-padded like np.convolve(..., mode="same").
-    padded = np.pad(values, ((0, 0), (radius, radius)))
+    # Separable convolution with mirrored edges.  The r = 0 edge is a symmetry
+    # axis, so the mirror is exact there; zero padding darkened the axis
+    # column by ~21% at sigma = 0.7.
+    padded = np.pad(values, ((0, 0), (radius, radius)), mode="symmetric")
     out = sliding_window_view(padded, kernel.size, axis=1) @ kernel
-    padded = np.pad(out, ((radius, radius), (0, 0)))
+    padded = np.pad(out, ((radius, radius), (0, 0)), mode="symmetric")
     return sliding_window_view(padded, kernel.size, axis=0) @ kernel
 
 
@@ -220,10 +222,13 @@ def field_profile_curves(
     *,
     symmetric_radius_display: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return (radial mean, user-labelled r=0 slice) of displayed |E|(z,r).
+    """Return (row mean, user-labelled r=0 slice) of displayed |E|(z,r).
 
-    The captured field is cell-centred, so the ``r = 0`` curve is the first
-    radial cell. In a mirrored display it is the centre-right column.
+    The mean is the unweighted average of each displayed image row: a chord
+    through the axis out to the display radius, NOT an area (r dr) average,
+    and it changes with the display crop.  The captured field is
+    cell-centred, so the ``r = 0`` curve is the first radial cell. In a
+    mirrored display it is the centre-right column.
     """
     field = np.asarray(values, dtype=float)
     if field.ndim != 2 or field.shape[1] == 0:
@@ -1176,14 +1181,14 @@ def render_plan_to_mp4(
         lw=0.9,
         ls="--",
         color="0.6",
-        label="t = 0 radial mean",
+        label="t = 0 mean over shown r",
     )
     (profile_line,) = profile_axis.plot(
         profile_now,
         alt_centers_km,
         lw=1.4,
         color="#40c4ff",
-        label="radial mean now",
+        label="mean over shown r now",
     )
     (axis_profile_line,) = profile_axis.plot(
         profile_axis_now,

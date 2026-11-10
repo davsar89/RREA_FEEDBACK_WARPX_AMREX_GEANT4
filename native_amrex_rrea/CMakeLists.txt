@@ -115,8 +115,8 @@ target_compile_definitions(rrea_amrex_field_solver
 
 option(RREA_AMREX_BUILD_TESTS "Build lightweight RREA AMReX smoke tests" OFF)
 
-# The table probe: its `drag` mode serves the PARMA seed source
-# (scripts/rrea_parma_source.py); the other modes print table values.
+# The table probe serves the PARMA seed source (scripts/rrea_parma_source.py)
+# the engine's drag, knock-on and annihilation rates.
 add_executable(rrea_interaction_table_probe src/RreaInteractionTableProbe.cpp)
 target_link_libraries(rrea_interaction_table_probe
     PRIVATE

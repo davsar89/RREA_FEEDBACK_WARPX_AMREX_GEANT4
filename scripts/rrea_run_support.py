@@ -112,16 +112,6 @@ def load_rrea_defaults(path: Path = DEFAULTS_PATH) -> dict[str, Any]:
             "[1e5, 1e10) eV; PARMA's electron/positron angular law is only "
             f"parametrized down to 100 keV (got {minimum_energy!r})"
         )
-    source_radius = parma.get("source_radius_m")
-    if (
-        not isinstance(source_radius, (int, float))
-        or not math.isfinite(float(source_radius))
-        or float(source_radius) <= 0.0
-    ):
-        raise SystemExit(
-            f"{path}: parma_continuous_source.source_radius_m must be finite "
-            f"and positive (got {source_radius!r})"
-        )
     parma_macro_count = parma.get("macro_count")
     if not isinstance(parma_macro_count, int) or parma_macro_count <= 0:
         raise SystemExit(

@@ -8,32 +8,21 @@ from pathlib import Path
 import pytest
 
 from cluster.olivia.submit_rrea_cd_campaign import build_cases
-from rrea_cd_report_analysis import (
-    COMPARISON_EXEMPT_GATES,
-    all_physics_threshold_deviation,
-    build_timestep_evidence,
-    classify_all_physics_realization_cohort,
-    combined_all_physics_deviation,
-    timestep_summary,
-)
+from rrea_cd_report_analysis import cohort_multiplication, timestep_summary
 from report_rrea_coleman_dwyer_production import (
     _is_exact_10us_output_time,
-    classify_all_physics_campaign_status,
+    measurement_interval_reference,
     signed_plane_multiplier,
     signed_plane_multipliers_by_selection,
+    steady_state_slopes,
 )
 from rrea_cd_physics import (
-    CD_ALL_PHYSICS_10US_DT_ANCHOR_E0_KV_PER_M,
     CD_ALL_PHYSICS_10US_E0_KV_PER_M,
-    CD_ALL_PHYSICS_10US_STOP_TIME_S,
     CD_COHORT_DIAGNOSTIC,
-    CD_INITIAL_SEED_COUNT,
     cd_all_physics_cohort_name,
-    cd_seed_design,
 )
-from rrea_run_support import CAPTURE_DEFAULTS, TAPER_START_DOMAIN_FRACTION
-from rrea_profiled_atmosphere import (
-    ALTITUDE_AT_Z0_M, DOMAIN_HEIGHT_M, DOMAIN_RADIUS_M, SOURCE_RADIUS_M)
+from rrea_run_support import TAPER_START_DOMAIN_FRACTION
+from rrea_profiled_atmosphere import ALTITUDE_AT_Z0_M, DOMAIN_HEIGHT_M, DOMAIN_RADIUS_M
 from rrea_profiled_atmosphere import (
     Profile,
     coleman_dwyer_profile_reference,
@@ -41,6 +30,7 @@ from rrea_profiled_atmosphere import (
     load_density_ratio_profile,
     load_field_profile,
     load_threshold_profile,
+    taper_weight,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,37 +39,6 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_unknown_campaign_stage_is_refused() -> None:
     with pytest.raises(ValueError, match="unknown campaign stage"):
         build_cases("geometry")
-
-
-def test_campaign_status_uses_the_largest_ensemble_per_field() -> None:
-    def result(e0: float, *, realizations: int, cohort: str = "engineering") -> dict:
-        return {
-            "e0_peak_kv_per_m": e0,
-            "dt_s": 1.25e-9,
-            "realization_count": realizations,
-            "seed_count": CD_INITIAL_SEED_COUNT,
-            "realization_cohort": {"name": cohort},
-            "eligibility": {"primary_transit_complete_by_10us": True},
-            "statistical_recommendation": {"action": "STATISTICS_SUFFICIENT"},
-        }
-
-    results = [result(e0, realizations=3) for e0 in CD_ALL_PHYSICS_10US_E0_KV_PER_M]
-    results.append(result(90.0, realizations=10))
-    assert classify_all_physics_campaign_status(
-        results=results,
-        timestep_evidence={"status": "PASS", "accepted_dt_s": 1.25e-9},
-        resource_limit_reason=None,
-        incomplete_input_count=0,
-    ) == "COMPLETE_ALL_PHYSICS_10US_CD_DEVIATION_CAMPAIGN"
-    # A reduced-statistics diagnostic is never a field's scientific result.
-    results = [r for r in results if r["e0_peak_kv_per_m"] != 90.0]
-    results.append(result(90.0, realizations=10, cohort=CD_COHORT_DIAGNOSTIC))
-    assert classify_all_physics_campaign_status(
-        results=results,
-        timestep_evidence={"status": "PASS", "accepted_dt_s": 1.25e-9},
-        resource_limit_reason=None,
-        incomplete_input_count=0,
-    ) == "INCONCLUSIVE_CAMPAIGN_INCOMPLETE"
 
 
 def test_campaign_grid_stays_below_the_feedback_field() -> None:
@@ -92,95 +51,93 @@ def test_cohort_identity_pins_seed_weight() -> None:
     assert cd_all_physics_cohort_name(0, 100_000) == "engineering"
     assert cd_all_physics_cohort_name(209, 200_000) == "confirmatory_200k"
     assert cd_all_physics_cohort_name(1, 25_000) == CD_COHORT_DIAGNOSTIC
-    cohort = classify_all_physics_realization_cohort([0, 1, 2], 25_000)
-    assert (cohort["name"], cohort["complete"]) == (CD_COHORT_DIAGNOSTIC, True)
     with pytest.raises(ValueError):
         cd_all_physics_cohort_name(200, 100_000)
 
 
-_DTS = (5e-9, 2.5e-9, 1.25e-9)
-_IDS = ("0", "1", "2")
-_MOMENTS = {"axial_centroid_m": 2500.0, "axial_rms_m": 300.0, "radial_rms_m": 40.0}
-_PLANE = {"plane_index": 0, "altitude_m": 3000.0, "mean_r_m": 30.0, "rms_r_m": 45.0}
-# Everything a dt rung needs to group, pair and pass; the varying part is added
-# per rung below.  Identical multipliers and moments at every dt, so the ladder
-# must converge and any refusal is the gate under test, not the statistics.
-_RUNG = {
-    "domain_height_m": DOMAIN_HEIGHT_M,
-    "n_cell_z": int(CAPTURE_DEFAULTS["n_cell_z"]),
-    "stop_time_s": CD_ALL_PHYSICS_10US_STOP_TIME_S, "seed_count": CD_INITIAL_SEED_COUNT,
-    "seed_design": cd_seed_design(CD_INITIAL_SEED_COUNT, None),
-    "seed_escalation_reason": None, "seed_permutation": None,
-    "source_radius_m": SOURCE_RADIUS_M, "cd_plane_z_m": [3000.0],
-    "ranks": 12, "cpus_per_rank": 1, "max_grid_size": int(CAPTURE_DEFAULTS["max_grid_size"]),
-    "population_policy": "adaptive_resample_v1",
-    "strict_population_ceilings": {"electron": 1},
-    "multipliers_by_realization": {i: 12.0 for i in _IDS},
-    "final_spatial_moments_by_realization": {i: dict(_MOMENTS) for i in _IDS},
-    "plane_crossing_spatial_moments_available": True,
-    "plane_crossing_spatial_moments_by_realization": {i: [dict(_PLANE)] for i in _IDS},
-    "output_case_ids_by_realization": {i: i for i in _IDS},
-}
+def test_dt_ladder_pairs_realizations_across_rungs() -> None:
+    """A dt bias common to every realization survives pairing exactly, and the
+    realization-to-realization spread cancels out of its interval."""
+    def rung(dt_s: float, bias: float, seed_count: int = 100_000) -> dict:
+        ids = {"0": 0.92, "1": 1.0, "2": 1.08}
+        return {
+            "configuration": {"e0_peak_kv_per_m": 90.0, "dt_s": dt_s, "seed_count": seed_count},
+            "multipliers_by_realization": {i: 11.0 * spread * bias for i, spread in ids.items()},
+            "final_spatial_moments_by_realization": {
+                i: {"time_s": 1e-5, "axial_rms_m": 300.0 * spread} for i, spread in ids.items()},
+            "plane_crossing_spatial_moments_by_realization": {
+                i: [{"plane_index": 0, "altitude_m": 11_400.0,
+                     "local_runaway_rms_r_m": 45.0 * spread * bias}]
+                for i, spread in ids.items()},
+        }
+
+    # A rung at another seed count is another configuration, not this ladder.
+    (ladder,) = timestep_summary([
+        rung(5e-9, 1.04), rung(1.25e-9, 1.0), rung(2.5e-9, 1.02), rung(5e-9, 1.0, 25_000)])
+    coarse, fine = ladder["comparisons"]
+    assert (coarse["coarse_dt_s"], coarse["fine_dt_s"], fine["fine_dt_s"]) == (
+        5e-9, 2.5e-9, 1.25e-9)
+    for name, expected in (("multiplier", 1.04 / 1.02), ("final_frame_axial_rms_m", 1.0),
+                           ("plane_0_local_runaway_rms_r_m", 1.04 / 1.02)):
+        entry = coarse["coarse_to_fine"][name]
+        assert entry["matched_realizations"] == ["0", "1", "2"]
+        assert [entry["coarse_to_fine_ratio"], *entry["student_t_95pct_ratio_ci"]] == (
+            pytest.approx([expected] * 3, rel=1e-12))
 
 
-def _ladder(*, failing: tuple[str, ...] = (), **rung) -> tuple[str, float | None]:
-    rows = [
-        {**_RUNG, "e0_peak_kv_per_m": e0, "dt_s": dt,
-         "eligibility": {"reason_codes": [f"FAILED_{g.upper()}" for g in failing]},
-         **({"ranks": 8} if rung.get("handoff") and dt == 2.5e-9 else {}),
-         **{k: v for k, v in rung.items() if k != "handoff"}}
-        for e0 in CD_ALL_PHYSICS_10US_DT_ANCHOR_E0_KV_PER_M
-        for dt in _DTS
-    ]
-    evidence = build_timestep_evidence(timestep_summary(rows), rows)
-    return evidence["status"], evidence["accepted_dt_s"]
-
-
-def test_dt_ladder_verdict_gates() -> None:
-    """A converging ladder is accepted; the gates that must still refuse do.
-
-    Only the absolute-CI gate is forgiven, because a paired ratio does
-    not need a precise absolute endpoint.  A rung continued at another rank
-    count is a job shape, not a physics difference: the OLIVIA/laptop handoff
-    must not split a ladder.
-    """
-    assert _ladder() == ("PASS", max(_DTS))
-    assert _ladder(handoff=True) == ("PASS", max(_DTS))
-    assert _ladder(failing=COMPARISON_EXEMPT_GATES) == ("PASS", max(_DTS))
-    assert _ladder(failing=("no_population_resampling",)) == ("INCONCLUSIVE", None)
-    assert _ladder(seed_count=25_000, seed_design="diagnostic_reduced_25000_unit_weight") == (
-        "PASS", max(_DTS))
-
-
-def test_cd_threshold_classification_reports_which_threshold_fits() -> None:
-    """The headline comparison: the CI against the band at BOTH thresholds."""
-    def label(ratio: float, threshold: int) -> tuple[str, str | None]:
-        entry = all_physics_threshold_deviation(
-            multiplier=ratio * 100.0, multiplier_ci=(ratio * 97.0, ratio * 103.0),
-            reference_multiplier=100.0, threshold_kv_per_m=threshold, tolerance=0.10)
-        return entry["classification"], entry["reason"]
-
-    # M_ref = 100 is S = ln 100; a +/-10% avalanche-length band is
-    # M/M_ref in [100^(1/1.1 - 1), 100^(1/0.9 - 1)] = [0.658, 1.668].
-    band = all_physics_threshold_deviation(
-        multiplier=100.0, multiplier_ci=(97.0, 103.0), reference_multiplier=100.0,
-        threshold_kv_per_m=276, tolerance=0.10)["avalanche_length_band_as_ratio"]
-    s_ref = math.log(100.0)
-    assert s_ref / (s_ref + math.log(band[0])) == pytest.approx(1.10, rel=1e-12)
-    assert s_ref / (s_ref + math.log(band[1])) == pytest.approx(0.90, rel=1e-12)
-    assert label(1.13, 276) == ("CD_CONSISTENT_276", None)
-    assert label(1.65, 284) == (
-        "CD_INCONCLUSIVE_284", "CONFIDENCE_INTERVAL_CROSSES_CONSISTENCY_BOUNDARY")
-    assert label(2.00, 284)[0] == "CD_DEVIATES_HIGH_284"
-    assert label(0.50, 276)[0] == "CD_DEVIATES_LOW_276"
-    assert combined_all_physics_deviation(
-        ["CD_CONSISTENT_276", "CD_INCONCLUSIVE_284"]) == "CONSISTENT_EITHER"
-    assert combined_all_physics_deviation(
-        ["CD_CONSISTENT_276", "CD_CONSISTENT_284"]) == "CONSISTENT_BOTH"
+def test_cohort_multiplication_against_both_cd_thresholds() -> None:
+    """The headline comparison: geometric mean and Student-t interval on ln M,
+    as a ratio to the reference at BOTH thresholds."""
+    references = {"276": 110.0, "284": 80.0}
+    spread = 0.02  # ln M = ln 100 + (-s, 0, +s): sample standard deviation s
+    cohort = cohort_multiplication(
+        {"0": 100.0 * math.exp(-spread), "1": 100.0, "2": 100.0 * math.exp(spread)}, references)
+    half = 4.303 * spread / math.sqrt(3.0)  # t(0.975, 2 dof) * s / sqrt(n)
+    interval = [100.0 * math.exp(-half), 100.0 * math.exp(half)]
+    assert cohort["geometric_mean_multiplier"] == pytest.approx(100.0, rel=1e-12)
+    assert cohort["multiplier_student_t_95pct_ci"] == pytest.approx(interval, rel=1e-12)
+    for threshold, reference in references.items():
+        entry = cohort["thresholds"][threshold]
+        assert entry["ratio_point_estimate"] == pytest.approx(100.0 / reference, rel=1e-12)
+        assert entry["ratio_student_t_95pct_ci"] == pytest.approx(
+            [value / reference for value in interval], rel=1e-12)
+    # One realization is a point estimate without an interval.
+    single = cohort_multiplication({"0": 100.0}, references)
+    assert single["thresholds"]["284"]["ratio_point_estimate"] == pytest.approx(1.25)
+    assert all(math.isnan(value) for value in single["multiplier_student_t_95pct_ci"])
+    # A cohort beyond the Student-t table is refused, never given the normal 1.96.
+    with pytest.raises(ValueError, match="Student-t"):
+        cohort_multiplication({str(i): 100.0 + i for i in range(11)}, references)
+    # A reference without growth means the planes are not on the avalanche.
+    with pytest.raises(ValueError, match="reference"):
+        cohort_multiplication({"0": 100.0}, {"276": 1.0, "284": 1.0})
 
 
 def _profiles():
     return load_field_profile(), load_density_ratio_profile(), load_threshold_profile()
+
+
+def test_slope_fit_recovers_the_curve_the_plane_flux_follows() -> None:
+    """Flux growing as exp(S_276) between the real profiles' planes fits slope
+    1 against the 276 curve and above 1 against 284, which predicts fewer
+    e-foldings for the same growth."""
+    field, density, threshold = _profiles()
+    profiles = {"field": field, "density": density, "threshold": threshold}
+    reference = coleman_dwyer_profile_reference(
+        field=field, density_ratio=density, threshold_profile=threshold,
+        e0_peak_v_per_m=105.0e3)
+    start = reference["interval_start_altitude_m"]
+    planes = []
+    for index in range(1, 200):
+        altitude = start + 50.0 * index
+        if altitude > reference["interval_end_altitude_m"]:
+            break
+        curves = measurement_interval_reference(profiles, 105.0, start, altitude)
+        planes.append({"altitude_m": altitude, "net": curves["276"]["predicted_multiplication"]})
+    fit = steady_state_slopes(planes, profiles, 105.0, reference)
+    assert fit["fit_plane_count"] >= 5
+    assert fit["slope_276"] == pytest.approx(1.0, rel=1e-9)
+    assert 1.0 < fit["slope_284"] < 1.3
 
 
 def test_no_avalanche_well_below_threshold() -> None:
@@ -259,8 +216,6 @@ def _production_ambient_audit(e0_v_per_m: float) -> dict:
 
 
 def test_ambient_audit_production_taper_passes_with_stated_margins() -> None:
-    from rrea_profiled_atmosphere import EN_TD_PER_THRESHOLD_RATIO
-
     audit = _production_ambient_audit(125.0e3)
     assert audit["passed"]
     assert audit["n_super_threshold_pockets"] == 0
@@ -278,9 +233,14 @@ def test_ambient_audit_production_taper_passes_with_stated_margins() -> None:
     assert 0.7 < audit["max_fringe_er_over_threshold"] < 1.0
     # E/N is the threshold ratio in other units (both anchored at 1.293):
     # the production peak sits inside the directly measured three-body band.
-    assert audit["worst_en_td"] == pytest.approx(
-        audit["max_e_over_threshold"] * EN_TD_PER_THRESHOLD_RATIO)
     assert 15.0 < audit["worst_en_td"] < 25.0
+    # Seed radius: where the tapered field falls through the threshold of the
+    # altitude with the largest |E|/E_th (the fringe adds under 2%), to one
+    # scan step; a sub-threshold column has none.
+    start = TAPER_START_DOMAIN_FRACTION * DOMAIN_RADIUS_M
+    edge = taper_weight(audit["runaway_radius_m"], start, DOMAIN_RADIUS_M)
+    assert edge * audit["max_e_over_threshold"] == pytest.approx(1.0, abs=0.02)
+    assert _production_ambient_audit(60.0e3)["runaway_radius_m"] == 0.0
 
 
 def test_ambient_audit_flags_only_taper_created_pockets_when_hot() -> None:
@@ -330,8 +290,6 @@ def test_avalanche_integral_matches_closed_form_on_a_slab() -> None:
             * (z_top - z_inj) / 7300.0
         )
         assert estimate.predicted_avalanche_lengths == pytest.approx(
-            expected_n, rel=1e-12)
-        assert estimate.predicted_multiplication_log == pytest.approx(
             expected_n, rel=1e-12)
         assert estimate.max_field_to_threshold_ratio == pytest.approx(
             (e0_v_per_m / 1000.0) / (threshold_kv * ratio), rel=1e-12)

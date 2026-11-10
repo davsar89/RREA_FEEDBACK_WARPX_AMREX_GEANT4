@@ -476,7 +476,7 @@ void jz_moment_profile_sums_to_the_moment()
 }
 
 // The checkpointed scattered state carries the cumulative signed continuity
-// residual; a file written before that field existed still restores.
+// residual; a truncated file is rejected, never half-restored.
 void scattered_state_carries_continuity_accumulator()
 {
     auto field = make_mesh(4, 4, 1.0, 2.0);
@@ -488,15 +488,18 @@ void scattered_state_carries_continuity_accumulator()
     rrea::WriteMaxwellState(field, directory.string(), -0.125);
     auto restored = make_mesh(4, 4, 1.0, 2.0);
     double accumulator = 0.0;
-    check(rrea::ReadMaxwellState(restored, directory.string(), accumulator)
-              && accumulator == -0.125 && restored.ez[5] == 3.0,
+    rrea::ReadMaxwellState(restored, directory.string(), accumulator);
+    check(accumulator == -0.125 && restored.ez[5] == 3.0,
           "scattered state restores the field and the continuity accumulator");
     auto const path = directory / "maxwell_tm_state.bin";
     std::filesystem::resize_file(path, std::filesystem::file_size(path) - 8);
-    double untouched = 7.0;
-    check(!rrea::ReadMaxwellState(restored, directory.string(), untouched)
-              && untouched == 7.0 && restored.ez[5] == 3.0,
-          "a pre-accumulator scattered state still restores");
+    bool rejected = false;
+    try {
+        rrea::ReadMaxwellState(restored, directory.string(), accumulator);
+    } catch (std::runtime_error const&) {
+        rejected = true;
+    }
+    check(rejected, "a truncated scattered state is rejected");
     std::filesystem::remove(path);
     std::filesystem::remove(directory);
 }

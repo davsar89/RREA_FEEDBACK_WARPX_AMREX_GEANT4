@@ -4,18 +4,27 @@
 PHYSICS MODULE: single owner of the cosmic-ray seed source, applied to each
 species s in {electron, positron}.  PARMA gives the steady omnidirectional
 flux phi_s(E, z) (cm^-2 s^-1 MeV^-1, ``getSpec`` IDs 31 and 32).  The stream
-is the birth rate that keeps that flux alive against slowing down; CSDA
-continuity in energy gives the births above E and their spectrum,
+is the EXTERNAL birth rate that keeps that flux alive against slowing down.
+CSDA continuity in energy needs phi_s S chi births above E; the engine's own
+discrete events supply B_s chi of them, so the stream is the remainder,
 
-    Q_s(>E, z) = phi_s(E, z) S(E) chi(z)       [cm^-3 s^-1]
+    Q_s(>E, z) = chi(z) [phi_s(E, z) S(E) - B_s(>E, z)]       [cm^-3 s^-1]
+    B_-(>E) = int phi_-(E') Sigma_M(>E; E') dE' + int phi_+(E') Sigma_B(>E; E') dE'
+    B_+(>E) = -int_E^inf phi_+(E') Sigma_ann(E') dE'
     q_s(E, z)  = -dQ_s/dE,   Ndot_s = A int Q_s(>E_min, z) dz,
 
 with S the ensemble mean drag at the transport tables' reference density
 (``RreaInteractionTablesView::ElectronEnsembleDrag`` through the table probe;
 positrons use it too, the tables differing by under 5% above 100 keV) and
-chi = rho/rho_ref from the run's density profile.  Q is made non-increasing
-in E (a local rise of phi S would be a negative birth rate).  The rate does
-not depend on the column height.
+chi = rho/rho_ref from the run's density profile.  Sigma_M and Sigma_B are the
+engine's inverse lengths for a hard Moller (electron primary) or hard Bhabha
+(positron primary) event with its knock-on electron above E
+(``HardKnockOnInverseLengthAbove``, same probe); Sigma_ann removes positrons
+in flight.  Births by the photon cascade (the bath's bremsstrahlung photons
+making Compton, photoelectric and pair electrons) are NOT subtracted: there is
+no photon bath, and a field-off population still rises by that cascade.  Q is
+made non-increasing in E (a local rise would be a negative birth rate).  The
+rate does not depend on the column height.
 
 Sampling factorizes per Sato (2016): altitude and energy from q, direction
 zenith from the normalized
@@ -47,7 +56,7 @@ atmospheric depth of the run's own density profile
 (``atmospheric_depth_g_cm2``), not at a standard atmosphere.
 
 Determinism: a fresh run queries the Fortran adapter once and stores the
-resulting flux/angle/drag table (text, %.17e) inside the run directory; schedule
+resulting flux/angle/drag/births table (text, %.17e) inside the run directory; schedule
 generation reads only that table, so restart regeneration needs neither PARMA
 nor gfortran. Across machines the platform libm (exp/log/pow) can shift values
 by last-ulp amounts, so the driver compares numeric cells with a tight relative
@@ -102,7 +111,7 @@ ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM_DIR = ROOT / "rrea_parma_upstream"
 ADAPTER_SOURCE = ROOT / "scripts/parma_electron_query.f90"
 
-TABLE_FORMAT = "PARMA_SOURCE_TABLE_V3"
+TABLE_FORMAT = "PARMA_SOURCE_TABLE_V4"
 SOLAR_REFERENCE = "2019-05-27"
 GEOMETRY_PARAMETER = 0.15
 ELECTRON_PARTICLE_ID = 31
@@ -155,6 +164,7 @@ class ParmaSourceTable:
     angular: list[list[list[float]]]  # shared e-/e+ law [alt][ang energy][mu]
     stopping_eV_per_m_stp: list[float]  # ensemble drag at rho_ref [energy]
     density_ratio: list[float]  # rho/rho_ref of the transport tables [altitude]
+    hard_births_cm3_s: dict[str, list[list[float]]]  # B_s(>E) at rho_ref [species][alt][energy]
 
     def species_spec(self, species: str) -> list[list[float]]:
         if species == "electron":
@@ -221,6 +231,30 @@ def _ensure_adapter_binary() -> Path:
     return binary
 
 
+def hard_event_births(
+    energy_eV: list[float], electron_spec: list[float],
+    positron_spec: list[float], rates: dict[str, list[float]],
+) -> dict[str, list[float]]:
+    """B_s(>E) on the energy nodes at the reference density [cm^-3 s^-1], from
+    the probe's rates in 1/m: Sigma(>T; E') row-major [secondary T][primary E']
+    for hard Moller and hard Bhabha, and the annihilation inverse length."""
+    count = len(energy_eV)
+    energy_mev = [e / 1.0e6 for e in energy_eV]
+
+    def integral(spec: list[float], per_m: list[float]) -> list[float]:
+        return _trapezoid_cumulative(
+            energy_mev, [1.0e-2 * f * s for f, s in zip(spec, per_m)])
+
+    annihilated = integral(positron_spec, rates["annihilation_per_m"])
+    return {
+        "electron": [
+            integral(electron_spec, rates["moller_above_per_m"][i:i + count])[-1]
+            + integral(positron_spec, rates["bhabha_above_per_m"][i:i + count])[-1]
+            for i in range(0, count * count, count)],
+        "positron": [below - annihilated[-1] for below in annihilated],
+    }
+
+
 def query_parma_table(
     *,
     latitude_deg: float,
@@ -232,7 +266,8 @@ def query_parma_table(
     refine: int = 1,
 ) -> ParmaSourceTable:
     """Evaluate PARMA on the module grids via the batch adapter (fresh runs),
-    and the ensemble drag there via the transport tables' own probe."""
+    and the engine's drag and hard-event rates there via the transport
+    tables' own probe."""
     altitude_km, energy_eV, angular_energy_eV, mu = _build_grids(
         minimum_energy_eV, maximum_energy_eV, refine
     )
@@ -248,14 +283,17 @@ def query_parma_table(
         str(len(mu)),
         " ".join(repr(v) for v in mu),
     ]
-    drag = subprocess.run(
-        [str(probe), str(transport_config), "drag"],
+    probed = subprocess.run(
+        [str(probe), str(transport_config)],
         input="\n".join(repr(e) for e in energy_eV) + "\n",
         capture_output=True, text=True, check=True).stdout.splitlines()
-    stopping = [float(line.split("=", 1)[1]) for line in drag
-                if line.startswith("drag_eV_per_m=")]
-    if len(stopping) != len(energy_eV):
-        raise SystemExit(f"{probe}: expected {len(energy_eV)} drag values")
+    rates = {label: [float(line.split("=", 1)[1]) for line in probed
+                     if line.startswith(label + "=")] for label in (
+        "drag_eV_per_m", "annihilation_per_m",
+        "moller_above_per_m", "bhabha_above_per_m")}
+    count = len(energy_eV)
+    if [len(v) for v in rates.values()] != [count, count, count ** 2, count ** 2]:
+        raise SystemExit(f"{probe}: rates do not cover the {count} energy nodes")
     binary = _ensure_adapter_binary()
     result = subprocess.run(
         [str(binary)],
@@ -318,6 +356,8 @@ def query_parma_table(
         ]
         for iz in range(nz)
     ]
+    births = [hard_event_births(energy_eV, electron, positron, rates)
+              for electron, positron in zip(specs["electron"], specs["positron"])]
     return ParmaSourceTable(
         latitude_deg=latitude_deg,
         longitude_deg=longitude_deg,
@@ -334,12 +374,13 @@ def query_parma_table(
         angular_energy_eV=angular_energy_eV,
         mu=mu,
         angular=angular,
-        stopping_eV_per_m_stp=stopping,
+        stopping_eV_per_m_stp=rates["drag_eV_per_m"],
         density_ratio=[
             load_air_density_profile().interpolate(1000.0 * a)
             / json.loads(transport_config.read_text())["reference_density_kg_m3"]
             for a in altitude_km
         ],
+        hard_births_cm3_s={name: [row[name] for row in births] for name in SPECIES},
     )
 
 
@@ -381,6 +422,9 @@ def write_parma_source_table(table: ParmaSourceTable, path: Path) -> None:
         ),
         *block("stopping_eV_per_m_stp", table.stopping_eV_per_m_stp),
         *block("density_ratio", table.density_ratio),
+        *(line for name in SPECIES for line in block(
+            f"hard_births_{name}_cm3_s",
+            [v for row in table.hard_births_cm3_s[name] for v in row])),
     ]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
@@ -439,6 +483,7 @@ def load_parma_source_table(path: Path) -> ParmaSourceTable:
     ang_flat = block("angular")
     stopping = block("stopping_eV_per_m_stp")
     density_ratio = block("density_ratio")
+    births = {name: block(f"hard_births_{name}_cm3_s") for name in SPECIES}
     nz, ne, nea, nmu = (
         len(altitude_km), len(energy_eV), len(angular_energy_eV), len(mu)
     )
@@ -449,6 +494,7 @@ def load_parma_source_table(path: Path) -> ParmaSourceTable:
         or len(ang_flat) != nz * nea * nmu
         or len(stopping) != ne
         or len(density_ratio) != nz
+        or any(len(flat) != nz * ne for flat in births.values())
     ):
         raise SystemExit(f"{path}: inconsistent PARMA table block sizes")
     return ParmaSourceTable(
@@ -479,6 +525,9 @@ def load_parma_source_table(path: Path) -> ParmaSourceTable:
         ],
         stopping_eV_per_m_stp=stopping,
         density_ratio=density_ratio,
+        hard_births_cm3_s={
+            name: [flat[iz * ne:(iz + 1) * ne] for iz in range(nz)]
+            for name, flat in births.items()},
     )
 
 
@@ -529,10 +578,10 @@ def ensure_parma_source_table(
 
 def _production_density(
     energy_mev: list[float], phi: list[float], stopping_mev_per_cm: list[float],
-    chi: float,
+    chi: float, hard_births: list[float],
 ) -> list[float]:
-    """q = -dQ/dE on the energy nodes, Q(>E) = chi phi S made non-increasing."""
-    rate_above = [chi * f * s for f, s in zip(phi, stopping_mev_per_cm)]
+    """q = -dQ/dE on the energy nodes, Q(>E) = chi (phi S - B) made non-increasing."""
+    rate_above = [chi * (f * s - b) for f, s, b in zip(phi, stopping_mev_per_cm, hard_births)]
     for i in range(len(rate_above) - 2, -1, -1):
         rate_above[i] = max(rate_above[i], rate_above[i + 1])
     last = len(rate_above) - 1
@@ -624,8 +673,10 @@ class PreparedParmaSource:
         self._bath_energy_cumulative: dict[str, list[list[float]]] = {}
         for name in SPECIES:
             spec = [
-                _production_density(energy_mev, row, stopping_mev_per_cm, chi)
-                for row, chi in zip(table.species_spec(name), table.density_ratio)
+                _production_density(energy_mev, row, stopping_mev_per_cm, chi, births)
+                for row, chi, births in zip(
+                    table.species_spec(name), table.density_ratio,
+                    table.hard_births_cm3_s[name])
             ]
             rate = [_trapezoid_cumulative(energy_mev, row)[-1] for row in spec]
             alt_cum = _trapezoid_cumulative(table.altitude_km, rate)
@@ -839,7 +890,7 @@ def parma_source_audit(
     }
     return {
         "model": "parma_continuous_column",
-        "governing_equation": "Q_s(>E,z)=phi_s(E,z)*S(E)*chi(z); q_s=-dQ_s/dE; Ndot_s=A*int Q_s(>E_min,z) dz",
+        "governing_equation": "Q_s(>E,z)=chi(z)*(phi_s(E,z)*S(E)-B_s(>E,z)); q_s=-dQ_s/dE; Ndot_s=A*int Q_s(>E_min,z) dz",
         "latitude_deg": table.latitude_deg,
         "longitude_deg": table.longitude_deg,
         "solar_reference": SOLAR_REFERENCE,
@@ -1074,8 +1125,8 @@ def main() -> None:
     parser.add_argument("--longitude-deg", type=float, default=defaults["longitude_deg"])
     parser.add_argument("--minimum-energy-eV", type=float,
                         default=defaults["minimum_energy_eV"])
-    parser.add_argument("--source-radius-m", type=float,
-                        default=defaults["source_radius_m"])
+    parser.add_argument("--source-radius-m", type=float, required=True,
+                        help="source cylinder radius (a run derives its own from the field)")
     parser.add_argument(
         "--table", type=Path, default=None,
         help="load this stored table instead of querying PARMA",

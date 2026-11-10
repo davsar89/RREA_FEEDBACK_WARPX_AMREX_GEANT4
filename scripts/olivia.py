@@ -298,13 +298,30 @@ def cmd_pull_capture(args: argparse.Namespace) -> None:
               f"({len(result.stdout)/1e6:.1f} MB transferred) -> {dest}")
 
 
+def _step(checkpoint: str) -> int:
+    """Step of a .../chkNNNNNN path; -1 when the name is not a checkpoint's."""
+    digits = checkpoint.rstrip("/").rsplit("/", 1)[-1][3:]
+    return int(digits) if digits.isdigit() else -1
+
+
+def _refuse_older(newest_at_destination: int, chosen: str, destination: str) -> None:
+    """A transfer rewrites the destination streams in place, so sending an
+    older checkpoint over a newer continuation would destroy its progress."""
+    if newest_at_destination > _step(chosen):
+        raise SystemExit(
+            f"{destination} already holds COMPLETE chk{newest_at_destination:06d}, "
+            f"newer than {chosen.rsplit('/', 1)[-1]}; decide which side is "
+            "authoritative and remove the other before transferring")
+
+
 def _newest_complete_checkpoint(remote_dir: str, name: str) -> str:
     """Return a complete checkpoint path in either supported run layout."""
     roots = (remote_dir + "/capture", remote_dir)
     if name == "auto":
         listing = text(["bash", "-c", "ls -d " + " ".join(
             shlex.quote(root) + "/chk[0-9]*" for root in roots) + " 2>/dev/null || true"])
-        candidates = sorted(listing.splitlines(), key=lambda p: p.rsplit("/", 1)[-1], reverse=True)
+        candidates = sorted(
+            (p for p in listing.splitlines() if _step(p) >= 0), key=_step, reverse=True)
     else:
         candidates = [f"{root}/{name}" for root in roots]
     for candidate in candidates:
@@ -346,8 +363,12 @@ def _restart_plan(exists, chk: tuple[str, str],
     for f in RESTART_OPTIONAL_FILES:
         if f not in present:
             print(f"{label}: no {f}")
+    # COMPLETE travels last (_rsync excludes it from the directory copy), so an
+    # interrupted transfer never leaves a checkpoint that looks complete.
+    marker = "rrea_checkpoint/COMPLETE"
     return [chk] + [(f"{src_capture}/{f}", f"{dst_capture}/{f}")
-                    for f in (*RESTART_REQUIRED_FILES, *present)]
+                    for f in (*RESTART_REQUIRED_FILES, *present)
+                    ] + [(chk[0] + marker, chk[1] + marker)]
 
 
 def _rsync(source: str, target: str, *, make_parent: str | None = None) -> None:
@@ -362,6 +383,7 @@ def _rsync(source: str, target: str, *, make_parent: str | None = None) -> None:
     run_local_shell(
         prefix
         + f"rsync -az --partial --inplace --info=progress2 --no-inc-recursive "
+          f"--exclude=/rrea_checkpoint/COMPLETE "
           f"-e {shlex.quote(RSH)} {_tilde(source)} {_tilde(target)}")
 
 
@@ -394,6 +416,15 @@ def cmd_pull_restart(args: argparse.Namespace) -> None:
     chk_root, name = chosen.rsplit("/", 1)
 
     dest = args.dest.rstrip("/") + "/" + args.run
+    local = subprocess.run(
+        in_wsl(["bash", "-c", "ls -d " + " ".join(
+            f"{_tilde(dest)}{sub}/chk[0-9]*/rrea_checkpoint/COMPLETE"
+            for sub in ("", "/capture")) + " 2>/dev/null || true"]),
+        capture_output=True, text=True).stdout
+    _refuse_older(
+        max((_step(p.rsplit("/rrea_checkpoint/", 1)[0]) for p in local.split()),
+            default=-1),
+        chosen, dest)
     plan = _restart_plan(
         lambda f: ssh(["test", "-f", f"{capture_dir}/{f}"],
                       check=False).returncode == 0,
@@ -404,8 +435,10 @@ def cmd_pull_restart(args: argparse.Namespace) -> None:
                make_parent=target.rsplit("/", 1)[0])
 
     print(f"staged {args.run} at {dest}; resume it with the driver "
-          f"(--output-dir {dest}/capture --restart-checkpoint {dest}/{name}), "
-          "see docs/RREA_RERUN_GUIDE.md#restart")
+          f"(--output-dir {dest}/capture --restart-checkpoint {dest}/{name} "
+          "--restart-epoch-break --restart-epoch-reason rank_count_change "
+          "--checkpoint-interval <steps, or the continuation writes no "
+          "checkpoint>), see docs/RREA_RERUN_GUIDE.md#restart")
 
 
 def cmd_push_restart(args: argparse.Namespace) -> None:
@@ -427,13 +460,27 @@ def cmd_push_restart(args: argparse.Namespace) -> None:
 
     from run_rrea_profiled_video_capture import resolve_restart_checkpoint
     # Checkpoints sit beside the capture (OLIVIA layout) or inside it (the
-    # local driver default).
-    chk_root = source_run if any(source_run.glob("chk[0-9]*")) else capture
-    chosen = resolve_restart_checkpoint(
-        chk_root,
-        args.checkpoint if args.checkpoint == "auto" else str(chk_root / args.checkpoint))
+    # local driver default).  A pulled run has both: the pulled one beside,
+    # the local continuation's inside -- so search both and take the newest.
+    found = []
+    for root in (source_run, capture):
+        try:
+            found.append(resolve_restart_checkpoint(
+                root, args.checkpoint if args.checkpoint == "auto"
+                else str(root / args.checkpoint)))
+        except SystemExit:
+            pass
+    if not found:
+        raise SystemExit(
+            f"no COMPLETE checkpoint ({args.checkpoint}) under {source_run}")
+    chosen = max(found, key=lambda d: _step(d.name))
 
     dest = f"{BASE}/runs/{args.run}"
+    try:
+        remote_newest = _step(_newest_complete_checkpoint(dest, "auto"))
+    except SystemExit:
+        remote_newest = -1
+    _refuse_older(remote_newest, chosen.name, dest)
     # One remote mkdir covers every target: rsync creates the checkpoint
     # directory itself, and rrea_video is the only nested capture parent.
     ssh(["mkdir", "-p", f"{dest}/capture/rrea_video"])

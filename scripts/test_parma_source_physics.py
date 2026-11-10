@@ -1,8 +1,9 @@
 """Committed pin for the PARMA continuous-column e-/e+ source module.
 
 Synthetic tables only -- no Fortran, no upstream clone.  The CSDA birth rate
-Q(>E) = phi(E) S chi (including the unit conversions) is verified against its
-closed form per species; macro allocation
+Q(>E) = chi (phi(E) S - B(>E)) (including the unit conversions) is verified
+against its closed form per species, with and without the engine's own hard
+events B; macro allocation
 between the species is proportional to physical rate; every sampling channel
 is checked against its own constructed CDF as an exact stratified quantile
 set per species; grids are compared with doubled resolution; identical local
@@ -24,6 +25,8 @@ from rrea_parma_source import (
     SPEED_OF_LIGHT_CM_PER_S,
     _build_grids,
     ensure_parma_source_table,
+    hard_event_births,
+    load_parma_source_table,
     parma_source_audit,
     relativistic_beta,
     write_parma_seed_schedule,
@@ -44,10 +47,16 @@ def synthetic_table(
     ang_fn=lambda mu, energy_eV, altitude_km: 1.0,
     refine: int = 1,
     stopping: float = 2.0e5,
+    kernel: dict | None = None,
 ) -> ParmaSourceTable:
     altitude_km, energy_eV, angular_energy_eV, mu = _build_grids(
         MIN_EV, MAX_EV, refine
     )
+    electron = [[electron_fn(e, a) for e in energy_eV] for a in altitude_km]
+    positron = [[positron_fn(e, a) for e in energy_eV] for a in altitude_km]
+    births = [hard_event_births(energy_eV, e, p, kernel) if kernel
+              else dict.fromkeys(("electron", "positron"), [0.0] * len(energy_eV))
+              for e, p in zip(electron, positron)]
     return ParmaSourceTable(
         latitude_deg=28.7,
         longitude_deg=-80.8,
@@ -59,12 +68,8 @@ def synthetic_table(
         altitude_km=altitude_km,
         depth_g_cm2=[100.0 for _ in altitude_km],
         energy_eV=energy_eV,
-        electron_spec_cm2_s_mev=[
-            [electron_fn(e, a) for e in energy_eV] for a in altitude_km
-        ],
-        positron_spec_cm2_s_mev=[
-            [positron_fn(e, a) for e in energy_eV] for a in altitude_km
-        ],
+        electron_spec_cm2_s_mev=electron,
+        positron_spec_cm2_s_mev=positron,
         angular_energy_eV=angular_energy_eV,
         mu=mu,
         angular=[
@@ -73,6 +78,7 @@ def synthetic_table(
         ],
         stopping_eV_per_m_stp=[stopping for _ in energy_eV],
         density_ratio=[1.0 for _ in altitude_km],
+        hard_births_cm3_s={name: [row[name] for row in births] for name in births[0]},
     )
 
 
@@ -86,27 +92,47 @@ def read_schedule(path: Path) -> list[dict]:
 def test_csda_birth_rate_pin_per_species(tmp_path):
     # phi_s = c_s (E/MeV)^-2 with constant drag S and chi = 1: births above E
     # are Q(>E) = c_s S (E/MeV)^-2 per cm^3 s at every altitude, independent
-    # of the column height (a phi/H source would scale as 1/H).
+    # of the column height (a phi/H source would scale as 1/H).  The engine's
+    # own hard events come off that.  A knock-on kernel k (1/T - 2/E') for
+    # E' > 2T (E in MeV, k in MeV/m) gives the births above T
+    # int phi Sigma dE' = c k [1/(4T^2) - 1/(T Emax) + 1/Emax^2], and a
+    # constant annihilation inverse length a loses c a (1/E - 1/Emax)
+    # positrons above E.  The zero kernel is the plain CSDA pin.
     c_electron, c_positron, stopping = 3.0e-4, 1.0e-4, 2.0e5
-    table = synthetic_table(
-        electron_fn=lambda e, a: c_electron * (e / 1.0e6) ** -2,
-        positron_fn=lambda e, a: c_positron * (e / 1.0e6) ** -2,
-        stopping=stopping,
-    )
-    prepared = PreparedParmaSource(table)
-    per_volume = stopping * 1.0e-8 * (
-        (MIN_EV / 1.0e6) ** -2 - (MAX_EV / 1.0e6) ** -2)
-    for name, c_species in (("electron", c_electron), ("positron", c_positron)):
-        for rate in prepared.production_rate[name]:
-            assert rate == pytest.approx(c_species * per_volume, rel=5e-3)
+    _, energy_eV, _, _ = _build_grids(MIN_EV, MAX_EV)
+    e_min, e_max = MIN_EV / 1.0e6, MAX_EV / 1.0e6
+    shape = [max(1.0e6 / t - 2.0e6 / e, 0.0) for t in energy_eV for e in energy_eV]
+    for k_moller, k_bhabha, annihilation in ((0.0, 0.0, 0.0), (0.2, 0.3, 0.5)):
+        table = synthetic_table(
+            electron_fn=lambda e, a: c_electron * (e / 1.0e6) ** -2,
+            positron_fn=lambda e, a: c_positron * (e / 1.0e6) ** -2,
+            stopping=stopping,
+            kernel={"moller_above_per_m": [k_moller * v for v in shape],
+                    "bhabha_above_per_m": [k_bhabha * v for v in shape],
+                    "annihilation_per_m": [annihilation] * len(energy_eV)},
+        )
+        prepared = PreparedParmaSource(table)
+        per_volume = stopping * 1.0e-8 * (e_min ** -2 - e_max ** -2)
+        expected = {
+            "electron": c_electron * per_volume
+            - 1.0e-2 * (c_electron * k_moller + c_positron * k_bhabha)
+            * (0.25 / e_min ** 2 - 1.0 / (e_min * e_max) + e_max ** -2),
+            "positron": c_positron * (
+                per_volume + 1.0e-2 * annihilation * (1.0 / e_min - 1.0 / e_max)),
+        }
+        for name, wanted in expected.items():
+            for rate in prepared.production_rate[name]:
+                assert rate == pytest.approx(wanted, rel=5e-3)
+    write_parma_source_table(table, tmp_path / "table.txt")
+    assert load_parma_source_table(tmp_path / "table.txt") == table
     radius_m = 2000.0
     audit = parma_source_audit(prepared, source_radius_m=radius_m)
     area_cm2 = math.pi * (radius_m * 100.0) ** 2
     column_cm3 = area_cm2 * DOMAIN_HEIGHT_M * 100.0
     assert audit["physical_electrons_per_s"] == pytest.approx(
-        column_cm3 * c_electron * per_volume, rel=5e-3)
+        column_cm3 * expected["electron"], rel=5e-3)
     assert audit["physical_positrons_per_s"] == pytest.approx(
-        column_cm3 * c_positron * per_volume, rel=5e-3)
+        column_cm3 * expected["positron"], rel=5e-3)
     # The bookkeeping pins below use the module's own rates exactly.
     expected_e = audit["physical_electrons_per_s"]
     expected_p = audit["physical_positrons_per_s"]
@@ -157,7 +183,6 @@ def test_csda_birth_rate_pin_per_species(tmp_path):
     )
     # Bath pin: n = phi/(beta c) integrated over the same grids, computed
     # here with an independently coded trapezoid.
-    _, energy_eV, _, _ = _build_grids(MIN_EV, MAX_EV)
     energy_mev = [e / 1.0e6 for e in energy_eV]
     for name, c_species in (
         ("electron", c_electron), ("positron", c_positron)
@@ -557,10 +582,6 @@ def test_defaults_validation_rejects_bad_parma_blocks(tmp_path):
     rejected(
         lambda p: p["parma_continuous_source"].update(minimum_energy_eV=1.0e4),
         "minimum_energy_eV",
-    )
-    rejected(
-        lambda p: p["parma_continuous_source"].update(source_radius_m=-1.0),
-        "source_radius_m",
     )
     rejected(
         lambda p: p["parma_continuous_source"].update(macro_count=0),

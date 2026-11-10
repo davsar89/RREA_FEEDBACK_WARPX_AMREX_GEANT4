@@ -14,7 +14,6 @@
     "latitude_deg": 28.7,
     "longitude_deg": -80.8,
     "minimum_energy_eV": 100000.0,
-    "source_radius_m": 2000.0,
     "macro_count": 100000
   },
   "olivia_layout": {

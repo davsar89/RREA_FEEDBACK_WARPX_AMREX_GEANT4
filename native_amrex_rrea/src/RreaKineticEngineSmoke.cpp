@@ -7,7 +7,9 @@
 #ifdef RREA_USE_CUDA
 #  include "RreaKineticGpu.H"
 #endif
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <iostream>
 #include <utility>
 #include <vector>
@@ -228,7 +230,65 @@ LiveAndNewborn RunBoth(KineticStep const& k,RreaSecondarySpecies species,double 
     CheckLog(k,out.live);CheckLog(k,out.newborn);
     return out;
 }
+// <cos theta> to the initial direction of electrons after one step of
+// `collisions` elastic mean free paths, batching at most `cap` of them per
+// substep.  The drag/impulse driver is opened up so the GS cap alone sets the
+// substep.
+double MeanCosAfterOneStep(KineticStep k,int n,double kinetic_eV,double collisions,double cap,
+                           std::uint64_t& substeps) {
+    double const gamma=1+kinetic_eV/rrea::me_c2_eV;
+    double const u=rrea::c_m_per_s*std::sqrt(gamma*gamma-1);
+    k.m_config.transport_max_gs_collisions_per_substep=cap;
+    k.m_config.transport_max_field_impulse_fraction=1.0;
+    k.dt_s=collisions*k.tables.ElasticMeanFreePath(false,kinetic_eV,1.0)/(u/gamma);
+    Particles p(n);
+    double sum=0;int alive=0;
+    substeps=0;
+    for(int i=0;i<n;++i) {
+        p.ids[i]=500000+i;p.a[2][i]=1.0;p.a[0][i]=p.a[7][i]=250;
+        p.a[5][i]=p.a[12][i]=u;
+        TransportSideEffects fx(k.coupling.low_cutoff);
+        k.Charged(fx,p.view(),i,TestId{p.ids.data()+i},0,false);
+        substeps=std::max<std::uint64_t>(substeps,fx.tally.max_transport_subcycles);
+        if(p.ids[i]>0) {
+            sum+=p.a[5][i]/std::sqrt(p.a[3][i]*p.a[3][i]+p.a[4][i]*p.a[4][i]+p.a[5][i]*p.a[5][i]);
+            ++alive;
+        }
+    }
+    require(alive>n*9/10,"the GS cap pin lost its electrons");
+    return sum/alive;
+}
 void CheckHistoryPins(KineticStep k) {
+    // Elastic scattering is a continuous process: the deflection over a fixed
+    // path must not depend on how many collisions one substep batches.  The
+    // electron slows over this path, so scattering each substep at its
+    // post-drag energy made -ln<cos theta> 18% larger in one substep (0.452)
+    // than in eight (0.382); at each leg's midpoint energy they agree to 1%
+    // (0.370 and 0.371, sampling error 0.7%).
+    std::uint64_t fine_substeps=0,coarse_substeps=0;
+    double const fine=MeanCosAfterOneStep(k,40000,1e5,120,16,fine_substeps);
+    double const coarse=MeanCosAfterOneStep(k,40000,1e5,120,128,coarse_substeps);
+    std::cout<<"GS cap invariance, 100 keV: <cos> = "<<fine<<" in "<<fine_substeps
+             <<" substeps vs "<<coarse<<" in "<<coarse_substeps<<"\n";
+    require(fine_substeps>=4*coarse_substeps && fine>0 && fine<0.95
+            && std::abs(std::log(coarse)/std::log(fine)-1)<0.03,
+            "elastic deflection depends on the GS collision cap");
+    // The two branches of apply_gs_elastic_scatter are one process: five
+    // collisions per substep are drawn one at a time from ElasticCollisionLaw,
+    // sixteen come from the Geant4 angle table.  With 640k electrons
+    // -ln<cos theta> is 1.2% larger for the single collisions (the table sits
+    // 1.0% under the law's chain at n = 16; sampler smoke); 160k resolve it to
+    // 0.55%.  At 1 MeV the Mott ratio lowers the deflection by 7%: with the
+    // thinning removed the ratio below measures 1.095.
+    std::uint64_t few_substeps=0,table_substeps=0;
+    double const few=MeanCosAfterOneStep(k,160000,1e6,240,5,few_substeps);
+    double const table=MeanCosAfterOneStep(k,160000,1e6,240,16,table_substeps);
+    std::cout<<"GS branch agreement, 1 MeV: <cos> = "<<few<<" in "<<few_substeps
+             <<" substeps (single collisions) vs "<<table<<" in "<<table_substeps
+             <<" (table), -ln ratio "<<std::log(few)/std::log(table)<<"\n";
+    require(few_substeps>=2*table_substeps && table>0 && table<0.995
+            && std::abs(std::log(few)/std::log(table)-1)<0.045,
+            "single-collision and table elastic scattering disagree");
     // Origin changes neither the physics nor the numerics: the same 5 MeV state
     // is sized to the same substep count (optical-depth, GS and impulse
     // drivers alike) as a live parent and as a newborn owed the whole step.

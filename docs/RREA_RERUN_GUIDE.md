@@ -45,10 +45,13 @@ engine cannot run.
 
 The seed scenarios are described in the README. The PARMA source
 (`scripts/rrea_parma_source.py` owns the physics; standalone audit via
-`python scripts/rrea_parma_source.py --probe <build>/bin/rrea_interaction_table_probe`)
+`python scripts/rrea_parma_source.py --source-radius-m <m> --probe <build>/bin/rrea_interaction_table_probe`)
 is configured by the `parma_continuous_source` block: latitude/longitude,
-minimum energy, `source_radius_m`, and `macro_count`, one knob for stream and
-bath resolution together.
+minimum energy, and `macro_count`, one knob for stream and bath resolution
+together. The source cylinder reaches the outermost radius where the ambient
+field attains the local runaway threshold, and at least the taper start;
+`--parma-source-radius-m` overrides it for comparisons, and a restart keeps
+the radius of its first launch.
 
 Both production scenarios include this background. `parma_plus_1mev_pulse`
 adds one initial 1 MeV electron pulse: `--macro-count`,
@@ -60,8 +63,9 @@ the pulse and bath once and append only future PARMA events; old pulse-only
 captures are not converted. Continuous seeding does not guarantee new pulses.
 
 A FRESH PARMA start builds the vendored Fortran evaluator with gfortran,
-queries the ensemble drag through `rrea_interaction_table_probe` (built beside
-`warpx.rz`), and stores both as `parma_source_table.txt` in the run
+queries the ensemble drag and the engine's own knock-on and annihilation rates
+through `rrea_interaction_table_probe` (built beside `warpx.rz`), and stores
+the result as `parma_source_table.txt` in the run
 directory; every restart regenerates the schedule from that stored table
 alone, so continuations on any machine need neither PARMA, gfortran nor the
 probe.
@@ -110,7 +114,8 @@ A reduced-CSV schema change is an epoch deviation: the engine archives the old
 stream as `rrea_reduced_pre_<step>.csv` itself. Growing a capture past its
 original stop time retains all scheduled frames and their indices. Changing
 `--video-frame-interval-s` changes only newly appended snapshots, on the new
-grid from t=0 and strictly after the restart step. A shorter capture timeline
+grid from t=0 and strictly after the last frame already scheduled (the old
+stop time, not the restart step). A shorter capture timeline
 is refused. The render map follows the requested spacing throughout; older
 views use the nearest retained state and record its actual capture time.
 Snapshots use float32 display fields with lossless shuffle/zlib level-6
@@ -186,8 +191,8 @@ unit-weight M within the quadrature sum of the two 95% CI half-widths
 (`JOURNAL.md` records it).
 A timestep ladder may run engineering realizations 0-2 with
 `--cd-diagnostic-seed-count <n> --cd-diagnostic-reason <text>`: the report
-accepts its paired dt ratio as timestep evidence but never pools it with, or
-promotes it to, a scientific ensemble.
+gives the paired coarse/fine ratio of each dt step with its 95% CI and never
+pools the ladder with a full-statistics ensemble.
 
 ## Products
 

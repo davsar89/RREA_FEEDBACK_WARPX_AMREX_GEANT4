@@ -722,7 +722,7 @@ Its per-step entry points fire in this order:
     photon Compton / photoelectric / pair production, positron Bhabha /
     annihilation) is accumulated, and the engine samples which event, if any,
     occurs and where on the chord. Goudsmit--Saunderson elastic deflection is
-    accumulated separately over each sub-interval;
+    applied over each event-free leg at that leg's frozen energy;
     \item sampling uses the \textbf{schema-6 tables}
     (Section~\ref{sec:tables}) with log-log interpolation, local
     air-density scaling (Section~\ref{sec:density}), and
@@ -1197,8 +1197,9 @@ that control is part of the evidence above.
   MP4 is a separate offline step (\path{scripts/render_rrea_profiled_video.py});
   capture resolution is fixed at run time, but colormaps and styling are
   render-time choices. The standard video's left profile axis uses one fixed
-  scale for the initial radial mean (gray dashed), current radial mean (blue),
-  and current first-cell ``$r=0$'' slice (red).
+  scale for the initial and current mean over the displayed radius (gray
+  dashed, blue; an unweighted chord average that depends on the display crop,
+  not an area average), and the current first-cell ``$r=0$'' slice (red).
   \item[Checkpoint v2] Alongside each WarpX checkpoint, the coupling writes
   an \code{rrea\_checkpoint/} payload: all fluid MultiFabs, the previous
   PIC charge state, the scattered Maxwell state, and per-rank RREA counters (including signed-plane
@@ -1569,14 +1570,38 @@ model-form or numerical uncertainties.
     correction.
   \item \textbf{Temporal discretisation.}  The charged transport is
     first order in the macro step: the microchord drifts on the
-    pre-kick direction, hazards and drag are frozen per segment (the first
-    at the explicit-midpoint energy $K_n+(W-S(K_n)L)/2$, so the runaway
-    threshold energy does not shift), and
-    Goudsmit--Saunderson deflection is applied at the chord end. Quantitative
+    pre-kick direction, and hazards, drag and Goudsmit--Saunderson
+    scattering are frozen per continuous leg (the first at the
+    explicit-midpoint energy $K_n+(W-S(K_n)L)/2$, so neither the runaway
+    threshold energy nor the scattering power shifts with the substep
+    length; a hard event splits the substep into legs, each scattered at its
+    own energy). The deflection changes the direction at the leg end while
+    the position stays on the substep chord. Quantitative
     rates therefore need a timestep ladder in the same physical regime; a
     bound from an earlier source or field history is not automatically
     transferable. This is a numerical-resolution knob and needs no new table
     bundle.
+  \item \textbf{Elastic scattering.} One single-collision law serves both
+    branches: screened Rutherford with the tables' $(\lambda_{el},\eta)$ times
+    the McKinley--Feshbach Mott ratio
+    $R=1-\beta^2s^2\pm\pi Z\alpha\beta\,s(1-s)$, $s=\sin(\theta/2)$, $Z=7.56$
+    ($+$ electron, $-$ positron). Below ten collisions per leg it is sampled
+    one collision at a time; above, the Geant4 angle table is used and the
+    law supplies the tail beyond the table's first node (the 1/256 most
+    deflected histories). The table's mean deflection is 0.97--1.04 of the
+    law's chain for 0.1--7~MeV, the scatter being the table's sampling noise;
+    without the Mott ratio electrons would scatter 3--7\,\% more and positrons
+    5--11\,\%. Not modelled: Mott terms beyond first order in $Z\alpha$, and,
+    above the 100~MeV model switch, scattering beyond the nuclear-size angle
+    $1-\cos\theta=3283~\mathrm{MeV}^2/(pc)^2$, which Geant4 gives to a separate
+    discrete process (estimated at a few percent of the transport
+    cross-section, not measured). Above the switch the tables' $\lambda_{el}$
+    is the WentzelVI transport mean free path times the unrestricted first
+    moment $G_1$, so the collision count is raised by $G_1(2)/G_1(x_{max})$,
+    1.15--1.6; the WentzelVI table has that model's exponential core, and its
+    mean deflection is 1.00--1.07 of the chain at 0.15--5~GeV. The elastic
+    transport inverse length in the coefficient table is the screened-Rutherford
+    first moment without the Mott ratio; the engine does not read it.
   \item \textbf{Low-energy fluid closure.} Production uses the dry-air
     \code{en\_table\_flux\_v1} mobility/diffusion tensor and
     \code{en\_table\_attachment\_v1} attachment from
@@ -1663,6 +1688,27 @@ model-form or numerical uncertainties.
     The driver audits each resolved field against the local runaway threshold,
     and recorded energetic tails can enter the taper, so the fringe cannot be
     dismissed as unsampled.
+  \item \textbf{Cosmic-ray seed source.} The PARMA stream is the
+    \emph{external} birth rate: the births that hold the PARMA flux against
+    slowing down, less the knock-on electrons the engine's own hard
+    M{\o}ller and Bhabha events make from the bath (63, 35 and 10\,\% of
+    $\phi_-S$ at 0.1, 1 and 10~MeV, 11~km), plus the positrons it annihilates
+    in flight. The photon cascade is not closed: there is no photon bath, the
+    bath's bremsstrahlung photons build up from zero, and the Compton and
+    pair electrons they make are also inside the PARMA flux. With the field
+    off, electrons above 100~keV and above 1~MeV hold within 2\,\% of the
+    bath for 1.2~$\mu$s and then rise about 8\,\% per $\mu$s, to 1.29 at
+    5~$\mu$s (positrons 1.20), not yet saturating. A long run is therefore
+    seeded above the PARMA rate by a factor that is at least 1.3 and whose
+    limit is not measured. $S$ is the electron ensemble drag for both
+    species, and nothing flows in through the domain faces. The source
+    cylinder reaches the outermost radius where the ambient $|E|$ attains the
+    local runaway threshold (5.7~km at 125~kV/m, against the 2~km flat-field
+    core) and never ends inside the core;
+    \code{--parma-source-radius-m} overrides it for comparisons. At a fixed
+    macro count each seed macro is then 8 times heavier than for a 2~km
+    source, so keeping that areal seed resolution takes about 8 times the
+    macros.
   \item \textbf{Observables.} Optical irradiances are scenarios
     conditioned on the assumed cloud top and on the emission model; 337\,nm
     predicts measured deposition fluorescence with a separate swarm assessment,
@@ -1729,10 +1775,9 @@ shrinks the above-threshold interval and narrows the margin inside it, so it
 suppresses the predicted multiplication.
 Two threshold values bracket the reference: the 276~kV/m intercept of the
 C\&D avalanche-length fit and Dwyer's 284~kV/m onset field. This project
-benchmarks against \emph{both} and reports a descriptive $\pm10\,\%$
-consistency band on the avalanche length (the quantity C\&D fitted) for each;
-with $M=e^{S}$ that is a field-dependent band on the multiplication.  These comparison labels are not
-software pass/fail labels.
+benchmarks against \emph{both} and reports the ratio $M/M_T$ with its
+Student-$t$ 95\,\% interval for each; no band, label or pass/fail status is
+attached.
 
 The benchmark must compare like with like. Reduced constant-field and
 mono-particle probes test components but are not C\&D results. Every campaign
@@ -1796,7 +1841,7 @@ means the count exceeded five times the 276 reference. A complete realization
 is the statistical unit, and cohorts with different seed statistics or
 population targets are not pooled.
 
-Exact fields, durations, cohorts and eligibility rules live in
+Exact fields, durations and cohorts live in
 \path{scripts/rrea_cd_physics.py}; the planner consumes those values and
 \path{scripts/report_rrea_coleman_dwyer_production.py} performs the reduction.
 This section defines the physical observable, not a reference result.
@@ -2078,14 +2123,15 @@ so they are build-scale, not minutes-scale.
   \item Substep skeleton: \code{RreaRunChargedSubstepInterleave}; pin: same
   \item Continuous drag + ion-pair partition (the cutoff point on the chord by exact inversion of the same density path; ion pairs at the segment midpoint): \code{RreaPlanContinuousDragSegment} $\to$ \code{RreaContinuousDragSegmentPlan} + \code{RreaPartitionContinuousIonPairs} (\path{RreaChargedInterleave.H}); pin: interleave smoke
   \item Local-energy ion-pair deposit ($N = wE/W_{\mathrm{air}}$, $W_{\mathrm{air}}=33.97$~eV, ICRU 31): \code{RreaIonPairWeightFromLocalEnergy} (\path{RreaParticleInteraction.H}); pin: \code{rrea\_secondary\_group\_smoke}
-  \item GS elastic application (one unit for all charged paths, RNG-key policy): \code{apply\_gs\_elastic\_scatter} (\path{RreaKineticStep.H}); pin: the ANGLE SAMPLER it calls is pinned by \code{rrea\_scattering\_sampler\_smoke}; its application by \code{rrea\_warpx\_transport\_apply}
+  \item GS elastic application (one unit for all charged paths, once per continuous leg with $n=\int\chi\,dl/\lambda_{el}(K^*)$ at the leg's frozen energy $K^*$, RNG-key policy; below ten collisions a Poisson number of \code{ElasticCollisionLaw} proposals): \code{apply\_gs\_elastic\_scatter} (\path{RreaKineticStep.H}); pin: the ANGLE SAMPLER it calls is pinned by \code{rrea\_scattering\_sampler\_smoke}; its application by \code{rrea\_kinetic\_engine\_smoke} (deflection independent of the collision cap; single-collision and table branches agree) + \code{rrea\_warpx\_transport\_apply}
   \item Charged discrete channels: phase-space gates, frozen competing rates (the STP inverse-length table where the gate is open, exactly zero elsewhere), and complete hard-M{\o}ller / hard-Bhabha / bremsstrahlung final states (sampled kinematics, parent post-state, secondary, material sources, group closure; the tracked-brems channel opens only above the photon transport cutoff, for both species); \code{RreaChargedChannelStpRate}, \code{RreaChargedCompetingStpRates}, the two-body knock-on lab angle $\cos^2\theta = T(T_0+2mc^2)/(T_0(T+2mc^2))$ for both outgoing leptons (\code{RreaMollerCosThetaLab}, \path{RreaChargedInterleave.H}), \code{RreaApplyHardMollerFinalState} / \code{RreaApplyBhabhaFinalState} / \code{RreaApplyBremsFinalState} (\path{RreaChargedFinalStates.H}); pin: \code{rrea\_charged\_interleave\_smoke} (kinematics, recoil) + \code{rrea\_scattering\_sampler\_smoke} (tracked/local brems ledger) + \code{rrea\_secondary\_group\_smoke} (group conservation) + \code{rrea\_warpx\_transport\_apply} (assembled step)
   \item Photon discrete channels: Compton, photoelectric absorption, nuclear and triplet pair production, each booking its energy flow through the one owner of the expected split, with one tracked / sub-cutoff cascade emission for Compton recoils and photoelectrons (\code{RreaEmitPhotonFreedElectron}); \code{RreaApplyComptonFinalState} / \code{RreaApplyPhotoelectricFinalState} / \code{RreaApplyPairFinalState} (\path{RreaPhotonFinalStates.H}) consuming \code{RreaComptonPhotonEnergyFlow} / \code{RreaPhotoelectricPhotonEnergyFlow} / \code{RreaPairPhotonEnergyFlow} (\path{RreaParticleInteraction.H}); pin: \code{rrea\_scattering\_sampler\_smoke} (samplers) + \code{rrea\_secondary\_group\_smoke} (group conservation) + \code{rrea\_warpx\_transport\_apply} (assembled step)
   \item Annihilation booking (in flight / at rest; tabulated in-flight rate, analytic Heitler final state \code{sample\_annihilation\_photon\_energy\_fraction}, \path{RreaInteractionPhysics.H}): \code{spawn\_positron\_annihilation} (\path{RreaKineticStep.H}); pin: \code{rrea\_scattering\_sampler\_smoke} (Heitler sampler) + \code{rrea\_warpx\_transport\_apply}
   \item Demotion gate + state policy: \code{RreaEvaluateElectronStatePolicy} (\path{RreaParticleInteraction.H}); pin: secondary-group closure smoke
   \item Charged and photon histories (one each for live and newborn particles; a secondary born at parent-chord fraction $f$ flies the remaining $(1-f)\Delta t$ on its root ancestor's RNG stream within its own lineage): \code{AdvanceChargedHistory} / \code{AdvancePhotonHistory} with adapters \code{Charged} / \code{Photon} / \code{AdvanceNewborn} (\path{RreaKineticStep.H}), clock \code{RreaNewbornElapsedStepFraction} (\path{RreaParticleInteraction.H}); pin: \code{rrea\_kinetic\_engine\_smoke} (exit outranks demotion, live and newborn substep counts agree) + \code{rrea\_charged\_interleave\_smoke} (clock) + \code{rrea\_secondary\_group\_smoke}
   \item Terminal/escape ordering: \code{RreaResolveChargedTransportTerminal}; pin: interleave smoke
-  \item Realised and ensemble drag (collision + soft radiative; plus the mean hard-M{\o}ller and tracked-brems losses for force balance): \code{ChargedRealizedDrag} / \code{ElectronEnsembleDrag} (\path{RreaInteractionPhysics.H}), also served by the \code{drag} mode of \code{rrea\_interaction\_table\_probe}; pin: \code{rrea\_scattering\_sampler\_smoke} (ESTAR minimum) + \code{rrea\_warpx\_transport\_apply}
+  \item Realised and ensemble drag (collision + soft radiative; plus the mean hard-M{\o}ller and tracked-brems losses for force balance): \code{ChargedRealizedDrag} / \code{ElectronEnsembleDrag} (\path{RreaInteractionPhysics.H}), also served by \code{rrea\_interaction\_table\_probe}; pin: \code{rrea\_scattering\_sampler\_smoke} (ESTAR minimum) + \code{rrea\_warpx\_transport\_apply}
+  \item Knock-on births above a threshold ($\Sigma(>T;E')=\Sigma_{\mathrm{hard}}(E')\,[1-F(T\mid E')]$ in m$^{-1}$ at the tables' reference density, hard M{\o}ller for an electron primary and hard Bhabha for a positron; $F$ is read by bisecting the quantile function the engine samples, so no second cross section enters): \code{HardKnockOnInverseLengthAbove} (\path{RreaInteractionPhysics.H}), served to the PARMA source by \code{rrea\_interaction\_table\_probe}; pin: \code{rrea\_scattering\_sampler\_smoke} (analytic M{\o}ller and Bhabha CDFs, within 2\%)
   \item Secondary-group charge/energy ledger: \path{RreaParticleInteraction.H} group validation; pin: \code{rrea\_secondary\_group\_smoke}
   \item Transport transaction log (ordered replay for material sources, charged deposits, the Compton/photoelectric/pair records and positron annihilation; associative scalar tallies in a per-chunk \code{RreaEventLedger} folded once by \code{RreaFoldEventLedger}): \path{RreaTransportLog.H} + \path{RreaEventLedger.H}; pin: \code{rrea\_warpx\_transport\_apply} + \code{rrea\_warpx\_actual\_continuity}
   \item Counter-based RNG streams (one \code{splitmix64} mixer, \path{RreaKineticSupport.H}, behind the counter RNG, the rejection-sampler stream and the CIC support keys): \path{RreaRng.H} / \path{RreaUniformStream.H}; pin: \code{rrea\_rng\_endpoint\_smoke}
@@ -2101,8 +2147,8 @@ so they are build-scale, not minutes-scale.
   \item Log-log rate interpolation (no clamp/extrapolate): \code{RreaInteractionTable::Interpolate}; pin: endpoint/midpoint pins plus Geant4 holdouts (1\% relative error, $10^{-7}$~m$^{-1}$ absolute rate error, and $2\times10^{-12}$ relative energy uncertainty at model jumps)
   \item Charged-ionization reference extraction: \code{secondary\_quantiles} in \path{tools/generate_charged_tables/charged_tables.cc}, $F(W)=1-\Sigma(W)/\Sigma(c)$ (eV, m$^{-1}$); pin: analytic $W^{-2}$ quantiles via \code{--self-test}.
   \item Photon channel partition: \code{SamplePhotonChannel}; pin: pinned vs \code{PhotonProcessInverseLengths}
-  \item GS angle sampler (endpoints are BOUNDS): \code{sample\_gs\_angle\_cos}; pin: \code{rrea\_scattering\_sampler\_smoke}
-  \item Screened-Rutherford single elastic: analytic-quantile sampler; pin: pinned to closed form
+  \item GS angle sampler (endpoints are BOUNDS; below the first interior node the exceeding fraction keeps the single-collision shape, \code{ElasticCollisionLaw::TailOneMinusCos}): \code{sample\_gs\_angle\_cos}; pin: \code{rrea\_scattering\_sampler\_smoke} (mean deflection and its path scaling against the single-collision chain)
+  \item Single elastic collision, screened Rutherford $s(x)=\eta(2-x)/(x+2\eta)$ for $x=1-\cos\theta$ times the McKinley--Feshbach Mott ratio, with the nuclear-size limit above 100~MeV: \code{ElasticCollisionLaw}, \code{screened\_rutherford\_one\_minus\_cos}, \code{screened\_rutherford\_first\_moment} (\path{RreaInteractionPhysics.H}); pin: closed-form limits, tail-quantile inversion and first moment in \code{rrea\_scattering\_sampler\_smoke}
   \item Wentzel-VI branch above the 100 MeV transition: \code{SampleGsCosTheta}; pin: the sampler smoke's single-scatter chain sweep at 0.15--5 GeV
   \item Brems quantiles + bounded Modified--Tsai angle: conditional CDF + \code{SampleBremsstrahlungCosTheta}; pin: energy holdouts, truncated-density moments, endpoint support and e-/e+ event closure in \code{rrea\_scattering\_sampler\_smoke}
   \item M{\o}ller/Bhabha secondary CDF: per-species samplers (endpoints $T_{cut}\ldots E/2$ for identical electrons, $T_{cut}\ldots E$ for Bhabha); pin: sampler smoke + holdout
@@ -2156,10 +2202,26 @@ so they are build-scale, not minutes-scale.
   \item Population action selector + adaptive split (each split moves exactly half the parent weight to a clone, so $E[w]$ and the deposited cell charges are preserved): \code{RreaAdaptiveResampleAction} / \code{RreaAdaptiveResampleSplitOutcome} (\path{RreaRng.H}), applied in \path{RreaCouplingPopulation.cpp}; pin: \code{rrea\_rng\_endpoint\_smoke}
   \item RZ shell volume $V = \pi(r_{\mathrm{out}}^2 - r_{\mathrm{in}}^2)\Delta z$, both radii clamped to the axis: \code{rrea::rz\_shell\_volume} (\path{RreaConstants.H}), the one owner for the reduced observables, the event accumulator, the fluid face transport, the Maxwell metric and the video frame; pin: \code{rrea\_event\_accumulator\_smoke} + \code{rrea\_reduced\_observables\_smoke}
   \item Seed injection window/momentum: \path{RreaSeedSchedule.H}; pin: \code{rrea\_seed\_schedule\_smoke}
-  \item PARMA continuous cosmic-ray $e^-$/$e^+$ source (CSDA birth rate
-    $Q_s(>E,z)=\phi_s(E,z)\,S(E)\,\chi(z)$, $q_s=-\mathrm{d}Q_s/\mathrm{d}E$,
+  \item PARMA continuous cosmic-ray $e^-$/$e^+$ source (external CSDA birth
+    rate $Q_s(>E,z)=\chi(z)\,[\phi_s(E,z)\,S(E)-B_s(>E,z)]$,
+    $q_s=-\mathrm{d}Q_s/\mathrm{d}E$,
     $\dot N_s = A\int Q_s(>E_{\min},z)\,\mathrm{d}z$ per species with the
-    ensemble drag $S$; PARMA at the run's own atmospheric depth; stationary
+    ensemble drag $S$. $B_s$ is what the engine's own discrete events already
+    put above $E$ (\code{hard\_event\_births}): the knock-on electrons of hard
+    M{\o}ller and hard Bhabha events,
+    $B_-=\int\phi_-\,\Sigma_{\mathrm M}(>E;E')\,\mathrm{d}E'
+    +\int\phi_+\,\Sigma_{\mathrm B}(>E;E')\,\mathrm{d}E'$, and the positrons
+    lost to in-flight annihilation,
+    $B_+=-\int_E^\infty\phi_+\,\Sigma_{\mathrm{ann}}\,\mathrm{d}E'$.
+    Births by the photon cascade (the bath's bremsstrahlung photons making
+    Compton, photoelectric and pair electrons) are not subtracted and there
+    is no photon bath, so a field-off population is not stationary: at
+    $E_0=0$ electrons above 100~keV and above 1~MeV hold within 2\% of the
+    bath for 1.2~$\mu$s, then rise about 8\% per $\mu$s. $S$ is the electron
+    ensemble drag for both species.
+    PARMA at the run's own atmospheric depth; source cylinder out to
+    \code{runaway\_radius\_m} of \code{audit\_ambient\_field}, the outermost
+    radius with $|E|\ge E_{th}$, and at least the taper start; stationary
     bath $\phi_s/\beta c$ at $t=0$;
     macros allocated $\propto\dot N_s$. Combined production writes the existing
     pulse (\code{write\_seed\_schedule}) first, then appends PARMA with disjoint macro indices. Pulse resolution
@@ -2177,6 +2239,7 @@ so they are build-scale, not minutes-scale.
     \code{species\_id} routes each event to its WarpX
     container in \code{InjectScheduledSeeds}); pin:
     \path{test_parma_source_physics.py} + \code{rrea\_seed\_schedule\_smoke}
+    + \path{test_cd_science.py} (source radius at the taper's threshold crossing)
   \item Strict ceilings are memory backstops, not a physical process: a collective preflight in the coupling (in a unit-weight C\&D run an abort is itself a result, electron count above five times the 276 reference)
   \item Plane-flux observable: \path{RreaPlaneFlux.H}; pin: transport-path smoke + report-side pins
   \item Event-source shell-volume normalization + off-box deposit routing (per-thread scratch FABs folded into the fields once per step by \code{FoldScratchIntoFields}, then beyond-ghost deposits routed to their exact owning cells in one collective flush): \path{RreaEventAccumulator.H} + \path{native_amrex_rrea/src/RreaEventAccumulator.cpp}; pin: \code{rrea\_event\_accumulator\_smoke}
@@ -2203,8 +2266,8 @@ so they are build-scale, not minutes-scale.
   \item Offline molecular rates: \code{phelps\_collisions}, \code{excitation\_rates} in \path{generate_rrea_fluid_closure_bundle.py} (eV, m$^2$, m$^3$/s); pin: source thresholds/units, elastic remainder, native process rate/active domain and tail integral in \path{test_optical_physics.py}.
   \item Cloud transport coupling: \path{rrea_cloud_scattering.py} (\code{scattered\_flux}, config builder); pin: committed physical self-test + absolute-clock pin
   \item C\&D avalanche integral $N_\lambda=\int \frac{E-E_{th}\rho}{7300\,\mathrm{kV}}\,dz$: \code{estimate\_integrated\_avalanche\_lengths}; pin: closed-form slab pin in \path{test_cd_science.py}
-  \item Signed plane multiplier + cohort deviations (both thresholds): report/analysis physics functions; pin: pinned in \path{test_cd_science.py}
-  \item Ambient-field audit + Td identity: \code{audit\_ambient\_field} (\path{rrea_profiled_atmosphere.py}); pin: production-margin + identity pins
+  \item Signed plane multiplier, cohort ratio at both thresholds and steady-state slopes: \code{signed\_plane\_multiplier}, \code{cohort\_multiplication}, \code{steady\_state\_slopes}; pin: \path{test_cd_science.py}
+  \item Ambient-field audit: \code{audit\_ambient\_field} (\path{rrea_profiled_atmosphere.py}); pin: production-margin pin in \path{test_cd_science.py}
   \item Band series (population, not flux): \path{extract_rrea_band_series.py}; pin: analytic annular-volume and selected-band checks in \path{test_delivery_physics.py}
 \end{itemize}
 

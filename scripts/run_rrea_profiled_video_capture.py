@@ -200,10 +200,13 @@ def plan_cd_plane_flux_trim(
 
 
 def commit_csv_trim(path: Path, header: list[str], kept: list[list[str]]) -> None:
-    with path.open("w", newline="", encoding="utf-8") as handle:
+    # Write beside, then replace: a kill mid-write must not lose the stream.
+    partial = path.with_name(path.name + ".trim")
+    with partial.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(header)
         writer.writerows(kept)
+    os.replace(partial, path)
 
 
 def frame_stream_end_bytes(
@@ -954,6 +957,13 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         previous = json.loads((args.output_dir / "command.json").read_text(encoding="utf-8"))
         previous_source = previous["metadata"]["parma_source"]
         sampling_interval_s = previous_source["sampling_interval_s"]
+        args.parma_source_radius_m = previous_source["source_radius_m"]
+    elif has_parma and args.parma_source_radius_m is None:
+        # Cosmic-ray seeds count wherever an electron can run away: the source
+        # cylinder reaches the outermost radius with |E| >= E_th and never
+        # ends inside the flat-field core.
+        args.parma_source_radius_m = max(
+            args.field_taper_r_start_m, taper_audit["runaway_radius_m"])
 
     def write_schedule(target: Path) -> float:
         """Superpose pulse + PARMA sources; the C&D cohort remains isolated."""
@@ -1380,7 +1390,8 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "PARMA source cylinder radius; the physical injection rate scales "
-            "with its area (default from parma_continuous_source in the JSON)"
+            "with its area (default: the outermost radius where the ambient "
+            "field reaches the runaway threshold, at least the taper start)"
         ),
     )
     parser.add_argument("--seed-realization-id", type=nonnegative_int, default=0)
@@ -1733,9 +1744,8 @@ def parse_args() -> argparse.Namespace:
             default_macro_count = DEFAULT_SEED_MACRO_COUNT
         if args.macro_count is None:
             args.macro_count = default_macro_count
-        if args.parma_source_radius_m is None:
-            args.parma_source_radius_m = float(PARMA_CONTINUOUS_SOURCE_DEFAULTS["source_radius_m"])
-        if not 0.0 < args.parma_source_radius_m <= args.domain_radius_m:
+        if args.parma_source_radius_m is not None and not (
+                0.0 < args.parma_source_radius_m <= args.domain_radius_m):
             raise SystemExit(
                 f"--parma-source-radius-m {args.parma_source_radius_m} m "
                 f"must lie in (0, domain radius {args.domain_radius_m} m]"

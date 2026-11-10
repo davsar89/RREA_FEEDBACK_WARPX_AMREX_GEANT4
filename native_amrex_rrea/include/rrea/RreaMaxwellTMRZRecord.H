@@ -21,8 +21,9 @@ namespace rrea {
 
 // Scattered Er/Ez/Btheta only: the ambient is analytic and rebuilt on every
 // start, so it is never written.  One trailing double carries the run's
-// cumulative signed continuity residual (units e); a file written before it
-// existed simply ends after Btheta.  The reader owns the mesh check.
+// cumulative signed continuity residual (units e).  The reader owns the mesh
+// check; the writer fails on a short write (full disk, quota) so COMPLETE is
+// never published over a truncated state.
 inline void WriteMaxwellState(
     MaxwellTMRZ const& f, std::string const& dir, double continuity_signed_e)
 {
@@ -40,10 +41,13 @@ inline void WriteMaxwellState(
     }
     out.write(reinterpret_cast<char const*>(&continuity_signed_e),
               sizeof(continuity_signed_e));
+    out.close();
+    if (!out) {
+        throw std::runtime_error("short write of Maxwell TM state to " + dir);
+    }
 }
 
-// Returns false when the file predates the continuity accumulator.
-inline bool ReadMaxwellState(
+inline void ReadMaxwellState(
     MaxwellTMRZ& f, std::string const& dir, double& continuity_signed_e)
 {
     GpuSynchronize();
@@ -62,17 +66,12 @@ inline bool ReadMaxwellState(
         in.read(reinterpret_cast<char*>(values->data()),
                 static_cast<std::streamsize>(values->size() * sizeof(double)));
     }
+    in.read(reinterpret_cast<char*>(&continuity_signed_e),
+            sizeof(continuity_signed_e));
     if (!in) {
         throw std::runtime_error(
             "Maxwell TM state in " + dir + " is truncated");
     }
-    double value = 0.0;
-    in.read(reinterpret_cast<char*>(&value), sizeof(value));
-    if (in.gcount() != static_cast<std::streamsize>(sizeof(value))) {
-        return false;
-    }
-    continuity_signed_e = value;
-    return true;
 }
 
 // EM near-to-far Huygens record: per call, one binary frame of the SCATTERED
@@ -188,6 +187,11 @@ inline void AppendMaxwellBoundaryRecord(
     for (int j = j_bot; j <= j_top; ++j) { frame.push_back(f.Bt(i_side, j)); }
     out.write(reinterpret_cast<char const*>(frame.data()),
               static_cast<std::streamsize>(frame.size() * sizeof(double)));
+    out.close();
+    if (!out) {
+        // A partial frame would misalign every later fixed-stride frame.
+        throw std::runtime_error("short write appending EM boundary record " + path);
+    }
 }
 
 }  // namespace rrea

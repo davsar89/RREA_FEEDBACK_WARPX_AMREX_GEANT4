@@ -41,6 +41,9 @@ def _local_file(env_name: str, state_filename: str) -> Path:
 def _value_from_env_file(path: Path | None, wanted_key: str) -> str | None:
     if path is None or not path.is_file():
         return None
+    if os.name == "posix" and path.stat().st_mode & 0o077:
+        raise SystemExit(
+            f"{path} is readable by other users; run: chmod 600 {path}")
     for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):

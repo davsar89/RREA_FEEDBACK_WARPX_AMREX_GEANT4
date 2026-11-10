@@ -5,7 +5,7 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=24G
-#SBATCH --time=08:00:00
+#SBATCH --time=24:00:00
 #SBATCH --output=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/rrea_em_obs_%j.out
 #SBATCH --error=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/logs/rrea_em_obs_%j.err
 
@@ -19,7 +19,10 @@
 #   EM_TIME_STRIDE   output cadence in record steps (default 4 = 10 ns at
 #                    dt 2.5 ns; Nyquist 50 MHz against a 300 kHz LF band edge
 #                    and the 0.5/5 MHz EFCM digitizer Nyquists)
-#   EM_AZIMUTH       azimuthal quadrature nodes, off-axis observers only
+#   EM_AZIMUTH       azimuthal quadrature nodes, off-axis observers only; each
+#                    is repeated at twice the nodes and the relative
+#                    difference recorded in the observer metadata (3x the
+#                    quadrature cost, hence the 24 h limit)
 #   RADIO_PYTHON     Python with NumPy and Numba (default python3)
 #   EM_OBSERVERS     which of the three to run (default all); one observer at a
 #                    coarse stride is how you calibrate wall time before
@@ -62,6 +65,7 @@ while read -r altitude offset tag; do
         --observer-altitude-km "${altitude}" \
         --observer-offset-km "${offset}" \
         --azimuth-samples "${EM_AZIMUTH}" \
+        --convergence-check \
         --time-stride "${EM_TIME_STRIDE}" \
         --out "${OUT_DIR}/rrea_em_observer_${tag}.csv"
 done <<'OBSERVERS'

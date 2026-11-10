@@ -198,14 +198,14 @@ struct GsScatterChannels {
     RreaRngChannel azimuth;
 };
 
-// Goudsmit-Saunderson elastic scatter over one sub-interval -- the one
+// Goudsmit-Saunderson elastic scatter over one continuous leg -- the one
 // application unit of every charged history. Below the few-collision threshold the
-// deflections are drawn one collision at a time from a Poisson count; above it
-// a single GS angle covers the whole interval.  The selection rate stays frozen
-// at the caller's energy.  RNG identity is a caller policy: gs_key maps
-// (channel, inner draw index) to the key -- a live parent packs
-// (substep << 8 | inner) on its own stream, a newborn packs its transient
-// lineage on the root stream with its Newborn* channels.
+// deflections are drawn one collision at a time (ElasticCollisionLaw) from a
+// Poisson count of proposals; above it
+// a single GS angle covers the whole leg.  The collision count is
+// n = (integral of chi dl over the leg) / lambda_el(K*), with K* the leg's
+// frozen (midpoint) energy supplied by the caller.  RNG identity is a caller
+// policy: gs_key maps (channel, inner draw index) to the key.
 template <typename KeyFn>
 RREA_HOST_DEVICE void apply_gs_elastic_scatter(
     MaterialPathInterval const& material,
@@ -233,24 +233,26 @@ RREA_HOST_DEVICE void apply_gs_elastic_scatter(
         dir_x = nx; dir_y = ny; dir_z = nz;
     };
     if (gs_n < tables.GsFewCollisionThreshold()) {
+        auto const law = tables.ElasticCollision(is_positron, kinetic_energy_eV);
         int const poisson_cap = static_cast<int>(std::ceil(
-            amrex::Real(3.0) * tables.GsFewCollisionThreshold()));
+            amrex::Real(3.0) * tables.GsFewCollisionThreshold() * law.proposals_per_n));
         if (poisson_cap >= 255) {
             rrea::KineticFail(
                 "RREA GS few-collision cap cannot pack into the "
                 "8-bit interaction-index field");
         }
         int const few_count = RreaPoissonSampleCapped(
-            gs_n,
+            gs_n * law.proposals_per_n,
             RreaRng::Uniform01(gs_key(channels.few_count, 0)),
             poisson_cap);
         for (int k = 0; k < few_count; ++k) {
-            amrex::Real const cos_t = tables.SampleSingleElasticCosTheta(
-                is_positron, kinetic_energy_eV,
-                RreaRng::Uniform01(gs_key(
-                    channels.few_scatter, static_cast<std::uint64_t>(k + 1))));
-            deflect(cos_t, RreaRng::Uniform01(gs_key(
-                channels.few_azimuth, static_cast<std::uint64_t>(k + 1))));
+            auto const draw = static_cast<std::uint64_t>(k + 1);
+            amrex::Real const cos_t = law.SampleCosTheta(
+                RreaRng::Uniform01(gs_key(channels.few_scatter, draw)),
+                RreaRng::Uniform01(gs_key(channels.few_count, draw)));
+            if (cos_t < amrex::Real(1.0)) {
+                deflect(cos_t, RreaRng::Uniform01(gs_key(channels.few_azimuth, draw)));
+            }
         }
     } else {
         amrex::Real const cos_t = tables.SampleGsCosTheta(
@@ -266,8 +268,9 @@ RREA_HOST_DEVICE void apply_gs_elastic_scatter(
 // (newborn), so live and newborn particles cannot drift apart.
 //   AdvanceChargedHistory -- e-/e+: substep count (optical-depth, GS and
 //       impulse/drag drivers), then per substep chord rebuild, half-kick,
-//       RreaRunChargedEventInterleave (drag, Moller/Bhabha, brems, in-flight
-//       annihilation), GS, half-kick, commit; terminals via
+//       RreaRunChargedEventInterleave (drag and GS per continuous leg,
+//       Moller/Bhabha, brems, in-flight annihilation), half-kick, commit;
+//       terminals via
 //       RreaResolveChargedTransportTerminal.
 //   AdvancePhotonHistory  -- exponential hazard per chord, Compton
 //       continuation, photoelectric / pair absorption, clipped escape.
@@ -694,10 +697,49 @@ struct KineticStep {
                 }
             }
 
-            // Continuous drag over one event-free segment: the realised drag
-            // at the frozen energy, its collision share as W_air ion pairs,
-            // the hard-Moller mean rate for the ledger partition (electrons;
-            // Bhabha stays per-event), and the C&D plane crossings.
+            using C = RreaRngChannel;
+            GsScatterChannels const gs_channels = h.newborn
+                ? (pos ? GsScatterChannels{C::NewbornPositronGsFewCount,
+                             C::NewbornPositronGsFewScatter, C::NewbornPositronGsFewAzimuth,
+                             C::NewbornPositronGsAngle, C::NewbornPositronGsAzimuth}
+                       : GsScatterChannels{C::NewbornElectronGsFewCount,
+                             C::NewbornElectronGsFewScatter, C::NewbornElectronGsFewAzimuth,
+                             C::NewbornElectronGsAngle, C::NewbornElectronGsAzimuth})
+                : (pos ? GsScatterChannels{C::PositronGsFewCount, C::PositronGsFewScatter,
+                             C::PositronGsFewAzimuth, C::PositronGsAngle, C::PositronGsAzimuth}
+                       : GsScatterChannels{C::ElectronGsFewCount, C::ElectronGsFewScatter,
+                             C::ElectronGsFewAzimuth, C::ElectronGsAngle, C::ElectronGsAzimuth});
+            // Elastic-scatter RNG identity of one continuous leg.  Leg 0 of a
+            // live parent keeps (substep << 8 | inner); later legs (after a
+            // discrete event) and every newborn leg use the packed namespace.
+            std::uint64_t gs_substep = 0;
+            std::uint64_t gs_leg = 0;
+            auto gs_key = [&](RreaRngChannel channel, std::uint64_t inner) {
+                if (h.newborn) {
+                    return rng_key(transient_index(gs_substep, gs_leg, inner), channel);
+                }
+                if (gs_leg == 0U) {
+                    return rng_key((gs_substep << 8) | inner, channel);
+                }
+                auto const packed = RreaTryPackTransientRngIndex(
+                    false, h.species, kRreaLiveContinuationLineage,
+                    gs_substep, gs_leg, inner);
+                if (!packed.valid) {
+                    rrea::KineticFail("RREA charged elastic-scatter RNG index overflow; "
+                                      "the uncommitted transaction is rejected");
+                }
+                return rng_key(packed.value, channel);
+            };
+
+            // One event-free continuous leg: the realised drag at the frozen
+            // energy, its collision share as W_air ion pairs, the hard-Moller
+            // mean rate for the ledger partition (electrons; Bhabha stays
+            // per-event), the C&D plane crossings, and the leg's elastic
+            // scattering at the SAME frozen energy -- the leg's midpoint
+            // estimate.  Scattering at the post-drag energy instead raised
+            // the scattering power by the half-leg drag (about +4% at
+            // 100 keV with 32 collisions per substep), a bias set by the GS
+            // collision cap and blind to a dt scan.
             amrex::Real positron_loss_eV = amrex::Real(0.0);
             PathFieldSubRange field{};
             auto apply_drag = [&](amrex::Real b, amrex::Real e, amrex::Real frozen_eV)
@@ -765,21 +807,15 @@ struct KineticStep {
                 K = plan.reaches_cutoff
                     ? cutoff_eV
                     : rrea::kinetic::max(amrex::Real(0.0), K - plan.drag_loss_eV);
+                if (!plan.reaches_cutoff) {
+                    apply_gs_elastic_scatter(
+                        material, path, b, plan.effective_end_fraction, tables, pos,
+                        gs_channels, gs_key, frozen_eV, h.dir_x, h.dir_y, h.dir_z);
+                    ++gs_leg;
+                }
                 return RreaContinuousSegmentLimit{
                     plan.effective_end_fraction, plan.reaches_cutoff, true};
             };
-            using C = RreaRngChannel;
-            GsScatterChannels const gs_channels = h.newborn
-                ? (pos ? GsScatterChannels{C::NewbornPositronGsFewCount,
-                             C::NewbornPositronGsFewScatter, C::NewbornPositronGsFewAzimuth,
-                             C::NewbornPositronGsAngle, C::NewbornPositronGsAzimuth}
-                       : GsScatterChannels{C::NewbornElectronGsFewCount,
-                             C::NewbornElectronGsFewScatter, C::NewbornElectronGsFewAzimuth,
-                             C::NewbornElectronGsAngle, C::NewbornElectronGsAzimuth})
-                : (pos ? GsScatterChannels{C::PositronGsFewCount, C::PositronGsFewScatter,
-                             C::PositronGsFewAzimuth, C::PositronGsAngle, C::PositronGsAzimuth}
-                       : GsScatterChannels{C::ElectronGsFewCount, C::ElectronGsFewScatter,
-                             C::ElectronGsFewAzimuth, C::ElectronGsAngle, C::ElectronGsAzimuth});
             // Discrete hazards of one substep: the SAME gated rate bundle and
             // final states for a live parent and a newborn.  The depth and
             // channel draws of each event ordinal precede its final state.
@@ -792,6 +828,8 @@ struct KineticStep {
                 amrex::Real event_elapsed = amrex::Real(1.0);
                 std::uint64_t index = 0;
                 amrex::Real total_stp = amrex::Real(0.0);
+                gs_substep = substep;
+                gs_leg = 0;
                 RreaRunChargedEventInterleave(
                     begin, end, K, first_frozen_eV, cutoff_eV, pos ? 3 : 2,
                     kRreaTransientEventCapacity,
@@ -936,17 +974,7 @@ struct KineticStep {
                 },
                 run_events,
                 [&] { return stopped || consumed; },
-                [&](std::uint64_t substep, amrex::Real begin, amrex::Real end) {
-                    if (K >= cutoff_eV) {
-                        apply_gs_elastic_scatter(
-                            material, path, begin, end, tables, pos, gs_channels,
-                            [&](RreaRngChannel channel, std::uint64_t inner) {
-                                return rng_key(h.newborn
-                                    ? transient_index(substep, 0U, inner)
-                                    : (substep << 8) | inner, channel);
-                            },
-                            K, h.dir_x, h.dir_y, h.dir_z);
-                    }
+                [&](std::uint64_t, amrex::Real, amrex::Real end) {
                     half_kick();
                     if (K < cutoff_eV) {
                         mark_stopped_at(end);

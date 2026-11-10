@@ -42,7 +42,11 @@ def creation_snapshots(path: Path):
                     raise ValueError("Creation history changes grid or threshold")
                 geometry = current
                 history_bytes = struct.unpack("<Q", stream.read(8))[0] if magic == b"RREACR2\0" else 0
-                weights = np.frombuffer(stream.read(2*nz*nr*8), dtype="<f8").reshape(2, nz, nr)
+                payload = stream.read(2*nz*nr*8)
+                if len(payload) != 2*nz*nr*8:
+                    # A snapshot of a file still being appended to.
+                    raise ValueError("Creation history ends inside a snapshot (truncated copy)")
+                weights = np.frombuffer(payload, dtype="<f8").reshape(2, nz, nr)
                 if not np.isfinite(weights).all() or (weights < 0).any():
                     raise ValueError("Creation weights must be finite and nonnegative")
                 r, z = np.linspace(r0,r1,nr+1), np.linspace(z0,z1,nz+1)

@@ -98,7 +98,7 @@ int main(int argc, char** argv)
         if (!(c_hi >= c_lo && c_hi <= 1.0 && c_lo >= -1.0)) {
             throw std::runtime_error("production GS angle CDF not monotone in u");
         }
-        double const c_ss = tables.View().SampleSingleElasticCosTheta(false, 1.0e6, 0.5);
+        double const c_ss = tables.View().ElasticCollision(false, 1.0e6).SampleCosTheta(0.5, 0.0);
         if (!(c_ss >= -1.0 && c_ss <= 1.0)) {
             throw std::runtime_error("production single-scatter cos out of range");
         }

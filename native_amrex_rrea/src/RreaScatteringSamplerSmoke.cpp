@@ -456,6 +456,37 @@ int main(int argc, char** argv)
               "max|u - u_fullDCS| = " + fmt(max_du) + " (tol 0.01)");
     }
 
+    // ---- Knock-on births above T (the PARMA source's own-births kernel) ----
+    // Sigma(>T; K) = Sigma_hard(K) [1 - F(T | K)] against the same two analytic
+    // CDFs, at seven T from the production threshold to the kinematic limit;
+    // below the threshold it is the whole tabulated rate, at the limit zero.
+    for (bool positron : {false, true}) {
+        for (double e_mev : energies_MeV) {
+            double const k_eV = e_mev * 1.0e6;
+            double const t_top_eV = positron ? k_eV : 0.5 * k_eV;
+            auto const ref = bhabha_reference(k_eV);
+            auto above = [&](double t_eV) {
+                return tables.View().HardKnockOnInverseLengthAbove(positron, k_eV, t_eV);
+            };
+            double const whole = tables.View().Require(positron
+                ? rrea::RreaTable::PositronHardBhabhaInverseLength
+                : rrea::RreaTable::ElectronHardMollerInverseLength).Interpolate(k_eV);
+            double worst = 0.0;
+            for (int j = 1; j < 8; ++j) {
+                double const t_eV =
+                    g_hard_secondary_eV * std::pow(t_top_eV / g_hard_secondary_eV, j / 8.0);
+                double const analytic = 1.0
+                    - (positron ? bhabha_cdf(ref, t_eV / k_eV) : moller_cdf(k_eV, t_eV));
+                worst = std::max(worst, std::abs(above(t_eV) / (whole * analytic) - 1.0));
+            }
+            check(worst <= 0.02 && above(0.0) == whole && above(t_top_eV) <= 1.0e-12 * whole,
+                  std::string(positron ? "bhabha" : "moller") + "_births_above_T_"
+                      + fmt(e_mev) + "MeV",
+                  "max |Sigma(>T) / (Sigma_hard [1 - F_analytic]) - 1| = " + fmt(worst)
+                      + " (tol 2%)");
+        }
+    }
+
     // ---- Brems photon energy ------------------------------------------------
     // The cut comes from the transport configuration, so this holds for any regenerated bundle.
     for (double e_mev : energies_MeV) {
@@ -1010,20 +1041,25 @@ int main(int argc, char** argv)
         }
     }
 
-    // ---- single elastic scatter: screened-Rutherford shape -----------------
-    // The GS check below needs <cos> of a single scatter to build its expected
-    // chain.  Averaging sampled quantiles cannot supply it: the quantile
-    // function cos(u) = 1 - 2*eta*u/(1 + eta - u) has slope ~2/eta at u -> 1,
-    // which is 5e6 at 7.2 MeV, so a uniform u-grid misses the wide-angle tail
-    // and underestimates the mean deflection by ~22 percent there -- precisely
-    // at the energy that carries RREA.  Since the draw is an exact analytic
-    // inverse, recover eta from the median and use the closed forms instead:
-    // every other quantile is then predicted exactly (a real shape pin, no
-    // external fixture), and <1-cos> = 2*eta*((1+eta)*ln(1+1/eta) - 1) is exact
-    // rather than quadrature-limited.
-    auto screening_eta = [&tables](bool is_positron, double k_eV) {
-        double const median = tables.View().SampleSingleElasticCosTheta(is_positron, k_eV, 0.5);
-        return 0.5 * (1.0 - median) / median;
+    // ---- single elastic collision: screened Rutherford x Mott, nuclear size --
+    // Integral of the law over x >= from, per unit of the path variable
+    // n = s / lambda_el: the collision count beyond `from`, or with
+    // moment = true the mean deflection M1 that the GS check below uses as
+    // its chain.  Integrated in v = ln(x + 2 eta), where
+    // p_SR dx = 2 eta (1 + eta) dv / (x + 2 eta) is bounded.
+    using Law = rrea::kinetic_tables::ElasticCollisionLaw;
+    auto law_integral = [](Law const& law, double from, bool moment) {
+        double const lo = std::log(from + 2.0 * law.eta);
+        double const hi = std::log(law.one_minus_cos_max + 2.0 * law.eta);
+        int const panels = 20000;
+        double sum = 0.0;
+        for (int i = 0; i < panels; ++i) {
+            double const y = std::exp(lo + (hi - lo) * (i + 0.5) / panels);
+            double const x = y - 2.0 * law.eta;
+            sum += (moment ? x : 1.0) * law.Ratio(x) / y;
+        }
+        return law.proposals_per_n / law.RatioMax() * 2.0 * law.eta * (1.0 + law.eta)
+            * sum * (hi - lo) / panels;
     };
     {
         for (bool is_positron : {false, true}) {
@@ -1031,46 +1067,83 @@ int main(int argc, char** argv)
             double prev_defl = 0.0;
             for (double k_eV : {1.0e5, 1.0e6, 7.2e6, 1.5e8, 1.0e9, 5.0e9}) {
                 double const e_mev = k_eV * 1.0e-6;
-                double const eta = screening_eta(is_positron, k_eV);
-                {
-                    // The median-recovered eta pins the quantile SHAPE only; a
-                    // wrong screening-parameter magnitude would satisfy every
-                    // shape check.  Anchor it to the table's own accessor so
-                    // the two cannot silently diverge.
-                    double const eta_table =
-                        tables.View().ScreeningEta(is_positron, k_eV);
-                    std::ostringstream de;
-                    de.precision(12);
-                    de << std::scientific << species << " E=" << e_mev
-                       << "MeV eta(median)=" << eta
-                       << " ScreeningEta=" << eta_table;
-                    // 1e-3 relative: the median recovery cancels ~eps/(2 eta)
-                    // of precision at GeV-scale eta (~1e-11), while a real
-                    // magnitude bug in the screening table is >= percent-level.
-                    check(std::abs(eta - eta_table)
-                              <= 1.0e-3 * std::max(eta_table, 1.0e-30),
-                          "median-recovered eta matches the screening table",
-                          de.str());
-                }
+                Law const law = tables.View().ElasticCollision(is_positron, k_eV);
+                double const eta = tables.View().ScreeningEta(is_positron, k_eV);
+                double const beta2 = kin(k_eV).beta2;
+                std::ostringstream tag;
+                tag.precision(6);
+                tag << std::scientific << species << " E=" << e_mev << "MeV eta=" << eta;
                 for (double u : {0.1, 0.9, 0.99}) {
-                    double const got = tables.View().SampleSingleElasticCosTheta(is_positron, k_eV, u);
+                    double const got = law.SampleCosTheta(u, 0.0);
                     double const want = 1.0 - 2.0 * eta * u / (1.0 + eta - u);
                     std::ostringstream d;
                     d.precision(12);
-                    d << std::scientific << species << " E=" << e_mev << "MeV u=" << u
-                      << " cos=" << got << " screened-Rutherford=" << want;
+                    d << tag.str() << " u=" << u << " cos=" << got
+                      << " screened-Rutherford=" << want;
                     check(std::abs(got - want) <= 1.0e-12 * std::max(1.0, std::abs(want)),
-                          "single elastic follows the screened-Rutherford quantile", d.str());
+                          "elastic proposal follows the screened-Rutherford quantile", d.str());
                 }
-                double const defl = 2.0 * eta * ((1.0 + eta) * std::log1p(1.0 / eta) - 1.0);
+                // McKinley-Feshbach limits: no correction forward; backscatter
+                // suppressed to 1 - beta^2 (helicity); the Z-linear term is odd
+                // in the charge, pi Z alpha beta s (1 - s) = 0.1734 beta / 4 at
+                // s = 1/2.  Above the transition the nuclear-size limit
+                // replaces the backscatter check.
+                double const x_max = k_eV > 1.0e8
+                    ? 3.283e15 / (k_eV * (k_eV + 2.0 * rrea::me_c2_eV)) : 2.0;
+                double const half = 1.0 - 0.25 * beta2
+                    + (is_positron ? -1.0 : 1.0) * 0.1734 * std::sqrt(beta2) * 0.25;
+                double const end = k_eV > 1.0e8 ? 0.0 : 1.0 - beta2;
+                std::ostringstream dm;
+                dm.precision(6);
+                dm << tag.str() << " R(0)=" << law.Ratio(0.0) << " R(s=1/2)=" << law.Ratio(0.5)
+                   << " want " << half << " R(2)=" << law.Ratio(2.0) << " want " << end
+                   << " x_max=" << law.one_minus_cos_max << " Rmax=" << law.RatioMax();
+                bool bounded = true;
+                for (int i = 0; i <= 2000; ++i) {
+                    bounded = bounded && law.Ratio(0.001 * i) <= law.RatioMax() * (1.0 + 1.0e-12);
+                }
+                check(law.Ratio(0.0) == 1.0
+                          && (x_max < 0.5 || std::abs(law.Ratio(0.5) - half) < 1.0e-12)
+                          && std::abs(law.Ratio(2.0) - end) < 1.0e-12
+                          && std::abs(law.one_minus_cos_max / x_max - 1.0) < 1.0e-12
+                          && bounded,
+                      "Mott ratio and nuclear-size limit", dm.str());
+                // A proposal is kept with probability R / R_max.
+                double const u_far = (0.5 * x_max) * (1.0 + eta) / (0.5 * x_max + 2.0 * eta);
+                double const keep = law.Ratio(0.5 * x_max) / law.RatioMax();
+                check(law.SampleCosTheta(u_far, 0.999 * keep) < 1.0
+                          && law.SampleCosTheta(u_far, 1.001 * keep) == 1.0,
+                      "elastic proposal is kept with probability R/Rmax", tag.str());
+                // With R = 1 the quadrature must return the closed first moment.
+                Law bare = law;
+                bare.beta2 = 0.0;
+                bare.z_term = 0.0;
+                bare.proposals_per_n = 1.0;
+                double const closed = rrea::kinetic_tables::screened_rutherford_first_moment(
+                    eta, law.one_minus_cos_max);
+                // The tail quantile inverts the single-collision exceedance.
+                double const x1 = 2000.0 * eta;
+                double worst = 0.0;
+                for (double fraction : {0.9, 0.5, 0.1, 0.01}) {
+                    double const x = law.TailOneMinusCos(x1, fraction);
+                    worst = std::max(worst, std::abs(
+                        law_integral(law, x, false) / law_integral(law, x1, false) / fraction - 1.0));
+                }
+                double const defl = law_integral(law, 0.0, true);
+                std::ostringstream dq;
+                dq.precision(6);
+                dq << tag.str() << " quadrature/closed="
+                   << law_integral(bare, 0.0, true) / closed
+                   << " tail-quantile error=" << worst
+                   << " M1=" << defl << " M1/G1=" << defl
+                        / rrea::kinetic_tables::screened_rutherford_first_moment(eta, 2.0)
+                   << " proposals/n=" << law.proposals_per_n;
+                check(std::abs(law_integral(bare, 0.0, true) / closed - 1.0) < 1.0e-6
+                          && worst < 3.0e-3,
+                      "elastic first moment and tail quantile", dq.str());
                 if (prev_defl > 0.0) {
-                    std::ostringstream dp;
-                    dp.precision(4);
-                    dp << std::scientific << species << " E=" << e_mev
-                       << "MeV eta=" << eta << " mean(1-cos)=" << defl
-                       << " previous=" << prev_defl;
                     check(defl > 0.0 && defl < prev_defl,
-                          "single elastic deflection falls with rising energy", dp.str());
+                          "single elastic deflection falls with rising energy", dq.str());
                 }
                 prev_defl = defl;
             }
@@ -1085,57 +1158,89 @@ int main(int argc, char** argv)
     // splitting a chord into k pieces would multiply the scattering by ~k.
     //
     // Physical requirement, independent of the interpolation used: the mean
-    // deflection must grow with path and match a compound-Poisson chain of
-    // single scatters, <cos> = exp(-n (1 - <cos_single>)).
+    // deflection must grow with path as a compound-Poisson chain of single
+    // collisions does, <cos> = exp(-n M1); a slope that departs from the
+    // chain's makes the scattering depend on the substep length.  The chain
+    // is the law the few-collision branch samples, so this is also the
+    // statement that the two branches of apply_gs_elastic_scatter agree.
     //
-    // Both species are swept: positrons carry their own GS and single-elastic
-    // tables, so an electron-only sweep leaves the identical inversion
-    // unexercised on half the data it runs against in production.
+    // Both species are swept: positrons carry their own GS tables and the
+    // opposite sign of the Mott Z term.
     {
-        int const gs_samples = 20001;
+        // mean(1 - cos) = integral of (1 - cos(u)) du.  The large-angle tail
+        // rises as 1/u down to u ~ 1e-6, where uniform midpoints lose up to
+        // 40% of a cell, so the panel below the first table node (u = 1/256)
+        // is integrated in log u over 12 decades.
+        auto mean_gs_deflection = [&tables](bool is_positron, double k_eV, double n) {
+            double const split = 1.0 / 256.0;
+            double const decades = std::log(1.0e12);
+            int const panels = 20000;
+            int const tail_panels = 2400;
+            double body = 0.0;
+            double tail = 0.0;
+            for (int i = 0; i < panels; ++i) {
+                double const u = split + (1.0 - split) * (i + 0.5) / panels;
+                body += 1.0 - tables.View().SampleGsCosTheta(is_positron, k_eV, n, u);
+            }
+            for (int i = 0; i < tail_panels; ++i) {
+                double const u = split * std::exp(-decades * (i + 0.5) / tail_panels);
+                tail += u * (1.0 - tables.View().SampleGsCosTheta(is_positron, k_eV, n, u));
+            }
+            return (1.0 - split) * body / panels + decades * tail / tail_panels;
+        };
         for (bool is_positron : {false, true}) {
             char const* species = is_positron ? "positron" : "electron";
             for (double k_eV : {1.0e5, 1.0e6, 7.2e6, 1.5e8, 1.0e9, 5.0e9}) {
                 double const e_mev = k_eV * 1.0e-6;
-                double const eta = screening_eta(is_positron, k_eV);
-                double const mu1 =
-                    1.0 - 2.0 * eta * ((1.0 + eta) * std::log1p(1.0 / eta) - 1.0);
+                Law const law = tables.View().ElasticCollision(is_positron, k_eV);
+                double const m1 = law_integral(law, 0.0, true);
                 double prev_n = 0.0;
                 double prev_defl = 0.0;
+                double prev_expect = 0.0;
                 for (double n : {10.0, 40.0, 160.0}) {
-                    double gs = 0.0;
-                    for (int i = 0; i < gs_samples; ++i) {
-                        double const u = (i + 0.5) / gs_samples;
-                        gs += tables.View().SampleGsCosTheta(is_positron, k_eV, n, u);
-                    }
-                    gs /= static_cast<double>(gs_samples);
-                    double const defl = 1.0 - gs;
-                    // Exact Legendre composition law for n independent
-                    // scatters: <cos theta_n> = <cos theta_1>^n.
-                    double const expect = 1.0 - std::pow(mu1, n);
+                    double const defl = mean_gs_deflection(is_positron, k_eV, n);
+                    // Legendre composition of a Poisson number of
+                    // collisions: <cos theta_n> = exp(-n M1).
+                    double const expect = -std::expm1(-n * m1);
                     std::ostringstream d1;
                     d1.precision(4);
+                    // Path the first table node (u = 1/256) implies if one
+                    // collision of the law put a history beyond it.
+                    double const node = 1.0 - tables.View().SampleGsCosTheta(
+                        is_positron, k_eV, n, 1.0 / 256.0);
+                    double const node_n = 1.0 / (256.0 * law_integral(law, node, false));
                     d1 << std::scientific << species << " E=" << e_mev
                        << "MeV n=" << n << " mean(1-cos)=" << defl
                        << " chain=" << expect
-                       << " ratio=" << (expect > 0.0 ? defl / expect : 0.0);
-                    // The exact chain leaves table interpolation as the residual.
-                    check(expect > 0.0 && defl > 0.65 * expect && defl < 1.5 * expect,
+                       << " ratio=" << (expect > 0.0 ? defl / expect : 0.0)
+                       << " node_n/n=" << node_n / n;
+                    // Measured 0.97-1.04 on the GS branch and 1.00-1.07 on
+                    // the WentzelVI branch above 100 MeV.  Against a chain
+                    // without the Mott ratio the GS rows read 0.92-1.03, and
+                    // without the nuclear-size limit the WentzelVI rows read
+                    // 1.17-1.66.  The WentzelVI excess is that model's
+                    // exponential core, which the table reproduces.
+                    check(expect > 0.0 && defl > 0.95 * expect
+                              && defl < (k_eV > 1.0e8 ? 1.08 : 1.05) * expect,
                           "GS mean deflection matches single-scatter chain", d1.str());
                     if (prev_defl > 0.0 && defl > 0.0) {
                         double const slope =
                             std::log(defl / prev_defl) / std::log(n / prev_n);
+                        double const chain_slope =
+                            std::log(expect / prev_expect) / std::log(n / prev_n);
                         std::ostringstream d2;
                         d2.precision(3);
                         d2 << std::fixed << species << " E=" << e_mev
                            << "MeV n=" << prev_n << "->" << n
                            << " dln(1-cos)/dln(n)=" << slope
-                           << " (diffusive=1; path-independent artifact=0)";
-                        check(slope > 0.7 && slope < 1.3,
+                           << " chain=" << chain_slope
+                           << " (path-independent artifact=0)";
+                        check(std::abs(slope - chain_slope) < 0.07,
                               "GS deflection scales with path length", d2.str());
                     }
                     prev_n = n;
                     prev_defl = defl;
+                    prev_expect = expect;
                 }
             }
         }

@@ -64,6 +64,12 @@ inline constexpr amrex::Real kElectronRestEnergyEv=amrex::Real(rrea::me_c2_eV);
 inline constexpr amrex::Real kPairNuclearThresholdEv=2*kElectronRestEnergyEv;
 inline constexpr amrex::Real kPairTripletThresholdEv=4*kElectronRestEnergyEv;
 inline constexpr amrex::Real kTwoPi=amrex::Real(6.283185307179586476925286766559);
+// Air nuclei in elastic scattering.  pi Z alpha at Z = 7.56, the Z^2-weighted
+// mean charge of dry air (N 78.4%, O 21.1%, Ar 0.47% by number); and the
+// nuclear-size limit (pc)^2 (1 - cos theta_max) = (hbar c / 1 fm)^2 <A^-2/3> / 2
+// with the number-weighted <A^-2/3> = 0.1686 (G4WentzelOKandVIxSection).
+inline constexpr amrex::Real kAirMottPiZAlpha=amrex::Real(0.1734);
+inline constexpr amrex::Real kAirNuclearSizePc2Ev2=amrex::Real(3.283e15);
 RREA_HOST_DEVICE inline amrex::Real clamp_unit(amrex::Real value)
 {
     if (!std::isfinite(static_cast<double>(value))) {
@@ -191,10 +197,107 @@ RREA_HOST_DEVICE inline amrex::Real interp_semilogx_strict(
     return y[i] + t * (y[i + 1] - y[i]);
 }
 
+// Screened-Rutherford single scattering in x = 1 - cos(theta): a fraction
+// s(x) = eta (2 - x) / (x + 2 eta) of the collisions deflects by more than x.
+// This is its inverse, the one owner of that quantile.
+RREA_HOST_DEVICE inline amrex::Real screened_rutherford_one_minus_cos(
+    amrex::Real eta, amrex::Real exceeding_fraction)
+{
+    return amrex::Real(2.0) * eta * (amrex::Real(1.0) - exceeding_fraction)
+        / (eta + exceeding_fraction);
+}
+
+// Mean of x over one screened-Rutherford collision restricted to x <= x_max:
+// integral_0^x_max x 2 eta (1 + eta) / (x + 2 eta)^2 dx.  At x_max = 2 it is
+// the first transport coefficient G1 = 2 eta ((1 + eta) ln(1 + 1/eta) - 1).
+RREA_HOST_DEVICE inline amrex::Real screened_rutherford_first_moment(
+    amrex::Real eta, amrex::Real one_minus_cos_max)
+{
+    amrex::Real const w = one_minus_cos_max / (amrex::Real(2.0) * eta);
+    return amrex::Real(2.0) * eta * (amrex::Real(1.0) + eta)
+        * (std::log1p(w) - w / (amrex::Real(1.0) + w));
+}
+
+// One elastic collision of an electron or positron in air.  The tables give a
+// screened-Rutherford collision (mean free path lambda_el, screening eta);
+// spin and the finite nucleus reshape its large angles.  With
+// s = sin(theta/2) = sqrt(x/2) the Mott-to-Rutherford ratio is
+//   R(x) = 1 - beta^2 s^2 + q pi Z alpha beta s (1 - s)
+// (McKinley & Feshbach, Phys. Rev. 74, 1759, 1948; q = +1 electron,
+// -1 positron), and above the Goudsmit-Saunderson/WentzelVI transition
+// nothing scatters beyond the nuclear-size angle x_max (G4WentzelVIModel).
+// A collision is proposed as screened Rutherford and kept with probability
+// R / R_max; a rejected proposal is a null collision.
+struct ElasticCollisionLaw {
+    amrex::Real eta = amrex::Real(0.0);
+    amrex::Real beta2 = amrex::Real(0.0);
+    amrex::Real z_term = amrex::Real(0.0);            // q pi Z alpha beta
+    amrex::Real one_minus_cos_max = amrex::Real(2.0);
+    // Proposals per unit of the tables' path variable n = s / lambda_el.
+    amrex::Real proposals_per_n = amrex::Real(1.0);
+
+    RREA_HOST_DEVICE amrex::Real Ratio(amrex::Real one_minus_cos) const
+    {
+        amrex::Real const s = std::sqrt(amrex::Real(0.5) * one_minus_cos);
+        return one_minus_cos <= one_minus_cos_max
+            ? amrex::Real(1.0) + s * (z_term - (beta2 + z_term) * s)
+            : amrex::Real(0.0);
+    }
+
+    // Largest Ratio over all angles: 1 for positrons, slightly above for
+    // electrons, whose ratio peaks at s = z_term / (2 (beta^2 + z_term)).
+    RREA_HOST_DEVICE amrex::Real RatioMax() const
+    {
+        return z_term > amrex::Real(0.0)
+            ? amrex::Real(1.0) + z_term * z_term / (amrex::Real(4.0) * (beta2 + z_term))
+            : amrex::Real(1.0);
+    }
+
+    // cos(theta) of one proposal, exactly 1 for a null collision.  u_angle is
+    // the fraction of screened-Rutherford collisions deflected by less.
+    RREA_HOST_DEVICE amrex::Real SampleCosTheta(amrex::Real u_angle, amrex::Real u_keep) const
+    {
+        amrex::Real const x =
+            screened_rutherford_one_minus_cos(eta, amrex::Real(1.0) - u_angle);
+        return u_keep * RatioMax() < Ratio(x) ? amrex::Real(1.0) - x : amrex::Real(1.0);
+    }
+
+    // x beyond x1 whose single-collision exceedance is `fraction` of the one
+    // at x1: integral_x^x_max R dx'/x'^2 = fraction * integral_x1^x_max.  In s
+    // that integrand is R / s^3; screening is dropped, the caller's x1 lying
+    // thousands of eta out.  The exceedance falls monotonically, so bisect.
+    RREA_HOST_DEVICE amrex::Real TailOneMinusCos(amrex::Real x1, amrex::Real fraction) const
+    {
+        amrex::Real const s_max = std::sqrt(amrex::Real(0.5) * one_minus_cos_max);
+        amrex::Real const s1 = std::sqrt(amrex::Real(0.5) * x1);
+        if (!(s1 < s_max)) {
+            return x1;
+        }
+        auto beyond = [&](amrex::Real s) {
+            return amrex::Real(0.5) * (amrex::Real(1.0) / (s * s) - amrex::Real(1.0) / (s_max * s_max))
+                + z_term * (amrex::Real(1.0) / s - amrex::Real(1.0) / s_max)
+                - (beta2 + z_term) * std::log(s_max / s);
+        };
+        amrex::Real const target = fraction * beyond(s1);
+        amrex::Real lo = std::log(s1);
+        amrex::Real hi = std::log(s_max);
+        for (int i = 0; i < 50; ++i) {
+            amrex::Real const mid = amrex::Real(0.5) * (lo + hi);
+            (beyond(std::exp(mid)) > target ? lo : hi) = mid;
+        }
+        amrex::Real const s = std::exp(amrex::Real(0.5) * (lo + hi));
+        return amrex::Real(2.0) * s * s;
+    }
+};
+
 // Sample cos(theta) from the 2D GS inverse CDF: bilinear in (log E, log n) of
-// log(one_minus_cos) at fixed u-nodes, then linear in cos(theta) across u.
+// log(one_minus_cos) at fixed u-nodes, then log-log in u between the interior
+// nodes and a single-collision tail below the first (collision_law() is only
+// evaluated there).
+template <typename CollisionLawFn>
 RREA_HOST_DEVICE inline amrex::Real sample_gs_angle_cos(
-    RreaGsAngleTableView const& t, amrex::Real energy_eV, amrex::Real path_n, amrex::Real u)
+    RreaGsAngleTableView const& t, amrex::Real energy_eV, amrex::Real path_n, amrex::Real u,
+    CollisionLawFn&& collision_law)
 {
     int const np = static_cast<int>(t.path_n.size());
     int const nu = static_cast<int>(t.cdf_u.size());
@@ -214,13 +317,12 @@ RREA_HOST_DEVICE inline amrex::Real sample_gs_angle_cos(
                              + (1 - te) * tn * lc + te * tn * ld;
         return amrex::Real(1.0) - std::exp(lx);
     };
+    // u is the fraction of histories deflected by MORE than one_minus_cos.
     // u nodes 0 and nu-1 are hard bounds, not samples: every (E, n) group stores
-    // one_minus_cos = 2.0 at u = 0 and 1e-15 at u = 1.  The interior nodes are
-    // diffusive (mean deflection scales as n^1.05 to n^1.14) and the resolved
-    // tail follows one_minus_cos ~ 1/u, so interpolate log(one_minus_cos)
-    // against log(u) over interior nodes only -- matching the log treatment this
-    // function already uses on the E and n axes -- and continue that power law
-    // below the first interior node.  The 2.0 bound is enforced as a clamp only.
+    // one_minus_cos = 2.0 at u = 0 and 1e-15 at u = 1.  The resolved tail
+    // follows one_minus_cos ~ 1/u, so interpolate log(one_minus_cos) against
+    // log(u) over interior nodes only -- matching the log treatment this
+    // function already uses on the E and n axes.
     auto one_minus_cos_at = [&](int iu) -> amrex::Real {
         return rrea::kinetic::max(amrex::Real(1.0) - cos_at_node(iu),
                         std::numeric_limits<amrex::Real>::min());
@@ -231,14 +333,12 @@ RREA_HOST_DEVICE inline amrex::Real sample_gs_angle_cos(
     if (last <= first) {
         one_minus_cos = one_minus_cos_at(first);
     } else if (u <= t.cdf_u[first]) {
-        // Extreme tail: continue the resolved power law rather than the bound.
-        amrex::Real const d1 = one_minus_cos_at(first);
-        amrex::Real const d2 = one_minus_cos_at(first + 1);
-        amrex::Real const u1 = t.cdf_u[first];
-        amrex::Real const u2 = t.cdf_u[first + 1];
-        amrex::Real const slope = std::log(d2 / d1) / std::log(u2 / u1);
-        amrex::Real const u_eff = rrea::kinetic::max(u, u1 * amrex::Real(1.0e-6));
-        one_minus_cos = d1 * std::exp(slope * std::log(u_eff / u1));
+        // Extreme tail: the few histories beyond the first interior node got
+        // there in one hard collision, so their exceeding fraction keeps the
+        // single-collision shape scaled through that node.
+        one_minus_cos = collision_law().TailOneMinusCos(
+            rrea::kinetic::min(one_minus_cos_at(first), amrex::Real(2.0)),
+            u / t.cdf_u[first]);
     } else if (u >= t.cdf_u[last]) {
         one_minus_cos = one_minus_cos_at(last);
     } else {
@@ -364,21 +464,6 @@ RREA_HOST_DEVICE inline amrex::Real mean_conditional_cdf(
     return y0 > amrex::Real(0.0) && y1 > amrex::Real(0.0)
         ? std::exp(std::log(y0) + t * (std::log(y1) - std::log(y0)))
         : y0 + t * (y1 - y0);
-}
-
-RREA_HOST_DEVICE inline amrex::Real apply_electron_theta_debug_scale(RreaDebugTransportSensitivityOptions const& sensitivity, bool is_positron, amrex::Real cos_theta)
-{
-    if (is_positron) {
-        return cos_theta;
-    }
-    amrex::Real const scale = sensitivity.electron_scattering_theta;
-    if (!sensitivity.enable || scale == amrex::Real(1.0)) {
-        return cos_theta;
-    }
-    double const clamped =
-        rrea::kinetic::min(rrea::kinetic::max(static_cast<double>(cos_theta), -1.0), 1.0);
-    return static_cast<amrex::Real>(
-        std::cos(static_cast<double>(scale) * std::acos(clamped)));
 }
 } // kinetic_tables
 RREA_HOST_DEVICE inline amrex::Real RreaInteractionTableView::Interpolate(amrex::Real energy_eV_query) const
@@ -603,8 +688,8 @@ struct RreaInteractionTablesView {
     RREA_HOST_DEVICE amrex::Real ScreeningEta(bool is_positron, amrex::Real energy_eV) const;
     RREA_HOST_DEVICE amrex::Real SampleGsCosTheta(
     bool is_positron, amrex::Real energy_eV, amrex::Real path_n, amrex::Real cdf_u) const;
-    RREA_HOST_DEVICE amrex::Real SampleSingleElasticCosTheta(
-    bool is_positron, amrex::Real energy_eV, amrex::Real cdf_u) const;
+    RREA_HOST_DEVICE kinetic_tables::ElasticCollisionLaw ElasticCollision(
+    bool is_positron, amrex::Real energy_eV) const;
     RREA_HOST_DEVICE amrex::Real SamplePositronBremsstrahlungPhotonEnergy(
     amrex::Real primary_energy_eV, amrex::Real cdf_u) const;
     RREA_HOST_DEVICE amrex::Real SampleMollerSecondaryEnergy(
@@ -657,6 +742,8 @@ struct RreaInteractionTablesView {
     RREA_HOST_DEVICE amrex::Real SamplePositronBhabhaSecondaryEnergy(
     amrex::Real primary_energy_eV,
     amrex::Real cdf_u) const;
+    RREA_HOST_DEVICE amrex::Real HardKnockOnInverseLengthAbove(
+    bool is_positron, amrex::Real primary_energy_eV, amrex::Real secondary_energy_eV) const;
     RREA_HOST_DEVICE RreaPositronAnnihilationFinalState SamplePositronAnnihilationFinalState(
     amrex::Real positron_kinetic_energy_eV,
     amrex::Real draw_energy,
@@ -771,20 +858,33 @@ RREA_HOST_DEVICE inline amrex::Real RreaInteractionTablesView::SampleGsCosTheta(
     if (path_n >= m_gs_isotropic_above_n) {
         return amrex::Real(2.0) * cdf_u - amrex::Real(1.0);
     }
-    amrex::Real const cos_theta = kinetic_tables::sample_gs_angle_cos(*tab, energy_eV, path_n, cdf_u);
-    return kinetic_tables::apply_electron_theta_debug_scale(m_debug, is_positron, cos_theta);
+    return kinetic_tables::sample_gs_angle_cos(
+        *tab, energy_eV, path_n, cdf_u,
+        [&] { return ElasticCollision(is_positron, energy_eV); });
 }
 
-RREA_HOST_DEVICE inline amrex::Real RreaInteractionTablesView::SampleSingleElasticCosTheta(
-    bool is_positron, amrex::Real energy_eV, amrex::Real cdf_u) const
+RREA_HOST_DEVICE inline kinetic_tables::ElasticCollisionLaw RreaInteractionTablesView::ElasticCollision(
+    bool is_positron, amrex::Real energy_eV) const
 {
     RequireSchema6SamplerEnergy(m_charged_certified_range, energy_eV);
-    // Analytic screened-Rutherford inverse-CDF draw.
-    amrex::Real const eta = ScreeningEta(is_positron, energy_eV);
-    amrex::Real const u = rrea::kinetic::min(rrea::kinetic::max(cdf_u, amrex::Real(0.0)), amrex::Real(1.0) - amrex::Real(1.0e-15));
-    amrex::Real const cos_theta =
-        amrex::Real(1.0) - amrex::Real(2.0) * eta * u / (amrex::Real(1.0) + eta - u);
-    return kinetic_tables::apply_electron_theta_debug_scale(m_debug, is_positron, cos_theta);
+    using namespace kinetic_tables;
+    ElasticCollisionLaw law;
+    amrex::Real const gamma = amrex::Real(1.0) + energy_eV / kElectronRestEnergyEv;
+    law.eta = ScreeningEta(is_positron, energy_eV);
+    law.beta2 = amrex::Real(1.0) - amrex::Real(1.0) / (gamma * gamma);
+    law.z_term = (is_positron ? -kAirMottPiZAlpha : kAirMottPiZAlpha) * std::sqrt(law.beta2);
+    law.proposals_per_n = law.RatioMax();
+    if (energy_eV > m_gs_wentzel_transition_energy_eV) {
+        // (pc)^2 = K (K + 2 m c^2).  Here the tables' lambda_el is the
+        // WentzelVI transport mean free path times the unrestricted G1, so n
+        // undercounts the collisions inside x_max by the ratio of the two
+        // first moments.
+        law.one_minus_cos_max = kAirNuclearSizePc2Ev2
+            / (energy_eV * (energy_eV + amrex::Real(2.0) * kElectronRestEnergyEv));
+        law.proposals_per_n *= screened_rutherford_first_moment(law.eta, amrex::Real(2.0))
+            / screened_rutherford_first_moment(law.eta, law.one_minus_cos_max);
+    }
+    return law;
 }
 
 RREA_HOST_DEVICE inline amrex::Real RreaInteractionTablesView::SamplePositronBremsstrahlungPhotonEnergy(
@@ -1260,6 +1360,35 @@ RREA_HOST_DEVICE inline amrex::Real RreaInteractionTablesView::SamplePositronBha
     RequireSchema6SamplerEnergy(m_charged_certified_range, primary_energy_eV);
     auto const* it = &m_conditional_cdfs[static_cast<std::size_t>(RreaConditionalCdf::PositronBhabha)];
     return kinetic_tables::sample_conditional_cdf(*it, primary_energy_eV, cdf_u, true);
+}
+
+// Knock-on electrons born above T by a primary of energy E', as an inverse
+// length at the tables' reference density:
+//   Sigma(>T; E') = Sigma_hard(E') [1 - F(T | E')],
+// Sigma_hard the hard Moller (electron) or hard Bhabha (positron) rate and F
+// the secondary-energy CDF, read by bisecting the quantile function the
+// engine's Moller and Bhabha samplers draw from, so no second cross section
+// enters.  Zero for a primary without phase space, as in
+// ElectronHardMollerEnergyLoss.
+RREA_HOST_DEVICE inline amrex::Real RreaInteractionTablesView::HardKnockOnInverseLengthAbove(
+    bool is_positron, amrex::Real primary_energy_eV, amrex::Real secondary_energy_eV) const
+{
+    auto const& cdf = m_conditional_cdfs[static_cast<std::size_t>(
+        is_positron ? RreaConditionalCdf::PositronBhabha : RreaConditionalCdf::ElectronMoller)];
+    amrex::Real const inverse_m_stp = Require(
+        is_positron ? RreaTable::PositronHardBhabhaInverseLength
+                    : RreaTable::ElectronHardMollerInverseLength).Interpolate(primary_energy_eV);
+    if (!(inverse_m_stp > amrex::Real(0.0)) || cdf.empty()
+        || primary_energy_eV < cdf.front().primary_energy_eV) {
+        return amrex::Real(0.0);
+    }
+    amrex::Real lo = amrex::Real(0.0), hi = amrex::Real(1.0);  // hi -> F(T | E') from above
+    for (int iter = 0; iter < 60; ++iter) {
+        amrex::Real const mid = amrex::Real(0.5) * (lo + hi);
+        (kinetic_tables::sample_conditional_cdf(cdf, primary_energy_eV, mid, true)
+             < secondary_energy_eV ? lo : hi) = mid;
+    }
+    return inverse_m_stp * (amrex::Real(1.0) - hi);
 }
 
 RREA_HOST_DEVICE inline RreaPositronAnnihilationFinalState RreaInteractionTablesView::SamplePositronAnnihilationFinalState(

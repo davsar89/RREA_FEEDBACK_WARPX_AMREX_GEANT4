@@ -177,12 +177,9 @@ public:
     }
     void ReadMaxwellState(std::string const& checkpoint_dir)
     {
-        if (!rrea::ReadMaxwellState(
-                m_maxwell, checkpoint_dir,
-                m_last_diagnostics.maxwell_charge_continuity_signed_accum_e)) {
-            amrex::Print() << "RREA restart: checkpoint predates the signed "
-                              "continuity accumulator; it restarts at 0 here\n";
-        }
+        rrea::ReadMaxwellState(
+            m_maxwell, checkpoint_dir,
+            m_last_diagnostics.maxwell_charge_continuity_signed_accum_e);
         m_maxwell_boundary_record_ready = false;
     }
     // Empty path disables recording.  An off-axis vector surface integral is

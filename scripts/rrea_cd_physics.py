@@ -10,13 +10,11 @@ CD_INITIAL_SEED_COUNT = 100_000
 CD_ESCALATED_SEED_COUNT = 200_000
 CD_INITIAL_SEED_DESIGN = "coleman_dwyer_100k_unit_weight"
 CD_ESCALATED_SEED_DESIGN = "coleman_dwyer_200k_unit_weight"
-CD_PRIMARY_CI_HALF_WIDTH_FRACTION = 0.03
 
 # Keep the single all-physics early-time field grid and realization cohorts
 # here so the planner and report cannot silently drift.
 CD_ALL_PHYSICS_10US_SCOPE = "early-time-all-physics-cd-comparison-10us"
 CD_ALL_PHYSICS_10US_LABEL = "EARLY_TIME_ALL_PHYSICS_CD_COMPARISON_10US"
-CD_ALL_PHYSICS_10US_REPORT_FORMAT = "rrea_cd_all_physics_10us_report_v1"
 CD_ALL_PHYSICS_10US_STOP_TIME_S = 10.0e-6
 CD_OLIVIA_MPI_RANKS, CD_OLIVIA_CPUS_PER_RANK, CD_GLOBAL_OMP_THREADS = 16, 2, 1
 CD_ALL_PHYSICS_10US_E0_KV_PER_M = (
@@ -80,20 +78,6 @@ def cd_transport_rng_seed(realization_id: int) -> int:
     """The one campaign rule mapping a realization id to its transport seed."""
 
     return 7_000_001 + int(realization_id)
-
-
-def cd_all_physics_result_class(e0_kv_per_m: float, steady_state_eligible: bool) -> str:
-    """Classify a planned field without promoting a transient endpoint result.
-
-    Eligibility is owned by coleman_dwyer_profile_reference (enough avalanche
-    lengths above threshold to equilibrate and fit), never by a field cutoff.
-    """
-
-    if e0_kv_per_m not in CD_ALL_PHYSICS_10US_E0_KV_PER_M:
-        raise ValueError(f"E0={e0_kv_per_m!r} is outside {CD_ALL_PHYSICS_10US_SCOPE}")
-    if not steady_state_eligible:
-        return "SOURCE_CONDITIONED_ENDPOINT_10US"
-    return "STEADY_STATE_ELIGIBLE_ALL_PHYSICS_10US"
 
 
 def cd_diagnostic_seed_design(seed_count: int, reason: str | None) -> str:

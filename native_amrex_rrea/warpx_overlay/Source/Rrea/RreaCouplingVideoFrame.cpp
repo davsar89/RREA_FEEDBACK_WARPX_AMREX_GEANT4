@@ -346,7 +346,9 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     };
 
     auto const& positive_ion_mf = m_advance->Fluid().PositiveIonDensity();
-    for (amrex::MFIter mfi(positive_ion_mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+    // Untiled: the loop body covers validbox(), so a tiled iterator would
+    // rebin every cell once per tile.
+    for (amrex::MFIter mfi(positive_ion_mf); mfi.isValid(); ++mfi) {
         auto const npos_arr = positive_ion_mf.const_array(mfi);
         amrex::LoopOnCpu(mfi.validbox(), [&](int i, int j, int k) noexcept {
             rebin_cell(i, j, npos_arr(i, j, k),
@@ -356,7 +358,7 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
 
     auto const& er_mf = *binding.efield_x;
     auto const& ez_mf = *binding.efield_z;
-    for (amrex::MFIter mfi(ez_mf, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+    for (amrex::MFIter mfi(ez_mf); mfi.isValid(); ++mfi) {
         auto const ez_arr = ez_mf.const_array(mfi);
         auto const er_arr = er_mf.const_array(mfi);
         amrex::LoopOnCpu(mfi.validbox(), [&](int i, int j, int k) noexcept {

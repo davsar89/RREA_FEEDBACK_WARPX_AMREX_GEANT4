@@ -37,7 +37,8 @@ from compute_rrea_radio_waveform import (
     figure_argument_parser,
 )
 from rrea_video_stream import dedup_reduced_rows_by_step
-from rrea_profiled_atmosphere import ALTITUDE_AT_Z0_M, read_csv_rows
+from rrea_profiled_atmosphere import (
+    ALTITUDE_AT_Z0_M, capture_density_profile, read_csv_rows)
 from rrea_run_support import C, K_BOLTZ
 
 # ---------------------------------------------------------------------------
@@ -305,10 +306,7 @@ def optical_series(
     Returns the source, atmosphere, yield, and diagnostic series. The video
     renderer imports this function so optical outputs share one implementation.
     """
-    if profile_csv is None:
-        profile_csv = (Path(__file__).resolve().parent.parent
-                       / "EFIELD_profile" / "rrea_threshold_NRLMSISE00_gulf_284kVpm.csv")
-    profile = load_profile(profile_csv)
+    profile = load_profile(profile_csv or capture_density_profile(capture_dir))
     z0_m = capture_altitude_z0_m(capture_dir, z0_altitude_m)
 
     reduced = load_reduced(capture_dir / "rrea_reduced.csv")
@@ -518,8 +516,8 @@ def main() -> int:
     parser = figure_argument_parser(__doc__.splitlines()[0], smooth_us_default=1.0)
     parser.add_argument("--title", default=None)
     parser.add_argument("--profile-csv", type=Path, default=None,
-                        help="NRLMSISE profile CSV (default: repo EFIELD_profile/"
-                             "rrea_threshold_NRLMSISE00_gulf_284kVpm.csv)")
+                        help="NRLMSISE profile CSV (default: the profile the "
+                             "capture's command.json records)")
     parser.add_argument("--z0-altitude-m", type=float, default=None,
                         help="MSL altitude of z=0 (default: capture metadata JSON)")
     parser.add_argument("--observer-altitude-km-msl", type=float,

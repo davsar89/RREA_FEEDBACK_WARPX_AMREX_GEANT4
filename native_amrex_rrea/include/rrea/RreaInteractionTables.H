@@ -46,11 +46,6 @@ public:
     [[nodiscard]] std::string const& TransportModel() const noexcept { return m_transport_model; }
     [[nodiscard]] amrex::Real GsFewCollisionThreshold() const noexcept { return m_gs_few_collision_threshold; }
 
-    // Native probe API: uses the exact production interpolation implementation
-    // and therefore shares its strict, endpoint-inclusive range contract.
-    [[nodiscard]] amrex::Real ProbeTableValue(
-        std::string const& name, amrex::Real energy_eV) const;
-
     [[nodiscard]] amrex::Real WAirEvPerIonPair() const noexcept
     {
         return static_cast<amrex::Real>(mean_energy_per_ion_pair_air_eV);
@@ -82,7 +77,7 @@ public:
 private:
     void BuildKineticStorage();
     RreaInteractionTableStorage m_kinetic_storage;
-    // Loader/validation/probe path only: it takes a name and may fail.
+    // Loader/validation path only: it takes a name and may fail.
     [[nodiscard]] RreaInteractionTable const& Require(std::string const& name) const;
 
     bool m_loaded = false;

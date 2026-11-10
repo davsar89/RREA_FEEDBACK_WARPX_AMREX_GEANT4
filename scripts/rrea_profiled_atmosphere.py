@@ -186,6 +186,26 @@ def load_field_profile(path: Path = DEFAULT_FIELD_PROFILE) -> Profile:
     )
 
 
+def capture_density_profile(capture_dir: Path) -> Path:
+    """The density profile a capture ran with, for its post-processing.
+
+    command.json records the path on the machine that ran it; a capture moved
+    between machines resolves the same file name beside this checkout's
+    default.  A capture with no recorded command used the default.
+    """
+    command = capture_dir / "command.json"
+    if not command.is_file():
+        return DEFAULT_DENSITY_PROFILE
+    recorded = Path(json.loads(command.read_text(encoding="utf-8"))
+                    ["metadata"]["density_profile"])
+    local = recorded if recorded.is_file() else DEFAULT_DENSITY_PROFILE.parent / recorded.name
+    if not local.is_file():
+        raise SystemExit(
+            f"{capture_dir} ran with density profile {recorded.name}, which is "
+            f"not in {DEFAULT_DENSITY_PROFILE.parent}")
+    return local
+
+
 def load_air_density_profile(path: Path = DEFAULT_DENSITY_PROFILE) -> Profile:
     """Absolute air mass density in kg/m^3 -- the only unambiguous column."""
     return read_profile(
@@ -370,6 +390,10 @@ def audit_ambient_field(
     1.293 kg/m^3), the same scan yields the run's worst initial E/N:
     worst_en_td = max(|E|/E_th,local) * EN_TD_PER_THRESHOLD_RATIO -- the
     quantity the en_table closure certifies (abort above its table max).
+
+    `runaway_radius_m` is the outermost scanned radius where |E| reaches the
+    local threshold at any height (0 when none does): beyond it no seed can
+    run away, so it bounds the cosmic-ray source cylinder.
     """
     has_taper = taper_r_start_m is not None or taper_r_end_m is not None
     if has_taper:
@@ -395,6 +419,7 @@ def audit_ambient_field(
     max_fringe_er = 0.0
     max_fringe_loc = {"r_m": 0.0, "z_m": 0.0, "er_v_per_m": 0.0}
     max_ratio = 0.0
+    runaway_radius = 0.0
     max_ratio_loc: dict = {"r_m": 0.0, "z_m": 0.0}
     max_fringe_ratio = 0.0
     max_fringe_ratio_loc: dict = {"r_m": 0.0, "z_m": 0.0}
@@ -416,6 +441,8 @@ def audit_ambient_field(
                 max_fringe_loc = {"r_m": r, "z_m": z_grid[k], "er_v_per_m": abs_er}
             e_total = math.hypot(er, ez)
             ratio = e_total / threshold_z[k]
+            if ratio >= 1.0:
+                runaway_radius = r
             if ratio > max_ratio:
                 max_ratio = ratio
                 max_ratio_loc = {
@@ -462,6 +489,7 @@ def audit_ambient_field(
         "max_fringe_location": max_fringe_loc,
         "max_e_over_threshold": max_ratio,
         "max_e_over_threshold_location": max_ratio_loc,
+        "runaway_radius_m": runaway_radius,
         "max_fringe_er_over_threshold": max_fringe_ratio,
         "max_fringe_er_over_threshold_location": max_fringe_ratio_loc,
         "worst_en_td": max_ratio * EN_TD_PER_THRESHOLD_RATIO,

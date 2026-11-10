@@ -820,11 +820,15 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
         if (!amrex::UtilCreateDirectory(m_video_diag_output_dir, 0755)) {
             amrex::CreateDirectoryFailed(m_video_diag_output_dir);
         }
+        // Archive before opening: a rename under an open stream would send
+        // the new header and row into the archived file.
+        bool const write_profile_header =
+            ArchiveCsvIfHeaderChanged(profile_path, profile_header, step);
         std::ofstream profile(profile_path, std::ios::app);
         if (!profile) {
             amrex::FileOpenFailed(profile_path);
         }
-        if (ArchiveCsvIfHeaderChanged(profile_path, profile_header, step)) {
+        if (write_profile_header) {
             profile << profile_header << "\n";
         }
         profile << std::setprecision(17)

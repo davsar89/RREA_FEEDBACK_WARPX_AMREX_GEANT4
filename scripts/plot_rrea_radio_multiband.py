@@ -53,6 +53,7 @@ from compute_rrea_radio_waveform import (
     finite_source_fields,
     load_current_profile,
     rc_highpass,
+    record_truncation,
     source_context,
     spectral_energy_density,
 )
@@ -437,6 +438,13 @@ def main() -> None:
         ground_note = "Huygens/Love surface integral"
     spec_f, spec_a = amplitude_spectrum(e_raw, dt_ground)
     _, spec_phi = spectral_energy_density(e_raw, dt_ground)
+    truncation = record_truncation(e_raw)
+    spectrum_warning = ""
+    if truncation > 0.05:
+        spectrum_warning = (
+            f"RECORD ENDS MID-TRANSIENT (|end - start|/peak = {truncation:.2f}): "
+            "these spectra carry a step artifact, not the pulse's spectrum\n")
+        print("WARNING: " + spectrum_warning.strip())
 
     ground = source_context(series, ground_r_m, ground_zenith)
     aircraft = source_context(series, efcm_r_m, efcm_zenith)
@@ -818,7 +826,8 @@ def main() -> None:
     ax.legend(handles[0] + twin_handles[0], handles[1] + twin_handles[1],
               loc="lower left", fontsize=8)
     ax.set_title(
-        "spectra of the ground E_theta: amplitude and plane-wave energy "
+        spectrum_warning
+        + "spectra of the ground E_theta: amplitude and plane-wave energy "
         "estimate; shaded band = the D&C Figs 4/5 model decades (their eq. 32, "
         "free space, as the curves are), scaled 1/R$^2$ to "
         f"{ground_r_m/1e3:.0f} km; {ground_note}",

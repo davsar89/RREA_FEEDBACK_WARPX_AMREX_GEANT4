@@ -30,7 +30,7 @@ def extract(capture: Path, scan_step_us: float) -> dict[str, np.ndarray]:
         field_profile_curves, frame_array_indices, load_frames,
     )
     from rrea_video_stream import dedup_reduced_rows_by_step
-    from rrea_profiled_atmosphere import load_threshold_profile
+    from rrea_profiled_atmosphere import capture_density_profile, load_threshold_profile
 
     frames, rows, meta, _ = load_frames(capture)
     frame_times = np.array([float(row["time_s"]) for row in rows])
@@ -55,7 +55,7 @@ def extract(capture: Path, scan_step_us: float) -> dict[str, np.ndarray]:
     altitude = (meta["altitude_msl_at_z0_m"] + meta["z_min_m"]
                 + (np.arange(meta["nz"]) + .5) * dz)
     run = json.loads((capture / "command.json").read_text())["metadata"]
-    threshold = load_threshold_profile(Path(run["density_profile"]), threshold_stp_kv_per_m=284.)
+    threshold = load_threshold_profile(capture_density_profile(capture), threshold_stp_kv_per_m=284.)
     label = f"E₀ = {run['e0_peak_kv_per_m']:g} kV/m"
     if run["seed_source_model"] == "parma_plus_1mev_pulse":
         label += f"  •  Initial {run['pulse_real_electrons']:g}-electron pulse + continuous PARMA"

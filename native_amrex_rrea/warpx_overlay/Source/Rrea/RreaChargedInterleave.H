@@ -564,10 +564,11 @@ RREA_HOST_DEVICE inline void RreaRunChargedEventInterleave(
 }
 
 // The outer substep loop of one charged macro-step: rebuild-the-chord,
-// half-kick, event interleave, scatter-and-trailing-kick, commit -- in that
-// order, once per substep.  The invariants this skeleton owns: scattering and
-// the trailing half-kick run exactly once per substep and only AFTER every
-// discrete event; a stopped or consumed parent skips them entirely; a refused
+// half-kick, event interleave, trailing kick, commit -- in that order, once
+// per substep.  (Elastic scattering belongs to the continuous legs inside the
+// event interleave, at each leg's frozen energy.)  The invariants this
+// skeleton owns: the trailing half-kick runs exactly once per substep and
+// only AFTER every discrete event; a stopped or consumed parent skips it; a refused
 // endpoint or an exiting chord sets exited_domain stickily and ends the loop;
 // and completed_substeps counts a microchord only once it is fully committed,
 // so elapsed clocks stay (completed + within)/subcycles on every early exit.
@@ -580,7 +581,7 @@ RREA_HOST_DEVICE inline void RreaRunChargedEventInterleave(
 //   run_events(subcycle, begin, end)      the event interleave;
 //   stopped_mid_chord() -> bool           species stop/consumed flags;
 //   finish_substep(subcycle, begin, end) -> bool
-//       scattering + trailing half-kick; true ends the loop;
+//       trailing half-kick; true ends the loop;
 //   advance_position(end) -> bool         commit; false = refused endpoint;
 //   path_exits_domain() -> bool           the committed chord left the domain.
 template <

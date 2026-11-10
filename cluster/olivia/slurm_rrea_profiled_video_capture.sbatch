@@ -42,6 +42,13 @@ case "${OUT}" in
     "$(realpath -m -- "${REMOTE_ROOT}/runs")"/*) PERMANENT_OUT="${OUT}" ;;
 esac
 CAPTURE_OUT="${OUT}/capture"
+# One owner for every submit path: a fresh job (--overwrite-output below) never
+# wipes a recorded capture, finished or still running.
+if [[ -e "${CAPTURE_OUT}/command.json" && " $* " != *" --restart-checkpoint"* ]]; then
+    echo "refusing to overwrite the recorded capture ${CAPTURE_OUT};" \
+         "pass --restart-checkpoint auto to continue it" >&2
+    exit 2
+fi
 mkdir -p "${CAPTURE_OUT}" "${PERMANENT_OUT}" "${REMOTE_ROOT}/logs"
 cd "${REPO_ROOT}"
 

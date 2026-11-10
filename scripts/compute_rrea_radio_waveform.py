@@ -604,13 +604,27 @@ def source_context(
             )
             # Collapsed onto the axis the current loses its broadside phase
             # spread k rms_r sin(theta); the compact source overestimates above.
-            context["radial_corner_hz"] = C_LIGHT / (
-                2.0 * math.pi * context["fluid_rms_r_m"] * math.sin(zenith_rad))
-            context["summary"] += (
-                f"; radial corner c/(2 pi rms_r sin theta) = "
-                f"{context['radial_corner_hz'] / 1e3:.0f} kHz, above which the "
-                "collapsed dipole overestimates the radiation")
+            # At nadir (sin theta = 0) there is no spread, hence no corner.
+            spread_m = context["fluid_rms_r_m"] * abs(math.sin(zenith_rad))
+            if spread_m > 0.0:
+                context["radial_corner_hz"] = C_LIGHT / (2.0 * math.pi * spread_m)
+                context["summary"] += (
+                    f"; radial corner c/(2 pi rms_r sin theta) = "
+                    f"{context['radial_corner_hz'] / 1e3:.0f} kHz, above which "
+                    "the collapsed dipole overestimates the radiation")
     return context
+
+
+def record_truncation(e_field: np.ndarray) -> float:
+    """|E_end - E_start| / peak, the step the periodic extension adds.
+
+    ``amplitude_spectrum`` is the transient's spectrum only when this is
+    small.  A record that stops mid-pulse (a stopped or still-running capture)
+    carries a ~1/f step artifact instead; measured on a run ending at its peak
+    it was 1.3x at 30-300 kHz and 5-30x at 0.3-1 MHz.
+    """
+    peak = float(np.max(np.abs(e_field)))
+    return abs(float(e_field[-1] - e_field[0])) / peak if peak > 0.0 else 0.0
 
 
 def amplitude_spectrum(e_field: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray]:

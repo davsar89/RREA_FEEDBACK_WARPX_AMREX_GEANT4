@@ -20,7 +20,8 @@ from compute_rrea_em_radio import (C, MAGIC, load_observer_series,
                                    off_axis_fields,
                                    on_axis_longitudinal_fields, read_boundary)
 from compute_rrea_radio_waveform import (
-    EPS0, butterworth_filter, rc_highpass, spectral_energy_density)
+    EPS0, butterworth_filter, rc_highpass, record_truncation,
+    spectral_energy_density)
 from plot_rrea_radio_multiband import (
     draw_scattered_overlay,
     ground_theta_field,
@@ -168,6 +169,14 @@ def test_physical_spectral_energy_uses_unwindowed_parseval(count) -> None:
         y = signal - np.mean(signal)
         time_domain = C * 8.8541878128e-12 * np.sum(y * y) * dt
         np.testing.assert_allclose(spectral, time_domain, rtol=1e-12)
+
+
+def test_truncated_record_is_flagged_and_a_contained_pulse_is_not() -> None:
+    t = np.linspace(-5.0, 5.0, 2001)
+    pulse = np.exp(-t * t)
+    assert record_truncation(pulse) < 1e-9
+    # Stopped at its peak: the periodic extension adds a full-height step.
+    assert record_truncation(pulse[:1001]) == pytest.approx(1.0)
 
 
 def test_nominal_instrument_highpass_has_no_dc_gain() -> None:
