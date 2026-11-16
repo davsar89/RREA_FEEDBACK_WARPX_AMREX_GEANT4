@@ -8,8 +8,9 @@
 //
 //   - Moller secondary energy vs the closed-form Moller CDF and mean transfer;
 //   - Bhabha secondary energy vs the full Bhabha DCS CDF;
-//   - brems photon energy endpoints, the 1/k spectral shape of both species,
-//     and mean photon fraction vs an independent Geant4 holdout;
+//   - brems photon energy endpoints and the 1/k spectral shape of both
+//     species (the Geant4 mean-photon-fraction holdout is pinned by
+//     scripts/test_transport_physics.py);
 //   - bounded ModifiedTsai angle moments, support and complete brems events;
 //   - in-flight annihilation final state: energy closure, kinematic support,
 //     and mean photon energy fraction vs the Heitler spectrum.
@@ -20,7 +21,7 @@
 
 #include "rrea/RreaInteractionTables.H"
 #include "rrea/RreaTableContainer.H"
-#include "RreaChargedFinalStates.H"
+#include "RreaEventYields.H"
 
 #include <AMReX.H>
 
@@ -456,35 +457,79 @@ int main(int argc, char** argv)
               "max|u - u_fullDCS| = " + fmt(max_du) + " (tol 0.01)");
     }
 
-    // ---- Knock-on births above T (the PARMA source's own-births kernel) ----
-    // Sigma(>T; K) = Sigma_hard(K) [1 - F(T | K)] against the same two analytic
-    // CDFs, at seven T from the production threshold to the kinematic limit;
-    // below the threshold it is the whole tabulated rate, at the limit zero.
-    for (bool positron : {false, true}) {
-        for (double e_mev : energies_MeV) {
-            double const k_eV = e_mev * 1.0e6;
-            double const t_top_eV = positron ? k_eV : 0.5 * k_eV;
-            auto const ref = bhabha_reference(k_eV);
-            auto above = [&](double t_eV) {
-                return tables.View().HardKnockOnInverseLengthAbove(positron, k_eV, t_eV);
-            };
-            double const whole = tables.View().Require(positron
-                ? rrea::RreaTable::PositronHardBhabhaInverseLength
-                : rrea::RreaTable::ElectronHardMollerInverseLength).Interpolate(k_eV);
-            double worst = 0.0;
-            for (int j = 1; j < 8; ++j) {
-                double const t_eV =
-                    g_hard_secondary_eV * std::pow(t_top_eV / g_hard_secondary_eV, j / 8.0);
-                double const analytic = 1.0
-                    - (positron ? bhabha_cdf(ref, t_eV / k_eV) : moller_cdf(k_eV, t_eV));
-                worst = std::max(worst, std::abs(above(t_eV) / (whole * analytic) - 1.0));
-            }
-            check(worst <= 0.02 && above(0.0) == whole && above(t_top_eV) <= 1.0e-12 * whole,
-                  std::string(positron ? "bhabha" : "moller") + "_births_above_T_"
-                      + fmt(e_mev) + "MeV",
-                  "max |Sigma(>T) / (Sigma_hard [1 - F_analytic]) - 1| = " + fmt(worst)
-                      + " (tol 2%)");
+    // ---- Event yields above T (the cosmic-ray source balance's kernel) ------
+    // RreaEventYieldsAbove for primaries of one energy K, at eight T from 60 keV
+    // to K, against distributions that share none of its code:
+    //   e- -> e-     Sigma_M [1 - F_M(T) + F_M(K-T)] + Sigma_br F_br(K-T)
+    //                (both Moller electrons and the brems survivor count),
+    //   e- -> gamma  Sigma_br [1 - F_br(T)],
+    //   e+ -> e-     Sigma_B [1 - F_B(T)],
+    //   gamma -> gamma  Sigma_C times the Klein-Nishina fraction with E' >= T,
+    // F_M and F_B the analytic CDFs above, F_br read by bisecting the tabulated
+    // quantile function.  Errors are in units of the primary's total rate.
+    for (double e_mev : energies_MeV) {
+        using Species = rrea::warpx::RreaSecondarySpecies;
+        double const k_eV = e_mev * 1.0e6;
+        std::vector<amrex::Real> thresholds;
+        for (int j = 0; j < 8; ++j) {
+            thresholds.push_back(6.0e4 * std::pow(k_eV / 6.0e4, j / 8.0));
         }
+        std::array<std::array<std::vector<amrex::Real>, 3>, 3> above;
+        double total[3];
+        for (int p = 0; p < 3; ++p) {
+            total[p] = rrea::warpx::RreaEventYieldsAbove(
+                tables.View(), static_cast<Species>(p), k_eV, k_eV, thresholds, 20000, above[p]);
+        }
+        auto rate = [&](rrea::RreaTable table) {
+            return static_cast<double>(tables.View().Require(table).Interpolate(k_eV));
+        };
+        double const moller = rate(rrea::RreaTable::ElectronHardMollerInverseLength);
+        double const brems = rate(rrea::RreaTable::ElectronTrackedBremsInverseLength);
+        double const bhabha = rate(rrea::RreaTable::PositronHardBhabhaInverseLength);
+        double const compton = tables.View().PhotonProcessInverseLengths(k_eV, 1.0).compton_per_m;
+        auto const ref = bhabha_reference(k_eV);
+        auto brems_cdf = [&](double photon_eV) {
+            double lo = 0.0, hi = 1.0;
+            for (int iter = 0; iter < 50; ++iter) {
+                double const mid = 0.5 * (lo + hi);
+                (tables.View().SampleBremsstrahlungPhotonEnergy(k_eV, mid) < photon_eV ? lo : hi) = mid;
+            }
+            return hi;
+        };
+        auto klein_nishina = [&](double mu_from) {  // integral of dsigma/dmu over [mu_from, 1]
+            double const alpha = k_eV / rrea::me_c2_eV;
+            int const n = 20000;
+            double sum = 0.0;
+            for (int i = 0; i < n; ++i) {
+                double const mu = mu_from + (1.0 - mu_from) * (i + 0.5) / n;
+                double const eps = 1.0 / (1.0 + alpha * (1.0 - mu));
+                sum += eps * eps * (eps + 1.0 / eps - (1.0 - mu * mu));
+            }
+            return sum * (1.0 - mu_from) / n;
+        };
+        double worst[4] = {};
+        for (std::size_t j = 0; j < thresholds.size(); ++j) {
+            double const t_eV = thresholds[j];
+            double const mu_from = std::max(
+                -1.0, 1.0 - (k_eV / t_eV - 1.0) * rrea::me_c2_eV / k_eV);
+            double const expected[4] = {
+                moller * (1.0 - moller_cdf(k_eV, t_eV) + moller_cdf(k_eV, k_eV - t_eV))
+                    + brems * brems_cdf(k_eV - t_eV),
+                brems * (1.0 - brems_cdf(t_eV)),
+                bhabha * (1.0 - bhabha_cdf(ref, t_eV / k_eV)),
+                compton * klein_nishina(mu_from) / klein_nishina(-1.0)};
+            double const got[4] = {above[0][0][j], above[0][2][j], above[1][0][j], above[2][2][j]};
+            for (int c = 0; c < 4; ++c) {
+                worst[c] = std::max(worst[c],
+                                    std::abs(got[c] - expected[c]) / total[c == 2 ? 1 : c == 3 ? 2 : 0]);
+            }
+        }
+        check(worst[0] <= 0.02 && worst[1] <= 0.02 && worst[2] <= 0.02 && worst[3] <= 0.02
+                  && std::abs(total[0] / (moller + brems) - 1.0) <= 1.0e-9,
+              "event_yields_above_T_" + fmt(e_mev) + "MeV",
+              "max |K - reference| / Sigma: e-->e- " + fmt(worst[0]) + ", e-->gamma "
+                  + fmt(worst[1]) + ", e+->e- " + fmt(worst[2]) + ", gamma->gamma "
+                  + fmt(worst[3]) + " (tol 2%)");
     }
 
     // ---- Brems photon energy ------------------------------------------------
@@ -565,8 +610,10 @@ int main(int argc, char** argv)
             std::ostringstream d;
             d.precision(4);
             d << "E=" << e_mev << "MeV max relative quantile difference = " << max_rel;
-            check(max_rel <= 0.10,
-                  "positron and electron brems spectra share a shape", d.str());
+            // Exactly zero would mean both samplers read one table.
+            check(max_rel > 0.0 && max_rel <= 0.10,
+                  "positron and electron brems spectra share a shape, not a table",
+                  d.str());
         }
     }
 
@@ -921,52 +968,21 @@ int main(int argc, char** argv)
             "inverse of F(mu)=(2+3mu-mu^3)/4 gives (-1,0,+1) at u=(0,0.5,1)");
     }
 
-    // ---- Pair production energy sharing --------------------------------------
+    // ---- Pair production final state -----------------------------------------
     // The split empirical channels have distinct contracts: nuclear keeps the
-    // symmetric-share physics check, while triplet's spectator makes the split
-    // asymmetric so only validity is contractual there.  (Support and closure
-    // are producer-guaranteed and deliberately not restated.)
+    // symmetric-share and charge-symmetry checks, while triplet's spectator
+    // makes the split asymmetric so only validity is contractual there.
+    // (Support and closure are producer-guaranteed and not restated.)
     struct PairCase {
         rrea::RreaPhotonChannel channel;
         char const* label;
-        std::vector<double> energies_MeV;
         bool check_symmetry;
     };
     std::vector<PairCase> const pair_cases{
-        {rrea::RreaPhotonChannel::PairNuclear, "nuclear_",
-         {2.0, 10.0, 100.0}, true},
-        {rrea::RreaPhotonChannel::PairTriplet, "triplet_",
-         {3.0, 10.0, 100.0}, false},
+        {rrea::RreaPhotonChannel::PairNuclear, "nuclear_", true},
+        {rrea::RreaPhotonChannel::PairTriplet, "triplet_", false},
     };
-    for (auto const& pair_case : pair_cases) {
-        for (double e_mev : pair_case.energies_MeV) {
-        double const e_eV = e_mev * 1.0e6;
-        double mean_x = 0.0;
-        long n_valid = 0;
-        int const n = 100001;
-        for (int i = 0; i < n; ++i) {
-            double const u = (i + 0.5) / n;
-            auto const st = tables.View().SamplePairFinalState(
-                e_eV, pair_case.channel, u, 0.5, 0.5);
-            if (!st.valid) { continue; }
-            ++n_valid;
-            double const e_e_tot = st.electron_energy_eV + rrea::me_c2_eV;
-            double const e_p_tot = st.positron_energy_eV + rrea::me_c2_eV;
-            mean_x += e_e_tot / (e_e_tot + e_p_tot);
-        }
-        mean_x /= std::max<long>(n_valid, 1);
-        std::string const tag = std::string(pair_case.label) + fmt(e_mev) + "MeV";
-        check(n_valid == n, "pair_valid_" + tag,
-              fmt(n_valid) + " / " + fmt(n) + " valid final states");
-        if (pair_case.check_symmetry) {
-            check(std::abs(mean_x - 0.5) <= 0.02, "pair_share_symmetry_" + tag,
-                  "sampled <x_e-> = " + fmt(mean_x)
-                      + " (Geant4 pair sharing ~symmetric, tol 0.02)");
-        }
-        }
-    }
 
-    // ---- Pair production angular final state ---------------------------------
     // Pair opening angles decide where the secondary e+/e- are injected
     // relative to E, and therefore whether they run away at all.
     //
@@ -984,6 +1000,7 @@ int main(int argc, char** argv)
             int const n = 20001;
             double worst_norm = 0.0;
             double sum_gtheta_e = 0.0, sum_gtheta_p = 0.0, sum_cos_e = 0.0;
+            double mean_x = 0.0;
             long n_valid = 0;
             std::set<long long> distinct_directions;
             for (int i = 0; i < n; ++i) {
@@ -1006,10 +1023,21 @@ int main(int argc, char** argv)
                 sum_gtheta_e += gamma_e * std::acos(std::min(1.0, std::max(-1.0, st.electron_dir_z)));
                 sum_gtheta_p += gamma_p * std::acos(std::min(1.0, std::max(-1.0, st.positron_dir_z)));
                 sum_cos_e += st.electron_dir_z;
+                double const e_e_tot = st.electron_energy_eV + rrea::me_c2_eV;
+                double const e_p_tot = st.positron_energy_eV + rrea::me_c2_eV;
+                mean_x += e_e_tot / (e_e_tot + e_p_tot);
                 distinct_directions.insert(
                     static_cast<long long>(st.electron_dir_z * 1.0e12));
             }
             std::string const tag = std::string(pair_case.label) + fmt(e_mev) + "MeV";
+            check(n_valid == n, "pair_valid_" + tag,
+                  fmt(n_valid) + " / " + fmt(n) + " valid final states");
+            mean_x /= std::max<long>(n_valid, 1);
+            if (pair_case.check_symmetry) {
+                check(std::abs(mean_x - 0.5) <= 0.02, "pair_share_symmetry_" + tag,
+                      "sampled <x_e-> = " + fmt(mean_x)
+                          + " (Geant4 pair sharing ~symmetric, tol 0.02)");
+            }
             check(worst_norm <= 1.0e-12, "pair_direction_unit_norm_" + tag,
                   "max |‖d‖ - 1| over e-, e+, recoil = " + fmt(worst_norm));
             // A packing or indexing error that pinned the record index would

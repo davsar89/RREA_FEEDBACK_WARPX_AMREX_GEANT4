@@ -113,11 +113,11 @@ bash scripts/build_rrea_cuda.sh
 
 `90` is the intended GH200 build target. Use the actual target architecture for
 another GPU. The build requires a compatible CUDA toolkit/host C++ compiler,
-CMake, Python, zlib and host OpenMP support, as well as the dependencies required
+CMake, zlib and host OpenMP support, as well as the dependencies required
 by the pinned WarpX tree. The script does not install a toolchain, fetch external
 sources or submit scheduler jobs.
 
-The builder prepares the real WarpX overlay, selects CUDA with double precision,
+The builder configures the pinned WarpX checkout with the real overlay, selects CUDA with double precision,
 disables fast math and IPO, and builds the application, native library and tests.
 Kernel-owning translation units are explicitly compiled as CUDA with C++20.
 WarpX keeps AMReX's host OpenMP off in a CUDA build, so `RREA_CUDA_HOST_OMP=ON`
@@ -132,7 +132,7 @@ cases serially, excluding the four-rank fixtures. It fails immediately on a fail
 ## First execution and validation
 
 The native test wrapper supplies the managed-memory arguments. For a manually
-prepared WarpX command, append them yourself.
+written WarpX command, append them yourself.
 
 Use the tested short-capture command in `OLIVIA_GPU.md`, then set the
 scientifically appropriate duration, mesh and seed configuration through the

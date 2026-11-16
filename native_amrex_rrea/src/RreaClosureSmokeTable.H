@@ -1,10 +1,9 @@
 #ifndef RREA_CLOSURE_SMOKE_TABLE_H
 #define RREA_CLOSURE_SMOKE_TABLE_H
 
-// Shared test-only helper: writes a synthetic electron-closure table whose
-// rows satisfy the loader's derivation identities, so the fluid
-// and advance smokes exercise the real Load() path without duplicating the
-// writer.  Header-only, test TUs only; production bundles come from
+// Test-only helper for the fluid smoke: writes a synthetic electron-closure
+// table whose rows satisfy the loader's derivation identities, so the smoke
+// exercises the real Load() path.  Production bundles come from
 // scripts/generate_rrea_fluid_closure_bundle.py.
 
 #include "rrea/RreaConstants.H"

@@ -467,6 +467,7 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query("max_positron_macros", m_max_positron_macros);
     pp.query("population_target_electron_macros", m_population_target_electron_macros);
     pp.query("population_target_positron_macros", m_population_target_positron_macros);
+    pp.query("population_target_photon_macros", m_population_target_photon_macros);
     pp.query("population_control_interval", m_population_control_interval);
     query_real(pp, "population_split_min_weight", m_population_split_min_weight);
     if (m_population_ceiling_policy != "strict_abort_v1"
@@ -475,14 +476,19 @@ void RreaWarpXCoupling::ReadParameters()
             "rrea.population_ceiling_policy must be 'strict_abort_v1' or "
             "'adaptive_resample_v1'");
     }
+    auto const [target_min, target_max] = std::minmax({
+        m_population_target_electron_macros, m_population_target_positron_macros,
+        m_population_target_photon_macros});
+    if (target_min < 0) {
+        amrex::Abort("rrea.population_target_*_macros must be zero (uncontrolled) or positive");
+    }
     if (m_population_ceiling_policy == "adaptive_resample_v1") {
         // adaptive_resample_v1 (band: RreaAdaptiveResampleAction); strict
         // ceilings remain fail-closed backstops above it.
-        if (m_population_target_electron_macros <= 0
-            && m_population_target_positron_macros <= 0) {
+        if (target_max <= 0) {
             amrex::Abort(
                 "rrea.population_ceiling_policy=adaptive_resample_v1 requires "
-                "a positive electron or positron population target");
+                "a positive population target");
         }
         if (m_population_control_interval <= 0) {
             amrex::Abort("rrea.population_control_interval must be positive");
@@ -508,8 +514,9 @@ void RreaWarpXCoupling::ReadParameters()
         require_band_below_ceiling(
             m_population_target_positron_macros, m_max_positron_macros,
             "positrons");
-    } else if (m_population_target_electron_macros > 0
-               || m_population_target_positron_macros > 0) {
+        require_band_below_ceiling(
+            m_population_target_photon_macros, m_max_photon_macros, "photons");
+    } else if (target_max > 0) {
         amrex::Abort(
             "rrea.population_target_*_macros requires "
             "rrea.population_ceiling_policy=adaptive_resample_v1");

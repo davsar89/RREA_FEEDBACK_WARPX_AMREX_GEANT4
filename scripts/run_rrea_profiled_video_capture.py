@@ -886,7 +886,6 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             ),
             "fixed_axial_position": True,
             "source_region": "coleman_dwyer_fixed_z_disk",
-            "direction_model": "coleman_dwyer_positive_z",
         }
     else:
         seed_kwargs = {}
@@ -929,7 +928,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
                 **seed_kwargs,
             )
         if has_parma:
-            # Fresh runs query PARMA and the drag once and store the table;
+            # Fresh runs query PARMA and the engine's rates once and store the table;
             # restarts regenerate the schedule from the stored table alone.
             table = ensure_parma_source_table(
                 parma_table,
@@ -1017,7 +1016,6 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             run_dir=args.output_dir,
             schedule=schedule,
             e0_v_per_m=e0_v_per_m,
-            injected_real_particles=injected,
             stop_time_s=args.stop_time_s,
             max_step=max_step,
             transport_config=transport_config,
@@ -1026,9 +1024,11 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             population_controller_rng_salt=args.population_controller_rng_salt,
             population_split_min_weight=(
                 args.population_split_min_weight
-                if args.population_split_min_weight is not None or parma_audit is None
-                else (parma_audit["physical_particles_per_s_total"] * sampling_interval_s
-                      + parma_audit["bath_injected_real_particles"]) / parma_audit["macro_count"]),
+                if args.population_split_min_weight is not None
+                # Never split below the charged weight the schedule injects.
+                else injected / args.macro_count if parma_audit is None
+                else max(parma_audit["species_macro_weights"][name]
+                         for name in ("electron", "positron"))),
             population_ceilings=population_ceilings,
             rng_seed=args.transport_rng_seed,
         ),
@@ -1275,9 +1275,10 @@ def parse_args() -> argparse.Namespace:
         "--population-target-electron-macros",
         type=nonnegative_int,
         default=None,
-        help="adaptive_resample_v1 electron macro target (unbiased, CIC-charge-"
-             "exact null-space thinning/split band; strict ceilings stay as "
-             "backstops). "
+        help="adaptive_resample_v1 macro target of electrons and positrons "
+             "(unbiased null-space thinning and split); photons are thinned "
+             "at population_target_photon_factor times it; strict ceilings "
+             "stay as backstops. "
              "The default comes from config/rrea_defaults.json through "
              "rrea_run_support.py. 0 disables population control "
              "(strict_abort_v1).",

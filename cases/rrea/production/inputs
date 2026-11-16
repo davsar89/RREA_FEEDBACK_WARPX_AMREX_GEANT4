@@ -33,9 +33,6 @@ rrea.acceleration_field_v_per_m = -400000
 # second source of truth.
 rrea.air_density_model = constant_altitude
 my_constants.rho_air_stp_ratio = 0.25
-my_constants.seed_energy_eV = 1000000
-my_constants.seed_uz = 2.78272533714
-my_constants.seed_macro_particle_weight = 4909.8
 my_constants.final_time_s = 1.67e-06
 my_constants.dt_const = 2.5e-09
 
@@ -74,9 +71,6 @@ rrea_electrons.initialize_self_fields = 0
 rrea_electrons.do_not_deposit = 0
 rrea_electrons.do_resampling = 0
 rrea_electrons.injection_style = none
-rrea_electrons.source_schedule_weight = my_constants.seed_macro_particle_weight
-rrea_electrons.source_schedule_energy_eV = my_constants.seed_energy_eV
-rrea_electrons.source_schedule_uz = my_constants.seed_uz
 
 rrea_photons.species_type = photon
 rrea_photons.injection_style = none

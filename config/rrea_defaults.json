@@ -1,6 +1,7 @@
 {
   "_comment": "Run-defining defaults; scripts/rrea_run_support.py validates them on load.",
   "population_target_electron_macros": 400000,
+  "population_target_photon_factor": 16.0,
   "population_control_interval": 10,
   "population_controller_rng_salt": 0,
   "population_ceiling_factors": {

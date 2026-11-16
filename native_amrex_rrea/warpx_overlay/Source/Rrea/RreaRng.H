@@ -83,12 +83,13 @@ enum class RreaRngChannel : std::uint64_t {
 
     // Dedicated Bhabha azimuth channel, disjoint from the energy draw.
     PositronBhabhaAzimuth = 130,
-    // CIC-conserving adaptive resampling.  Electron and positron reductions
-    // own distinct append-only channels so equal AMReX ids cannot correlate
-    // the two species.  Keyed {seed, stable_group_id, step, reduction_index,
-    // species channel}.
+    // CIC-conserving adaptive resampling.  Each species' reductions own a
+    // distinct append-only channel (Electron + RreaAdaptiveResampleSpecies) so
+    // equal group keys cannot correlate species.  Keyed {seed, stable_group_id,
+    // step, reduction_index, species channel}.
     AdaptiveResampleCicElectron = 131,
     AdaptiveResampleCicPositron = 132,
+    AdaptiveResampleCicPhoton = 133,
 };
 
 class RreaRng {
@@ -101,6 +102,7 @@ public:
 enum class RreaAdaptiveResampleSpecies : std::uint64_t {
     Electron = 0,
     Positron = 1,
+    Photon = 2,
 };
 
 [[nodiscard]] RREA_HOST_DEVICE inline double RreaAdaptiveResampleCicUniform(
@@ -110,16 +112,13 @@ enum class RreaAdaptiveResampleSpecies : std::uint64_t {
     std::uint64_t reduction_index,
     RreaAdaptiveResampleSpecies species) noexcept
 {
-    RreaRngChannel const channel =
-        species == RreaAdaptiveResampleSpecies::Electron
-            ? RreaRngChannel::AdaptiveResampleCicElectron
-            : RreaRngChannel::AdaptiveResampleCicPositron;
     return RreaRng::Uniform01(RreaRngKey{
         rng_seed,
         stable_group_id,
         step,
         reduction_index,
-        static_cast<std::uint64_t>(channel)});
+        static_cast<std::uint64_t>(RreaRngChannel::AdaptiveResampleCicElectron)
+            + static_cast<std::uint64_t>(species)});
 }
 
 // The population controller's action selector, extracted header-inline so
@@ -140,6 +139,17 @@ enum class RreaResampleAction { None, Thin, Split };
         return RreaResampleAction::Split;
     }
     return RreaResampleAction::None;
+}
+
+// When a species above its band is planned for thinning: on control steps, and
+// between them once it is nearer its strict ceiling than its target, so growth
+// inside one interval is thinned before the ceiling aborts the run.  Ceiling:
+// a species its floor holds above that midpoint is planned at every step.
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaThinningPlanDue(
+    long count, long target, long ceiling, bool control_step) noexcept
+{
+    return RreaAdaptiveResampleAction(count, target, 0.0) == RreaResampleAction::Thin
+        && (control_step || (ceiling > 0 && count > target + (ceiling - target) / 2));
 }
 
 // The split/refill rule for one macro: a parent at or above twice the

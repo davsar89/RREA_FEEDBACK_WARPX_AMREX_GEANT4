@@ -17,8 +17,7 @@ struct TestDomain {
 };
 
 inline amrex::Geometry MakeRzGeometry(
-    int nr, int nz, double r_max_m, double z_max_m,
-    bool periodic_z = false)
+    int nr, int nz, double r_max_m, double z_max_m)
 {
     amrex::IntVect const lo(0);
     amrex::IntVect hi(0);
@@ -30,16 +29,14 @@ inline amrex::Geometry MakeRzGeometry(
     real_box.setLo(1, 0.0);
     real_box.setHi(1, z_max_m);
     amrex::Vector<int> periodic(AMREX_SPACEDIM, 0);
-    periodic[1] = periodic_z ? 1 : 0;
     return amrex::Geometry(amrex::Box(lo, hi), &real_box, 0, periodic.data());
 }
 
 // max_box <= 0 keeps the domain as one box.
 inline TestDomain MakeRzDomain(
-    int nr, int nz, double r_max_m, double z_max_m, int max_box = 8,
-    bool periodic_z = false)
+    int nr, int nz, double r_max_m, double z_max_m, int max_box = 8)
 {
-    auto const geom = MakeRzGeometry(nr, nz, r_max_m, z_max_m, periodic_z);
+    auto const geom = MakeRzGeometry(nr, nz, r_max_m, z_max_m);
     amrex::BoxArray ba(geom.Domain());
     if (max_box > 0) {
         ba.maxSize(max_box);

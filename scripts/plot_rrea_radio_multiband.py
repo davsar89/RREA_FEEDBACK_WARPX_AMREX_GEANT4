@@ -29,6 +29,7 @@ import numpy as np
 
 from rrea_cloud_scattering import OBSERVER_ALTITUDE_M_MSL
 from extract_rrea_band_series import band_label, load_band_series
+from render_rrea_profiled_video import shared_source_time_limits_us
 from compute_rrea_em_radio import (
     load_observer_series, resolved_max_hz)
 from compute_rrea_optical_emissions import (
@@ -110,23 +111,6 @@ def mask_unsupported(
     out = np.array(y, dtype=float, copy=True)
     out[(t_s < lo) | (t_s > hi)] = np.nan
     return out
-
-
-def shared_source_time_limits_us(*time_arrays: np.ndarray) -> tuple[float, float]:
-    """Union of finite source-time records for every time-domain panel."""
-    finite = [
-        np.asarray(values, dtype=float)[np.isfinite(values)]
-        for values in time_arrays
-        if values is not None
-    ]
-    finite = [values for values in finite if values.size]
-    if not finite:
-        raise ValueError("shared source-time limits require finite samples")
-    lo = min(float(np.min(values)) for values in finite)
-    hi = max(float(np.max(values)) for values in finite)
-    if not hi > lo:
-        raise ValueError("shared source-time limits require a positive span")
-    return lo, hi
 
 
 def last_supported_index(

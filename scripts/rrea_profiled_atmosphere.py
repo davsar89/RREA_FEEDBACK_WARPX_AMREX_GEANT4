@@ -53,10 +53,8 @@ SCHEMA6_CHARGED_ENERGY_MIN_EV = 1.0e3
 SCHEMA6_CHARGED_ENERGY_MAX_EV = 1.0e10
 # Columns of the seed schedule the engine injects (pulse and PARMA sources).
 SEED_SCHEDULE_FIELDS = (
-    "case_id", "macro_index", "time_s", "x_m", "y_m", "r_m", "z_m",
-    "phi_rad", "source_radius_m", "kinetic_energy_eV", "ux", "uy", "uz",
-    "weight_real_electrons", "represented_real_electrons", "species_id",
-    "generation_id", "source_region", "direction_model",
+    "case_id", "macro_index", "time_s", "x_m", "y_m", "z_m", "kinetic_energy_eV",
+    "ux", "uy", "uz", "weight_real_electrons", "species_id", "source_region",
 )
 
 
@@ -756,16 +754,12 @@ def find_lowest_above_threshold_region(
     )
 
 
-def deterministic_source_point(index: int, macro_count: int, source_radius_m: float) -> tuple[float, float, float, float, float]:
+def deterministic_source_point(index: int, macro_count: int, source_radius_m: float) -> tuple[float, float, float]:
     golden = 0.6180339887498948482
     u = (index + 0.5) / max(macro_count, 1)
     phi = 2.0 * math.pi * ((index * golden) % 1.0)
     rho = source_radius_m * math.sqrt(u)
-    x = rho * math.cos(phi)
-    y = rho * math.sin(phi)
-    r = math.hypot(x, y)
-    z_offset = source_radius_m * (1.0 - u)
-    return x, y, r, z_offset, phi
+    return rho * math.cos(phi), rho * math.sin(phi), source_radius_m * (1.0 - u)
 
 
 SPLITMIX64_STREAM_BASE = 0xD1B54A32D192ED03
@@ -841,12 +835,6 @@ def conditioned_exponential_seed_energies(
     return energies
 
 
-def proper_velocity_from_kinetic_energy(kinetic_energy_eV: float) -> float:
-    """``u/c = gamma*beta = sqrt((gamma - 1)(gamma + 1))`` for an electron."""
-    gamma = 1.0 + kinetic_energy_eV / ELECTRON_REST_ENERGY_EV
-    return math.sqrt((gamma - 1.0) * (gamma + 1.0))
-
-
 def write_seed_schedule(
     path: Path,
     *,
@@ -859,7 +847,6 @@ def write_seed_schedule(
     kinetic_energies_eV: list[float] | None = None,
     fixed_axial_position: bool = False,
     source_region: str = "profiled_bottom_above_threshold_disk",
-    direction_model: str = "field_aligned_positive_z",
 ) -> float:
     """Pulse seeds moving along +z; the driver validates the arguments."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -868,7 +855,7 @@ def write_seed_schedule(
         writer = csv.DictWriter(handle, fieldnames=SEED_SCHEDULE_FIELDS)
         writer.writeheader()
         for index in range(macro_count):
-            x, y, r, z_offset, phi = deterministic_source_point(index, macro_count, source_radius_m)
+            x, y, z_offset = deterministic_source_point(index, macro_count, source_radius_m)
             if fixed_axial_position:
                 z_offset = 0.0
             if seed_time_window_s > 0.0:
@@ -887,20 +874,14 @@ def write_seed_schedule(
                     "time_s": f"{time_s:.17e}",
                     "x_m": f"{x:.17e}",
                     "y_m": f"{y:.17e}",
-                    "r_m": f"{r:.17e}",
                     "z_m": f"{injection_z_m + z_offset:.17e}",
-                    "phi_rad": f"{phi:.17e}",
-                    "source_radius_m": f"{source_radius_m:.17e}",
                     "kinetic_energy_eV": f"{row_energy_eV:.17e}",
                     "ux": "0.0",
                     "uy": "0.0",
-                    "uz": f"{proper_velocity_from_kinetic_energy(row_energy_eV):.17e}",
+                    "uz": "1.0",
                     "weight_real_electrons": f"{weight:.17e}",
-                    "represented_real_electrons": f"{weight:.17e}",
                     "species_id": "1",
-                    "generation_id": "0",
                     "source_region": source_region,
-                    "direction_model": direction_model,
                 }
             )
     return total_weight_real_electrons

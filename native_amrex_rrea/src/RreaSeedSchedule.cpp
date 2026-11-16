@@ -94,13 +94,18 @@ void RreaSeedSchedule::Load(std::string const& path, std::string const& case_id)
         event.species_id = species.empty()
             ? RreaSeedSpeciesElectron
             : parse_number<int>(species, "species_id");
+        // Checked for every schedule: the injection indexes by species.
+        if (event.species_id < RreaSeedSpeciesElectron
+            || event.species_id > RreaSeedSpeciesPhoton) {
+            throw std::runtime_error(
+                "RREA seed species_id must be 1 (electron), 2 (positron) or 3 (photon)");
+        }
         event.time_s = parse_number<amrex::Real>(
             require_cell(row, columns, "time_s"),
             "time_s");
         event.x_m = parse_number<amrex::Real>(require_cell(row, columns, "x_m"), "x_m");
         event.y_m = parse_number<amrex::Real>(require_cell(row, columns, "y_m"), "y_m");
         event.z_m = parse_number<amrex::Real>(require_cell(row, columns, "z_m"), "z_m");
-        event.r_m = parse_number<amrex::Real>(require_cell(row, columns, "r_m"), "r_m");
         event.kinetic_energy_eV = parse_number<amrex::Real>(
             require_cell(row, columns, "kinetic_energy_eV"),
             "kinetic_energy_eV");
@@ -146,12 +151,6 @@ void RreaSeedSchedule::ValidateProduction(
             "RREA seed validation received invalid schema-6 energy/domain bounds");
     }
 
-    constexpr amrex::Real rest_energy_eV = amrex::Real(rrea::me_c2_eV);
-    constexpr amrex::Real c_m_per_s = amrex::Real(rrea::c_m_per_s);
-    // Shared with the injection hook's momentum dispatch -- see the
-    // documentation on the constant in RreaSeedSchedule.H.
-    constexpr amrex::Real direction_hint_max_m_per_s =
-        RreaSeedDirectionHintMaxMPerS;
     std::set<int> macro_indices;
     for (auto const& event : m_events) {
         auto fail = [&](std::string const& detail) {
@@ -166,10 +165,6 @@ void RreaSeedSchedule::ValidateProduction(
         if (!macro_indices.insert(event.macro_index).second) {
             fail("macro_index must be unique within the retained case schedule");
         }
-        if (event.species_id != RreaSeedSpeciesElectron
-            && event.species_id != RreaSeedSpeciesPositron) {
-            fail("species_id must be 1 (electron) or 2 (positron)");
-        }
         if (!finite(event.time_s) || event.time_s < amrex::Real(0.0)) {
             fail("time_s must be finite and nonnegative");
         }
@@ -177,49 +172,23 @@ void RreaSeedSchedule::ValidateProduction(
             || !(event.weight_real_electrons > amrex::Real(0.0))) {
             fail("weight_real_electrons must be finite and positive");
         }
-        if (!finite(event.x_m) || !finite(event.y_m) || !finite(event.r_m)
-            || !finite(event.z_m)) {
+        if (!finite(event.x_m) || !finite(event.y_m) || !finite(event.z_m)) {
             fail("initial position components must be finite");
         }
-        amrex::Real const actual_radius = std::hypot(event.x_m, event.y_m);
-        amrex::Real const radius_tolerance = amrex::Real(128.0)
-            * std::numeric_limits<amrex::Real>::epsilon()
-            * std::max({amrex::Real(1.0), actual_radius, std::abs(event.r_m)});
-        if (std::abs(event.r_m - actual_radius) > radius_tolerance) {
-            fail("r_m is inconsistent with hypot(x_m,y_m)");
-        }
-        if (actual_radius < radial_min_m || !(actual_radius < radial_max_m)
+        amrex::Real const radius = std::hypot(event.x_m, event.y_m);
+        if (radius < radial_min_m || !(radius < radial_max_m)
             || event.z_m < axial_min_m || !(event.z_m < axial_max_m)) {
             fail("initial position is outside the half-open physical RZ domain");
         }
         if (!finite(event.kinetic_energy_eV)
             || event.kinetic_energy_eV < electron_min_energy_eV
             || event.kinetic_energy_eV > electron_max_energy_eV) {
+            // One bound for all species: the photon tables cover this range.
             fail("declared kinetic energy is outside the certified inclusive charged range");
-        }
-        if (!finite(event.ux) || !finite(event.uy) || !finite(event.uz)) {
-            fail("direction/proper-velocity components must be finite");
         }
         amrex::Real const u_norm = std::hypot(std::hypot(event.ux, event.uy), event.uz);
         if (!finite(u_norm) || !(u_norm > amrex::Real(0.0))) {
-            fail("direction/proper-velocity vector must be nonzero and finite");
-        }
-        amrex::Real actual_energy_eV = event.kinetic_energy_eV;
-        if (!(u_norm < direction_hint_max_m_per_s)) {
-            amrex::Real const q = u_norm / c_m_per_s;
-            amrex::Real const gamma = std::hypot(amrex::Real(1.0), q);
-            actual_energy_eV = rest_energy_eV * q * (q / (gamma + amrex::Real(1.0)));
-        }
-        if (!finite(actual_energy_eV)
-            || actual_energy_eV < electron_min_energy_eV
-            || actual_energy_eV > electron_max_energy_eV) {
-            fail("effective electron kinetic energy is outside the certified inclusive range");
-        }
-        amrex::Real const energy_tolerance = amrex::Real(256.0)
-            * std::numeric_limits<amrex::Real>::epsilon()
-            * std::max({amrex::Real(1.0), actual_energy_eV, event.kinetic_energy_eV});
-        if (std::abs(actual_energy_eV - event.kinetic_energy_eV) > energy_tolerance) {
-            fail("proper-velocity kinetic energy disagrees with kinetic_energy_eV");
+            fail("direction must be nonzero and finite");
         }
     }
 }

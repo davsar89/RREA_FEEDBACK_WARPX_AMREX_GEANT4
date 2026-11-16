@@ -283,6 +283,18 @@ void CheckHistoryPins(KineticStep k) {
                 require(g.conservation.parent_energy_before_eV<k.coupling.moller_cutoff,
                         "the face pin must end in a demotable state to test the ordering");
     }
+    // A C&D plane sees the physical energy K0 + qE dz, not the split energy
+    // that carries the whole leading half-kick (24 keV on a 5% impulse
+    // substep here): in near-vacuum an electron leaving z = -2 m at 0.985 MeV
+    // in 10 kV/m crosses z = -1, 0, 1 m at 0.995, 1.005 and 1.015 MeV.
+    k.coupling.density.scalar_ratio=1e-6;
+    auto const cd=RunBoth(k,RreaSecondarySpecies::Electron,250,0,-2,0.985e6,0,0,1);
+    for(auto const* fx:{&cd.live,&cd.newborn}) {
+        auto const& c=fx->cd_electron_plane_crossings;
+        require(c.size()==3 && !c[0].at_least_one_mev && c[1].at_least_one_mev
+                && c[2].at_least_one_mev,
+                "C&D plane crossing must carry the physical energy on the kicked chord");
+    }
 }
 }
 int main(int argc,char** argv) {

@@ -30,17 +30,24 @@ RREA_HOST_DEVICE inline double ElectronFirstPassage(
         : (electron_creation_threshold_eV - begin_eV) / (end_eV - begin_eV);
 }
 
-// Undo the leading Strang half-kick and distribute its full work along the
-// chord: K_phys(f) = K_split(f) + (f-1/2)*W. This avoids counting an
-// intermediate half-kick overshoot when drag keeps the physical K below 1 MeV.
+// Physical energy at a point of a Strang-split chord: undo the leading
+// half-kick and distribute its full work W along the chord,
+// K_phys(f) = K_split(f) + (f-1/2)*W, f the fraction of the chord flown.
+RREA_HOST_DEVICE inline double PhysicalEnergyOnKickedChord(
+    double split_eV, double work_eV, double at, double chord_begin, double chord_end) noexcept
+{
+    return split_eV + ((at-chord_begin)*(1/(chord_end-chord_begin))-0.5)*work_eV;
+}
+
+// First passage on the physical energy, so an intermediate half-kick overshoot
+// is not counted when drag keeps the physical K below 1 MeV.
 RREA_HOST_DEVICE inline double ElectronFirstPassageInDragSegment(
     bool& counted, double split_begin_eV, double drag_eV, double work_eV,
     double begin, double end, double chord_begin, double chord_end) noexcept
 {
-    double const scale = 1 / (chord_end-chord_begin);
     return ElectronFirstPassage(counted,
-        split_begin_eV + ((begin-chord_begin)*scale-0.5)*work_eV,
-        split_begin_eV-drag_eV + ((end-chord_begin)*scale-0.5)*work_eV);
+        PhysicalEnergyOnKickedChord(split_begin_eV, work_eV, begin, chord_begin, chord_end),
+        PhysicalEnergyOnKickedChord(split_begin_eV-drag_eV, work_eV, end, chord_begin, chord_end));
 }
 
 // Cumulative weighted events, not occupancy: n_created = sum(w_first)/dV,

@@ -23,7 +23,7 @@ creates.
 After the checks in `OLIVIA_COMMAND_WORKFLOW_NOTES.md` (Before submitting):
 
 ```text
-python scripts/olivia.py script cluster/olivia/submit_gpu.sh WARPX_SOURCE=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/upstream_git/davsar89-WarpX-8f3ee117692d AMREX_SOURCE=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/upstream_git/davsar89-AMReX-bf15fdce5209 build
+python scripts/olivia.py script cluster/olivia/submit_gpu.sh WARPX_SOURCE=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/upstream_git/davsar89-WarpX-7a92a16ad480 AMREX_SOURCE=/cluster/projects/nn9526k/dsarria/warpx_rrea_smoke/upstream_git/davsar89-AMReX-bf15fdce5209 build
 python scripts/olivia.py status <job-id> --tail 40
 ```
 

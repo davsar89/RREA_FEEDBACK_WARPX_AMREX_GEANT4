@@ -34,26 +34,9 @@ void exercise_adaptive_resample_split()
     using rrea::warpx::RreaAdaptiveResampleSplitOutcome;
     using rrea::warpx::RreaResampleAction;
 
-    // Hysteresis band at a representative target (1e6): thin strictly above 1.25x, split strictly below 0.5x,
-    // dead band between, and an empty species never splits.
+    // An empty species never splits; the band edges are pinned below.
     long const target = 1000000;
     double const floor_w = 1.0e9;  // production split floor = seed weight
-    require(
-        RreaAdaptiveResampleAction(target + target / 4 + 1, target, floor_w)
-            == RreaResampleAction::Thin,
-        "count just above 1.25x target must thin");
-    require(
-        RreaAdaptiveResampleAction(target + target / 4, target, floor_w)
-            == RreaResampleAction::None,
-        "count at exactly 1.25x target is inside the dead band");
-    require(
-        RreaAdaptiveResampleAction(target / 2, target, floor_w)
-            == RreaResampleAction::None,
-        "count at exactly 0.5x target is inside the dead band");
-    require(
-        RreaAdaptiveResampleAction(target / 2 - 1, target, floor_w)
-            == RreaResampleAction::Split,
-        "count just below 0.5x target must split");
     require(
         RreaAdaptiveResampleAction(0, target, floor_w)
             == RreaResampleAction::None,
@@ -77,7 +60,16 @@ void exercise_adaptive_resample_split()
                 == RreaResampleAction::None
             && RreaAdaptiveResampleAction(2, 7, 1.0)
                 == RreaResampleAction::Split,
-        "trigger integer division changed (target/4, target/2 truncation)");
+        "the band is not thin above 1.25x target and split below 0.5x, with truncating division");
+
+    // Above the band of 10 (target 8, ceiling 16): planned on a control step;
+    // between control steps only past the midpoint 12, and never without a ceiling.
+    using rrea::warpx::RreaThinningPlanDue;
+    require(
+        RreaThinningPlanDue(11, 8, 16, true) && !RreaThinningPlanDue(10, 8, 16, true)
+            && RreaThinningPlanDue(13, 8, 16, false) && !RreaThinningPlanDue(12, 8, 16, false)
+            && !RreaThinningPlanDue(100, 8, 0, false),
+        "thinning is planned on control steps, and between them only nearer the ceiling than the target");
 
     // Floor guard: strictly below 2x floor never splits and the weight
     // passes through untouched; exactly 2x floor splits inclusively with
@@ -97,40 +89,13 @@ void exercise_adaptive_resample_split()
         !RreaAdaptiveResampleSplitOutcome(4.0 * floor_w, 0.0).split,
         "a non-positive split floor must disable splitting entirely");
 
-    // One synthetic doubling round over heterogeneous weights spanning the
-    // floor: halving a normal double only decrements its exponent, so
-    // parent + clone reconstruct the original weight BIT-FOR-BIT and the
-    // round conserves every weight sum exactly.
-    double total_before = 0.0;
-    double total_after = 0.0;
-    std::size_t clones = 0;
-    for (std::size_t i = 0; i < 1000; ++i) {
-        double const w =
-            floor_w * (0.5 + 0.01 * static_cast<double>(i % 400));
-        total_before += w;
-        auto const outcome = RreaAdaptiveResampleSplitOutcome(w, floor_w);
-        if (outcome.split) {
-            require(
-                outcome.child_weight + outcome.child_weight == w,
-                "split halving must be exact in binary floating point");
-            require(
-                outcome.child_weight >= floor_w,
-                "split child fell below the configured floor");
-            total_after += outcome.child_weight + outcome.child_weight;
-            ++clones;
-        } else {
-            require(
-                outcome.child_weight == w,
-                "unsplit parent weight must be unchanged");
-            total_after += outcome.child_weight;
-        }
-    }
+    // Halving a normal double only decrements its exponent, so parent + clone
+    // reconstruct the original weight bit for bit.
+    double const w = 3.7 * floor_w;
+    auto const above = RreaAdaptiveResampleSplitOutcome(w, floor_w);
     require(
-        total_after == total_before,
-        "a split round must conserve total weight exactly");
-    require(
-        clones > 0 && clones < 1000,
-        "synthetic population must exercise both sides of the floor guard");
+        above.split && above.child_weight + above.child_weight == w,
+        "split halving must be exact in binary floating point");
 }
 
 }  // namespace

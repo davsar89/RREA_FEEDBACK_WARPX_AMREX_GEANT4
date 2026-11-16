@@ -1,10 +1,8 @@
-"""Lean destructive-filesystem, restart, driver, and OLIVIA safety tests."""
+"""Lean destructive-filesystem, restart and driver safety tests."""
 
 from __future__ import annotations
 
 import csv
-import hashlib
-import importlib.util
 import math
 import os
 import time
@@ -15,13 +13,14 @@ import pytest
 from rrea_profiled_atmosphere import (
     coleman_dwyer_profile_reference,
     conditioned_exponential_seed_energies,
-    launcher_prefix,
     load_density_ratio_profile,
     load_field_profile,
     load_threshold_profile,
     write_seed_schedule,
 )
 from rrea_run_support import (
+    POPULATION_TARGET_PHOTON_FACTOR,
+    population_overrides,
     prepare_fresh_output_directory,
     rotate_checkpoints,
     validate_user_warpx_overrides,
@@ -29,55 +28,12 @@ from rrea_run_support import (
 from run_rrea_profiled_video_capture import (
     build_cd_plane_z_m,
     build_frame_schedule,
-    capture_feature_overrides,
-    parse_args,
     plan_cd_plane_flux_trim,
     require_compatible_schedule,
     resolve_restart_checkpoint,
     resolve_max_step,
     write_capture_schedule,
 )
-
-
-def test_material_accuracy_controls_resolve_and_reach_engine(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "sys.argv",
-        [
-            "capture", "--warpx-exe", "warpx", "--transport-config", "tables",
-            "--e0-peak-kv-per-m", "130", "--material-conduction-target", "0.04",
-            "--material-reaction-target", "0.04", "--material-diffusion-target", "0.4",
-        ],
-    )
-    args = parse_args()
-    overrides = capture_feature_overrides(
-        args, video_dir=Path("video"), frame_schedule=Path("frames.csv"))
-    assert "rrea.material_conduction_target=0.040000000000000001" in overrides
-    assert "rrea.material_diffusion_target=0.40000000000000002" in overrides
-    assert "rrea.material_reaction_target=0.040000000000000001" in overrides
-    assert "warpx.sort_intervals=-1" in overrides
-
-
-@pytest.mark.parametrize("campaign", [False, True])
-def test_mesh_refinement_keeps_physical_domain_and_video_cadence(monkeypatch, campaign):
-    flags = ["--warpx-exe", "warpx", "--e0-peak-kv-per-m", "125"]
-    if campaign:
-        from cluster.olivia.submit_rrea_cd_campaign import (
-            CampaignExecutionInputs, build_cases, case_driver_args)
-        flags = case_driver_args(build_cases("e0-scan", accepted_dt_ns=2.5)[0],
-            CampaignExecutionInputs(Path.cwd(), Path("warpx"), Path("tables")))
-
-    def parsed(*mesh: str):
-        monkeypatch.setattr("sys.argv", ["capture", *flags, *mesh])
-        return parse_args()
-
-    base, refined = parsed(), parsed("--n-cell-r", "128", "--n-cell-z", "512")
-    assert (refined.n_cell_r, refined.n_cell_z) == (128, 512)
-    physical = ("domain_radius_m", "video_r_max_m", "video_z_max_m",
-                "video_frame_interval_s")
-    assert [getattr(refined, k) for k in physical] == [getattr(base, k) for k in physical]
-    assert refined.video_r_max_m == refined.domain_radius_m
 
 
 def _checkpoint(root: Path, step: int, *, complete: bool = True,
@@ -94,24 +50,12 @@ def _checkpoint(root: Path, step: int, *, complete: bool = True,
     return path
 
 
-@pytest.mark.parametrize("field_kv", [0.0, 1.0])
-def test_parma_controls_and_checkpoint_namespaces(monkeypatch, tmp_path, field_kv):
-    outputs = [tmp_path / "first", tmp_path / "second"]
-    for index, output in enumerate(outputs):
-        monkeypatch.setattr("sys.argv", [
-            "capture", "--warpx-exe", "warpx", "--transport-config", "tables",
-            "--seed-source-model", "parma_continuous_column", "--e0-peak-kv-per-m",
-            str(field_kv), "--output-dir", str(output), "--checkpoint-interval", "10"])
-        args = parse_args()
-        assert args.checkpoint_prefix == output / "chk"
-        checkpoint = _checkpoint(output, 10 + index)
-        assert resolve_restart_checkpoint(args.checkpoint_prefix.parent, "auto") == checkpoint
-        assert coleman_dwyer_profile_reference(
-            field=load_field_profile(args.field_profile),
-            density_ratio=load_density_ratio_profile(args.density_profile),
-            threshold_profile=load_threshold_profile(args.density_profile),
-            e0_peak_v_per_m=1000 * field_kv) is None
-    assert resolve_restart_checkpoint(tmp_path, str(checkpoint)) == checkpoint
+def test_restart_auto_resolves_newest_complete_checkpoint(tmp_path: Path) -> None:
+    _checkpoint(tmp_path, 10)
+    newest = _checkpoint(tmp_path, 20)
+    _checkpoint(tmp_path, 30, complete=False)
+    assert resolve_restart_checkpoint(tmp_path, "auto") == newest
+    assert resolve_restart_checkpoint(tmp_path, str(newest)) == newest
 
 
 def test_checkpoint_rotation_keeps_newest_complete_only(tmp_path: Path) -> None:
@@ -120,19 +64,6 @@ def test_checkpoint_rotation_keeps_newest_complete_only(tmp_path: Path) -> None:
     assert rotate_checkpoints(tmp_path / "chk", 2) == 2
     assert sorted(path.name for path in tmp_path.glob("chk*")) == [
         "chk1000000", "chk1001000"]
-
-
-def test_combined_pulse_arguments_and_retired_selector(monkeypatch):
-    argv = ["capture", "--warpx-exe", "warpx", "--e0-peak-kv-per-m", "125",
-            "--seed-source-model", "parma_plus_1mev_pulse", "--macro-count", "17",
-            "--injected-real-electrons", "1e9", "--parma-source-radius-m", "1500"]
-    monkeypatch.setattr("sys.argv", argv)
-    args = parse_args()
-    assert args.macro_count == 17 and args.injected_real_electrons == 1e9
-    assert args.parma_source_radius_m == 1500 and args.seed_time_window_s == 0
-    argv[6] = "production_mono_1mev"
-    with pytest.raises(SystemExit):
-        parse_args()
 
 
 def test_checkpoint_rotation_never_deletes_incomplete_or_live(tmp_path: Path) -> None:
@@ -206,21 +137,6 @@ def test_cd_schedule_is_fixed_z_unit_weight(tmp_path: Path) -> None:
     assert [float(row["kinetic_energy_eV"]) for row in rows] == energies
 
 
-def test_launcher_runs_every_rank_at_the_requested_priority() -> None:
-    """nice goes in front of the launcher, so all ranks inherit one value.
-
-    Renicing afterwards can skew ranks against each other inside a lockstep
-    field solve.
-    """
-    assert launcher_prefix("mpiexec", 12, 1, 19) == [
-        "nice", "-n", "19", "mpiexec", "-n", "12"]
-    assert launcher_prefix("mpiexec", 12, 1) == ["mpiexec", "-n", "12"]
-    assert launcher_prefix("none", 1, 1, 19) == ["nice", "-n", "19"]
-    for bad in (-1, 20):
-        with pytest.raises(SystemExit, match=r"\[0, 19\]"):
-            launcher_prefix("mpiexec", 12, 1, bad)
-
-
 def test_cd_planes_are_regular_between_inset_endpoints() -> None:
     reference = coleman_dwyer_profile_reference(
         field=load_field_profile(), density_ratio=load_density_ratio_profile(),
@@ -261,7 +177,7 @@ def test_restart_trim_keeps_the_checkpointed_blocks(tmp_path: Path) -> None:
         plan_cd_plane_flux_trim(path, checkpoint_write_count=3, plane_count=len(altitudes))
 
 
-def test_frame_schedule_extension_is_append_only(tmp_path: Path) -> None:
+def test_frame_schedule_extension_is_append_only() -> None:
     base, render_map = build_frame_schedule(
         dt_s=2.5e-9, frame_interval_s=1.19e-7, final_time_s=200e-6)
     assert len(render_map["frames"]) == 1681 and base[0]["step"] == 1
@@ -272,10 +188,6 @@ def test_frame_schedule_extension_is_append_only(tmp_path: Path) -> None:
         assert grown[:len(previous)] == previous
         previous = grown
     assert grown[-1]["step"] == round(4201 * 1.19e-7 / 2.5e-9)
-    old, new = tmp_path / "old.csv", tmp_path / "new.csv"
-    write_capture_schedule(old, base)
-    write_capture_schedule(new, grown)
-    assert require_compatible_schedule(new, old, "frame schedule", allow_append=True)
 
 
 def test_restart_changes_only_future_snapshot_spacing(tmp_path: Path) -> None:
@@ -310,29 +222,6 @@ def test_restart_changes_only_future_snapshot_spacing(tmp_path: Path) -> None:
     with pytest.raises(SystemExit):
         build_frame_schedule(dt_s=2.5e-9, frame_interval_s=1e-6, final_time_s=400e-6,
                              retained_rows=retained)
-
-
-def test_olivia_totp_uses_public_rfc_hotp_vector() -> None:
-    path = Path(__file__).with_name("olivia_askpass.py")
-    spec = importlib.util.spec_from_file_location("olivia_askpass_tested", path)
-    assert spec is not None and spec.loader is not None
-    helper = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(helper)
-    assert helper._hotp(b"12345678901234567890", 1, 8, hashlib.sha1) == "94287082"
-
-
-def test_olivia_file_probe_reports_files_and_fails_on_transport(tmp_path, monkeypatch) -> None:
-    import olivia
-
-    (tmp_path / "file name").write_text("")
-    (tmp_path / "dir").mkdir()
-    paths = [str(tmp_path / n) for n in ("file name", "dir", "absent")]
-    # A local shell stands in for ssh: it receives the same quoted command.
-    monkeypatch.setattr(olivia, "ssh_argv", lambda: ["bash", "-c"])
-    assert olivia.remote_files(paths) == {paths[0]}
-    monkeypatch.setattr(olivia, "ssh_argv", lambda: ["false"])
-    with pytest.raises(SystemExit):
-        olivia.remote_files(paths)
 
 
 def test_video_v4_decoder_inverts_the_engine_codec() -> None:
@@ -391,3 +280,14 @@ def test_video_v4_trim_truncates_on_a_frame_boundary(tmp_path: Path) -> None:
 
     with pytest.raises(SystemExit):
         frame_stream_end_bytes(["write_index", "step"], rows, context="t")
+
+
+def test_driver_gives_every_species_a_population_target():
+    """Positrons take the electron target, photons the configured factor times it."""
+    deck = dict(arg.split("=") for arg in population_overrides(
+        population_target=1000.0, control_interval=10, split_min_weight=1.0,
+        strict_ceilings=None))
+    assert deck["rrea.population_target_electron_macros"] == "1000"
+    assert deck["rrea.population_target_positron_macros"] == "1000"
+    assert int(deck["rrea.population_target_photon_macros"]) == round(
+        POPULATION_TARGET_PHOTON_FACTOR * 1000)

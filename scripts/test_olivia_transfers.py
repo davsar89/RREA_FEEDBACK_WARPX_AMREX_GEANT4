@@ -1,9 +1,50 @@
-"""Checkpoint transfers support both the driver and historical cluster layout."""
+"""OLIVIA helpers: checkpoint transfers in the driver and historical cluster
+layouts, the remote file probe and the TOTP generator."""
+import hashlib
+import io
+import tarfile
 from types import SimpleNamespace
 
 import pytest
 
 import olivia
+from olivia_askpass import _hotp
+
+
+def test_olivia_totp_uses_public_rfc_hotp_vector() -> None:
+    assert _hotp(b"12345678901234567890", 1, 8, hashlib.sha1) == "94287082"
+
+
+def test_olivia_file_probe_reports_files_and_fails_on_transport(tmp_path, monkeypatch) -> None:
+    (tmp_path / "file name").write_text("")
+    (tmp_path / "dir").mkdir()
+    paths = [str(tmp_path / n) for n in ("file name", "dir", "absent")]
+    # A local shell stands in for ssh: it receives the same quoted command.
+    monkeypatch.setattr(olivia, "ssh_argv", lambda: ["bash", "-c"])
+    assert olivia.remote_files(paths) == {paths[0]}
+    monkeypatch.setattr(olivia, "ssh_argv", lambda: ["false"])
+    with pytest.raises(SystemExit):
+        olivia.remote_files(paths)
+
+
+def test_sync_removes_files_the_commit_no_longer_tracks(tmp_path, monkeypatch) -> None:
+    def archive(*names: str) -> bytes:
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as tar:
+            for name in names:
+                tar.addfile(tarfile.TarInfo(name))
+        return buffer.getvalue()
+
+    monkeypatch.setattr(olivia, "ssh_argv", lambda: ["bash", "-c"])
+    monkeypatch.setattr(olivia, "BASE", tmp_path.as_posix())
+    repo = tmp_path / "repo_amrex_latest"
+    monkeypatch.setattr(olivia, "head_archive", lambda: ("c1", archive("kept.py", "dir/dropped.py")))
+    olivia.cmd_sync(None)
+    (repo / "untracked.bin").write_text("run product")
+    monkeypatch.setattr(olivia, "head_archive", lambda: ("c2", archive("kept.py")))
+    olivia.cmd_sync(None)
+    assert sorted(p.name for p in repo.rglob("*") if p.is_file() and p.name[0] != ".") \
+        == ["kept.py", "untracked.bin"]
 
 
 @pytest.mark.parametrize("layout", ["", "/capture"])
@@ -64,9 +105,3 @@ def test_push_refuses_to_overwrite_a_newer_remote_continuation(tmp_path, monkeyp
     _local_run(tmp_path, monkeypatch, ["chk000120"], remote_listing=remote)
     with pytest.raises(SystemExit, match="newer"):
         _push(tmp_path)
-
-
-def test_script_forwards_driver_options_verbatim():
-    argv = ["script", "submit_gpu.sh", "CPUS=48", "run", "--dt-s", "2.5e-9"]
-    args = olivia.build_parser().parse_args(argv)
-    assert args.args == ["CPUS=48", "run", "--dt-s", "2.5e-9"]

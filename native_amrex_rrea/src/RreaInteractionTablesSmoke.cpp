@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -83,49 +84,15 @@ int main(int argc, char** argv)
             bad = valid;
             bad[0].values = {1.0, 3.0, 2.0};
             require_rejected(bad, "nonmonotone sampled values");
+            bad = valid;
+            std::swap(bad[0].primary_energy_eV, bad[1].primary_energy_eV);
+            require_rejected(bad, "descending primary energies");
         }
+        // Loading the production bundle runs every loader contract on it,
+        // conditional-CDF structure and exact active-rate coverage included.
+        // Sampler values are pinned by rrea_scattering_sampler_smoke.
         rrea::RreaInteractionTables tables;
         tables.Load(argv[1]);
-        // Production Goudsmit-Saunderson elastic + positron brems load test.
-        double const lam_e = tables.View().ElasticMeanFreePath(false, 1.0e6, 1.0);
-        double const lam_p = tables.View().ElasticMeanFreePath(true, 1.0e6, 1.0);
-        double const eta = tables.View().ScreeningEta(false, 1.0e6);
-        if (!(lam_e > 0.0 && lam_p > 0.0 && eta > 0.0 && eta < 1.0)) {
-            throw std::runtime_error("production GS elastic MFP/eta not sane");
-        }
-        double const c_lo = tables.View().SampleGsCosTheta(false, 1.0e6, 100.0, 0.01);
-        double const c_hi = tables.View().SampleGsCosTheta(false, 1.0e6, 100.0, 0.99);
-        if (!(c_hi >= c_lo && c_hi <= 1.0 && c_lo >= -1.0)) {
-            throw std::runtime_error("production GS angle CDF not monotone in u");
-        }
-        double const c_ss = tables.View().ElasticCollision(false, 1.0e6).SampleCosTheta(0.5, 0.0);
-        if (!(c_ss >= -1.0 && c_ss <= 1.0)) {
-            throw std::runtime_error("production single-scatter cos out of range");
-        }
-        double const pk_lo = tables.View().SamplePositronBremsstrahlungPhotonEnergy(1.0e7, 0.1);
-        double const pk_hi = tables.View().SamplePositronBremsstrahlungPhotonEnergy(1.0e7, 0.9);
-        if (!(pk_hi >= pk_lo && pk_lo > 0.0)) {
-            throw std::runtime_error("production positron brems CDF not increasing");
-        }
-        // Both empirical pair channels must return valid states above their
-        // thresholds.  (The kinetic ledger closure is producer-guaranteed by
-        // a 64-epsilon abort and deliberately not restated here.)
-        {
-            for (double e_gamma : {5.0e6, 2.0e7, 1.0e8}) {
-                for (double u : {0.25, 0.5, 0.9}) {
-                    for (bool triplet : {false, true}) {
-                        auto const channel = triplet
-                            ? rrea::RreaPhotonChannel::PairTriplet
-                            : rrea::RreaPhotonChannel::PairNuclear;
-                        auto const state = tables.View().SamplePairFinalState(
-                            e_gamma, channel, u, 0.3, 0.7);
-                        if (!state.valid) {
-                            throw std::runtime_error("pair final state invalid above threshold");
-                        }
-                    }
-                }
-            }
-        }
         std::cout << "rrea_interaction_tables_smoke passed\n";
     } catch (std::exception const& exc) {
         std::cerr << "rrea_interaction_tables_smoke failed: " << exc.what() << "\n";

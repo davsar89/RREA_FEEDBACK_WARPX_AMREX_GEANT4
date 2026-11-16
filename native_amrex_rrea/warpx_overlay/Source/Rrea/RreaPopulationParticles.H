@@ -12,13 +12,10 @@ struct PopulationLiveRecord {
 };
 struct BuildPopulationLiveRecord {
     PopulationRecordBuilder record;
-    rrea::KineticSpan<std::uint64_t const> pending_removals;
     RREA_HOST_DEVICE bool operator()(RreaLiveParticle const& p,PopulationLiveRecord& out) const noexcept {
-        auto const key=p.StableKey();
-        auto const it=rrea::kinetic::lower_bound(pending_removals.begin(),pending_removals.end(),key);
-        if(it!=pending_removals.end() && *it==key)return false;
         out.particle=record(p.r,p.z,p.ux,p.uy,p.uz,p.theta,p.weight,false,0,p.idcpu);
-        out.idcpu=&p.idcpu;out.weight=&p.weight;out.energy=p.KineticEnergyEv();
+        out.idcpu=&p.idcpu;out.weight=&p.weight;
+        out.energy=record.photon?p.PhotonEnergyEv():p.KineticEnergyEv();
         return true;
     }
 };

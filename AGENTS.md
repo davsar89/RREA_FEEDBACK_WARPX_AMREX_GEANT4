@@ -34,6 +34,10 @@ project rules here, never in a project `CLAUDE.md`. Procedures are indexed by
 
 - Work on the existing `main` or `master`; create no branches/worktrees unless
   requested. Preserve unrelated user changes and act autonomously within scope.
+- The `upstream/` forks pin upstream releases. Their `rrea-pinned-*` branches
+  and tags are the unmodified release and never move; project changes to
+  WarpX go on a separate fork branch on top of the pin. The public GitHub copy
+  of this project is left untouched; GitLab is the remote.
 - Prefer deletion, derivation and consolidation. Changes should be net
   non-increasing in source lines unless scientifically necessary with no simpler
   implementation. Avoid speculative wrappers and defensive scaffolding; prune
@@ -44,9 +48,9 @@ project rules here, never in a project `CLAUDE.md`. Procedures are indexed by
   paths, machines, launchers or rank counts. Git history is the archive. A run
   may record its resolved configuration and commit for interpretation, never
   as acceptance.
-- At most 8 agents total, including the main agent and every nested sub-agent.
-  Sub-agents run on the latest Opus (`model: "opus"`) at `xhigh` reasoning
-  effort, whatever the main session model; never Fable, Sonnet or Haiku.
+- Do the work in the main session; start no sub-agents unless the user asks
+  for one (a quota limit hit while one runs strands its work). If asked: one
+  at a time, latest Opus (`model: "opus"`) at `xhigh` reasoning effort.
 
 ## Products
 

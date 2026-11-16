@@ -598,37 +598,41 @@ def head_archive() -> tuple[str, bytes]:
     return commit, buffer.getvalue()
 
 
-def pinned_submodule(treeish: str, path: str) -> tuple[str, str, str]:
-    """Return the fork URL, protected branch and gitlink commit from one tree."""
+def pinned_submodule(treeish: str, path: str) -> tuple[str, str]:
+    """Return the fork URL and gitlink commit from one tree."""
     modules_text = subprocess.run(
         ["git", "show", f"{treeish}:.gitmodules"],
         capture_output=True, text=True, check=True).stdout
     modules = configparser.ConfigParser()
     modules.read_string(modules_text)
-    section = f'submodule "{path}"'
-    url = modules[section]["url"]
-    branch = modules[section]["branch"]
     fields = subprocess.run(
         ["git", "ls-tree", treeish, "--", path],
         capture_output=True, text=True, check=True).stdout.split()
     if len(fields) < 3 or fields[0] != "160000" or len(fields[2]) != 40:
         raise SystemExit(f"{path} is not a pinned submodule in committed HEAD")
-    return url, branch, fields[2]
+    return modules[f'submodule "{path}"']["url"], fields[2]
 
 
 def cmd_sync(args: argparse.Namespace) -> None:
     """Update the cluster repo copy (repo_amrex_latest) to committed HEAD.
 
     The tracked production tables travel with the source archive; they have no
-    separate transfer step.
+    separate transfer step.  Files of the previous sync that this commit no
+    longer tracks are removed; anything else in the copy is left alone.
     """
     commit, tar = head_archive()
     repo = f"{BASE}/repo_amrex_latest"
     script = f"""set -euo pipefail
+export LC_ALL=C
 tmp=$(mktemp /tmp/rrea_sync_XXXXXX.tar)
 gzip -dc > "$tmp"
 mkdir -p {repo}
-tar -xf "$tmp" -C {repo}
+cd {repo}
+tar -tf "$tmp" | grep -v '/$' | sort > .rrea_sync_manifest.new
+[[ ! -f .rrea_sync_manifest ]] \
+|| comm -23 .rrea_sync_manifest .rrea_sync_manifest.new | xargs -r -d '\\n' rm -f --
+tar -xf "$tmp"
+mv .rrea_sync_manifest.new .rrea_sync_manifest
 rm -f "$tmp"
 """
     text(["bash", "-c", script], stdin=gzip.compress(tar, 6))
@@ -637,15 +641,18 @@ rm -f "$tmp"
 
 def cmd_build(args: argparse.Namespace) -> None:
     commit, tar = head_archive()
-    warpx_url, warpx_branch, warpx_commit = pinned_submodule(commit, WARPX_SUBMODULE)
-    amrex_url, amrex_branch, amrex_commit = pinned_submodule(commit, AMREX_SUBMODULE)
+    warpx_url, warpx_commit = pinned_submodule(commit, WARPX_SUBMODULE)
+    amrex_url, amrex_commit = pinned_submodule(commit, AMREX_SUBMODULE)
     up = f"{BASE}/uploads/{commit}"
     warpx_src = f"{BASE}/upstream_git/davsar89-WarpX-{warpx_commit[:12]}"
     amrex_src = f"{BASE}/upstream_git/davsar89-AMReX-{amrex_commit[:12]}"
-    # The build job checks that both upstream checkouts are clean and pinned.
+    # The pinned commit itself is fetched (a branch tip may have moved past
+    # it); the build job checks that both checkouts are clean and pinned.
+    fetch = ("git -C {0} rev-parse -q --verify HEAD >/dev/null 2>&1 || {{ git init -q {0} "
+             "&& git -C {0} fetch -q --depth 1 {1} {2} && git -C {0} checkout -q FETCH_HEAD; }}")
     script = f"""set -euo pipefail
-[[ -d {warpx_src} ]] || git clone --depth 1 --branch {shlex.quote(warpx_branch)} {shlex.quote(warpx_url)} {warpx_src}
-[[ -d {amrex_src} ]] || git clone --depth 1 --branch {shlex.quote(amrex_branch)} {shlex.quote(amrex_url)} {amrex_src}
+{fetch.format(warpx_src, shlex.quote(warpx_url), warpx_commit)}
+{fetch.format(amrex_src, shlex.quote(amrex_url), amrex_commit)}
 mkdir -p {up}
 gzip -dc > {up}/rrea_source.tar
 cd {BASE}

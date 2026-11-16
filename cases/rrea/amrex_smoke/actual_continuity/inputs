@@ -1,14 +1,14 @@
 # Validation-only actual-WarpX Maxwell material-continuity fixture.
 #
-# The C++ fixture owns its two tiny deterministic lifecycle phases.  This deck
+# The C++ fixture owns its three tiny deterministic lifecycle phases.  This deck
 # is never a physics comparison: it exists to make the production containers,
 # event/fluid state, CIC population controller, charged-boundary closure, and
 # the exact face current handed to Maxwell prove one cellwise identity together.
 
 authors = "RREA actual charge-continuity fixture"
 
-max_step = 2
-stop_time = 2.0e-12
+max_step = 3
+stop_time = 3.0e-12
 warpx.const_dt = 1.0e-12
 warpx.verbose = 1
 
@@ -57,11 +57,12 @@ rrea.debug_disable_checkpoint = 1
 rrea.low_energy_cutoff_eV = 1000.0
 rrea.population_ceiling_policy = adaptive_resample_v1
 rrea.population_target_electron_macros = 6
-rrea.population_target_positron_macros = 0
-rrea.population_control_interval = 1
+rrea.population_target_positron_macros = 10
+rrea.population_target_photon_macros = 8
+rrea.population_control_interval = 2
 rrea.population_split_min_weight = 1.0
-rrea.max_electron_macros = 20
-rrea.max_photon_macros = 20
+rrea.max_electron_macros = 40
+rrea.max_photon_macros = 16
 rrea.max_positron_macros = 20
 rrea.acceleration_z_max_m = 2.0
 rrea.acceleration_field_v_per_m = 0.0

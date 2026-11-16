@@ -5,6 +5,7 @@
 #include "rrea/RreaInteractionTables.H"
 
 #include <AMReX_Array4.H>
+#include <AMReX_BLProfiler.H>
 #include <AMReX_MFIter.H>
 #include <AMReX_GpuAtomic.H>
 #include <AMReX_GpuLaunch.H>
@@ -402,7 +403,7 @@ void RreaAmrexAdvance::EvaluateClosureFields(
         local);
     // Collective gate: every rank reaches this reduction in lockstep (the
     // evaluation points are structural, not data-dependent), so an
-    // above-range or invalid state aborts globally before any commit.
+    // above-range or invalid state aborts globally before its coefficients are used.
     double max_en_td = local.max_en_td;
     amrex::ParallelDescriptor::ReduceRealMax(max_en_td);
     amrex::Long counts[2] = {
@@ -457,6 +458,7 @@ void RreaAmrexAdvance::PrimeMaxwellContinuityReference()
 // face field re-interpolated from checkpointed cell averages, owns the state.
 void RreaAmrexAdvance::CommitMaxwellTotalField()
 {
+    BL_PROFILE("RreaAmrexAdvance::CommitMaxwellTotalField");
     auto const& level = m_level;
     auto& total_r = m_total_er;
     auto& total_z = m_total_ez;
@@ -632,10 +634,9 @@ void RreaAmrexAdvance::AdvanceOneStep(
             amrex::GetArrOfPtrs(m_face_number_flux),
             mobility_table ? m_mu_e_cell.get() : nullptr,
             mobility_table ? m_diffusion_tensor_e_cell.get() : nullptr);
-        amrex::Real max_dt_sigma_over_eps0 = static_cast<amrex::Real>(
+        amrex::Real const max_dt_sigma_over_eps0 = static_cast<amrex::Real>(
             coupling_dt_s
             * face_transport.max_face_conductivity_siemens_per_m / eps0);
-        amrex::ParallelDescriptor::ReduceRealMax(max_dt_sigma_over_eps0);
         m_last_diagnostics.maxwell_max_dt_sigma_face_over_eps0 = std::max(
             m_last_diagnostics.maxwell_max_dt_sigma_face_over_eps0,
             static_cast<double>(max_dt_sigma_over_eps0));
@@ -679,20 +680,23 @@ void RreaAmrexAdvance::AdvanceOneStep(
         // Leapfrog B -> absorber -> E.  Joule work and the discrete boundary
         // term are bilinear in E, so their mean over E^m and E^{m+1} at the
         // fixed half-step B is the exact work of this Ampere update.
-        MaxwellAdvanceB(m_maxwell, coupling_dt_s, true);
-        double const poynting_before =
-            MaxwellBoundaryPoyntingPower(m_maxwell, &m_ambient);
-        double const joule_before = MaxwellJoulePower(
-            m_maxwell, &m_ambient, m_jr_total, m_jz_total,
-            &m_last_diagnostics.maxwell_jz_moment_a_m);
-        MaxwellAdvanceE(m_maxwell, coupling_dt_s, &m_jr_total, &m_jz_total);
-        m_last_diagnostics.maxwell_joule_work_j += 0.5 * coupling_dt_s
-            * (joule_before
-               + MaxwellJoulePower(
-                   m_maxwell, &m_ambient, m_jr_total, m_jz_total));
-        m_last_diagnostics.maxwell_poynting_out_j += 0.5 * coupling_dt_s
-            * (poynting_before
-               + MaxwellBoundaryPoyntingPower(m_maxwell, &m_ambient));
+        {
+            BL_PROFILE("RreaAmrexAdvance::MaxwellAdvance");
+            MaxwellAdvanceB(m_maxwell, coupling_dt_s, true);
+            double const poynting_before =
+                MaxwellBoundaryPoyntingPower(m_maxwell, &m_ambient);
+            double const joule_before = MaxwellJoulePower(
+                m_maxwell, &m_ambient, m_jr_total, m_jz_total,
+                &m_last_diagnostics.maxwell_jz_moment_a_m);
+            MaxwellAdvanceE(m_maxwell, coupling_dt_s, &m_jr_total, &m_jz_total);
+            m_last_diagnostics.maxwell_joule_work_j += 0.5 * coupling_dt_s
+                * (joule_before
+                   + MaxwellJoulePower(
+                       m_maxwell, &m_ambient, m_jr_total, m_jz_total));
+            m_last_diagnostics.maxwell_poynting_out_j += 0.5 * coupling_dt_s
+                * (poynting_before
+                   + MaxwellBoundaryPoyntingPower(m_maxwell, &m_ambient));
+        }
         CommitMaxwellTotalField();
         // ONE closure evaluation per substep, on the field just committed:
         // the mobility it builds is exactly what the next substep's transport
@@ -769,8 +773,11 @@ void RreaAmrexAdvance::AssembleTotalFaceCurrent()
     GpuAdd(GpuModule::Fluid, buffer + er_faces, kinetic_z, buffer + er_faces, ez_faces);
     // Retains the replicated MPI layout. On one rank this is a no-op; a
     // distributed Maxwell layout is a separate multi-GPU scalability task.
-    amrex::ParallelDescriptor::ReduceRealSum(
-        buffer, static_cast<int>(m_current_buffer.size()));
+    {
+        BL_PROFILE("RreaAmrexAdvance::CurrentAllreduce");
+        amrex::ParallelDescriptor::ReduceRealSum(
+            buffer, static_cast<int>(m_current_buffer.size()));
+    }
     m_jr_total.resize(er_faces);
     m_jz_total.resize(ez_faces);
     m_jz_fluid.resize(ez_faces);

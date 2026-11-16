@@ -29,7 +29,6 @@ module --force purge >/dev/null 2>&1 || true
 module load NRIS/CPU
 module load foss/2025a
 module load Python/3.13.1-GCCcore-14.2.0
-PYTHON_BIN="${PYTHON_BIN:-$(command -v python3)}"
 
 : "${SLURM_JOB_ID:?This launcher must run through Slurm}"
 : "${RREA_SOURCE_ARCHIVE:?Set RREA_SOURCE_ARCHIVE to the project source archive}"
@@ -46,7 +45,8 @@ mkdir -p "${RREA_INSTALL_PARENT}"
 RREA_INSTALL_PARENT="$(realpath -e "${RREA_INSTALL_PARENT}")"
 SOURCE_COMMIT="$(tar -xOf "${RREA_SOURCE_ARCHIVE}" CODEX_SOURCE_COMMIT)"
 
-# Build only the project-pinned, clean upstream checkouts.
+# Build the project-pinned, clean upstream checkouts in place. The WarpX pin
+# carries the RREA hooks and compiles the overlay from the source archive.
 [[ "$(git -C "${WARPX_SRC}" rev-parse HEAD)" == "${EXPECTED_WARPX_COMMIT}" ]] \
     || die "WARPX_SRC is not the project-pinned WarpX commit"
 [[ "$(git -C "${AMREX_SRC}" rev-parse HEAD)" == "${EXPECTED_AMREX_COMMIT}" ]] \
@@ -73,22 +73,11 @@ PARALLEL="${SLURM_CPUS_PER_TASK:-16}"
 OPT_FLAGS="${RREA_BUILD_OPT_FLAGS:--O3 -g -DNDEBUG -march=native}"
 CMAKE_GENERATOR="${RREA_CMAKE_GENERATOR:-Unix Makefiles}"
 
-PREPARED_SOURCE_ROOT="${PREFIX_ROOT}/prepared_sources"
-RREA_WARPX_SRC="${PREPARED_SOURCE_ROOT}/WarpX-26.06"
-PREPARED_AMREX_SRC="${PREPARED_SOURCE_ROOT}/AMReX-26.06"
 WARPX_PREFIX="${PREFIX_ROOT}/warpx-26.06-rz-mpi"
-mkdir -p "${PREPARED_SOURCE_ROOT}"
-
-"${PYTHON_BIN}" "${REPO_ROOT}/scripts/prepare_rrea_warpx_source.py" \
-    --warpx-source "${WARPX_SRC}" \
-    --output-dir "${RREA_WARPX_SRC}" \
-    --overlay-dir "${REPO_ROOT}/native_amrex_rrea" \
-    --force
-rsync -a --delete --exclude='.git/' "${AMREX_SRC}/" "${PREPARED_AMREX_SRC}/"
 
 echo "Job ${SLURM_JOB_ID} on $(hostname); SOURCE_COMMIT=${SOURCE_COMMIT}"
 module -t list 2>&1 || true
-cmake -S "${RREA_WARPX_SRC}" -B "${BUILD_ROOT}/warpx" \
+cmake -S "${WARPX_SRC}" -B "${BUILD_ROOT}/warpx" \
         -G "${CMAKE_GENERATOR}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="${WARPX_PREFIX}" \
@@ -115,7 +104,7 @@ cmake -S "${RREA_WARPX_SRC}" -B "${BUILD_ROOT}/warpx" \
         -DWarpX_LIB=ON \
         -DBUILD_TESTING=OFF \
         -DWarpX_amrex_internal=ON \
-        -DWarpX_amrex_src="${PREPARED_AMREX_SRC}" \
+        -DWarpX_amrex_src="${AMREX_SRC}" \
         -DRREA_AMREX_OVERLAY="${REPO_ROOT}/native_amrex_rrea" \
         -DRREA_AMREX_BUILD_TESTS=ON \
         -DRREA_AMREX_ENABLE_IPO=ON
@@ -134,6 +123,5 @@ export OMP_NUM_THREADS="${SMOKE_OMP_THREADS:-2}"
 ctest --test-dir "${BUILD_ROOT}/warpx" --output-on-failure --no-tests=error -j1
 
 echo "SOURCE_COMMIT=${SOURCE_COMMIT}"
-echo "PREPARED_SOURCE_ROOT=${PREPARED_SOURCE_ROOT}"
 echo "WARPX_EXE=${WARPX_EXE}"
 echo "PREFIX_ROOT=${PREFIX_ROOT}"

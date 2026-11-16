@@ -119,8 +119,8 @@ def cd_seed_design(seed_count: int, escalation_reason: str | None) -> str:
 def cd_population_ceilings(seed_count: int, multiplication_276: float) -> dict[str, int]:
     """Return the campaign memory backstops from the conservative 276 curve.
 
-    A strict-ceiling abort is itself a result: the electron count exceeded
-    five times the 276 reference, a high deviation beyond the recordable range.
+    A strict-ceiling abort is itself a result: a species' projected count reached
+    its ceiling (electrons: five times the 276 reference), beyond the recordable range.
     """
     if seed_count <= 0:
         raise ValueError("seed_count must be positive")

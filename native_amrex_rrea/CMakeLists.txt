@@ -115,8 +115,12 @@ target_compile_definitions(rrea_amrex_field_solver
 option(RREA_AMREX_BUILD_TESTS "Build lightweight RREA AMReX smoke tests" OFF)
 
 # The table probe serves the PARMA seed source (scripts/rrea_parma_source.py)
-# the engine's drag, knock-on and annihilation rates.
+# the engine's drag, discrete rates and event yields.
 add_executable(rrea_interaction_table_probe src/RreaInteractionTableProbe.cpp)
+target_include_directories(rrea_interaction_table_probe
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/warpx_overlay/Source/Rrea
+)
 target_link_libraries(rrea_interaction_table_probe
     PRIVATE
         rrea_amrex_field_solver
@@ -127,9 +131,9 @@ rrea_configure_gpu_target(rrea_interaction_table_probe)
 install(TARGETS rrea_interaction_table_probe RUNTIME DESTINATION bin)
 
 if(RREA_AMREX_BUILD_TESTS)
-    # Register equation- and component-level native smokes.  The prepared
-    # WarpX top level enables CTest and separately registers a real
-    # production-executable continuity test.
+    # Register equation- and component-level native smokes.  The WarpX fork's
+    # hook enables CTest; warpx_overlay/Source/Rrea registers the
+    # production-executable fixtures.
     enable_testing()
 
     set(RREA_SMOKE_CONFIG

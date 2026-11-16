@@ -59,7 +59,6 @@ void TransportStep::DrainAndCommitSecondaries()
             std::vector<amrex::Real> x, y, z, ux, uy, uz, weight, energy, counted;
         };
         std::array<Columns, 3> spawned;
-        std::array<amrex::Long, 3> local_removals{0, 0, 0};
         std::array<std::vector<std::uint64_t>, 3> removed_parent_keys;
         auto species_index = [](RreaSecondarySpecies species) -> std::size_t {
             switch (species) {
@@ -198,11 +197,8 @@ void TransportStep::DrainAndCommitSecondaries()
                 if (group.parent_key == 0) {
                     amrex::Abort("RREA secondary transaction removes a parent without a key");
                 }
-                auto const index = species_index(group.parent_species);
-                removed_parent_keys[index].push_back(group.parent_key);
-                if (group.parent_still_valid_at_preflight) {
-                    ++local_removals[index];
-                }
+                removed_parent_keys[species_index(group.parent_species)]
+                    .push_back(group.parent_key);
             }
         }
         // One sort per species instead of a linear scan per removing group.
@@ -231,9 +227,7 @@ void TransportStep::DrainAndCommitSecondaries()
                 "the complete interaction transaction is rejected before commit");
         }
         coupling.PreflightAndApplySecondaryPopulationControl(
-            warpx, final_survivors, removed_parent_keys, local_removals,
-            "RreaParticleInteraction::Apply",
-            step);
+            warpx, final_survivors, "RreaParticleInteraction::Apply", step);
         for (auto const& survivor : final_survivors) {
             append_surviving_particle(survivor);
         }

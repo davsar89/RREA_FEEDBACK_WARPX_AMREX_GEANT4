@@ -1,7 +1,7 @@
 [submodule "upstream/WarpX-26.06"]
 	path = upstream/WarpX-26.06
 	url = https://github.com/davsar89/warpx.git
-	branch = rrea-pinned-26.06
+	branch = rrea-hooks-26.06
 [submodule "upstream/AMReX-26.06"]
 	path = upstream/AMReX-26.06
 	url = https://github.com/davsar89/amrex.git

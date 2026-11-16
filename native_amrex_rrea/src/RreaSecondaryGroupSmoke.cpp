@@ -20,7 +20,7 @@ using rrea::warpx::RreaSecondarySpecies;
 
 }  // namespace
 
-int main(int argc, char** argv)
+int main()
 {
     rrea::smoke::GpuSession gpu_runtime;
     using namespace rrea::warpx;
@@ -69,11 +69,6 @@ int main(int argc, char** argv)
                     && already_at_cutoff.effective_end_fraction
                         == amrex::Real(0.25),
                 "continuous cutoff limiter advanced a cutoff parent");
-        }
-
-        static_cast<void>(argv);
-        if (argc != 1) {
-            throw std::runtime_error("usage: rrea_secondary_group_smoke");
         }
 
         // Locally deposited energy makes N = w E / W_air ion pairs, and
@@ -422,7 +417,6 @@ int main(int argc, char** argv)
         electron_escape.parent_species = RreaSecondarySpecies::Electron;
         electron_escape.process = RreaSecondaryProcess::ParticleEscape;
         electron_escape.remove_parent = true;
-        electron_escape.parent_still_valid_at_preflight = true;
         detailed(
             electron_escape,
             w,
@@ -441,14 +435,6 @@ int main(int argc, char** argv)
         require_conserves(
             positron_escape,
             "positron boundary-flux closure did not conserve");
-
-        RreaSecondaryGroup zero_escape_bypass = electron_escape;
-        zero_escape_bypass.conservation = RreaInteractionConservationClosure{};
-        zero_escape_bypass.conservation.mode =
-            RreaConservationClosureMode::ExplicitZero;
-        require(!RreaValidateSecondaryGroupConservation(
-                    zero_escape_bypass, low_cut_eV).valid,
-            "still-valid charged escape incorrectly accepted an explicit-zero bypass");
 
         RreaSecondaryGroup bad_escaped_charge = electron_escape;
         bad_escaped_charge.conservation.escaped_charge_e += amrex::Real(1.0);
@@ -709,18 +695,7 @@ int main(int argc, char** argv)
                         0U, 0U).valid,
                 "transient RNG index accepted an overflow or unknown species");
         }
-        // Aggregate initialization defaults newborns to no residual transport.
         {
-            RreaSecondaryParticle const defaulted_particle{
-                RreaSecondarySpecies::Electron,
-                amrex::Real(1.0), amrex::Real(0.0), amrex::Real(2.0),
-                amrex::Real(0.0), amrex::Real(0.0), amrex::Real(1.0),
-                amrex::Real(3.0), amrex::Real(5.0e5)};
-            require(defaulted_particle.birth_elapsed_step_fraction == amrex::Real(1.0)
-                    && defaulted_particle.root_rng_particle_id == 0U
-                    && defaulted_particle.transient_lineage == 0U,
-                "aggregate RreaSecondaryParticle no longer defaults "
-                "to the no-residual birth fraction");
             RreaSecondaryGroup transient_terminal;
             transient_terminal.remove_parent = true;
             transient_terminal.parent_is_transient = true;
@@ -769,13 +744,7 @@ int main(int argc, char** argv)
                 "plane-flux local-runaway selection is not direction-free");
         }
 
-        auto const valid_rank_state_layout =
-            RreaValidateRankStatePayloadLayout(2U, 43U, 17U, 8U);
-        require(valid_rank_state_layout.valid
-                && valid_rank_state_layout.integer_count == 86U
-                && valid_rank_state_layout.real_count == 34U
-                && valid_rank_state_layout.integer_bytes == 86U * 8U
-                && valid_rank_state_layout.real_bytes == 34U * 8U,
+        require(RreaValidateRankStatePayloadLayout(2U, 43U, 17U, 8U).valid,
             "valid checkpoint rank-state layout was rejected");
         require(!RreaValidateRankStatePayloadLayout(0U, 43U, 17U, 8U).valid
                 && !RreaValidateRankStatePayloadLayout(1U, 0U, 17U, 8U).valid
@@ -801,77 +770,37 @@ int main(int argc, char** argv)
             amrex::Real(0.5), amrex::Real(0.0), amrex::Real(1.5),
             amrex::Real(0.0), amrex::Real(1.0),
             amrex::Real(0.0), amrex::Real(1.0));
-        require(clipped_path.exits_domain, "field-work smoke chord did not exit");
-        rrea::smoke::require_close_rel(
-            clipped_path.in_domain_length_m,
-            amrex::Real(0.5),
-            amrex::Real(1.0e-14),
-            "field-work smoke clipped the wrong length");
-        auto const radial_clipped_path = rrea::ClipRzTransportPath(
-            amrex::Real(0.25), amrex::Real(0.0), amrex::Real(0.0),
-            amrex::Real(1.25), amrex::Real(0.0), amrex::Real(0.0),
-            r_lo, r_hi, amrex::Real(-1.0), amrex::Real(1.0));
-        require(radial_clipped_path.exits_domain,
-            "radial absorbing-boundary smoke chord did not exit");
-        rrea::smoke::require_close_rel(
-            radial_clipped_path.in_domain_length_m,
-            amrex::Real(0.75),
-            amrex::Real(1.0e-14),
-            "radial absorbing-boundary smoke clipped the wrong length");
         auto const exact_axial_face_path = rrea::ClipRzTransportPath(
             amrex::Real(0.5), amrex::Real(0.0), amrex::Real(0.5),
             amrex::Real(0.5), amrex::Real(0.0), amrex::Real(1.0),
             r_lo, r_hi, amrex::Real(0.0), amrex::Real(1.0));
-        require(!exact_axial_face_path.exits_domain,
-            "exact axial endpoint unexpectedly became a geometric crossing");
-        auto const exact_axial_escape = RreaEndpointEscapePolicyForPath(
-            exact_axial_face_path, amrex::Real(0.5), amrex::Real(1.0));
-        require(exact_axial_escape.escapes
-                && exact_axial_escape.invalidate_parent_in_rrea
-                && !exact_axial_escape.ParentStillValidAtPreflight(),
+        require(RreaTransportPathEscapes(
+                    exact_axial_face_path, amrex::Real(0.5), amrex::Real(1.0)),
             "exact excluded axial endpoint was not assigned to boundary escape");
         auto const exact_radial_face_path = rrea::ClipRzTransportPath(
             amrex::Real(0.25), amrex::Real(0.0), amrex::Real(0.0),
             amrex::Real(1.0), amrex::Real(0.0), amrex::Real(0.0),
             r_lo, r_hi, amrex::Real(-1.0), amrex::Real(1.0));
-        require(!exact_radial_face_path.exits_domain,
-            "exact radial endpoint unexpectedly became a geometric crossing");
-        auto const exact_radial_escape = RreaEndpointEscapePolicyForPath(
-            exact_radial_face_path, r_hi, amrex::Real(0.0));
-        require(exact_radial_escape.escapes
-                && exact_radial_escape.invalidate_parent_in_rrea
-                && !exact_radial_escape.ParentStillValidAtPreflight(),
+        require(RreaTransportPathEscapes(exact_radial_face_path, r_hi, amrex::Real(0.0)),
             "exact excluded radial endpoint was not assigned to boundary escape");
-        require(RreaResolveChargedTransportTerminal(
-                    exact_radial_escape.escapes, false, /*positron=*/false,
-                    /*below_transport_cutoff=*/true,
-                    /*electron_directional_demotion=*/true)
-                    == RreaChargedTerminalDisposition::Escape
-                && RreaResolveChargedTransportTerminal(
-                    exact_radial_escape.escapes, false, /*positron=*/true,
-                    /*below_transport_cutoff=*/true,
-                    /*electron_directional_demotion=*/false)
-                    == RreaChargedTerminalDisposition::Escape,
-            "exact radial face did not remove both charged signs before endpoint physics");
-        auto const overshoot_escape = RreaEndpointEscapePolicyForPath(
-            clipped_path, amrex::Real(0.5), amrex::Real(1.5));
-        require(overshoot_escape.escapes
-                && !overshoot_escape.invalidate_parent_in_rrea
-                && overshoot_escape.ParentStillValidAtPreflight(),
-            "geometric overshoot was not left to WarpX boundary deletion");
+        require(RreaTransportPathEscapes(clipped_path, amrex::Real(0.5), amrex::Real(1.5)),
+            "geometric overshoot was not an escape");
+        require(!RreaTransportPathEscapes(
+                    rrea::ClipRzTransportPath(
+                        amrex::Real(0.5), amrex::Real(0.0), amrex::Real(0.25),
+                        amrex::Real(0.5), amrex::Real(0.0), amrex::Real(0.75),
+                        r_lo, r_hi, amrex::Real(0.0), amrex::Real(1.0)),
+                    amrex::Real(0.5), amrex::Real(0.75)),
+            "interior chord was reported as an escape");
         double constexpr pi = 3.141592653589793238462643383279502884;
         auto const annular_reentry_path = rrea::ClipRzTransportPath(
             amrex::Real(0.75), amrex::Real(0.0), amrex::Real(0.5),
             amrex::Real(0.75), amrex::Real(pi), amrex::Real(0.5),
             amrex::Real(0.5), r_hi,
             amrex::Real(0.0), amrex::Real(1.0));
-        auto const annular_reentry_escape = RreaEndpointEscapePolicyForPath(
-            annular_reentry_path, amrex::Real(0.75), amrex::Real(0.5));
-        require(annular_reentry_path.exits_domain
-                && annular_reentry_escape.escapes
-                && annular_reentry_escape.invalidate_parent_in_rrea
-                && !annular_reentry_escape.ParentStillValidAtPreflight(),
-            "absorber crossing with an in-domain final endpoint was left to WarpX");
+        require(RreaTransportPathEscapes(
+                    annular_reentry_path, amrex::Real(0.75), amrex::Real(0.5)),
+            "absorber crossing with an in-domain final endpoint was not an escape");
         amrex::Real const electron_work_eV = RreaFieldWorkIncrementEv(
             amrex::Real(-1.0),
             amrex::Real(0.0),

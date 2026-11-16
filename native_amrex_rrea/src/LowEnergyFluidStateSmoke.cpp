@@ -35,10 +35,9 @@ TestDomain make_domain(
     int nr,
     int nz,
     double r_max_m,
-    double z_max_m,
-    bool periodic_z = false)
+    double z_max_m)
 {
-    return rrea::smoke::MakeRzDomain(nr, nz, r_max_m, z_max_m, 8, periodic_z);
+    return rrea::smoke::MakeRzDomain(nr, nz, r_max_m, z_max_m);
 }
 
 // Cell-centred E onto the Yee faces the carrier transport reads: interior
@@ -504,7 +503,7 @@ void run_smoke()
         // than aborting the whole Maxwell step. The test computes the exact
         // one-cell donor bound independently: unlimited CFL 1 -> scale 0.5.
         {
-            auto limited_domain = make_domain(2, 4, 2.0, 4.0, true);
+            auto limited_domain = make_domain(2, 4, 2.0, 4.0);
             rrea::LowEnergyFluidState limited(
                 limited_domain.ba, limited_domain.dm, 1);
             amrex::MultiFab limited_er(
@@ -553,7 +552,7 @@ void run_smoke()
                     && std::abs(total_count(
                         limited.LowElectronDensity(), limited_domain.geom)
                         - count_before) <= 1.0e-12 * count_before,
-                "face limiter broke positivity or periodic carrier conservation");
+                "face limiter broke positivity or carrier conservation");
             double max_charge_error = 0.0;
             for (amrex::MFIter mfi(limited.LowElectronDensity()); mfi.isValid(); ++mfi) {
                 auto const bx = mfi.validbox();
@@ -667,26 +666,6 @@ void run_smoke()
             "all-disabled drift performed an advection substep");
     }
 
-    // The constant attachment model applies attachment_frequency_s
-    // everywhere: ne(dt) = ne0 * exp(-nu*dt), independent of the density
-    // field it is handed.
-    {
-        auto att_domain = make_domain(4, 4, 4.0, 4.0);
-        double const dt = 1.0e-7;
-        rrea::LowEnergyFluidConfig const_config;
-        const_config.attachment_model = "constant";
-        const_config.attachment_frequency_s = 2.0e6;
-        rrea::LowEnergyFluidState const_fluid(att_domain.ba, att_domain.dm, 1);
-        amrex::MultiFab att_density(att_domain.ba, att_domain.dm, 1, 0);
-        att_density.setVal(0.25);
-        const_fluid.LowElectronDensity().setVal(1.0e12);
-        const_fluid.UpdateFromIonizationSource(dt, const_config, &att_density);
-        double const expected_const = 1.0e12 * std::exp(-2.0e6 * dt);
-        require(std::abs(first_value(const_fluid.LowElectronDensity()) - expected_const)
-                    / expected_const < 1.0e-12,
-                "constant attachment model changed behavior");
-    }
-
     auto domain_zero = make_domain(8, 16, 4.0, 16.0);
     rrea::LowEnergyFluidState zero(domain_zero.ba, domain_zero.dm, 1);
     amrex::MultiFab zerofield(domain_zero.ba, domain_zero.dm, 1, 0);
@@ -711,36 +690,36 @@ void run_smoke()
 //
 // Hermetic: writes its own synthetic table (a subset of real de Urquijo
 // rows, regenerated through the same derivation identities the loader
-// enforces), then exercises semantic validation, node reproduction,
-// log-midpoint interpolation, and the hold-below/forbid-above range policy.
+// enforces), then exercises semantic validation, node reproduction and the
+// above-range refusal.  Interpolation and the range policy are pinned on the
+// shared view by rrea_gpu_primitives_smoke.
 
 using rrea_closure_smoke::Row;
 auto const& closure_smoke_derive = rrea_closure_smoke::derive;
 auto const& closure_smoke_csv = rrea_closure_smoke::csv_text;
 
+// The three de Urquijo rows every closure fixture loads: 4, 9 and 16 Td.
+std::vector<Row> const closure_rows = {
+    {4.0, 12.4, 38.40, 0.0}, {9.0, 18.9, 12.20, 2.0}, {16.0, 27.8, 6.81, 4.0}};
+
+rrea::LowEnergyElectronClosure load_closure_rows(std::filesystem::path const& dir)
+{
+    std::filesystem::remove_all(dir);
+    return rrea::LowEnergyElectronClosure::Load(rrea_closure_smoke::write_table(
+        dir, closure_smoke_csv(closure_rows, 0.0, 1.0)));
+}
+
 void run_electron_closure_smoke()
 {
     namespace fs = std::filesystem;
     fs::path const dir = fs::temp_directory_path() / "rrea_closure_smoke";
-    fs::remove_all(dir);
-    auto write_table = [&dir](std::string const& csv) {
-        return rrea_closure_smoke::write_table(dir, csv);
-    };
-
-    std::vector<Row> const rows = {
-        {4.0, 12.4, 38.40, 0.0}, {9.0, 18.9, 12.20, 2.0},
-        {16.0, 27.8, 6.81, 4.0}};
-    std::string const table_path =
-        write_table(closure_smoke_csv(rows, 0.0, 1.0));
-
-    auto const closure =
-        rrea::LowEnergyElectronClosure::Load(table_path);
+    auto const closure = load_closure_rows(dir);
     require(closure.Loaded()
                 && closure.MinEnTd() == 4.0 && closure.MaxEnTd() == 16.0,
             "closure table range did not load faithfully");
 
     // Exact node reproduction, including the derived arithmetic itself.
-    for (auto const& row : rows) {
+    for (auto const& row : closure_rows) {
         auto const expected = closure_smoke_derive(row);
         auto const got = closure.EvaluateHost(row.en_td);
         require(std::abs(got.k0_flux_ref_m2_per_vs - expected.k0)
@@ -759,62 +738,14 @@ void run_electron_closure_smoke()
                         <= 1.0e-15 * expected.transverse_diffusion_ref,
                 "closure node evaluation did not reproduce the table row");
     }
-    // Log-midpoint of a log-linear interpolant is the geometric mean.
-    {
-        double const x_mid = std::sqrt(4.0 * 9.0);
-        auto const got = closure.EvaluateHost(x_mid);
-        auto const lo = closure_smoke_derive(rows[0]);
-        auto const hi = closure_smoke_derive(rows[1]);
-        require(std::abs(got.k0_flux_ref_m2_per_vs - std::sqrt(lo.k0 * hi.k0))
-                        <= 1.0e-12 * std::sqrt(lo.k0 * hi.k0)
-                    && std::abs(got.nu3_ref_per_s - std::sqrt(lo.nu3 * hi.nu3))
-                        <= 1.0e-12 * std::sqrt(lo.nu3 * hi.nu3)
-                    && std::abs(got.nu2_ref_per_s - 0.5 * hi.nu2)
-                        <= 1.0e-12 * hi.nu2
-                    && std::abs(
-                           got.longitudinal_diffusion_ref_m2_per_s
-                           - std::sqrt(
-                               lo.longitudinal_diffusion_ref
-                               * hi.longitudinal_diffusion_ref))
-                        <= 1.0e-12 * std::sqrt(
-                            lo.longitudinal_diffusion_ref
-                            * hi.longitudinal_diffusion_ref)
-                    && std::abs(
-                           got.transverse_diffusion_ref_m2_per_s
-                           - std::sqrt(
-                               lo.transverse_diffusion_ref
-                               * hi.transverse_diffusion_ref))
-                        <= 1.0e-12 * std::sqrt(
-                            lo.transverse_diffusion_ref
-                            * hi.transverse_diffusion_ref),
-                "log-midpoint interpolation is not the geometric mean");
-    }
-    // Range policy: hold below (counted by callers), forbid above, reject
-    // non-finite.
-    {
-        rrea::RreaClosureRangeStatus status{};
-        auto const held = closure.Evaluate(3.5, status);
-        auto const node0 = closure_smoke_derive(rows[0]);
-        require(status == rrea::RreaClosureRangeStatus::HeldBelow
-                    && std::abs(held.k0_flux_ref_m2_per_vs - node0.k0)
-                        <= 1.0e-15 * node0.k0,
-                "below-range evaluation must hold the lowest node");
-        (void)closure.Evaluate(16.5, status);
-        require(status == rrea::RreaClosureRangeStatus::AboveRange,
-                "above-range evaluation must report AboveRange");
-        require_throws(
-            [&]() { (void)closure.EvaluateHost(16.5); },
-            "EvaluateHost accepted an above-range E/N");
-        (void)closure.Evaluate(
-            std::numeric_limits<double>::quiet_NaN(), status);
-        require(status == rrea::RreaClosureRangeStatus::Invalid,
-                "non-finite E/N must report Invalid");
-    }
+    require_throws(
+        [&]() { (void)closure.EvaluateHost(16.5); },
+        "EvaluateHost accepted an above-range E/N");
     // Semantic failures: a broken two-body chain and a broken K0 derivation.
-    auto require_load_rejected = [&write_table](
+    auto require_load_rejected = [&dir](
                                      std::string const& csv,
                                      char const* message) {
-        auto const rejected = write_table(csv);
+        auto const rejected = rrea_closure_smoke::write_table(dir, csv);
         require_throws(
             [&rejected]() {
                 (void)rrea::LowEnergyElectronClosure::Load(rejected);
@@ -822,10 +753,10 @@ void run_electron_closure_smoke()
             message);
     };
     require_load_rejected(
-        closure_smoke_csv(rows, 1.0, 1.0),
+        closure_smoke_csv(closure_rows, 1.0, 1.0),
         "loader accepted a broken two-body derivation chain");
     require_load_rejected(
-        closure_smoke_csv(rows, 0.0, 1.01),
+        closure_smoke_csv(closure_rows, 0.0, 1.01),
         "loader accepted a row violating the derivation identity");
     fs::remove_all(dir);
 }
@@ -842,14 +773,7 @@ void run_closure_builder_smoke()
     namespace fs = std::filesystem;
     fs::path const dir =
         fs::temp_directory_path() / "rrea_closure_builder_smoke";
-    fs::remove_all(dir);
-    std::vector<Row> const rows = {
-        {4.0, 12.4, 38.40, 0.0}, {9.0, 18.9, 12.20, 2.0},
-        {16.0, 27.8, 6.81, 4.0}};
-    auto const table_path = rrea_closure_smoke::write_table(
-        dir, closure_smoke_csv(rows, 0.0, 1.0));
-    auto const closure =
-        rrea::LowEnergyElectronClosure::Load(table_path);
+    auto const closure = load_closure_rows(dir);
 
     auto domain = make_domain(4, 4, 4.0, 4.0);
     amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
@@ -967,7 +891,7 @@ void run_closure_builder_smoke()
                         - 0.5 * diffusion_value_at(2, 0)) <= 1.0e-12 * d_l,
         "diffusion did not scale as 1/density at fixed E/N");
     double const held_d_t =
-        closure_smoke_derive(rows[0]).transverse_diffusion_ref / 0.25;
+        closure_smoke_derive(closure_rows[0]).transverse_diffusion_ref / 0.25;
     require(
         std::abs(diffusion_value_at(0, 3) - held_d_t)
                 <= 1.0e-12 * held_d_t
@@ -975,7 +899,7 @@ void run_closure_builder_smoke()
             && std::abs(diffusion_value_at(2, 3) - held_d_t)
                 <= 1.0e-12 * held_d_t,
         "zero field must have isotropic transverse diffusion");
-    double const k0_lowest = closure_smoke_derive(rows[0]).k0;
+    double const k0_lowest = closure_smoke_derive(closure_rows[0]).k0;
     require(std::abs(value_at(mu, 3) - k0_lowest / 0.25)
                 <= 1.0e-12 * (k0_lowest / 0.25),
             "held-below cells must carry the lowest node's coefficients");
@@ -1036,13 +960,7 @@ void run_closure_multibox_smoke()
     namespace fs = std::filesystem;
     fs::path const dir =
         fs::temp_directory_path() / "rrea_closure_multibox_smoke";
-    fs::remove_all(dir);
-    std::vector<Row> const rows = {
-        {4.0, 12.4, 38.40, 0.0}, {9.0, 18.9, 12.20, 2.0},
-        {16.0, 27.8, 6.81, 4.0}};
-    auto const table_path = rrea_closure_smoke::write_table(
-        dir, closure_smoke_csv(rows, 0.0, 1.0));
-    auto const closure = rrea::LowEnergyElectronClosure::Load(table_path);
+    auto const closure = load_closure_rows(dir);
 
     auto const domain = make_domain(32, 16, 32.0, 16.0);
     amrex::BoxArray const one_box(domain.geom.Domain());

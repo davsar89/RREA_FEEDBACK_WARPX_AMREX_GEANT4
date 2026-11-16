@@ -362,61 +362,20 @@ RreaResolveChargedTransportTerminal(
     return true;
 }
 
-struct RreaEndpointEscapePolicy {
-    bool escapes = false;
-    // A geometric overshoot whose final endpoint is strictly outside is still
-    // present in WarpX's post-push particle tile and is removed by its boundary
-    // pass.  WarpX's endpoint-only strict comparisons cannot remove an exact
-    // excluded upper-face endpoint or a chord that crossed an absorber and
-    // re-entered, so RREA owns those invalidations before cap preflight.
-    bool invalidate_parent_in_rrea = false;
-
-    [[nodiscard]] RREA_HOST_DEVICE bool ParentStillValidAtPreflight() const noexcept
-    {
-        return escapes && !invalidate_parent_in_rrea;
-    }
-};
-
-[[nodiscard]] RREA_HOST_DEVICE inline RreaEndpointEscapePolicy RreaEndpointEscapePolicyForPath(
+// A chord escapes when it crossed an absorber (even if its endpoint
+// re-entered) or ends outside the half-open domain, an excluded upper face
+// included; a non-finite endpoint fails closed.  Native transport writes the
+// clipped endpoint before WarpX's absorbing-boundary pass, so RREA removes
+// every escaping parent itself.
+[[nodiscard]] RREA_HOST_DEVICE inline bool RreaTransportPathEscapes(
     rrea::RreaTransportPathSegment const& path,
     amrex::Real endpoint_r_m,
     amrex::Real endpoint_z_m) noexcept
 {
-    // Callers pass the raw post-push endpoint.  Non-finite endpoints fail
-    // closed under RREA ownership.
-    if (!std::isfinite(static_cast<double>(endpoint_r_m))
-        || !std::isfinite(static_cast<double>(endpoint_z_m))) {
-        return RreaEndpointEscapePolicy{/*escapes=*/true,
-                                        /*invalidate_parent_in_rrea=*/true};
-    }
-    bool const endpoint_outside_certified_domain =
-        path.OutsideCertifiedDomain(endpoint_r_m, endpoint_z_m);
-    bool const endpoint_strictly_outside_for_warpx =
-        endpoint_r_m < path.domain_r_lo_m
-        || endpoint_r_m > path.domain_r_hi_m
-        || endpoint_z_m < path.domain_z_lo_m
-        || endpoint_z_m > path.domain_z_hi_m;
-    bool const escapes = path.exits_domain
-        || endpoint_outside_certified_domain;
-    return RreaEndpointEscapePolicy{
-        escapes,
-        escapes && !endpoint_strictly_outside_for_warpx};
-}
-
-[[nodiscard]] RREA_HOST_DEVICE inline RreaEndpointEscapePolicy
-RreaClippedTransportEscapePolicyForPath(
-    rrea::RreaTransportPathSegment const& path,
-    amrex::Real endpoint_r_m,
-    amrex::Real endpoint_z_m) noexcept
-{
-    auto policy = RreaEndpointEscapePolicyForPath(
-        path, endpoint_r_m, endpoint_z_m);
-    // Native transport writes the clipped endpoint before WarpX's absorbing
-    // boundary pass; RREA owns every recorded escape.
-    if (policy.escapes) {
-        policy.invalidate_parent_in_rrea = true;
-    }
-    return policy;
+    return !std::isfinite(static_cast<double>(endpoint_r_m))
+        || !std::isfinite(static_cast<double>(endpoint_z_m))
+        || path.exits_domain
+        || path.OutsideCertifiedDomain(endpoint_r_m, endpoint_z_m);
 }
 
 struct RreaChargedBoundaryCrossing {
@@ -720,11 +679,6 @@ struct BasicSecondaryGroup {
     // never decrement a native WarpX population or collide with removal of the
     // original tracked root.
     bool parent_is_transient = false;
-    // True only for a parent that remains valid in the native container until
-    // WarpX applies an absorbing boundary after this hook.  Parents invalidated
-    // while assembling a terminal interaction are already absent from the
-    // valid-particle count used by preflight.
-    bool parent_still_valid_at_preflight = false;
     RreaSecondarySpecies parent_species = RreaSecondarySpecies::Electron;
     Sequence<RreaSecondaryParticle> particles;
     Sequence<RreaMaterialSource> material_sources;
@@ -837,6 +791,7 @@ struct RreaPhotonEnergyFlowSplit {
 };
 
 struct RreaPhotonLedgerFlows {
+    // Photons present at the start and those the seed schedule injects.
     amrex::Real initial_alive_eV = amrex::Real(0.0);
     amrex::Real brems_created_eV = amrex::Real(0.0);
     amrex::Real annihilation_created_eV = amrex::Real(0.0);
@@ -978,7 +933,6 @@ RreaValidateSecondaryGroupConservation(
         bool const payload_free = group.particles.empty()
             && group.material_sources.empty();
         bool const exact_zero = group.remove_parent
-            && !group.parent_still_valid_at_preflight
             && !closure.parent_survives
             && std::isfinite(static_cast<double>(closure.parent_weight))
             && std::isfinite(static_cast<double>(closure.parent_energy_before_eV))

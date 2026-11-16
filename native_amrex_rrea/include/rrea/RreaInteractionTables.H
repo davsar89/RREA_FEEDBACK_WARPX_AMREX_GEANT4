@@ -120,7 +120,7 @@ private:
 // quantities (exact at nodes); BELOW range the lowest node is held and the
 // caller counts it (the production geometry guarantees ~zero-field volume,
 // so a strict below-range abort could never run); ABOVE range the caller
-// must abort before committing any state. The two-body onset is nonnegative
+// must abort before the coefficients are used. The two-body onset is nonnegative
 // linear-in-log(E/N) across a zero bracket and log-linear once positive.
 //
 // The owner validates tables on the host; View() exposes only immutable

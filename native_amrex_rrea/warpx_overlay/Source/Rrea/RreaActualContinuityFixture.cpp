@@ -3,8 +3,14 @@
 // drives every charged lifecycle branch (survivor, demotion, annihilation,
 // native and newborn escape, birth) through the production accumulators and
 // population controller, and the engine's own Maxwell continuity gate
-// (RreaAmrexAdvance) is the check.  The fixture asserts only that the
-// controller split and thinned as the deck requires.
+// (RreaAmrexAdvance) is the check.  Each charged species is split in one phase
+// and thinned in the other, while the other species does the opposite; the
+// positrons are thinned live and staged together, the electrons on two
+// supports to a floor above their band.  Live and staged photons of one
+// stratum are thinned together between control steps, under the engine's
+// photon energy ledger gate.
+// The fixture asserts only that the controller split and thinned as the deck
+// requires and that a split clone carries its parent's momentum.
 
 #include "RreaWarpXCoupling.H"
 
@@ -17,14 +23,33 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <initializer_list>
 #include <utility>
 #include <vector>
 
 #include "RreaCouplingDetail.H"
+#include "RreaParticleSweep.H"
+#include "rrea/RreaSeedSchedule.H"
 
 namespace rrea::warpx {
+
+namespace {
+// Off the axis in all three components, so a miscopied clone component shows.
+constexpr amrex::Real kElectronDirection[3] = {0.48, 0.36, 0.8};
+
+// The point at fractions (fr, fz) of the mid-domain CIC support; fr + 1 is the
+// next support in r.
+std::pair<amrex::Real, amrex::Real> FixturePoint(amrex::Geometry const& geom, double fr, double fz)
+{
+    auto const& domain = geom.Domain();
+    return {static_cast<amrex::Real>(
+                geom.ProbLo(0) + (domain.length(0) / 2 - 0.5 + fr) * geom.CellSize(0)),
+            static_cast<amrex::Real>(
+                geom.ProbLo(1) + (domain.length(1) / 2 - 0.5 + fz) * geom.CellSize(1))};
+}
+}
 
 void RreaWarpXCoupling::InjectActualContinuityFixtureParticles(
     WarpX& warpx,
@@ -44,23 +69,7 @@ void RreaWarpXCoupling::InjectActualContinuityFixtureParticles(
     if (domain.length(0) < 8 || domain.length(1) < 12) {
         amrex::Abort("actual-continuity fixture requires at least an 8x12 RZ mesh");
     }
-    auto const plo = geom.ProbLoArray();
-    auto const dx = geom.CellSizeArray();
-    int const support_r = domain.smallEnd(0) + domain.length(0) / 2 - 1;
-    int const support_z = domain.smallEnd(1) + domain.length(1) / 2 - 1;
-    auto support_position = [&](double fr, double fz) {
-        return std::pair<amrex::Real, amrex::Real>{
-            static_cast<amrex::Real>(
-                plo[0]
-                + (static_cast<double>(support_r - domain.smallEnd(0))
-                   + 0.5 + fr)
-                    * dx[0]),
-            static_cast<amrex::Real>(
-                plo[1]
-                + (static_cast<double>(support_z - domain.smallEnd(1))
-                   + 0.5 + fz)
-                    * dx[1])};
-    };
+    auto support_position = [&](double fr, double fz) { return FixturePoint(geom, fr, fz); };
 
     auto const e0 = support_position(0.20, 0.25);
     auto const e1 = support_position(0.80, 0.75);
@@ -71,8 +80,10 @@ void RreaWarpXCoupling::InjectActualContinuityFixtureParticles(
     CreateLocalSecondaries(
         warpx, RreaSecondarySpecies::Electron,
         owned({e0.first, e1.first}), owned({0.0, 0.0}),
-        owned({e0.second, e1.second}), owned({0.0, 0.0}),
-        owned({0.0, 0.0}), owned({1.0, 1.0}), owned({4.0, 4.0}),
+        owned({e0.second, e1.second}),
+        owned({kElectronDirection[0], kElectronDirection[0]}),
+        owned({kElectronDirection[1], kElectronDirection[1]}),
+        owned({kElectronDirection[2], kElectronDirection[2]}), owned({4.0, 4.0}),
         owned({1.0e5, 1.0e5}), step);
 
     auto const p0 = support_position(0.30, 0.35);
@@ -100,30 +111,15 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
 #if defined(WARPX_DIM_RZ)
     if (!m_debug_actual_continuity_fixture
         || !m_actual_continuity_fixture_injected
-        || m_actual_continuity_fixture_steps_completed > 1) {
+        || m_actual_continuity_fixture_steps_completed > 2) {
         amrex::Abort("actual-continuity fixture entered an invalid evolution phase");
     }
 
     auto const& geom = warpx.Geom(0);
-    auto const& domain = geom.Domain();
     auto const plo = geom.ProbLoArray();
     auto const phi = geom.ProbHiArray();
     auto const dx = geom.CellSizeArray();
-    int const support_r = domain.smallEnd(0) + domain.length(0) / 2 - 1;
-    int const support_z = domain.smallEnd(1) + domain.length(1) / 2 - 1;
-    auto support_position = [&](double fr, double fz) {
-        return std::pair<amrex::Real, amrex::Real>{
-            static_cast<amrex::Real>(
-                plo[0]
-                + (static_cast<double>(support_r - domain.smallEnd(0))
-                   + 0.5 + fr)
-                    * dx[0]),
-            static_cast<amrex::Real>(
-                plo[1]
-                + (static_cast<double>(support_z - domain.smallEnd(1))
-                   + 0.5 + fz)
-                    * dx[1])};
-    };
+    auto support_position = [&](double fr, double fz) { return FixturePoint(geom, fr, fz); };
 
     struct ChargedSlot {
         std::uint64_t stable_id = 0;
@@ -221,6 +217,50 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
     auto const electron_ids = global_ids(electron_slots);
     auto const positron_ids = global_ids(positron_slots);
 
+    auto commit = [&](RreaSecondarySpecies species,
+                      std::vector<RreaSecondaryParticle> const& batch) {
+        std::array<std::vector<amrex::Real>, 8> c;
+        for (auto const& p : batch) {
+            amrex::Real const row[] = {p.x_m, p.y_m, p.z_m, p.dir_x, p.dir_y, p.dir_z,
+                                       p.weight, p.kinetic_or_photon_energy_eV};
+            for (std::size_t k = 0; k < c.size(); ++k) c[k].push_back(row[k]);
+        }
+        CreateLocalSecondaries(warpx, species,
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], step);
+    };
+    // Staged secondaries are planned with the live macros by the production
+    // thinning transaction and committed at their planned weights.
+    auto thin_and_commit = [&](RreaSecondarySpecies species,
+                               std::vector<RreaSecondaryParticle>& staged) {
+        PreflightAndApplySecondaryPopulationControl(
+            warpx, staged, "actual_continuity_fixture", step);
+        commit(species, staged);
+    };
+    // Pair positrons on the fixture support whose electrons are born below the
+    // cutoff: each electron joins the low-energy mesh at the vertex, where its
+    // positron's net chord starts.
+    auto pair_positrons = [&](int count) {
+        std::vector<RreaSecondaryParticle> batch;
+        auto const vertex = support_position(0.50, 0.50);
+        for (int i = 1; amrex::ParallelDescriptor::IOProcessor() && i <= count; ++i) {
+            auto const end = support_position(
+                0.05 + 0.9 * std::fmod(0.618 * i, 1.0), 0.05 + 0.9 * std::fmod(0.755 * i, 1.0));
+            RreaSecondaryParticle p;
+            p.species = p.root_species = RreaSecondarySpecies::Positron;
+            p.x_m = end.first;
+            p.z_m = end.second;
+            p.weight = amrex::Real(3.0);
+            p.kinetic_or_photon_energy_eV = amrex::Real(1.0e5 * i);
+            p.root_rng_particle_id = 2;
+            p.transient_lineage = static_cast<std::uint64_t>(i);
+            AccumulateLowEnergyElectron(vertex.first, vertex.second, p.weight);
+            AccumulateChargedSegment(vertex.first, vertex.second, p.x_m, p.z_m,
+                p.weight, kRreaSegmentChannelCreated);
+            batch.push_back(p);
+        }
+        return batch;
+    };
+
     if (m_actual_continuity_fixture_steps_completed == 0) {
         std::array<std::pair<amrex::Real, amrex::Real>, 2> const electron_end{
             support_position(0.30, 0.40), support_position(0.70, 0.60)};
@@ -244,11 +284,50 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
         }
         electrons.Redistribute();
         positrons.Redistribute();
+        // Two live and twenty-two staged positrons on one support, against a
+        // target of ten (each species has its own) and a ceiling of twenty: the
+        // transaction must thin before it counts them against the ceiling.
+        auto staged = pair_positrons(22);
+        thin_and_commit(RreaSecondarySpecies::Positron, staged);
         return;
     }
 
-    // Two existing electrons survive and land on the same raw four-cell support as
-    // the kinetic births below, so the real production CIC thinner can act.
+    // Between control steps.  The charged macros stay in place, and four newborn
+    // positrons put that species above its band but under the midpoint of target
+    // and ceiling: it waits for a control step.  Thirteen photons of one stratum
+    // (six live, seven staged; target eight, ceiling sixteen) are past their
+    // midpoint, as they would not be with another species' ceiling, and are
+    // planned together now.  Their energy enters the photon ledger as a source at
+    // the original weights, so the ledger gate fails unless thinning keeps it.
+    if (m_actual_continuity_fixture_steps_completed == 1) {
+        for (auto const* slots : {&electron_slots, &positron_slots}) {
+            for (auto const& slot : *slots) commit_position(slot, *slot.previous_r, *slot.previous_z);
+        }
+        commit(RreaSecondarySpecies::Positron, pair_positrons(4));
+        std::array<std::vector<RreaSecondaryParticle>, 2> photons;  // live, staged
+        for (int i = 0; i < 13; ++i) {
+            RreaSecondaryParticle p;
+            p.species = p.root_species = RreaSecondarySpecies::Photon;
+            p.x_m = static_cast<amrex::Real>(plo[0] + (0.15 + 0.06 * i) * (phi[0] - plo[0]));
+            p.z_m = static_cast<amrex::Real>(plo[1] + (0.10 + 0.07 * i) * (phi[1] - plo[1]));
+            p.dir_x = amrex::Real(0.1 * i);
+            p.weight = amrex::Real(2.0);
+            p.kinetic_or_photon_energy_eV = amrex::Real(1.2e6 + 5.0e4 * i);
+            p.root_rng_particle_id = 1;
+            p.transient_lineage = static_cast<std::uint64_t>(i);
+            m_initial_photon_alive_energy_eV += p.weight * p.kinetic_or_photon_energy_eV;
+            if (amrex::ParallelDescriptor::IOProcessor()) photons[i < 6 ? 0 : 1].push_back(p);
+        }
+        commit(RreaSecondarySpecies::Photon, photons[0]);
+        thin_and_commit(RreaSecondarySpecies::Photon, photons[1]);
+        return;
+    }
+
+    // Two existing electrons survive and land on the raw four-cell support of
+    // three of the kinetic births below; the other five births land on the next
+    // support in r.  Five macros a support leave one removable each, so the
+    // thinner stops at eight: a floor above the control band, where production
+    // electrons run.
     std::array<std::pair<amrex::Real, amrex::Real>, 2> const survivor_end{
         support_position(0.16, 0.22), support_position(0.88, 0.78)};
     for (auto const& slot : electron_slots) {
@@ -306,6 +385,9 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
         invalidate(slot);
     }
     positrons.deleteInvalidParticles();
+    // Two newborn positrons replace them: under half the target, so the step
+    // tail splits them although the electrons are thinned in this step.
+    commit(RreaSecondarySpecies::Positron, pair_positrons(2));
 
     auto const birth = support_position(0.50, 0.50);
     std::array<double, 8> const birth_fr{
@@ -321,7 +403,7 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
     weight.reserve(8); energy.reserve(8);
     if (amrex::ParallelDescriptor::IOProcessor()) {
         for (std::size_t i = 0; i < birth_fr.size(); ++i) {
-            auto const end = support_position(birth_fr[i], birth_fz[i]);
+            auto const end = support_position(birth_fr[i] + (i < 3 ? 0.0 : 1.0), birth_fz[i]);
             AccumulatePositiveIonSourceOnly(
                 birth.first, birth.second, birth_weight[i]);
             AccumulateChargedSegment(
@@ -357,6 +439,10 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
             kRreaSegmentChannelCreated | kRreaSegmentChannelEscaped,
             rrea::kEscapeFaceZLo);
     }
+    // This control step's transaction: nothing staged, the live electrons are planned.
+    std::vector<RreaSecondaryParticle> none;
+    thin_and_commit(RreaSecondarySpecies::Electron, none);
+
 #else
     amrex::ignore_unused(warpx, step);
     amrex::Abort("actual-continuity fixture requires WarpX RZ");
@@ -376,42 +462,62 @@ void RreaWarpXCoupling::VerifyActualContinuityFixtureAfterAdvance(
         electrons.TotalNumberOfParticles(true, false);
     amrex::Long const positron_count =
         positrons.TotalNumberOfParticles(true, false);
+    amrex::Long const photon_count = warpx.GetPartContainer()
+        .GetParticleContainerFromName(m_photon_species_name)
+        .TotalNumberOfParticles(true, false);
     amrex::Long global_split_count = static_cast<amrex::Long>(
         m_resample_split_count);
-    amrex::Long global_killed_count = static_cast<amrex::Long>(
-        m_resample_killed_count);
     amrex::ParallelDescriptor::ReduceLongSum(global_split_count);
-    amrex::ParallelDescriptor::ReduceLongSum(global_killed_count);
 
-    // Phase 0: two electrons above the split floor split once each.
+    // Phase 0: two electrons above the split floor split once each, the clones
+    // with the momentum of their parents, in the step that thins twenty-four
+    // positrons on one support to their target of ten.  Here and below, one
+    // macro fewer means that a move zeroed two weights.
     if (m_actual_continuity_fixture_steps_completed == 0) {
-        if (electron_count != 4 || positron_count != 2
-            || global_split_count != 2
-            || m_resample_thin_rounds != 0) {
+        auto const u = rrea::RreaMomentumAlong(kElectronDirection[0],
+            kElectronDirection[1], kElectronDirection[2], amrex::Real(1.0e5), false);
+        amrex::Real clone_error = 0.0;
+        RreaForEachValidParticle(electrons, [&](RreaLiveParticle const& p) {
+            clone_error = std::max({clone_error, std::abs(p.ux - u.ux),
+                std::abs(p.uy - u.uy), std::abs(p.uz - u.uz)});
+        });
+        amrex::ParallelDescriptor::ReduceRealMax(clone_error);
+        if (electron_count != 4 || global_split_count != 2
+            || clone_error > amrex::Real(1.0e-9) * u.uz
+            || positron_count < 9 || positron_count > 10
+            || m_resample_thin_rounds != 1
+            || m_resample_exact_capacity[1] != 20 || m_resample_geometric_floor[1] != 4) {
             amrex::Abort(
-                "actual-continuity fixture phase 0 did not force survivor+split");
+                "actual-continuity fixture phase 0 did not split the electrons and thin the positrons");
         }
         ++m_actual_continuity_fixture_steps_completed;
         return;
     }
 
-    // Phase 1: ten electrons on one support against a target of six must be
-    // thinned, and the support capacity splits into exact and floor parts.
-    if (electron_count < 3 || electron_count > 7 || positron_count != 0
-        || global_split_count != 2
-        || m_resample_thin_rounds == 0 || global_killed_count == 0
-        || m_resample_exact_capacity[0] <= 0
-        || m_resample_geometric_floor[0] <= 0
-        || m_resample_exact_capacity[0] + m_resample_geometric_floor[0] != 10) {
+    // Between control steps: thirteen photons in one stratum are thinned to
+    // their target of eight; the positrons, above their band, are not.  Last
+    // step: ten electrons on two supports are thinned to their floor of eight,
+    // which is above their band, so the step tail must leave a thinned species
+    // alone; the two newborn positrons split once each.
+    bool const last = m_actual_continuity_fixture_steps_completed == 2;
+    if (photon_count < 7 || photon_count > 8
+        || m_resample_exact_capacity[2] != 9 || m_resample_geometric_floor[2] != 4
+        || (last ? electron_count < 7 || electron_count > 8 || positron_count != 4
+                || m_resample_exact_capacity[0] != 2 || m_resample_geometric_floor[0] != 8
+                || global_split_count != 4 || m_resample_thin_rounds != 3
+            : electron_count != 4 || positron_count < 13 || global_split_count != 2
+                || m_resample_thin_rounds != 2)) {
         amrex::Abort(
-            "actual-continuity fixture phase 1 missed a required lifecycle branch");
+            "actual-continuity fixture missed a required branch after phase 0");
     }
-    ++m_actual_continuity_fixture_steps_completed;
+    if (++m_actual_continuity_fixture_steps_completed < 3) return;
     amrex::Print()
         << "RREA_ACTUAL_CONTINUITY_FIXTURE_PASS"
         << " continuity="
         << m_advance->LastDiagnostics().maxwell_charge_continuity_max_relative
         << " final_electrons=" << electron_count
+        << " final_positrons=" << positron_count
+        << " final_photons=" << photon_count
         << " thin_rounds=" << m_resample_thin_rounds << "\n";
 }
 

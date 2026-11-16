@@ -46,7 +46,7 @@ int constexpr checkpoint_state_version = 3;
 
 int constexpr checkpoint_em_pic_integrator_version = 3;
 
-int constexpr checkpoint_rank_state_version = 10;
+int constexpr checkpoint_rank_state_version = 11;
 
 char constexpr checkpoint_field_handoff_version[] =
     "synchronized_order1_event_deposition_v2";
@@ -628,6 +628,8 @@ void RreaWarpXCoupling::WriteMetadata(std::string const& dir) const
            << m_population_target_electron_macros << ",\n";
     output << "  \"population_target_positron_macros\": "
            << m_population_target_positron_macros << ",\n";
+    output << "  \"population_target_photon_macros\": "
+           << m_population_target_photon_macros << ",\n";
     output << "  \"population_control_interval\": "
            << m_population_control_interval << ",\n";
     output << "  \"population_split_min_weight\": "

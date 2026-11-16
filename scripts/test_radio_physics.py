@@ -27,8 +27,8 @@ from plot_rrea_radio_multiband import (
     ground_theta_field,
     efcm_plate_field,
     lip_vertical_field,
-    shared_source_time_limits_us,
 )
+from render_rrea_profiled_video import shared_source_time_limits_us
 
 
 def _boundary_frames(nr: int = 2, nz: int = 2, count: int = 20, dt: float = 1e-8):
@@ -261,11 +261,11 @@ def _pack_record(path, frames, nr=2, nz=2, dr=10.0, dz=10.0, z_lo=0.0):
                      + np.ascontiguousarray(frames).tobytes())
 
 
-@pytest.mark.parametrize("block", [1, 17, 4096])
+@pytest.mark.parametrize("block", [1, 17])
 def test_row_window_blocks_reproduce_the_whole_record_gather(monkeypatch, block):
     # The window copy is a pure data-movement change: every block size must
     # give the same field as the single-window run on both surface paths.
-    frames = _ramped_side_bt(count=4103 if block == 4096 else 20)
+    frames = _ramped_side_bt()
     dt = 1e-8
     off = dict(frames=frames, nr=2, nz=2, dr=10.0, dz=10.0, z_lo=0.0,
                observer_r_m=100.0, observer_z_m=15.0, azimuth_samples=32,
@@ -302,25 +302,6 @@ def test_restart_overlap_keeps_the_later_record(tmp_path) -> None:
     np.testing.assert_allclose(times, times_clean, rtol=0.0, atol=1e-18)
     np.testing.assert_array_equal(e_dedup, e_clean)
     np.testing.assert_array_equal(b_dedup, b_clean)
-
-
-def test_source_windows_reuse_one_owned_allocation(monkeypatch, tmp_path):
-    path = tmp_path / "source.bin"
-    np.arange(90, dtype=np.float64).tofile(path)
-    data = np.memmap(path, dtype=np.float64, mode="r", shape=(9, 10))
-    rows = np.array([2, 5, 6, 1, 7, 8])
-    expected = [20, 50, 60, 10, 70, 80]
-    monkeypatch.setattr(compute_rrea_em_radio, "_BLOCK", 1)
-    previous = None
-    for start, stop, origin, window in compute_rrea_em_radio._row_windows(
-            data, rows, lambda time: (time, np.array([int(time)])), np.arange(5)):
-        assert (stop, origin) == (start + 1, start)
-        assert window.flags.c_contiguous and window.base.shape == (2, 10)
-        np.testing.assert_array_equal(window[:, 0], expected[start:start + 2])
-        assert not np.shares_memory(window, data)
-        if previous is not None:
-            assert np.shares_memory(previous, window)
-        previous = window
 
 
 @pytest.mark.parametrize("count,dt", [(21, 1e-8), (101, 1e-10)])

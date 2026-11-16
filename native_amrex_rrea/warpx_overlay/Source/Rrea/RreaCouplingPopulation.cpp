@@ -113,9 +113,9 @@ void RreaWarpXCoupling::EnforcePopulationCeiling(
     }
     auto& species =
         warpx.GetPartContainer().GetParticleContainerFromName(species_name);
-    // Terminal interaction parents are marked invalid during assembly and are
-    // therefore already absent here.  global_removals contains only still-valid
-    // parents scheduled for absorbing-boundary deletion after this hook.
+    // Terminal interaction parents, escapes included, are marked invalid during
+    // assembly and are already absent here.  global_removals counts the live
+    // macros this transaction's thinning is about to remove.
     amrex::Long const current = species.TotalNumberOfParticles(true, false);
     amrex::Long const cap = static_cast<amrex::Long>(ceiling);
     if (current < 0 || global_candidates < 0 || global_removals < 0
@@ -177,8 +177,6 @@ void RreaWarpXCoupling::PreflightSecondaryBatch(
 void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
     WarpX& warpx,
     std::vector<RreaSecondaryParticle>& candidates,
-    std::array<std::vector<std::uint64_t>, 3> const& removed_parent_keys,
-    std::array<amrex::Long, 3> const& local_parent_removals,
     char const* origin,
     int step)
 {
@@ -197,10 +195,10 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
         std::size_t index = 0;
         amrex::ParticleReal planned_weight = 0.0;
     };
-    struct ChargedPlan {
+    struct SpeciesPlan {
         std::vector<LiveSlot> live;
         std::vector<CandidateSlot> staged;
-        rrea::RreaGlobalCicPlan global;
+        amrex::Long removed = 0;  // global
         amrex::Long local_live_removed = 0;
         amrex::Long local_staged_removed = 0;
         amrex::Real killed_weight = 0.0;
@@ -215,7 +213,6 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
         int owner_rank = 0;
         std::uint64_t count = 0;
         std::uint64_t capacity = 0;
-        std::uint64_t floor = 0;
         std::uint64_t request = 0;
     };
 
@@ -232,27 +229,34 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
     }
     record.rank=rank;
     auto build_plan = [&](std::string const& species_name,
-                          RreaSecondarySpecies secondary_species,
-                          long target, std::size_t removal_index,
-                          std::size_t diagnostic_index,
-                          RreaAdaptiveResampleSpecies rng_species,
-                          unsigned preapplied_bit) {
-        ChargedPlan result;
-        if (target <= 0 || m_population_ceiling_policy != "adaptive_resample_v1"
-            || m_population_control_interval <= 0
-            || step % m_population_control_interval != 0) {
+                          RreaSecondarySpecies secondary_species, long target,
+                          long ceiling, RreaAdaptiveResampleSpecies rng_species) {
+        SpeciesPlan result;
+        if (target <= 0 || m_population_ceiling_policy != "adaptive_resample_v1") {
             return result;
         }
+        auto& species = warpx.GetPartContainer().GetParticleContainerFromName(species_name);
+        bool const photon = secondary_species == RreaSecondarySpecies::Photon;
+        // Nothing to gather unless a plan is due: valid macros plus this
+        // batch's candidates bound the planned count from above.
+        amrex::Long upper = species.TotalNumberOfParticles(true, true)
+            + static_cast<amrex::Long>(std::count_if(
+                candidates.begin(), candidates.end(),
+                [&](auto const& c) { return c.species == secondary_species; }));
+        amrex::ParallelDescriptor::ReduceLongSum(upper);
+        if (!RreaThinningPlanDue(static_cast<long>(upper), target, ceiling,
+                step % m_population_control_interval == 0)) {
+            return result;
+        }
+        auto const index = static_cast<std::size_t>(rng_species);  // electron, positron, photon
+        auto species_record = record;
+        species_record.photon = photon;
         std::vector<rrea::RreaGlobalCicParticle> local;
-        auto const& pending_removals = removed_parent_keys[removal_index];
-        std::vector<std::uint64_t> sorted_removals(
-            pending_removals.begin(),pending_removals.end());
-        std::sort(sorted_removals.begin(),sorted_removals.end());
-        BuildPopulationLiveRecord const build_live{record,
-            {sorted_removals.data(),sorted_removals.size()}};
+        // Transport already invalidated this transaction's terminal parents,
+        // so the live sweep holds the survivors only.
         RreaMapLiveParticles<PopulationLiveRecord>(
-            warpx.GetPartContainer().GetParticleContainerFromName(species_name),
-            build_live,[&](PopulationLiveRecord const& p) {
+            species, BuildPopulationLiveRecord{species_record},
+            [&](PopulationLiveRecord const& p) {
                 local.push_back(p.particle);
                 auto const weight=static_cast<amrex::ParticleReal>(p.particle.weight);
                 result.live.push_back(LiveSlot{p.particle.stable_id,p.idcpu,p.weight,
@@ -265,21 +269,20 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
                 (candidate.transient_lineage << 2)
                 | static_cast<std::uint64_t>(
                     static_cast<int>(candidate.root_species));
-            double const u = rrea::RreaElectronProperVelocityFromKineticEv(
-                candidate.kinetic_or_photon_energy_eV);
-            double const theta = std::atan2(candidate.y_m, candidate.x_m);
-            local.push_back(record(
+            auto const u = rrea::RreaMomentumAlong(
+                candidate.dir_x, candidate.dir_y, candidate.dir_z,
+                candidate.kinetic_or_photon_energy_eV, photon);
+            local.push_back(species_record(
                 std::hypot(candidate.x_m, candidate.y_m), candidate.z_m,
-                u * candidate.dir_x, u * candidate.dir_y, u * candidate.dir_z,
-                theta, candidate.weight, true,
-                candidate.root_rng_particle_id, low));
+                u.ux, u.uy, u.uz, std::atan2(candidate.y_m, candidate.x_m),
+                candidate.weight, true, candidate.root_rng_particle_id, low));
             result.staged.push_back(CandidateSlot{
                 candidate.root_rng_particle_id, low, i,
                 static_cast<amrex::ParticleReal>(candidate.weight)});
         }
-        std::uint64_t const stream_key =
-            rng_species == RreaAdaptiveResampleSpecies::Electron
-                ? 0x656c656374726f6eULL : 0x706f736974726f6eULL;
+        static constexpr std::uint64_t stream_keys[] = {  // "electron", "positron", "photon"
+            0x656c656374726f6eULL, 0x706f736974726f6eULL, 0x70686f746f6eULL};
+        std::uint64_t const stream_key = stream_keys[index];
         std::vector<std::vector<rrea::RreaGlobalCicParticle>> to_owner(ranks);
         for (auto const& particle : local) {
             int const owner = rrea::RreaGlobalCicSupportOwner(
@@ -287,10 +290,6 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
             to_owner[owner].push_back(particle);
         }
         auto owned = alltoall_trivial_records(to_owner);
-        if (local.size() > static_cast<std::size_t>(
-                std::numeric_limits<amrex::Long>::max() / ranks)) {
-            amrex::Abort("adaptive_resample_v1 global particle count can overflow Long");
-        }
         amrex::Long global_count = static_cast<amrex::Long>(local.size());
         amrex::ParallelDescriptor::ReduceLongSum(global_count);
         result.thinning_due = RreaAdaptiveResampleAction(
@@ -313,7 +312,6 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
         };
         std::vector<OwnerGroup> groups;
         amrex::Long owner_capacity = 0;
-        amrex::Long owner_floor = 0;
         for (std::size_t begin = 0; begin < owned.size();) {
             std::size_t end = begin + 1U;
             while (end < owned.size()
@@ -322,42 +320,28 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
             auto const support=rrea::KineticSpan<rrea::RreaGlobalCicParticle const>{
                 owned.data()+begin,end-begin};
             std::size_t const capacity=rrea::RreaCicResampleRemovalCapacity(support);
-            std::size_t const floor=support.size()-capacity;
-            if (capacity > static_cast<std::size_t>(
-                    std::numeric_limits<amrex::Long>::max() - owner_capacity)
-                || floor > static_cast<std::size_t>(
-                    std::numeric_limits<amrex::Long>::max() - owner_floor)) {
-                amrex::Abort("adaptive_resample_v1 owner capacity overflows Long");
-            }
             owner_capacity += static_cast<amrex::Long>(capacity);
-            owner_floor += static_cast<amrex::Long>(floor);
             groups.push_back(OwnerGroup{begin, end, SupportSummary{
                 owned[begin].support_r, owned[begin].support_z, rank,
                 static_cast<std::uint64_t>(support.size()),
-                static_cast<std::uint64_t>(capacity),
-                static_cast<std::uint64_t>(floor), 0}});
+                static_cast<std::uint64_t>(capacity), 0}});
             begin = end;
         }
         amrex::Long global_capacity = owner_capacity;
-        amrex::Long global_floor = owner_floor;
         amrex::ParallelDescriptor::ReduceLongSum(global_capacity);
-        amrex::ParallelDescriptor::ReduceLongSum(global_floor);
-        result.global.capacity = static_cast<std::size_t>(global_capacity);
-        result.global.geometric_floor = static_cast<std::size_t>(global_floor);
-        m_resample_exact_capacity[diagnostic_index] =
-            global_capacity;
-        m_resample_geometric_floor[diagnostic_index] =
-            global_floor;
+        // Capacity is the count less the rank of each support's constraints; the
+        // floor is that rank, summed.  Both are bounds: see the tie note below.
+        m_resample_exact_capacity[index] = global_capacity;
+        m_resample_geometric_floor[index] = global_count - global_capacity;
         if (result.thinning_due) {
             m_population_control_preapplied_step = step;
-            m_population_control_preapplied_species |= preapplied_bit;
+            m_population_control_preapplied_species |= 1U << index;
         }
         amrex::Long nominal_request = result.thinning_due
             ? std::min(
                 global_count - static_cast<amrex::Long>(target),
                 global_capacity)
             : 0;
-        result.global.requested = static_cast<std::size_t>(nominal_request);
 
         int const root = amrex::ParallelDescriptor::IOProcessorNumber();
         std::vector<std::vector<SupportSummary>> summaries_to_root(ranks);
@@ -375,28 +359,10 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
                     }
                     return lhs.support_z < rhs.support_z;
                 });
-            // Every support gives up the same fraction of its removable
-            // capacity, so the thinning noise follows the population instead
-            // of cutting the supports nearest the axis to their floor first.
-            // The floor division's remainder goes one per support in sorted
-            // order; each support with capacity has room for it.
-            amrex::Long remaining = nominal_request;
-            double const share = global_capacity > 0
-                ? static_cast<double>(nominal_request) / static_cast<double>(global_capacity)
-                : 0.0;
-            for (auto& summary : global_summaries) {
-                summary.request = static_cast<std::uint64_t>(
-                    std::floor(share * static_cast<double>(summary.capacity)));
-                remaining -= static_cast<amrex::Long>(summary.request);
-            }
-            for (auto& summary : global_summaries) {
-                if (remaining > 0 && summary.request < summary.capacity) {
-                    ++summary.request;
-                    --remaining;
-                }
-            }
-            std::uint64_t summary_count = 0, summary_capacity = 0,
-                          summary_floor = 0;
+            auto const remaining = rrea::RreaShareThinningRequest(
+                global_summaries, static_cast<std::uint64_t>(nominal_request),
+                static_cast<std::uint64_t>(global_capacity));
+            std::uint64_t summary_count = 0, summary_capacity = 0;
             for (std::size_t i = 0; i < global_summaries.size(); ++i) {
                 auto summary = global_summaries[i];
                 if ((i > 0
@@ -408,12 +374,10 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
                 }
                 summary_count += summary.count;
                 summary_capacity += summary.capacity;
-                summary_floor += summary.floor;
                 requests_to_owner[summary.owner_rank].push_back(summary);
             }
             if (summary_count != static_cast<std::uint64_t>(global_count)
                 || summary_capacity != static_cast<std::uint64_t>(global_capacity)
-                || summary_floor != static_cast<std::uint64_t>(global_floor)
                 || remaining != 0) {
                 amrex::Abort("adaptive_resample_v1 support summaries do not close globally");
             }
@@ -435,7 +399,7 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
         std::vector<std::vector<rrea::RreaGlobalCicUpdate>> updates_to_source(ranks);
         amrex::Long owner_removed = 0;
         // Each support is reduced on its own: splitting one would change its
-        // four CIC constraints and the RNG order.
+        // four constraints and the RNG order.
         auto population_rng = [&](std::uint64_t group, std::size_t reduction) {
             return RreaAdaptiveResampleCicUniform(
                 m_rng_seed, group ^ m_population_controller_rng_salt,
@@ -451,10 +415,11 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
                 owned.begin()+static_cast<std::ptrdiff_t>(group.end));
             auto const plan=rrea::RreaPlanGlobalCicThinning<amrex::ParticleReal>(
                 input,input.size()-request,stream_key,population_rng);
+            // A tie zeroes two weights in one move, so a conservative plan may
+            // remove more than the request and than the rank-based capacity.
             if (plan.status!=rrea::RreaGlobalCicPlanStatus::Ready
                 || plan.capacity!=group.summary.capacity
-                || plan.geometric_floor!=group.summary.floor
-                || plan.removed<request || plan.removed>plan.capacity
+                || plan.removed<request
                 || plan.updates.size()!=input.size()) {
                 amrex::Abort("adaptive_resample_v1 owner rejected a support plan");
             }
@@ -462,16 +427,14 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
             for(auto const& update:plan.updates)
                 updates_to_source[update.source_rank].push_back(update);
         }
-        amrex::Long planned_removed = owner_removed;
-        amrex::ParallelDescriptor::ReduceLongSum(planned_removed);
-        result.global.removed = static_cast<std::size_t>(planned_removed);
-        result.global.updates = alltoall_trivial_records(updates_to_source);
-        if (nominal_request > 0 && planned_removed < nominal_request) {
+        result.removed = owner_removed;
+        amrex::ParallelDescriptor::ReduceLongSum(result.removed);
+        if (result.removed < nominal_request) {
             amrex::Abort("adaptive_resample_v1 owner plans made insufficient progress");
         }
         using Identity = std::tuple<bool, std::uint64_t, std::uint64_t>;
         std::map<Identity, amrex::ParticleReal> updates;
-        for (auto const& update : result.global.updates) {
+        for (auto const& update : alltoall_trivial_records(updates_to_source)) {
             if (update.source_rank != rank) {
                 amrex::Abort("adaptive_resample_v1 misrouted a particle update");
             }
@@ -521,7 +484,7 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
         amrex::Long routed_removed =
             result.local_live_removed + result.local_staged_removed;
         amrex::ParallelDescriptor::ReduceLongSum(routed_removed);
-        if (routed_removed != static_cast<amrex::Long>(result.global.removed)) {
+        if (routed_removed != result.removed) {
             amrex::Abort("adaptive_resample_v1 global removal routing is inconsistent");
         }
         return result;
@@ -529,14 +492,15 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
 
     m_population_control_preapplied_step = step;
     m_population_control_preapplied_species = 0;
-    ChargedPlan electron = build_plan(
-        m_seed_species_name, RreaSecondarySpecies::Electron,
-        m_population_target_electron_macros, 0, 0,
-        RreaAdaptiveResampleSpecies::Electron, 1U);
-    ChargedPlan positron = build_plan(
-        m_positron_species_name, RreaSecondarySpecies::Positron,
-        m_population_target_positron_macros, 2, 1,
-        RreaAdaptiveResampleSpecies::Positron, 2U);
+    SpeciesPlan electron = build_plan(
+        m_seed_species_name, RreaSecondarySpecies::Electron, m_population_target_electron_macros,
+        m_max_electron_macros, RreaAdaptiveResampleSpecies::Electron);
+    SpeciesPlan positron = build_plan(
+        m_positron_species_name, RreaSecondarySpecies::Positron, m_population_target_positron_macros,
+        m_max_positron_macros, RreaAdaptiveResampleSpecies::Positron);
+    SpeciesPlan photon = build_plan(
+        m_photon_species_name, RreaSecondarySpecies::Photon, m_population_target_photon_macros,
+        m_max_photon_macros, RreaAdaptiveResampleSpecies::Photon);
 
     std::array<amrex::Long, 3> local_candidates{0, 0, 0};
     for (auto const& candidate : candidates) {
@@ -544,30 +508,15 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
             ? 0U : candidate.species == RreaSecondarySpecies::Photon ? 1U : 2U;
         ++local_candidates[index];
     }
-    local_candidates[0] -= static_cast<amrex::Long>(std::count_if(
-        electron.staged.begin(), electron.staged.end(),
-        [](auto const& slot) { return slot.planned_weight == 0.0; }));
-    local_candidates[2] -= static_cast<amrex::Long>(std::count_if(
-        positron.staged.begin(), positron.staged.end(),
-        [](auto const& slot) { return slot.planned_weight == 0.0; }));
-    if (local_parent_removals[0]
-            > std::numeric_limits<amrex::Long>::max()
-                - electron.local_live_removed
-        || local_parent_removals[2]
-            > std::numeric_limits<amrex::Long>::max()
-                - positron.local_live_removed) {
-        amrex::Abort("adaptive_resample_v1 removal count overflow");
-    }
+    local_candidates[0] -= electron.local_staged_removed;
+    local_candidates[1] -= photon.local_staged_removed;
+    local_candidates[2] -= positron.local_staged_removed;
     PreflightSecondaryBatch(
         warpx, local_candidates[0], local_candidates[1], local_candidates[2],
-        local_parent_removals[0] + electron.local_live_removed,
-        local_parent_removals[1],
-        local_parent_removals[2] + positron.local_live_removed,
-        origin, step);
+        electron.local_live_removed, photon.local_live_removed,
+        positron.local_live_removed, origin, step);
 
-    auto apply = [&](ChargedPlan& plan,
-                     WarpXParticleContainer& species) {
-        bool invalidated=plan.local_live_removed>0;
+    auto apply = [&](SpeciesPlan const& plan, std::string const& species_name) {
         for(auto const& slot:plan.live) {
             *slot.weight=slot.planned_weight;
             if(slot.planned_weight==0.0) {
@@ -577,31 +526,28 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
         for (auto const& slot : plan.staged) {
             candidates[slot.index].weight = slot.planned_weight;
         }
-        if (invalidated) species.deleteInvalidParticles();
+        if (plan.local_live_removed > 0) {
+            warpx.GetPartContainer().GetParticleContainerFromName(species_name)
+                .deleteInvalidParticles();
+        }
         m_resample_killed_count += static_cast<std::uint64_t>(
             plan.local_live_removed + plan.local_staged_removed);
         m_resample_killed_weight += plan.killed_weight;
         m_resample_boost_weight += plan.boosted_weight;
         m_resample_killed_energy_eV += plan.killed_energy_eV;
         m_resample_boost_energy_eV += plan.boosted_energy_eV;
-        m_resample_thin_rounds += plan.global.removed > 0 ? 1U : 0U;
+        m_resample_thin_rounds += plan.removed > 0 ? 1U : 0U;
     };
-    auto& electron_species = warpx.GetPartContainer()
-        .GetParticleContainerFromName(m_seed_species_name);
-    auto& positron_species = warpx.GetPartContainer()
-        .GetParticleContainerFromName(m_positron_species_name);
-    apply(electron, electron_species);
-    apply(positron, positron_species);
+    apply(electron, m_seed_species_name);
+    apply(positron, m_positron_species_name);
+    apply(photon, m_photon_species_name);
     candidates.erase(
         std::remove_if(candidates.begin(), candidates.end(), [](auto const& p) {
-            return p.species != RreaSecondarySpecies::Photon
-                && p.weight == amrex::Real(0.0);
+            return p.weight == amrex::Real(0.0);
         }),
         candidates.end());
 #else
-    amrex::ignore_unused(
-        warpx, candidates, removed_parent_keys, local_parent_removals,
-        origin, step);
+    amrex::ignore_unused(warpx, candidates, origin, step);
     amrex::Abort("adaptive_resample_v1 requires the WarpX RZ build");
 #endif
 }
@@ -609,38 +555,26 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
 void RreaWarpXCoupling::ApplyAdaptivePopulationControl(WarpX& warpx, int step)
 {
     // Global thinning was preflighted with staged candidates inside the
-    // secondary transaction. This step-boundary tail performs only split
-    // refill; reaching an un-preflighted thin action is a broken invariant.
-    if (m_population_ceiling_policy != "adaptive_resample_v1") {
-        return;
-    }
-    if (m_population_control_interval <= 0
+    // secondary transaction. This step-boundary tail performs only the split
+    // refill of the charged species (photons are never split); reaching an
+    // un-preflighted thin action is a broken invariant.
+    if (m_population_ceiling_policy != "adaptive_resample_v1"
+        || m_population_control_interval <= 0
         || step % m_population_control_interval != 0) {
         return;
     }
-    if (m_population_target_electron_macros > 0) {
-        if (m_population_control_preapplied_step != step
-            || (m_population_control_preapplied_species & 1U) == 0U) {
-            AdaptiveResampleOneSpecies(
-                warpx, m_seed_species_name, m_population_target_electron_macros);
+    auto refill = [&](std::string const& name, long target, unsigned thinned_bit) {
+        if (target > 0 && (m_population_control_preapplied_step != step
+                || (m_population_control_preapplied_species & thinned_bit) == 0U)) {
+            AdaptiveResampleOneSpecies(warpx, name, target);
         }
-    }
-    // No photon branch: the photon target is frozen at zero because photon
-    // roulette would change the realized alive photon energy, which the
-    // strict photon transport ledger does not account for.
-    if (m_population_target_positron_macros > 0) {
-        // Positron resample energy shares the electron counters; no strict
-        // in-run charged-energy ledger gates it (the photon ledger's
-        // annihilation flow is tallied at realization time, so killing a
-        // positron macro before it annihilates stays consistent).
-        // Electron and positron reductions own distinct append-only RNG
-        // channels, so equal support/step keys do not correlate the species.
-        if (m_population_control_preapplied_step != step
-            || (m_population_control_preapplied_species & 2U) == 0U) {
-            AdaptiveResampleOneSpecies(
-                warpx, m_positron_species_name, m_population_target_positron_macros);
-        }
-    }
+    };
+    refill(m_seed_species_name, m_population_target_electron_macros, 1U);
+    // Positron resample energy shares the electron counters; no strict
+    // in-run charged-energy ledger gates it (the photon ledger's
+    // annihilation flow is tallied at realization time, so killing a
+    // positron macro before it annihilates stays consistent).
+    refill(m_positron_species_name, m_population_target_positron_macros, 2U);
 }
 
 void RreaWarpXCoupling::AdaptiveResampleOneSpecies(
@@ -654,11 +588,6 @@ void RreaWarpXCoupling::AdaptiveResampleOneSpecies(
     amrex::Long const count = species.TotalNumberOfParticles(true, false);
     double const split_min_w =
         static_cast<double>(m_population_split_min_weight);
-    if (species_name != m_seed_species_name
-        && species_name != m_positron_species_name) {
-        amrex::Abort(
-            "adaptive_resample_v1 received an unmanaged charged species");
-    }
     if (RreaAdaptiveResampleAction(count, target, split_min_w)
         == RreaResampleAction::Thin) {
         amrex::Abort(

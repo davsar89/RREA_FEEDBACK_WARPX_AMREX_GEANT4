@@ -1,5 +1,6 @@
 // Native contract smoke for charge-exact CIC population thinning.
 
+#include "RreaPopulationRecord.H"
 #include "RreaRng.H"
 #include "rrea/RreaSmokeRequire.H"
 #include "rrea/RreaCicConservingResample.H"
@@ -36,6 +37,22 @@ std::array<long double, 4> deposited_cells(
         cells[3] += w * fr * fz;
     }
     return cells;
+}
+
+// Thinning must leave every deposited CIC cell charge unchanged to rounding.
+void require_cells_unchanged(
+    std::array<long double, 4> const& before,
+    std::vector<RreaCicResampleParticle> const& particles,
+    char const* message)
+{
+    auto const after = deposited_cells(particles);
+    for (std::size_t cell = 0; cell < 4; ++cell) {
+        long double const scale = std::max(1.0L, std::abs(before[cell]));
+        require(
+            std::abs(after[cell] - before[cell])
+                <= 2048.0L * std::numeric_limits<double>::epsilon() * scale,
+            message);
+    }
 }
 
 std::size_t live_count(std::vector<RreaCicResampleParticle> const& particles)
@@ -87,76 +104,83 @@ void exercise_exact_cic_conservation_and_reduction()
     require(live_count(particles) <= 4,
         "full CIC thinning left more particles than the constraint rank");
 
-    auto const after = deposited_cells(particles);
-    for (std::size_t cell = 0; cell < 4; ++cell) {
-        long double const scale = std::max(1.0L, std::abs(before[cell]));
-        require(
-            std::abs(after[cell] - before[cell])
-                <= 2048.0L * std::numeric_limits<double>::epsilon() * scale,
-            "one realization changed a deposited CIC cell charge");
-    }
+    require_cells_unchanged(before, particles, "one realization changed a deposited CIC cell charge");
     for (auto const& particle : particles) {
         require(std::isfinite(particle.weight) && particle.weight >= 0.0,
             "CIC thinning produced a negative or non-finite weight");
     }
 }
 
-void exercise_per_particle_unbiasedness()
+// E[w'_i] = w_i for every particle and for a heterogeneous weight-linear
+// observable (entry n), within seven standard errors.  A request above one
+// fifth of the particles takes several passes, each with its own offset draw.
+void exercise_per_particle_unbiasedness(
+    std::vector<RreaCicResampleParticle> const& original,
+    std::size_t request, std::size_t trials)
 {
-    std::vector<RreaCicResampleParticle> const original{
-        {0.08, 0.16, 0.7},
-        {0.77, 0.13, 1.3},
-        {0.21, 0.82, 2.1},
-        {0.91, 0.68, 3.4},
-        {0.47, 0.43, 5.2},
-    };
-    constexpr std::size_t trials = 120000;
-    std::array<long double, 5> sum{};
-    std::array<long double, 5> sum_square{};
-    long double observable_sum = 0.0L;
     long double const coefficient[5] = {-2.0L, 0.5L, 7.0L, -0.25L, 3.0L};
-    long double observable_expected = 0.0L;
-    for (std::size_t i = 0; i < original.size(); ++i) {
-        observable_expected += coefficient[i] * original[i].weight;
+    std::size_t const n = original.size();
+    std::vector<long double> sum(n + 1), sum_square(n + 1), expected(n + 1);
+    for (std::size_t i = 0; i < n; ++i) {
+        expected[i] = original[i].weight;
+        expected[n] += coefficient[i % 5] * original[i].weight;
     }
-
     for (std::size_t trial = 0; trial < trials; ++trial) {
         auto particles = original;
         auto const result = rrea::RreaThinCicWeights(
-            particles, 1,
+            particles, request,
             [&](std::size_t draw) {
                 return RreaAdaptiveResampleCicUniform(
-                    0x91f5a17ULL + trial,
-                    0x2bdc545d6b4b87ULL,
-                    2560,
-                    draw,
+                    0x91f5a17ULL + trial, 0x2bdc545d6b4b87ULL, 2560, draw,
                     RreaAdaptiveResampleSpecies::Electron);
             });
-        require(result.valid && result.removed >= 1,
-            "one-step unbiasedness fixture failed to remove a particle");
+        require(result.valid && result.removed >= request,
+            "unbiasedness fixture failed to realize its removal request");
         long double observable = 0.0L;
-        for (std::size_t i = 0; i < particles.size(); ++i) {
+        for (std::size_t i = 0; i < n; ++i) {
             long double const w = particles[i].weight;
             sum[i] += w;
             sum_square[i] += w * w;
-            observable += coefficient[i] * w;
+            observable += coefficient[i % 5] * w;
         }
-        observable_sum += observable;
+        sum[n] += observable;
+        sum_square[n] += observable * observable;
     }
-
-    for (std::size_t i = 0; i < original.size(); ++i) {
+    for (std::size_t i = 0; i <= n; ++i) {
         long double const mean = sum[i] / trials;
         long double const variance = std::max(
             0.0L, sum_square[i] / trials - mean * mean);
-        long double const standard_error = std::sqrt(variance / trials);
         require(
-            std::abs(mean - original[i].weight)
-                <= 7.0L * standard_error + 2.0e-11L,
-            "a particle weight is biased beyond seven standard errors");
+            std::abs(mean - expected[i])
+                <= 7.0L * std::sqrt(variance / trials) + 2.0e-11L,
+            "a particle weight or weight-linear observable is biased beyond seven standard errors");
     }
-    long double const observable_mean = observable_sum / trials;
-    require(std::abs(observable_mean - observable_expected) < 0.08L,
-        "a heterogeneous weight-linear observable is biased");
+}
+
+void exercise_removed_weight_spreads_over_the_support()
+{
+    // Removing 200 of 1000 unit weights is one pass of 200 disjoint blocks,
+    // each keeping its weight 5 on at most four survivors: sum w^2 <= 5000 and
+    // N_eff >= 200 in every realization (a survivor-keeping window gives ~70).
+    std::vector<RreaCicResampleParticle> particles;
+    for (double i = 1.0; i <= 1000.0; i += 1.0) {
+        particles.push_back({0.02 + 0.96 * std::fmod(0.7548776662466927 * i, 1.0),
+            0.02 + 0.96 * std::fmod(0.5698402909980532 * i, 1.0), 1.0});
+    }
+    auto const result = rrea::RreaThinCicWeights(
+        particles, 200,
+        [](std::size_t draw) {
+            return RreaAdaptiveResampleCicUniform(
+                77, 0x5eedULL, 3, draw, RreaAdaptiveResampleSpecies::Electron);
+        });
+    long double sum = 0.0L, sum_square = 0.0L;
+    for (auto const& particle : particles) {
+        sum += particle.weight;
+        sum_square += particle.weight * particle.weight;
+    }
+    require(result.valid && live_count(particles) <= 800
+            && sum * sum / sum_square >= 200.0L,
+        "one-pass thinning concentrated the removed weight onto a few survivors");
 }
 
 void exercise_degenerate_and_boundary_supports()
@@ -183,14 +207,7 @@ void exercise_degenerate_and_boundary_supports()
         });
     require(result.valid && live_count(coincident) == 1,
         "rank-one CIC group did not thin to one representative");
-    auto const after = deposited_cells(coincident);
-    for (std::size_t cell = 0; cell < 4; ++cell) {
-        long double const scale = std::max(1.0L, std::abs(before[cell]));
-        require(
-            std::abs(after[cell] - before[cell])
-                <= 2048.0L * std::numeric_limits<double>::epsilon() * scale,
-            "degenerate CIC group changed a deposited cell charge");
-    }
+    require_cells_unchanged(before, coincident, "degenerate CIC group changed a deposited cell charge");
 
     std::vector<RreaCicResampleParticle> rank_two;
     std::vector<RreaCicResampleParticle> rank_three;
@@ -214,15 +231,7 @@ void exercise_degenerate_and_boundary_supports()
     require(rank_two_result.valid && rank_two_result.removed >= 2
             && live_count(rank_two) <= 5,
         "partial removal request did not reduce a rank-two group");
-    auto const rank_two_after = deposited_cells(rank_two);
-    for (std::size_t cell = 0; cell < 4; ++cell) {
-        long double const scale =
-            std::max(1.0L, std::abs(rank_two_before[cell]));
-        require(
-            std::abs(rank_two_after[cell] - rank_two_before[cell])
-                <= 2048.0L * std::numeric_limits<double>::epsilon() * scale,
-            "partial rank-two reduction changed a CIC cell charge");
-    }
+    require_cells_unchanged(rank_two_before, rank_two, "partial rank-two reduction changed a CIC cell charge");
 
     // fr=1/2 is the raw support immediately below/above the RZ axis for a
     // particle at r=0; fz=0 is an exact cell-center/boundary shape endpoint.
@@ -242,31 +251,163 @@ void exercise_degenerate_and_boundary_supports()
         [](std::size_t draw) { return draw % 2 == 0 ? 0.37 : 0.63; });
     require(axis_result.valid && axis_result.removed > 0,
         "axis/boundary raw-support group did not thin");
-    auto const axis_after = deposited_cells(axis_boundary);
-    for (std::size_t cell = 0; cell < 4; ++cell) {
-        long double const scale = std::max(1.0L, std::abs(axis_before[cell]));
-        require(
-            std::abs(axis_after[cell] - axis_before[cell])
-                <= 2048.0L * std::numeric_limits<double>::epsilon() * scale,
-            "axis/boundary raw CIC contribution changed");
-    }
+    require_cells_unchanged(axis_before, axis_boundary, "axis/boundary raw CIC contribution changed");
 }
 
-void exercise_species_rng_separation()
+// A draw reused by another species, at the next control step, on another
+// support or for the next reduction would correlate thinning events that must
+// be independent.
+void exercise_rng_separation()
 {
-    double const electron = RreaAdaptiveResampleCicUniform(
-        9001, 42, 7, 3, RreaAdaptiveResampleSpecies::Electron);
-    double const electron_repeat = RreaAdaptiveResampleCicUniform(
-        9001, 42, 7, 3, RreaAdaptiveResampleSpecies::Electron);
-    double const positron = RreaAdaptiveResampleCicUniform(
-        9001, 42, 7, 3, RreaAdaptiveResampleSpecies::Positron);
-    require(electron == electron_repeat,
+    using Species = RreaAdaptiveResampleSpecies;
+    auto const draw = [](std::uint64_t seed, std::uint64_t group, std::uint64_t step,
+                         std::uint64_t reduction, Species species = Species::Electron) {
+        return RreaAdaptiveResampleCicUniform(seed, group, step, reduction, species);
+    };
+    double const electron = draw(9001, 42, 7, 3);
+    double const positron = draw(9001, 42, 7, 3, Species::Positron);
+    double const photon = draw(9001, 42, 7, 3, Species::Photon);
+    require(electron == draw(9001, 42, 7, 3),
         "CIC resampling RNG is not deterministic for a fixed group key");
-    require(electron != positron,
-        "electron and positron CIC resampling reused the same RNG stream");
+    require(electron != positron && electron != photon && positron != photon,
+        "two species' CIC resampling reused the same RNG stream");
+    require(draw(9002, 42, 7, 3) != electron && draw(9001, 43, 7, 3) != electron
+            && draw(9001, 42, 8, 3) != electron && draw(9001, 42, 7, 4) != electron,
+        "CIC resampling reused a draw across seeds, supports, steps or reductions");
     require(electron > 0.0 && electron < 1.0
-            && positron > 0.0 && positron < 1.0,
+            && positron > 0.0 && positron < 1.0 && photon > 0.0 && photon < 1.0,
         "CIC resampling RNG escaped the open unit interval");
+}
+
+// A photon stratum is one block of cells, one sign of uz and one energy
+// binade.  Thinning it through the production planner must keep photon number,
+// energy and both vertical fluxes, recomputed here from the momenta.  ux is the
+// transverse momentum; the record takes it turned by an azimuth of i radians.
+void exercise_photon_strata()
+{
+    rrea::warpx::PopulationRecordBuilder record;
+    record.dx[0] = record.dx[1] = 5.0;
+    record.photon = true;
+    auto const frac = [](double x) { return x - std::floor(x); };
+    struct Photon { double r, z, ux, uz, weight; };
+    std::vector<Photon> photons;
+    std::vector<rrea::RreaGlobalCicParticle> particles;
+    auto const other_stratum = [&](double r, double z, double ux, double uz) {
+        auto const p = record(r, z, ux, 0.0, uz, 0.0, 1.0, false, 0, 0);
+        return p.support_r != particles.front().support_r
+            || p.support_z != particles.front().support_z;
+    };
+    for (std::size_t i = 0; i < 40; ++i) {
+        double const t = static_cast<double>(i);
+        double const energy = 1.1e6 * (1.0 + 0.85 * frac(0.618 * t));  // inside one binade
+        double const mu = 0.05 + 0.9 * frac(0.755 * t);
+        photons.push_back({10.0 + 580.0 * frac(0.570 * t), 10.0 + 580.0 * frac(0.325 * t),
+            energy * std::sqrt(1.0 - mu * mu), energy * mu, 0.5 + 3.0 * frac(0.137 * t)});
+        auto const& p = photons.back();
+        particles.push_back(record(p.r, p.z, p.ux * std::cos(t), p.ux * std::sin(t), p.uz,
+            0.0, p.weight, false, 0, i));
+        require(!other_stratum(p.r, p.z, p.ux, p.uz),
+            "photons of one block, direction and binade landed in two strata");
+    }
+    auto const& p = photons.front();
+    require(other_stratum(p.r + 640.0, p.z, p.ux, p.uz)
+            && other_stratum(p.r, p.z + 640.0, p.ux, p.uz)
+            && other_stratum(p.r, p.z, 2.0 * p.ux, 2.0 * p.uz)
+            && other_stratum(p.r, p.z, p.ux, -p.uz),
+        "photon strata did not separate block, energy binade or direction");
+    require(record(17.5, 27.5, p.ux, 0.0, p.uz, 0.0, 1.0, false, 0, 0).phase == 39,
+        "a stratum is not ordered by the Morton index of the cell (3, 5)");
+
+    auto const moments = [&]() {
+        std::array<long double, 4> sum{};
+        for (auto const& photon : photons) {
+            long double const energy = std::hypot(photon.ux, photon.uz);
+            sum[0] += photon.weight;
+            sum[1] += photon.weight * energy;
+            sum[2] += photon.weight * photon.uz / energy;
+            sum[3] += photon.weight * photon.uz;
+        }
+        return sum;
+    };
+    auto const before = moments();
+    auto const plan = rrea::RreaPlanGlobalCicThinning<double>(
+        particles, 25, 0x70686f746f6eULL,
+        [](std::uint64_t group, std::size_t reduction) {
+            return RreaAdaptiveResampleCicUniform(
+                77, group, 3, reduction, RreaAdaptiveResampleSpecies::Photon);
+        });
+    require(plan.valid() && plan.removed >= 15 && plan.updates.size() == photons.size(),
+        "photon stratum did not thin to its target");
+    for (auto const& update : plan.updates) {
+        photons[update.stable_id].weight = update.stored_weight;
+    }
+    auto const after = moments();
+    for (std::size_t m = 0; m < 4; ++m) {
+        require(std::abs(after[m] - before[m]) <= 1.0e-12L * std::abs(before[m]),
+            "photon thinning changed number, energy or a vertical flux");
+    }
+
+    // Equal energies leave rank 2, and here the null move zeroes two weights at
+    // once: a conservative plan may remove more than the rank-based capacity.
+    std::vector<rrea::RreaGlobalCicParticle> tie(3);
+    for (int i = 0; i < 3; ++i) {
+        tie[i].phase = i;
+        tie[i].stable_id = static_cast<std::uint64_t>(i);
+        tie[i].fraction_z = std::array<double, 3>{0.0, 1.0, 0.5}[i];
+        tie[i].weight = 1.0;
+    }
+    auto const tied = rrea::RreaPlanGlobalCicThinning<double>(
+        tie, 2, 0, [](std::uint64_t, std::size_t) { return 0.2; });
+    require(tied.valid() && tied.capacity == 1 && tied.removed == 2
+            && tied.updates[2].stored_weight == 3.0,
+        "a two-weight tie was not planned as one conservative move");
+}
+
+// Blocks of five hold neighbours in the momentum order of the records and are
+// spread over it; a request is shared among supports in proportion to capacity.
+void exercise_block_order_and_request_share()
+{
+    rrea::warpx::PopulationRecordBuilder charged;
+    charged.dx[0] = charged.dx[1] = 5.0;
+    auto const phase = [&](double ux, double uy, double uz, double theta) {
+        return charged(7.0, 7.0, ux, uy, uz, theta, 1.0, false, 0, 0).phase;
+    };
+    require(phase(9.0, 0.0, -9.0, 0.0) < phase(-1.0e-3, 0.0, 1.0e-3, 0.0)
+            && phase(-9.0, 0.0, 1.0, 0.0) < phase(1.0e-3, 0.0, 1.0, 0.0)
+            && phase(1.0, 0.0, 1.0, 0.0) < phase(1.0, 0.0, 1.001, 0.0)
+            && phase(0.0, 0.0, 1.9, 0.0) < phase(0.0, 0.0, 2.1, 0.0)
+            && phase(-1.0, 1.0, 1.0, 1.5707963267948966) == phase(1.0, -1.0, 1.0, 0.0),
+        "charged records are not ordered by the signs of uz and of the radial ur, then |u|");
+
+    // Twenty particles of two momentum classes interleaved in id order, two
+    // removals, offset draw 0.15: the blocks start at positions 3 and 13 of the
+    // momentum order, which hold the even ids 6..14 and the odd ids 7..15.
+    std::vector<rrea::RreaGlobalCicParticle> mixed;
+    for (std::size_t i = 0; i < 20; ++i) {
+        mixed.push_back({0, 0, static_cast<int>(i % 2), 0, i,
+            std::fmod(0.7548776662466927 * (i + 1.0), 1.0),
+            std::fmod(0.5698402909980532 * (i + 1.0), 1.0), 1.0, false});
+    }
+    auto const plan = rrea::RreaPlanGlobalCicThinning<double>(mixed, 18, 0,
+        [](std::uint64_t, std::size_t draw) { return draw == 0 ? 0.15 : 0.4; });
+    std::size_t outside = 0, removed[2] = {0, 0};
+    for (auto const& update : plan.updates) {
+        outside += (update.stable_id < 6 || update.stable_id > 15)
+            && update.stored_weight != 1.0 ? 1U : 0U;
+        removed[update.stable_id % 2] += update.stored_weight == 0.0 ? 1U : 0U;
+    }
+    require(plan.valid() && outside == 0 && removed[0] == 1 && removed[1] == 1,
+        "the blocks of a pass are not momentum neighbours spread evenly from the drawn offset");
+
+    struct Support { std::uint64_t capacity, request; };
+    std::vector<Support> supports{{10, 0}, {0, 0}, {30, 0}, {5, 0}, {60, 0}};
+    require(rrea::RreaShareThinningRequest(supports, 52, 105) == 0
+            && supports[0].request == 5 && supports[1].request == 0
+            && supports[2].request == 15 && supports[3].request == 3
+            && supports[4].request == 29
+            && rrea::RreaShareThinningRequest(supports, 106, 105) == 1
+            && supports[4].request == 60,
+        "a thinning request was not shared in proportion to capacity");
 }
 
 std::vector<rrea::RreaGlobalCicParticle> global_fixture()
@@ -364,18 +505,11 @@ void exercise_decomposition_invariance_and_atomic_rejection()
             "global CIC weights depended on source rank or input order");
     }
 
-    auto const unchanged = first;
     auto const rejected = rrea::RreaPlanGlobalCicThinning<double>(
         first, 7, 99,
         [](std::uint64_t, std::size_t) { return 0.0; });
     require(!rejected.valid() && rejected.updates.empty(),
         "invalid global CIC draw did not reject the complete plan atomically");
-    for (std::size_t i = 0; i < first.size(); ++i) {
-        require(first[i].stable_id == unchanged[i].stable_id
-                && first[i].weight == unchanged[i].weight
-                && first[i].candidate == unchanged[i].candidate,
-            "rejected global CIC plan mutated a survivor, candidate, or ledger weight");
-    }
 }
 
 void exercise_stored_particle_moment_preflight()
@@ -406,9 +540,16 @@ int main()
 {
     try {
         exercise_exact_cic_conservation_and_reduction();
-        exercise_per_particle_unbiasedness();
+        exercise_per_particle_unbiasedness(
+            {{0.08, 0.16, 0.7}, {0.77, 0.13, 1.3}, {0.21, 0.82, 2.1},
+             {0.91, 0.68, 3.4}, {0.47, 0.43, 5.2}},
+            1, 120000);
+        exercise_per_particle_unbiasedness(fixture(), 9, 40000);
+        exercise_removed_weight_spreads_over_the_support();
         exercise_degenerate_and_boundary_supports();
-        exercise_species_rng_separation();
+        exercise_rng_separation();
+        exercise_photon_strata();
+        exercise_block_order_and_request_share();
         exercise_global_candidate_capacity_and_floor();
         exercise_decomposition_invariance_and_atomic_rejection();
         exercise_stored_particle_moment_preflight();

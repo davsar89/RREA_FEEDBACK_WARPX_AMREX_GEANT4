@@ -67,11 +67,9 @@ amrex::BoxArray make_box_array(amrex::Box const& domain, BoxLayout layout)
     return amrex::BoxArray(amrex::BoxList(std::move(boxes)));
 }
 
-TestDomain make_domain(
-    bool periodic_z,
-    BoxLayout layout = BoxLayout::Tiles)
+TestDomain make_domain(BoxLayout layout = BoxLayout::Tiles)
 {
-    auto const geom = rrea::smoke::MakeRzGeometry(16, 32, 16.0, 32.0, periodic_z);
+    auto const geom = rrea::smoke::MakeRzGeometry(16, 32, 16.0, 32.0);
     amrex::BoxArray ba = make_box_array(geom.Domain(), layout);
     return {geom, ba, amrex::DistributionMapping(ba)};
 }
@@ -262,7 +260,7 @@ rrea::LowEnergyFluidConfig electron_config(bool table)
 
 void run_transport_vacuum_and_seam_test()
 {
-    auto domain = make_domain(true);
+    auto domain = make_domain();
     rrea::LowEnergyFluidState fluid(domain.ba, domain.dm, 1);
     auto efield = make_face_fields(domain.ba, domain.dm, 1);
     auto flux = make_face_fields(domain.ba, domain.dm, 3);
@@ -335,7 +333,7 @@ void run_transport_vacuum_and_seam_test()
     require(
         std::abs(number_after - number_before)
             <= 1.0e-12 * std::max(number_before, floor),
-        "periodic limiter path did not conserve electron number");
+        "limiter path did not conserve electron number");
     auto const& drift = fluid.LastCarrierDriftDiagnostics();
     require(
         drift.min_outflow_scale > 0.0
@@ -363,7 +361,7 @@ LimiterCaseResult run_limiter_layout_case(
     int direction,
     int velocity_sign)
 {
-    auto domain = make_domain(true, layout);
+    auto domain = make_domain(layout);
     rrea::LowEnergyFluidState fluid(domain.ba, domain.dm, 1);
     auto efield = make_face_fields(domain.ba, domain.dm, 1);
     auto flux = make_face_fields(domain.ba, domain.dm, 3);
@@ -485,7 +483,7 @@ void set_tensor(amrex::MultiFab& tensor, double drr, double drz, double dzz)
 
 void run_anisotropic_diffusion_test()
 {
-    auto domain = make_domain(false);
+    auto domain = make_domain();
     rrea::LowEnergyFluidState fluid(domain.ba, domain.dm, 1);
     auto efield = make_face_fields(domain.ba, domain.dm, 1);
     auto flux = make_face_fields(domain.ba, domain.dm, 3);

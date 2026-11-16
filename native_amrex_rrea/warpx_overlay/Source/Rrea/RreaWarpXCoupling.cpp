@@ -246,12 +246,6 @@ void RreaWarpXCoupling::AfterParticlePushBeforeBoundaries(
         ABLASTR_PROFILE("RreaWarpXCoupling::PostPushTransport");
         if (m_debug_actual_continuity_fixture) {
             RunActualContinuityFixtureStep(warpx, step);
-            std::vector<RreaSecondaryParticle> no_candidates;
-            std::array<std::vector<std::uint64_t>, 3> no_removed_keys;
-            std::array<amrex::Long, 3> no_removals{0, 0, 0};
-            PreflightAndApplySecondaryPopulationControl(
-                warpx, no_candidates, no_removed_keys, no_removals,
-                "actual_continuity_fixture", step);
         } else {
             m_air_interaction->Apply(
                 warpx, *this, m_interaction_tables, step, time_s, dt_s);

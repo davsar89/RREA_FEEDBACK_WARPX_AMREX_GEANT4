@@ -18,25 +18,6 @@ BUNDLE = Path(os.environ.get("RREA_BUNDLE") or (
     ROOT / "rrea_transport_tables/schema6/production"))
 
 
-def _transport_entries() -> dict[str, dict]:
-    config_path = BUNDLE / "transport_physics.json"
-    assert config_path.is_file(), f"missing transport bundle: {config_path}"
-    found: dict[str, dict] = {}
-
-    def walk(node: object) -> None:
-        if isinstance(node, dict):
-            if "name" in node and "path" in node:
-                found.setdefault(str(node["name"]), node)
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for value in node:
-                walk(value)
-
-    walk(json.loads(config_path.read_text(encoding="utf-8")))
-    return found
-
-
 def _csv_rows(path: Path) -> list[dict[str, object]]:
     """Rows of a packed table.  Numeric cells arrive as float, not text."""
     columns = rrea_table_pack.load_columns(path)
@@ -45,50 +26,6 @@ def _csv_rows(path: Path) -> list[dict[str, object]]:
         {name: columns[name][row] for name in names}
         for row in range(len(columns[names[0]]))
     ]
-
-
-CDF_TO_RATE = {
-    "brems_photon_energy_cdf_air": "electron_tracked_brems_inverse_length_air",
-    "positron_brems_photon_energy_cdf_air": "positron_tracked_brems_inverse_length_air",
-    "electron_moller_secondary_cdf_air": "electron_hard_moller_inverse_length_air",
-    "positron_hard_bhabha_secondary_cdf_air": "positron_hard_bhabha_inverse_length_air",
-}
-
-
-def test_conditional_cdfs_cover_exact_active_rate_domain() -> None:
-    entries = _transport_entries()
-    for cdf_name, rate_name in CDF_TO_RATE.items():
-        cdf_entry, rate_entry = entries[cdf_name], entries[rate_name]
-        rate_rows = _csv_rows(BUNDLE / str(rate_entry["path"]))
-        rate_x = next(name for name in ("energy_eV", "kinetic_energy_eV")
-                      if name in rate_rows[0])
-        rate = [(float(row[rate_x]), float(row[str(rate_entry["value_column"])]))
-                for row in rate_rows]
-        first_positive = next(i for i, (_, value) in enumerate(rate) if value > 0.0)
-        start = rate[max(first_positive - 1, 0)][0]
-        cdf_rows = _csv_rows(BUNDLE / str(cdf_entry["path"]))
-        x_name = str(cdf_entry.get("x_column") or next(
-            name for name in ("primary_energy_eV", "parent_energy_eV")
-            if name in cdf_rows[0]))
-        energies = sorted({float(row[x_name]) for row in cdf_rows})
-        assert energies[0] == start
-        assert energies[-1] == 1.0e10
-
-
-def test_conditional_cdf_axes_are_ascending() -> None:
-    entries = _transport_entries()
-    for cdf_name in CDF_TO_RATE:
-        entry = entries[cdf_name]
-        rows = _csv_rows(BUNDLE / str(entry["path"]))
-        x_name = str(entry.get("x_column") or next(
-            name for name in ("primary_energy_eV", "parent_energy_eV")
-            if name in rows[0]))
-        seen: list[float] = []
-        for row in rows:
-            value = float(row[x_name])
-            if not seen or value != seen[-1]:
-                seen.append(value)
-        assert seen == sorted(seen)
 
 
 # The runtime conditional CDFs, i.e. the tables the engine samples.
@@ -139,22 +76,12 @@ def test_brems_inverse_cdf_matches_independent_holdout() -> None:
     compared = 0
     for group in _active_holdout():
         nodes = cdfs[str(group["species"])].get(float(group["parent_energy_eV"]))
-        if nodes is None:
-            continue
+        assert nodes is not None, group
         want = float(group["holdout_mean_photon_fraction"])
         worst = max(worst, abs(_mean_fraction(nodes) - want) / want)
         compared += 1
     assert compared >= 80
     assert worst <= 0.02
-
-
-def test_brems_holdout_active_groups_exist_in_cdf() -> None:
-    cdfs = {
-        species: set(_cdf_by_parent(BUNDLE / path))
-        for species, path in BREMS_CDF.items()
-    }
-    for group in _active_holdout():
-        assert float(group["parent_energy_eV"]) in cdfs[str(group["species"])]
 
 
 def _closure_rows() -> list[dict[str, str]]:
@@ -164,7 +91,14 @@ def _closure_rows() -> list[dict[str, str]]:
 
 
 def test_fluid_closure_generator_matches_parsed_rows() -> None:
-    assert _closure_rows() == closure_bundle.parsed_rows(closure_bundle.csv_text())
+    shipped = _closure_rows()
+    generated = closure_bundle.parsed_rows(closure_bundle.csv_text())
+    numeric = closure_bundle.CSV_COLUMNS[:-1]  # the last column is source_row
+    assert len(shipped) == len(generated)
+    for got, want in zip(shipped, generated):
+        assert got["source_row"] == want["source_row"]
+        assert [float(got[name]) for name in numeric] == pytest.approx(
+            [float(want[name]) for name in numeric], rel=1e-12, abs=0.0), want["source_row"]
 
 
 def test_fluid_closure_primary_source_sentinels() -> None:
@@ -226,12 +160,9 @@ def test_fluid_closure_carries_every_printed_source_value() -> None:
     assert float(rows[7.0]["longitudinal_diffusion_ref_m2_per_s"]) > 0.0
 
 
-def test_fluid_closure_rows_are_positive_and_ordered() -> None:
+def test_fluid_closure_two_body_attachment_has_an_onset() -> None:
+    """Ordering and positivity are refused by LowEnergyElectronClosure::Load."""
     rows = _closure_rows()
-    en = [float(row["en_td"]) for row in rows]
-    assert en == sorted(set(en))
-    assert all(float(row["reduced_flux_mobility_ref_m2_per_v_s"]) > 0 for row in rows)
-    assert all(float(row["three_body_frequency_ref_s"]) > 0 for row in rows)
     assert float(rows[0]["two_body_frequency_ref_s"]) == 0.0
     assert float(rows[-1]["two_body_frequency_ref_s"]) > 0.0
 

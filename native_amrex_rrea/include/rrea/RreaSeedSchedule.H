@@ -12,25 +12,13 @@
 #include <cstddef>
 #include <string>
 
-// Seed events from the schedule CSV (time, position, kinetic energy T,
-// direction, weight); injection sets the proper velocity
-// u = gamma beta c = c sqrt(gamma^2 - 1), gamma = 1 + T / (m_e c^2).
+// Seed events from the schedule CSV (time, position, energy, direction,
+// weight), and the momentum of every injected or created particle.
 
 namespace rrea {
 
-// The schedule's u-triple is dual-interpretation, dispatched on magnitude:
-// strictly below this threshold it is a dimensionless DIRECTION HINT
-// (unit-ish or gamma*beta; the largest plausible gamma*beta at 1 GeV is
-// ~2e3) whose magnitude is meaningless and is rescaled from
-// kinetic_energy_eV; at or above it, the triple is already electron
-// PROPER VELOCITY in m/s (1e6 m/s ~ gamma*beta 3.3e-3 ~ 2.8 eV, far
-// below the certified electron floor), passed through unchanged and
-// cross-checked against kinetic_energy_eV by ValidateProduction.  The
-// validator and the injection hook MUST share this constant, or a
-// schedule validates under one reading and injects under the other.
-constexpr amrex::Real RreaSeedDirectionHintMaxMPerS = amrex::Real(1.0e6);
-
-// Pinned by u(rest/4) == 3c/4 and the validator's inverse algebra.
+// u = gamma beta c = c sqrt(gamma^2 - 1), gamma = 1 + T / (m_e c^2).
+// Pinned by u(rest/4) == 3c/4 and the inverse algebra.
 [[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaElectronProperVelocityFromKineticEv(
     amrex::Real kinetic_energy_eV) noexcept
 {
@@ -52,26 +40,28 @@ struct RreaSeedMomentum {
     amrex::Real uz = 0.0;
 };
 
-// The magnitude dispatch itself: rescale a direction hint to the proper
-// velocity implied by kinetic_energy_eV, pass a proper-velocity triple
-// (or a degenerate hint: zero direction, nonpositive energy) through
-// unchanged.
-[[nodiscard]] RREA_HOST_DEVICE inline RreaSeedMomentum RreaNormalizeSeedMomentum(
+// Momentum of a particle of energy energy_eV along (ux, uy, uz), whose
+// magnitude is ignored: the proper velocity u(K) of an electron or positron
+// of kinetic energy K, or p = E dir in the eV momentum convention of the
+// photon species.  A zero direction means +z.
+[[nodiscard]] RREA_HOST_DEVICE inline RreaSeedMomentum RreaMomentumAlong(
     amrex::Real ux,
     amrex::Real uy,
     amrex::Real uz,
-    amrex::Real kinetic_energy_eV) noexcept
+    amrex::Real energy_eV,
+    bool photon) noexcept
 {
-    amrex::Real const u_norm = std::sqrt(ux * ux + uy * uy + uz * uz);
-    if (kinetic_energy_eV > amrex::Real(0.0)
-        && u_norm > amrex::Real(0.0)
-        && u_norm < RreaSeedDirectionHintMaxMPerS) {
-        amrex::Real const u_mag =
-            RreaElectronProperVelocityFromKineticEv(kinetic_energy_eV);
-        return {u_mag * ux / u_norm, u_mag * uy / u_norm,
-                u_mag * uz / u_norm};
+    amrex::Real const norm = std::sqrt(ux * ux + uy * uy + uz * uz);
+    amrex::Real const magnitude = photon ? energy_eV
+        : RreaElectronProperVelocityFromKineticEv(energy_eV);
+    if (!(norm > amrex::Real(0.0))) {
+        return {amrex::Real(0.0), amrex::Real(0.0), magnitude};
     }
-    return {ux, uy, uz};
+    if (photon) {
+        amrex::Real const scale = magnitude / norm;
+        return {ux * scale, uy * scale, uz * scale};
+    }
+    return {magnitude * ux / norm, magnitude * uy / norm, magnitude * uz / norm};
 }
 
 // Injection-window classification for one schedule event against the step
@@ -96,9 +86,11 @@ enum class RreaSeedWindowClass { SkipStale, Inject, BeyondWindow };
 
 // Seed species ids carried by the optional species_id CSV column (absent
 // means electron).  Positrons share the electron rest mass, so the proper
-// velocity and momentum primitives above apply to both.
+// velocity and momentum primitives above apply to both; for a photon
+// kinetic_energy_eV is its energy.
 constexpr int RreaSeedSpeciesElectron = 1;
 constexpr int RreaSeedSpeciesPositron = 2;
+constexpr int RreaSeedSpeciesPhoton = 3;
 
 struct RreaSeedEvent {
     std::string case_id;
@@ -108,7 +100,6 @@ struct RreaSeedEvent {
     amrex::Real x_m = 0.0;
     amrex::Real y_m = 0.0;
     amrex::Real z_m = 0.0;
-    amrex::Real r_m = 0.0;
     amrex::Real kinetic_energy_eV = 0.0;
     amrex::Real ux = 0.0;
     amrex::Real uy = 0.0;

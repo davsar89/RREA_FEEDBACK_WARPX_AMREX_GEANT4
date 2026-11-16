@@ -160,8 +160,6 @@ public:
     void PreflightAndApplySecondaryPopulationControl(
         WarpX& warpx,
         std::vector<RreaSecondaryParticle>& candidates,
-        std::array<std::vector<std::uint64_t>, 3> const& removed_parent_keys,
-        std::array<amrex::Long, 3> const& local_parent_removals,
         char const* origin,
         int step);
 
@@ -363,6 +361,8 @@ private:
     std::uint64_t m_injected_macro_count = 0;
     std::uint64_t m_native_seed_particle_count = 0;
     amrex::Real m_injected_physical_weight = amrex::Real(0.0);
+    // Insertion counters: macros and weight committed after newborn transport
+    // and thinning, not physical birth totals.
     std::uint64_t m_kinetic_secondary_electron_count = 0;
     std::uint64_t m_photon_created_count = 0;
     amrex::Real m_kinetic_secondary_weight = amrex::Real(0.0);
@@ -399,10 +399,13 @@ private:
     long m_max_photon_macros = 0;
     long m_max_positron_macros = 0;
     // adaptive_resample_v1 population control (unbiased per-realization
-    // CIC-charge-exact thinning in the secondary transaction plus
-    // step-boundary split refill; 0 = disabled for that species).  Strict ceilings above stay as fail-closed backstops.
+    // thinning in the secondary transaction, charge-exact for the charged
+    // species and number- and energy-exact for photons, plus step-boundary
+    // split refill of the charged species; 0 = disabled for that species).
+    // Strict ceilings above stay as fail-closed backstops.
     long m_population_target_electron_macros = 0;
     long m_population_target_positron_macros = 0;
+    long m_population_target_photon_macros = 0;
     // No native policy default: production runners/decks own this value via
     // config/rrea_defaults.json.  Adaptive mode rejects a missing/zero value.
     int m_population_control_interval = 0;
@@ -435,8 +438,9 @@ private:
     amrex::Real m_resample_split_weight = amrex::Real(0.0);
     amrex::Real m_resample_killed_energy_eV = amrex::Real(0.0);
     amrex::Real m_resample_boost_energy_eV = amrex::Real(0.0);
-    std::array<amrex::Long, 2> m_resample_exact_capacity{{0, 0}};
-    std::array<amrex::Long, 2> m_resample_geometric_floor{{0, 0}};
+    // Electron, positron, photon: as of the species' last thinning round.
+    std::array<amrex::Long, 3> m_resample_exact_capacity{{0, 0, 0}};
+    std::array<amrex::Long, 3> m_resample_geometric_floor{{0, 0, 0}};
     int m_population_control_preapplied_step = -1;
     unsigned m_population_control_preapplied_species = 0;
     std::uint64_t m_video_frame_write_count = 0;

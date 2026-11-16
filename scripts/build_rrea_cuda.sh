@@ -17,7 +17,7 @@ if [[ "$MPI" != ON && "$MPI" != OFF ]]; then
     echo 'MPI must be ON or OFF' >&2
     exit 2
 fi
-for program in cmake python3; do
+for program in cmake; do
     command -v "$program" >/dev/null || { echo "Missing $program" >&2; exit 2; }
 done
 if [[ ! -f "$WARPX_SOURCE/CMakeLists.txt" || ! -f "$AMREX_SOURCE/CMakeLists.txt" ]]; then
@@ -32,16 +32,12 @@ command -v "$CUDACXX" >/dev/null || { echo "Missing CUDA compiler: $CUDACXX" >&2
 export CUDACXX
 mkdir -p -- "$WORK_DIR"
 WORK_DIR=$(cd -- "$WORK_DIR" && pwd)
-PREPARED="$WORK_DIR/source"
 BUILD="$WORK_DIR/build"
-prepare_args=()
-if [[ -f "$PREPARED/CMakeLists.txt" ]]; then
-    prepare_args+=(--refresh)
-fi
-python3 "$ROOT/scripts/prepare_rrea_warpx_source.py" \
-    --warpx-source "$WARPX_SOURCE" --output-dir "$PREPARED" \
-    --overlay-dir "$ROOT/native_amrex_rrea" "${prepare_args[@]}"
-cmake -S "$PREPARED" -B "$BUILD" \
+grep -q RREA_AMREX_OVERLAY "$WARPX_SOURCE/CMakeLists.txt" || {
+    echo 'WarpX source lacks the RREA hooks: check out the upstream/WarpX-26.06 gitlink commit.' >&2
+    exit 2
+}
+cmake -S "$WARPX_SOURCE" -B "$BUILD" \
     -DCMAKE_BUILD_TYPE=RelWithDebInfo \
     -DCMAKE_CUDA_ARCHITECTURES="$CUDA_ARCH" \
     -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
@@ -64,7 +60,7 @@ cmake -S "$PREPARED" -B "$BUILD" \
 cmake --build "$BUILD" --parallel "$JOBS"
 # Tests launch real CUDA kernels. One process/test at a time: do not share a
 # GPU between concurrent tests or run the four-rank fixture on a single GPU.
-# Scope to the RREA suite: the prepared tree also registers WarpX's own
+# Scope to the RREA suite: the WarpX tree also registers its own
 # regression tests, which abort under this configuration's OPENPMD=OFF.
 ctest --test-dir "$BUILD" --output-on-failure -j 1 -R '^rrea' -E mpi4
 printf '\nHybrid CUDA build and selected native tests completed.\n'

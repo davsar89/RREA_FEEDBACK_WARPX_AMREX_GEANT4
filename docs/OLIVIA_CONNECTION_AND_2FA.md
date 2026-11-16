@@ -87,19 +87,12 @@ names (`olivia.env`, `QR_olivia_ssh.jpg`, `OLIVIA_SECRETS.enc`,
   precedence, and the opener on how one-shot material is handed over, scrubbed,
   and removed after authentication.
 
-## Authentication policy
+## Host-key policy
 
-1. Verify `olivia.sigma2.no` host-key fingerprints out of band against Sigma2's
-   current official
-   [fingerprint page](https://documentation.sigma2.no/getting_started/fingerprints.html).
-   Do not rely on `ssh-keyscan` alone; stop on any mismatch.
-2. Pin only the verified key with `scripts/olivia_pin_hostkey.sh`.
-3. Require `StrictHostKeyChecking=yes`; the opener intentionally has no
-   `accept-new` fallback.
-4. Reuse the route-specific ControlMaster described above.
-5. No factor (seed, setup key, QR payload, or live code) is ever printed,
-   logged, archived, or committed: interactive input stays silent and automated
-   codes are computed in memory.
+Verify `olivia.sigma2.no` host-key fingerprints out of band against Sigma2's
+current official
+[fingerprint page](https://documentation.sigma2.no/getting_started/fingerprints.html)
+before pinning; do not rely on `ssh-keyscan` alone, and stop on any mismatch.
 
 ## Private WSL state for automated TOTP
 
@@ -137,9 +130,6 @@ If its socket has dropped, `scripts/olivia.py` invokes the opener with
 `OLIVIA_TOTP_AUTOMATED=1`; using that helper with stored factors therefore
 authorizes an automated reopen. Direct opener calls remain interactive unless
 the flag is supplied explicitly.
-
-Explicit `OLIVIA_ENV_FILE`, `OLIVIA_QR_FILE`, `OLIVIA_KNOWN_HOSTS`, and
-`OLIVIA_STATE_DIR` overrides remain available.
 
 ## Connect from PowerShell
 

@@ -496,9 +496,9 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
     if (m_population_ceiling_policy == "adaptive_resample_v1") {
         // adaptive_resample_v1 population-control ledger (global cumulative).
         // "killed" records every negative weight increment (including partial
-        // reductions), while "boost" records every positive increment.  The
-        // CIC null-space move balances their total to deposition round-off in
-        // each realization.
+        // reductions), while "boost" records every positive increment, over the
+        // three species.  The null-space move balances their total to round-off
+        // in each realization.
         columns.insert(columns.end(), {
             {"resample_killed_weight", m_resample_killed_weight, true},
             {"resample_boost_weight", m_resample_boost_weight, true},
@@ -510,22 +510,22 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
         columns.emplace_back(
             "resample_thin_rounds",
             static_cast<amrex::Real>(m_resample_thin_rounds));
-        columns.emplace_back(
-            "resample_electron_exact_capacity",
-            static_cast<amrex::Real>(m_resample_exact_capacity[0]));
-        columns.emplace_back(
-            "resample_electron_geometric_floor",
-            static_cast<amrex::Real>(m_resample_geometric_floor[0]));
-        columns.emplace_back(
-            "resample_positron_exact_capacity",
-            static_cast<amrex::Real>(m_resample_exact_capacity[1]));
-        columns.emplace_back(
-            "resample_positron_geometric_floor",
-            static_cast<amrex::Real>(m_resample_geometric_floor[1]));
+        static constexpr std::array<char const*, 3> controlled = {
+            "electron", "positron", "photon"};
+        for (std::size_t i = 0; i < controlled.size(); ++i) {
+            std::string const prefix = std::string("resample_") + controlled[i];
+            columns.emplace_back(prefix + "_exact_capacity",
+                static_cast<amrex::Real>(m_resample_exact_capacity[i]));
+            columns.emplace_back(prefix + "_geometric_floor",
+                static_cast<amrex::Real>(m_resample_geometric_floor[i]));
+        }
     }
     static constexpr std::array<char const*, 3> particle_labels = {
         "kinetic_e", "photon", "positron"};
     for (std::size_t i = 0; i < particle_weight_stats.size(); ++i) {
+        columns.emplace_back(
+            std::string(particle_labels[i]) + "_macro_count",
+            local(particle_weight_stats[i].macro_count));
         columns.emplace_back(
             std::string(particle_labels[i]) + "_N_eff",
             particle_weight_stats[i].EffectiveSampleSize());

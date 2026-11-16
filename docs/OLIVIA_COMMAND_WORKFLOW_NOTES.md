@@ -37,8 +37,8 @@ Submit through `cluster/olivia/submit_profiled_video.sh` or the C&D planner:
 `KEY=VALUE` arguments set the submitter (`RUN_TAG`, `WALLTIME`, `MEMORY`,
 `QOS`, `NTASKS`, `CPUS_PER_TASK`) and every other argument goes verbatim to
 the driver, whose `--help` and `RREA_RERUN_GUIDE.md` describe its flags. Captures
-under the project's persistent `runs/` directory stay there without a duplicate
-archive; only node-local scratch captures are staged to another directory.
+are written directly under the project's persistent `runs/` directory, so a
+killed job keeps its checkpoints and restart streams.
 
 ```text
 python scripts/olivia.py script cluster/olivia/submit_profiled_video.sh \

@@ -108,10 +108,11 @@ RREA_HOST_DEVICE inline amrex::Real elastic_inverse_length_stp(
 }
 
 // Coleman & Dwyer plane-crossing observable of one electron drag segment:
-// every nonperiodic crossing of a C&D plane is deferred with the energy at
-// the crossing (the segment's frozen realised drag integrated to it, capped at
-// the segment's actual loss) and whether |E| there exceeds the local
-// ensemble drag (RreaLocalRunawayFieldMagnitudeGate).
+// every nonperiodic crossing of a C&D plane is deferred with the physical
+// energy at the crossing (the segment's frozen realised drag integrated to it,
+// capped at the segment's actual loss, on rrea::PhysicalEnergyOnKickedChord)
+// and whether |E| there exceeds the local ensemble drag
+// (RreaLocalRunawayFieldMagnitudeGate).
 template<class Effects>
 RREA_HOST_DEVICE inline void defer_cd_electron_plane_crossings(
     Effects& effects,
@@ -124,7 +125,8 @@ RREA_HOST_DEVICE inline void defer_cd_electron_plane_crossings(
     amrex::Real particle_weight,
     amrex::Real kinetic_energy_before_segment_eV,
     amrex::Real stopping_energy_eV,
-    amrex::Real segment_drag_loss_eV)
+    amrex::Real segment_drag_loss_eV,
+    amrex::Real chord_work_eV)
 {
     if (!coupling.CdPlaneDiagnosticsEnabled() || !(end_fraction > begin_fraction)) {
         return;
@@ -157,8 +159,11 @@ RREA_HOST_DEVICE inline void defer_cd_electron_plane_crossings(
                     material, path, begin_fraction, crossing_fraction);
             amrex::Real const kinetic_energy_at_crossing_eV = rrea::kinetic::max(
                 amrex::Real(0.0),
-                kinetic_energy_before_segment_eV
-                    - rrea::kinetic::min(segment_drag_loss_eV, raw_loss_to_crossing_eV));
+                static_cast<amrex::Real>(rrea::PhysicalEnergyOnKickedChord(
+                    kinetic_energy_before_segment_eV
+                        - rrea::kinetic::min(segment_drag_loss_eV, raw_loss_to_crossing_eV),
+                    chord_work_eV, crossing_fraction,
+                    path.in_domain_begin_fraction, path.in_domain_end_fraction)));
 
             bool local_runaway = false;
             if (kinetic_energy_at_crossing_eV >= coupling.LowEnergyCutoffEv()) {
@@ -319,7 +324,6 @@ struct ParticleHistory {
     std::uint64_t rng_particle_id = 0;
     std::uint64_t transient_lineage = 0;
     RreaSecondarySpecies root_species = RreaSecondarySpecies::Electron;
-    bool rrea_owns_escape = false;  // out: RREA, not WarpX, removes the escaper
     bool scattered = false;         // out: a photon left its straight line
     bool electron_counted = false;
 };
@@ -796,7 +800,7 @@ struct KineticStep {
                     defer_cd_electron_plane_crossings(
                         fx, coupling, tables, path, material,
                         b, plan.effective_end_fraction, w, K_before, frozen_eV,
-                        plan.drag_loss_eV);
+                        plan.drag_loss_eV, field.work_eV);
                 }
                 K = plan.reaches_cutoff
                     ? cutoff_eV
@@ -1002,13 +1006,9 @@ struct KineticStep {
             // One atomic deposit: the net prefix to the final microchord's
             // start, that microchord to the exact face (including a refused
             // half-open endpoint), and the outward flux that removes the
-            // valid part of the CIC cloud.  The clipped policy makes RREA own
-            // the removal: WarpX never sees the raw overshoot.
-            auto const escape = RreaClippedTransportEscapePolicyForPath(
-                path, std::hypot(path.end_x_m, path.end_y_m), path.end_z_m);
-            h.rrea_owns_escape = escape.invalidate_parent_in_rrea;
-            fx.BeginGroup(RreaSecondaryProcess::ParticleEscape, true,
-                          escape.ParentStillValidAtPreflight());
+            // valid part of the CIC cloud.  RREA owns the removal: WarpX
+            // never sees the raw overshoot.
+            fx.BeginGroup(RreaSecondaryProcess::ParticleEscape, true);
             fx.SetChargedEscapeConservationClosure(w, K);
             fx.AccumulateChargedEscape(
                 start_r, start_z, RreaChargedBoundaryCrossingForPath(path),
@@ -1143,12 +1143,9 @@ struct KineticStep {
                         path.in_domain_end_fraction, depth * mfp);
                 });
             if (!hazard.selection.event) {
-                auto const escape = RreaClippedTransportEscapePolicyForPath(
-                    path, std::hypot(path.end_x_m, path.end_y_m), path.end_z_m);
-                if (escape.escapes) {
-                    h.rrea_owns_escape = escape.invalidate_parent_in_rrea;
-                    fx.BeginGroup(RreaSecondaryProcess::PhotonEscape, true,
-                                  escape.ParentStillValidAtPreflight());
+                if (RreaTransportPathEscapes(
+                        path, std::hypot(path.end_x_m, path.end_y_m), path.end_z_m)) {
+                    fx.BeginGroup(RreaSecondaryProcess::PhotonEscape, true);
                     fx.tally.RecordPhotonEscape(w, E);
                     fx.AddEscapedConservationEnergy(w, E);
                     fx.SetInteractionConservationClosure(w, E, amrex::Real(0.0));
@@ -1268,7 +1265,7 @@ struct KineticStep {
             soa.theta[ip] = static_cast<amrex::ParticleReal>(std::atan2(h.y_m, h.x_m));
             soa.z[ip] = static_cast<amrex::ParticleReal>(h.z_m);
             fx.repositioned = true;
-        } else if (end == HistoryEnd::Consumed || h.rrea_owns_escape) {
+        } else {
             particle_id.make_invalid();
             fx.invalidated = true;
         }
@@ -1318,7 +1315,7 @@ struct KineticStep {
                 soa.uz[ip] = static_cast<amrex::ParticleReal>(h.energy_eV * h.dir_z);
                 fx.repositioned = true;
             }
-        } else if (end == HistoryEnd::Consumed || h.rrea_owns_escape) {
+        } else {
             particle_id.make_invalid();
             fx.invalidated = true;
         }

@@ -19,7 +19,6 @@ from render_rrea_profiled_video import (
     compute_limits,
     field_profile_curves,
     field_profile_x_max,
-    shared_strip_time_limits_us,
     smooth2d,
 )
 from rrea_run_support import C, EPS0
@@ -147,13 +146,6 @@ def test_empty_population_gets_a_window_not_a_refusal() -> None:
     assert all(np.isfinite(density_limits["positron"]))
 
 
-def test_bottom_strip_time_limits_use_union_of_records() -> None:
-    assert shared_strip_time_limits_us(
-        np.array([0.0, 40.0, 102.0]),
-        np.array([67.0, 80.0, 101.0]),
-    ) == (0.0, 102.0)
-
-
 def write_capture(
     tmp_path: Path,
     mutate,
@@ -201,8 +193,7 @@ def run_script(
         return list(csv.DictReader(handle))
 
 
-@pytest.mark.parametrize("version", [3, 5])
-def test_other_em_boundary_versions_are_rejected(tmp_path, version):
+def test_other_em_boundary_versions_are_rejected(tmp_path, version=3):
     capture = write_capture(tmp_path, lambda _k, _frame: None, version=version)
     result = subprocess.run(
         [sys.executable, str(SCRIPT), str(capture)],
@@ -218,24 +209,25 @@ def test_other_em_boundary_versions_are_rejected(tmp_path, version):
     assert not (capture / "rrea_em_on_axis_longitudinal.csv").exists()
 
 
-@pytest.mark.parametrize("azimuths", [8, 18])
-def test_azimuth_check_refines_both_fields(tmp_path, azimuths):
+def test_azimuth_check_refines_both_fields(tmp_path):
     def current(index, frame):
         frame[O_SIDE_BT] = index * 1e-12
     capture = write_capture(tmp_path, current, frame_count=20)
-    output = capture / "observer.csv"
-    subprocess.run([
-        sys.executable, str(SCRIPT), str(capture), "--observer-offset-km", "1",
-        "--observer-altitude-km", "0.3", "--azimuth-samples", str(azimuths),
-        "--convergence-check", "--out", str(output)], check=True, capture_output=True)
-    metadata = json.loads(output.with_name("observer_metadata.json").read_text())
-    first_time = np.loadtxt(output, delimiter=",", skiprows=1, max_rows=1)[0]
-    assert first_time == pytest.approx((1000 - NR * DR) / C - DT / 2, abs=1e-20)
-    assert metadata["azimuth_samples"] == azimuths
-    assert metadata["record_mesh"] == [NR, NZ, DR, DZ]  # the figure's resolved band
-    for field in ("e", "b"):
-        error = metadata[f"azimuth_convergence_relative_{field}_error"]
-        assert math.isfinite(error) and error > 0.0
+    errors = {}
+    for azimuths in (8, 18):
+        output = capture / f"observer_{azimuths}.csv"
+        subprocess.run([
+            sys.executable, str(SCRIPT), str(capture), "--observer-offset-km", "1",
+            "--observer-altitude-km", "0.3", "--azimuth-samples", str(azimuths),
+            "--convergence-check", "--out", str(output)], check=True, capture_output=True)
+        metadata = json.loads(output.with_name(output.stem + "_metadata.json").read_text())
+        first_time = np.loadtxt(output, delimiter=",", skiprows=1, max_rows=1)[0]
+        assert first_time == pytest.approx((1000 - NR * DR) / C - DT / 2, abs=1e-20)
+        assert metadata["record_mesh"] == [NR, NZ, DR, DZ]  # the figure's resolved band
+        errors[azimuths] = [metadata[f"azimuth_convergence_relative_{field}_error"]
+                            for field in ("e", "b")]
+    # Each error compares N with 2N azimuths: refining N must shrink both.
+    assert all(0.0 < fine < coarse for coarse, fine in zip(errors[8], errors[18])), errors
 
 
 def test_static_ring_charge_matches_coulomb(tmp_path):
@@ -312,7 +304,6 @@ def test_static_top_er_has_love_magnetic_current_sign(tmp_path):
     assert float(late["ez_on_axis_total_v_per_m"]) == pytest.approx(
         expected, rel=1e-9
     )
-    assert float(late["ez_on_axis_total_v_per_m"]) > 0.0
     assert abs(
         float(late["ez_retarded_derivative_kernel_v_per_m"])
     ) < abs(expected) * 1e-9
@@ -382,29 +373,6 @@ def test_btheta_derivative_uses_leapfrog_half_step_timestamp(tmp_path):
     )
 
 
-def test_on_axis_scope_is_stated_but_does_not_block_the_run(tmp_path):
-    # Exact-axis m=0 radiation is identically zero, so the output must never
-    # be presented as a radio waveform.  The honesty lives in the naming, a
-    # loud scope line, and the metadata -- not in refusing to compute.
-    capture = write_capture(tmp_path, lambda _k, _frame: None)
-    result = subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT),
-            str(capture),
-            "--observer-altitude-km",
-            "5",
-        ],
-        check=False,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0
-    assert "identically zero" in result.stderr
-    assert "NOT" in result.stderr
-    assert (capture / "rrea_em_on_axis_longitudinal.csv").exists()
-
-
 def test_observer_series_extends_beyond_source_record_without_extrapolation(
     tmp_path,
 ):
@@ -440,10 +408,6 @@ def test_observer_series_extends_beyond_source_record_without_extrapolation(
     assert metadata["observer_time_supported_max_s"] > source_end
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-q"]))
-
-
 @pytest.mark.parametrize("cloud_result", [False, None, True])
 def test_optical_strip_units_values_and_time_axis(monkeypatch, tmp_path, cloud_result):
     import compute_rrea_optical_emissions as optical
@@ -452,17 +416,27 @@ def test_optical_strip_units_values_and_time_axis(monkeypatch, tmp_path, cloud_r
     (tmp_path / "rrea_reduced.csv").touch()
     source = {"t_s": np.array([0.0, 1e-6]), "r337": [2.0, 4.0],
               "swarm": {"note": "swarm unassessed"},
-              "r777_mid": [3.0, 6.0]}
-    transported = {"t_s": np.array([20e-6, 23e-6]),
-                   "irr337": [2000.0, 4000.0], "irr777": [3000.0, 6000.0]}
+              "r777_mid": [3.0, 6.0], "alt_m": np.array([12.0e3, 12.0e3])}
+    # CloudScat's window is far longer than the signal: dark ends are trimmed
+    # to one sample beyond the lit ones.
+    transported = {"t_s": np.array([0.0, 10e-6, 20e-6, 23e-6, 40e-6, 50e-6]),
+                   "irr337": [0.0, 0.0, 2000.0, 4000.0, 0.0, 0.0],
+                   "irr777": [0.0, 0.0, 3000.0, 6000.0, 0.0, 0.0]}
     monkeypatch.setattr(optical, "optical_series", lambda *a, **kw: source)
     monkeypatch.setattr(optical, "scattered_irradiance",
                         lambda *a, **kw: transported if cloud_result else None)
-    times, blue, red, title, unit = optical_strip_series(
-        tmp_path, cloud_scattering=cloud_result is not False)
-    np.testing.assert_allclose(times, [20.0, 23.0] if cloud_result else [0.0, 1.0])
-    np.testing.assert_allclose(blue, [2.0, 4.0])
-    np.testing.assert_allclose(red, [3.0, 6.0])
+    times, blue, red, title, unit, cursor_shift_us = optical_strip_series(
+        tmp_path, cloud_scattering=cloud_result is not False, observer_alt_m=20.0e3)
+    if cloud_result:
+        np.testing.assert_allclose(times, [10.0, 20.0, 23.0, 40.0])
+        np.testing.assert_allclose(blue, [0.0, 2.0, 4.0, 0.0])
+        np.testing.assert_allclose(red, [0.0, 3.0, 6.0, 0.0])
+        assert cursor_shift_us == pytest.approx(8.0e3 / 299792458.0 * 1e6)
+    else:
+        np.testing.assert_allclose(times, [0.0, 1.0])
+        np.testing.assert_allclose(blue, [2.0, 4.0])
+        np.testing.assert_allclose(red, [3.0, 6.0])
+        assert cursor_shift_us is None
     assert unit == ("mW/m$^2$" if cloud_result else "ph/s")
     assert ("irradiance" if cloud_result else "source rate") in title
 

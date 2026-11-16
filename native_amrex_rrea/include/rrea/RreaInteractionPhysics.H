@@ -740,8 +740,6 @@ struct RreaInteractionTablesView {
     RREA_HOST_DEVICE amrex::Real SamplePositronBhabhaSecondaryEnergy(
     amrex::Real primary_energy_eV,
     amrex::Real cdf_u) const;
-    RREA_HOST_DEVICE amrex::Real HardKnockOnInverseLengthAbove(
-    bool is_positron, amrex::Real primary_energy_eV, amrex::Real secondary_energy_eV) const;
     RREA_HOST_DEVICE RreaPositronAnnihilationFinalState SamplePositronAnnihilationFinalState(
     amrex::Real positron_kinetic_energy_eV,
     amrex::Real draw_energy,
@@ -1355,35 +1353,6 @@ RREA_HOST_DEVICE inline amrex::Real RreaInteractionTablesView::SamplePositronBha
     RequireSchema6SamplerEnergy(m_charged_certified_range, primary_energy_eV);
     auto const* it = &m_conditional_cdfs[static_cast<std::size_t>(RreaConditionalCdf::PositronBhabha)];
     return kinetic_tables::sample_conditional_cdf(*it, primary_energy_eV, cdf_u, true);
-}
-
-// Knock-on electrons born above T by a primary of energy E', as an inverse
-// length at the tables' reference density:
-//   Sigma(>T; E') = Sigma_hard(E') [1 - F(T | E')],
-// Sigma_hard the hard Moller (electron) or hard Bhabha (positron) rate and F
-// the secondary-energy CDF, read by bisecting the quantile function the
-// engine's Moller and Bhabha samplers draw from, so no second cross section
-// enters.  Zero for a primary without phase space, as in
-// ElectronHardMollerEnergyLoss.
-RREA_HOST_DEVICE inline amrex::Real RreaInteractionTablesView::HardKnockOnInverseLengthAbove(
-    bool is_positron, amrex::Real primary_energy_eV, amrex::Real secondary_energy_eV) const
-{
-    auto const& cdf = m_conditional_cdfs[static_cast<std::size_t>(
-        is_positron ? RreaConditionalCdf::PositronBhabha : RreaConditionalCdf::ElectronMoller)];
-    amrex::Real const inverse_m_stp = Require(
-        is_positron ? RreaTable::PositronHardBhabhaInverseLength
-                    : RreaTable::ElectronHardMollerInverseLength).Interpolate(primary_energy_eV);
-    if (!(inverse_m_stp > amrex::Real(0.0)) || cdf.empty()
-        || primary_energy_eV < cdf.front().primary_energy_eV) {
-        return amrex::Real(0.0);
-    }
-    amrex::Real lo = amrex::Real(0.0), hi = amrex::Real(1.0);  // hi -> F(T | E') from above
-    for (int iter = 0; iter < 60; ++iter) {
-        amrex::Real const mid = amrex::Real(0.5) * (lo + hi);
-        (kinetic_tables::sample_conditional_cdf(cdf, primary_energy_eV, mid, true)
-             < secondary_energy_eV ? lo : hi) = mid;
-    }
-    return inverse_m_stp * (amrex::Real(1.0) - hi);
 }
 
 RREA_HOST_DEVICE inline RreaPositronAnnihilationFinalState RreaInteractionTablesView::SamplePositronAnnihilationFinalState(

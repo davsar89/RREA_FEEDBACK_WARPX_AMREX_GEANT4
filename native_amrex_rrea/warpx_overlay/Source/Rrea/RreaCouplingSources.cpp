@@ -115,11 +115,11 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
         return;
     }
 
-    // One buffer set per seed species: index 0 electrons, 1 positrons.
+    // One buffer set per seed species, at index species_id - 1.
     struct SeedBuffers {
         amrex::Vector<amrex::ParticleReal> x, y, z, ux, uy, uz, weights, counted;
     };
-    std::array<SeedBuffers, 2> buffers;
+    std::array<SeedBuffers, 3> buffers;
 
     amrex::Real const event_window_end = time_s + dt_s;
     while (m_next_seed_event < m_seed_schedule.Size()) {
@@ -135,14 +135,14 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
         if (window_class == rrea::RreaSeedWindowClass::BeyondWindow) {
             break;
         }
-        auto& buffer =
-            buffers[event.species_id == rrea::RreaSeedSpeciesPositron ? 1 : 0];
+        bool const photon = event.species_id == rrea::RreaSeedSpeciesPhoton;
+        auto& buffer = buffers[event.species_id - 1];
         buffer.x.push_back(static_cast<amrex::ParticleReal>(event.x_m));
         buffer.y.push_back(static_cast<amrex::ParticleReal>(event.y_m));
         buffer.z.push_back(static_cast<amrex::ParticleReal>(event.z_m));
-        // Same e+- rest mass, so one momentum primitive serves both species.
-        auto const momentum = rrea::RreaNormalizeSeedMomentum(
-            event.ux, event.uy, event.uz, event.kinetic_energy_eV);
+        // One momentum primitive serves the three species.
+        auto const momentum = rrea::RreaMomentumAlong(
+            event.ux, event.uy, event.uz, event.kinetic_energy_eV, photon);
         buffer.ux.push_back(static_cast<amrex::ParticleReal>(momentum.ux));
         buffer.uy.push_back(static_cast<amrex::ParticleReal>(momentum.uy));
         buffer.uz.push_back(static_cast<amrex::ParticleReal>(momentum.uz));
@@ -154,12 +154,17 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
                 event.kinetic_energy_eV, event.kinetic_energy_eV));
         buffer.counted.push_back(counted);
         m_injected_physical_weight += event.weight_real_electrons;
+        if (photon) {  // a source of the photon energy ledger
+            m_initial_photon_alive_energy_eV +=
+                event.weight_real_electrons * event.kinetic_energy_eV;
+        }
         ++m_next_seed_event;
     }
 
     long const n_electron = static_cast<long>(buffers[0].x.size());
     long const n_positron = static_cast<long>(buffers[1].x.size());
-    if (n_electron + n_positron == 0) {
+    long const n_photon = static_cast<long>(buffers[2].x.size());
+    if (n_electron + n_positron + n_photon == 0) {
         return;
     }
 
@@ -167,16 +172,15 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
         std::string const& species_name;
         long max_macros;
         SeedBuffers& buffer;
-        long count;
     };
-    std::array<SeedTarget, 2> const targets = {
-        SeedTarget{m_seed_species_name, m_max_electron_macros, buffers[0],
-                   n_electron},
-        SeedTarget{m_positron_species_name, m_max_positron_macros, buffers[1],
-                   n_positron},
+    std::array<SeedTarget, 3> const targets = {
+        SeedTarget{m_seed_species_name, m_max_electron_macros, buffers[0]},
+        SeedTarget{m_positron_species_name, m_max_positron_macros, buffers[1]},
+        SeedTarget{m_photon_species_name, m_max_photon_macros, buffers[2]},
     };
     for (auto const& target : targets) {
-        if (target.count == 0) {
+        long const count = static_cast<long>(target.buffer.x.size());
+        if (count == 0) {
             continue;
         }
         auto& container = warpx.GetPartContainer()
@@ -185,7 +189,7 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
             warpx,
             target.species_name,
             target.max_macros,
-            static_cast<amrex::Long>(target.count),
+            static_cast<amrex::Long>(count),
             "scheduled_seed",
             step);
         amrex::Vector<amrex::Vector<amrex::ParticleReal>> attr_real;
@@ -199,7 +203,7 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
         amrex::Vector<amrex::Vector<int>> attr_int;
         container.AddNParticles(
             0,
-            target.count,
+            count,
             target.buffer.x,
             target.buffer.y,
             target.buffer.z,
@@ -215,14 +219,14 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
         // The schedule is replicated; book each physical injection on one rank.
         if (m_electron_creation_bin_m > 0 && target.species_name == m_seed_species_name
             && amrex::ParallelDescriptor::IOProcessor())
-            for (long i=0; i<target.count; ++i)
+            for (long i=0; i<count; ++i)
                 if (target.buffer.counted[i])
                     AccumulateElectronCreation(std::hypot(target.buffer.x[i], target.buffer.y[i]),
                         target.buffer.z[i], target.buffer.weights[i], true);
     }
 
     m_injected_macro_count +=
-        static_cast<std::uint64_t>(n_electron + n_positron);
+        static_cast<std::uint64_t>(n_electron + n_positron + n_photon);
     m_maxwell_continuity_reprime_required = true;
     auto const native_count = warpx.GetPartContainer()
         .GetParticleContainerFromName(m_seed_species_name)
@@ -232,6 +236,7 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
                    << ", time_s=" << time_s
                    << ", electron_added=" << n_electron
                    << ", positron_added=" << n_positron
+                   << ", photon_added=" << n_photon
                    << ", injected_macro_count=" << m_injected_macro_count
                    << ", injected_physical_weight=" << m_injected_physical_weight
                    << ", native_" << m_seed_species_name << "_count=" << native_count
@@ -243,11 +248,8 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
 // policies over it (species container, ceiling, momentum mapping, counters).
 // This is also the single home of the AddNParticles wiring (the runtime
 // attribute-layout aborts in append_rrea_previous_position_attributes are
-// its guard).  Momentum conventions: charged secondaries carry the proper
-// velocity u(K) along the given direction (zero direction falls back to
-// +z; K <= 0 keeps the raw components); photons carry p = E_gamma * dir in
-// the eV momentum convention (zero direction falls back to +z) and a
-// non-positive E_gamma is skipped.  All ranks call collectively so
+// its guard).  Momentum is rrea::RreaMomentumAlong; a non-positive E_gamma
+// is skipped.  All ranks call collectively so
 // AddNParticles/Redistribute cannot diverge when only one rank sampled a
 // secondary.
 void RreaWarpXCoupling::CommitLocalParticleBatch(
@@ -298,39 +300,14 @@ void RreaWarpXCoupling::CommitLocalParticleBatch(
             || (photon_momentum && energy_eV[i] <= amrex::Real(0.0))) {
             continue;
         }
-        amrex::Real px_value = ux[i];
-        amrex::Real py_value = uy[i];
-        amrex::Real pz_value = uz[i];
-        amrex::Real const direction_norm = std::sqrt(
-            px_value * px_value + py_value * py_value + pz_value * pz_value);
-        if (photon_momentum) {
-            amrex::Real const scale = direction_norm > amrex::Real(0.0)
-                ? energy_eV[i] / direction_norm
-                : energy_eV[i];
-            px_value = ux[i] * scale;
-            py_value = uy[i] * scale;
-            pz_value = direction_norm > amrex::Real(0.0)
-                ? uz[i] * scale
-                : energy_eV[i];
-        } else if (energy_eV[i] > amrex::Real(0.0)) {
-            amrex::Real const u_mag =
-                rrea::RreaElectronProperVelocityFromKineticEv(energy_eV[i]);
-            if (direction_norm > amrex::Real(0.0)) {
-                px_value = u_mag * px_value / direction_norm;
-                py_value = u_mag * py_value / direction_norm;
-                pz_value = u_mag * pz_value / direction_norm;
-            } else {
-                px_value = amrex::Real(0.0);
-                py_value = amrex::Real(0.0);
-                pz_value = u_mag;
-            }
-        }
+        auto const momentum = rrea::RreaMomentumAlong(
+            ux[i], uy[i], uz[i], energy_eV[i], photon_momentum);
         x.push_back(static_cast<amrex::ParticleReal>(x_m[i]));
         y.push_back(static_cast<amrex::ParticleReal>(y_m[i]));
         z.push_back(static_cast<amrex::ParticleReal>(z_m[i]));
-        px.push_back(static_cast<amrex::ParticleReal>(px_value));
-        py.push_back(static_cast<amrex::ParticleReal>(py_value));
-        pz.push_back(static_cast<amrex::ParticleReal>(pz_value));
+        px.push_back(static_cast<amrex::ParticleReal>(momentum.ux));
+        py.push_back(static_cast<amrex::ParticleReal>(momentum.uy));
+        pz.push_back(static_cast<amrex::ParticleReal>(momentum.uz));
         weights.push_back(static_cast<amrex::ParticleReal>(weight[i]));
         bool seen = !counted.empty() && counted[i] != 0;
         if (counted.empty() && m_electron_creation_bin_m > 0 && species_name == m_seed_species_name)

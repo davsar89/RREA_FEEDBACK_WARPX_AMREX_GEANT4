@@ -162,15 +162,16 @@ def test_threshold_crossings_are_solved_at_profile_knots() -> None:
     assert region.top_altitude_m == pytest.approx(9075.0)
 
 
-def test_current_profile_reference_uses_only_276_curve() -> None:
+def test_profile_reference_multiplication_rises_with_field() -> None:
     field, density, threshold = _profiles()
+    multiplication = []
     for e0 in (90.0, 105.0, 110.0):
         result = coleman_dwyer_profile_reference(
             field=field, density_ratio=density, threshold_profile=threshold,
             e0_peak_v_per_m=e0 * 1000.0)
         assert result is not None
-        assert set(result["curves"]) == {"276"}
-        assert result["curves"]["276"]["predicted_multiplication"] > 1.0
+        multiplication.append(result["curves"]["276"]["predicted_multiplication"])
+    assert 1.0 < multiplication[0] < multiplication[1] < multiplication[2], multiplication
 
 
 def test_signed_plane_flux_cancels_recrossings() -> None:

@@ -44,12 +44,27 @@ Two limits are known in closed form and cap every figure label and spectrum:
 Yee dispersion (accumulated phase error of 0.1 rad across the grid) and the
 azimuthal trapezoid of the surface integral (exact only while k r_side < N).
 `compute_rrea_em_radio.resolved_max_hz` returns the smaller, about 0.8-0.9 MHz
-for the production grids; content above it is numerical. Source timestep,
-output cadence and macroparticle sampling still need refinement checks in the
-relevant regime.
-In particular, particle weights affect the nonlinear density-conductivity-field
-coupling. The optional azimuth check reports E/B refinement differences; it does
-not establish convergence of the complete simulation or its band energies.
+for the production grids; content above it is numerical. Source timestep and
+output cadence still need refinement checks in the relevant regime. The
+optional azimuth check reports E/B refinement differences; it does not
+establish convergence of the complete simulation or its band energies.
+
+Macroparticle noise is measured in one regime (E125, default 400k target,
+growth phase at 8-11 us; journal, 2026-11-15). Realizations that differ only
+in the thinning draws separate as a random walk of ln M with D = 2.2-2.7 1/s.
+Below about 1 MHz thinning, not transport, makes about two thirds of it: 2 to
+3.4 times the noise power of unthinned continuations of the same checkpoint.
+Set against
+the pulse shape of an archived E130 run, noise over signal energy in the
+current moment is -44 dB in VLF, -34 dB in LF and -24 dB at 0.3-0.9 MHz. At
+the 100 km ground receiver the extended source cancels a coherent signal more
+than noise that is independent between rings, so the two meet near
+0.7-0.9 MHz, at the resolved limit: the top of the plotted ground spectrum is
+noise-limited. Peak and decay of a pulse, VLF directly, other fields and
+targets are not measured; a direct check needs two realizations carried
+through one pulse. Particle weights also enter the nonlinear density-conductivity-field
+coupling: over 1 us the thinned and unthinned ensemble means of M agree within
+2e-4 (one standard error is 3e-4 to 1e-3), which tests the growth phase only.
 
 Reflections from the first-order Silver-Mueller boundary are source-free inside
 the Huygens surface, so the equivalence integral removes them for exterior
@@ -88,7 +103,8 @@ normalization does not remove these interpretation limits.
 
 ## Scientific priority
 
-Quantify source convergence first (macro count, timestep, material targets):
+Quantify source convergence first (timestep, material targets, and the macro
+count through the peak of a pulse, where its noise is not yet measured):
 it sets the LF content, which the fluid conduction current dominates. Then
 assess exterior sources per run, startup sensitivity and boundary effects.
 Use governing constraints and independent physical checks; agreement with an

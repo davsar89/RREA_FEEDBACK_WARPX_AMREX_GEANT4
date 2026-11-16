@@ -16,8 +16,8 @@ from typing import Any, Iterable, NamedTuple
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
-from rrea_cloud_scattering import OBSERVER_ALTITUDE_M_MSL
-from rrea_run_support import VIDEO_DISPLAY_DOMAIN_FRACTION
+from rrea_cloud_scattering import OBSERVER_ALTITUDE_M_MSL, emission_weighted_altitude
+from rrea_run_support import C, VIDEO_DISPLAY_DOMAIN_FRACTION
 from rrea_video_stream import VIDEO_V4_FORMAT, decode_v4_frame
 
 
@@ -229,8 +229,9 @@ def field_profile_x_max(*profiles: np.ndarray) -> float:
     return 1.5 * peak if peak > 0.0 else 1.0
 
 
-def shared_strip_time_limits_us(*time_arrays: np.ndarray) -> tuple[float, float]:
-    """Union of finite source-time records drawn in the bottom strips."""
+def shared_source_time_limits_us(*time_arrays: np.ndarray) -> tuple[float, float]:
+    """Union of finite source-time records: the video's bottom strips and
+    every time-domain panel of the radio figure share it."""
     finite = [
         np.asarray(values, dtype=float)[np.isfinite(values)]
         for values in time_arrays
@@ -238,11 +239,11 @@ def shared_strip_time_limits_us(*time_arrays: np.ndarray) -> tuple[float, float]
     ]
     finite = [values for values in finite if values.size]
     if not finite:
-        raise ValueError("shared strip time limits require finite samples")
+        raise ValueError("shared source-time limits require finite samples")
     lo = min(float(np.min(values)) for values in finite)
     hi = max(float(np.max(values)) for values in finite)
     if not hi > lo:
-        raise ValueError("shared strip time limits require a positive span")
+        raise ValueError("shared source-time limits require a positive span")
     return lo, hi
 
 
@@ -515,30 +516,6 @@ def draw_panel(axis, array, *, cmap, limits, extent):
     )
 
 
-def static_field_spike_mask(field0: np.ndarray) -> np.ndarray:
-    # Box-boundary sampling artifacts sit at fixed cells and are already present
-    # at t = 0, far above the imposed profile; a robust percentile of the
-    # pre-physics frame separates them cleanly.
-    p99 = float(np.percentile(field0, 99.0))
-    threshold = max(1.2 * p99, 1.0e-6)
-    return field0 > threshold
-
-
-def repair_masked_cells(values: np.ndarray, mask: np.ndarray) -> np.ndarray:
-    if not mask.any():
-        return values
-    out = np.array(values, copy=True)
-    nz, nr = out.shape
-    for z, r in zip(*np.nonzero(mask), strict=False):
-        z0, z1 = max(0, z - 2), min(nz, z + 3)
-        r0, r1 = max(0, r - 2), min(nr, r + 3)
-        patch = values[z0:z1, r0:r1]
-        good = patch[~mask[z0:z1, r0:r1]]
-        if good.size:
-            out[z, r] = float(np.median(good))
-    return out
-
-
 def electron_log_for_plot(electron_density: np.ndarray) -> np.ma.MaskedArray:
     electron_masked = np.ma.masked_less_equal(electron_density, 0.0)
     return np.ma.log10(electron_masked)
@@ -718,20 +695,22 @@ def optical_strip_series(
     cloud_scattering: bool = False,
     observer_alt_m: float = OBSERVER_ALTITUDE_M_MSL,
     cloud_photons: int = 1_000_000,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, str] | None:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, str, float | None] | None:
     """337.1 / 777.4 nm optical series for the video's strip panel.
 
     Reuses compute_rrea_optical_emissions.optical_series on the capture
-    directory's own CSV. Returns (times_us, blue_337, red_777, title, y_unit)
-    or None when the capture has no reduced CSV (synthetic smokes).
+    directory's own CSV. Returns (times_us, blue_337, red_777, title, y_unit,
+    cursor_shift_us) or None when the capture has no reduced CSV.
     Presentation: 337 = degradation term (the solid curve of the figures),
     777 = x/3-band center; the strip is drawn on a LINEAR y scale.
 
     With cloud_scattering the panel switches from source rate (ph/s) to the
     irradiance an observer at observer_alt_m actually records (mW/m^2) after
     cloudscat transport, which is a different quantity on a different scale --
-    the title and y unit travel with the series so they cannot disagree. The transported curve uses its
-    absolute observer-arrival time axis.
+    the title and y unit travel with the series so they cannot disagree. That
+    curve is in absolute observer-arrival time, so cursor_shift_us is the
+    direct light-travel time (z_observer - z_source)/c from the
+    emission-weighted source altitude; it is None for a source-time strip.
     """
     try:
         from compute_rrea_optical_emissions import (
@@ -752,14 +731,24 @@ def optical_strip_series(
             series, observer_alt_m=observer_alt_m, n_photons=cloud_photons,
             verbose=False)
         if scattered is not None:
-            return (  # scattered_irradiance is uW/m^2; the strip reads mW/m^2
-                np.asarray(scattered["t_s"]) * 1.0e6,
-                np.asarray(scattered["irr337"]) * 1e-3,
-                np.asarray(scattered["irr777"]) * 1e-3,
+            # scattered_irradiance is uW/m^2; the strip reads mW/m^2.
+            blue = np.asarray(scattered["irr337"]) * 1e-3
+            red = np.asarray(scattered["irr777"]) * 1e-3
+            # CloudScat's arrival grid is a fixed window far longer than the
+            # signal: keep the samples above 1e-3 of the peak, one beyond each end.
+            signal = np.maximum(blue, red)
+            lit = np.flatnonzero(signal >= 1e-3 * signal.max())
+            keep = slice(max(lit[0] - 1, 0), lit[-1] + 2)
+            direct_delay_us = 1.0e6 * (observer_alt_m - emission_weighted_altitude(
+                series["alt_m"], series["r337"])) / C
+            return (
+                np.asarray(scattered["t_s"])[keep] * 1.0e6, blue[keep], red[keep],
                 f"optical irradiance at {observer_alt_m/1e3:.0f} km MSL "
-                "(linear, cloudscat cloud transport, observer arrival time): "
+                "(linear, cloudscat cloud transport, observer arrival time; "
+                "cursor = direct-light arrival of the frame): "
                 "337.1 nm blue + 777.4 nm red\n" + series["swarm"]["note"],
                 "mW/m$^2$",
+                direct_delay_us,
             )
         print("optical strip: falling back to source rates", file=sys.stderr)
     return (
@@ -769,6 +758,7 @@ def optical_strip_series(
         "optical source rate (linear): 337.1 nm N2 2P(0,0) blue "
         "(degradation term) + 777.4 nm OI red (x/3-band center)\n" + series["swarm"]["note"],
         "ph/s",
+        None,
     )
 
 
@@ -796,7 +786,7 @@ def render_plan_to_mp4(
     crf: int,
     preset: str,
     dpi: int,
-    optical_strip: tuple[np.ndarray, np.ndarray, np.ndarray, str, str] | None = None,
+    optical_strip: tuple[np.ndarray, np.ndarray, np.ndarray, str, str, float | None] | None = None,
     lightcurve_strip: tuple[np.ndarray, np.ndarray, str] | None = None,
 ) -> None:
     plt = apply_style()
@@ -812,8 +802,6 @@ def render_plan_to_mp4(
         for kind, panel in DENSITY_PANELS.items() if kind in kinds
     }
     field0_raw = np.asarray(frames[0, field_index, :, r_slice], dtype=float)
-    spike_mask = static_field_spike_mask(field0_raw)
-    field0_raw = repair_masked_cells(field0_raw, spike_mask)
     initial_field = smooth2d(field0_raw, field_smooth_sigma)
     initial_field = display_array(initial_field, symmetric_radius_display=symmetric_radius_display)
     cmap_e = plt.get_cmap("magma").copy()
@@ -838,7 +826,6 @@ def render_plan_to_mp4(
             for kind, source in density_indices.items()
         }
         field_raw = np.asarray(frames[index, field_index, :, r_slice], dtype=float)
-        field_raw = repair_masked_cells(field_raw, spike_mask)
         field = display_array(
             smooth2d(field_raw, field_smooth_sigma),
             symmetric_radius_display=symmetric_radius_display,
@@ -992,11 +979,19 @@ def render_plan_to_mp4(
 
     cursor_min_us = None
     cursors: list[Any] = []
+
+    def add_cursor(ax: Any, lo: float, hi: float, lw: float = 0.9,
+                   shift_us: float = 0.0) -> None:
+        """Frame-time marker on a time axis; shift_us moves it onto an axis
+        that is not in source time."""
+        line = ax.axvline(min(max(first["time_us"] + shift_us, lo), hi),
+                          lw=lw, color="white", alpha=0.85)
+        cursors.append((line, lo, hi, shift_us))
+
     # Draw the inset only when the full-width lightcurve strip is absent.
     if lightcurve_strip is None:
         times_us = np.array([float(row["time_s"]) * 1.0e6 for row in frame_meta], dtype=float)
         line_color = "#40c4ff"
-        cursor_color = "white"
         inset_host = electron_axis if electron_axis is not None else axs[0][0]
         cursor_min_us = float(times_us.min()) if times_us.size else 0.0
 
@@ -1026,18 +1021,7 @@ def render_plan_to_mp4(
             inset_ax.tick_params(labelsize=6, colors="0.85")
             inset_ax.set_xlabel("t (us)", fontsize=6, color="0.9")
             inset_ax.set_ylabel(ylabel, fontsize=6, color="0.9")
-            cursors.append(
-                (
-                    inset_ax.axvline(
-                        min(max(first["time_us"], cursor_min_us), cursor_max_us),
-                        lw=0.8,
-                        color=cursor_color,
-                        alpha=0.85,
-                    ),
-                    float(cursor_min_us),
-                    float(cursor_max_us),
-                )
-            )
+            add_cursor(inset_ax, float(cursor_min_us), float(cursor_max_us), lw=0.8)
 
         # Single inset: whole-domain N(>=1 MeV) on a linear scale.
         inset = inset_host.inset_axes([0.55, 0.74, 0.43, 0.24])
@@ -1047,10 +1031,14 @@ def render_plan_to_mp4(
             )
         finish_inset(inset, "N >= 1 MeV (linear)")
 
-    strip_time_xlim_us = shared_strip_time_limits_us(
-        None if lightcurve_strip is None else lightcurve_strip[0],
-        None if optical_strip is None else optical_strip[0],
-    ) if lightcurve_strip is not None or optical_strip is not None else None
+    # A cloud-transported optical strip is in observer-arrival time: it keeps
+    # its own axis and its cursor is shifted by the direct light-travel delay.
+    opt_shift_us = None if optical_strip is None else optical_strip[5]
+    source_times = [strip[0] for strip in (
+        lightcurve_strip, optical_strip if opt_shift_us is None else None)
+        if strip is not None]
+    strip_time_xlim_us = (
+        shared_source_time_limits_us(*source_times) if source_times else None)
 
     if lightcurve_axis is not None and lightcurve_strip is not None:
         lc_t_us, lc_n, lc_label, lc_y_label = lightcurve_strip
@@ -1066,21 +1054,12 @@ def render_plan_to_mp4(
         lightcurve_axis.tick_params(labelsize=7)
         lightcurve_axis.set_title(lc_label, fontsize=8)
         lightcurve_axis.grid(alpha=0.2)
-        cursors.append(
-            (
-                lightcurve_axis.axvline(
-                    min(max(first["time_us"], strip_time_xlim_us[0]), strip_time_xlim_us[1]),
-                    lw=0.9,
-                    color="white",
-                    alpha=0.85,
-                ),
-                strip_time_xlim_us[0],
-                strip_time_xlim_us[1],
-            )
-        )
+        add_cursor(lightcurve_axis, *strip_time_xlim_us)
 
     if optical_axis is not None and optical_strip is not None:
-        opt_t_us, opt_337, opt_777, opt_label, opt_unit = optical_strip
+        opt_t_us, opt_337, opt_777, opt_label, opt_unit, _ = optical_strip
+        opt_xlim_us = (strip_time_xlim_us if opt_shift_us is None
+                       else shared_source_time_limits_us(opt_t_us))
         optical_axis.plot(
             opt_t_us, opt_337, lw=0.8,
             color="#64b5f6", label="337.1 nm",
@@ -1089,27 +1068,17 @@ def render_plan_to_mp4(
             opt_t_us, opt_777, lw=0.8,
             color="#ef5350", label="777.4 nm",
         )
-        assert strip_time_xlim_us is not None
-        optical_axis.set_xlim(*strip_time_xlim_us)
+        assert opt_xlim_us is not None
+        optical_axis.set_xlim(*opt_xlim_us)
         optical_axis.set_ylim(bottom=0.0)
-        optical_axis.set_xlabel("t (us)", fontsize=8)
+        optical_axis.set_xlabel(
+            "t (us)" if opt_shift_us is None else "arrival t (us)", fontsize=8)
         optical_axis.set_ylabel(opt_unit, fontsize=8)
         optical_axis.tick_params(labelsize=7)
         optical_axis.set_title(opt_label, fontsize=8)
         optical_axis.grid(alpha=0.2)
         optical_axis.legend(loc="upper right", fontsize=7)
-        cursors.append(
-            (
-                optical_axis.axvline(
-                    min(max(first["time_us"], strip_time_xlim_us[0]), strip_time_xlim_us[1]),
-                    lw=0.9,
-                    color="white",
-                    alpha=0.85,
-                ),
-                strip_time_xlim_us[0],
-                strip_time_xlim_us[1],
-            )
-        )
+        add_cursor(optical_axis, *opt_xlim_us, shift_us=opt_shift_us or 0.0)
 
     fig.canvas.draw()
     buffer = np.asarray(fig.canvas.buffer_rgba())
@@ -1145,8 +1114,8 @@ def render_plan_to_mp4(
                     title_obj.set_text(
                         f"{config_by_kind[kind]['title_prefix']}\ntime = {entry['time_us']:.3f} us"
                     )
-            for cursor, x_lo, x_hi in cursors:
-                cursor_x = min(max(float(entry["time_us"]), x_lo), x_hi)
+            for cursor, x_lo, x_hi, shift_us in cursors:
+                cursor_x = min(max(float(entry["time_us"]) + shift_us, x_lo), x_hi)
                 cursor.set_xdata([cursor_x, cursor_x])
             fig.canvas.draw()
             buffer = np.asarray(fig.canvas.buffer_rgba())

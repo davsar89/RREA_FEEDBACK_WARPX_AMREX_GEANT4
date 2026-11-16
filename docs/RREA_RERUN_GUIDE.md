@@ -14,8 +14,9 @@ git clone --recurse-submodules <this-repository-url>
 
 For an existing clone, run `git submodule update --init`. The gitlinks under
 `upstream/` are the single version pins; `.gitmodules` points at the `davsar89`
-forks. Local source preparation uses the WarpX submodule by default; the OLIVIA
-build helper uses the pinned WarpX/AMReX refs and commits.
+forks. The WarpX gitlink is the fork branch `rrea-hooks-26.06`: the unmodified
+26.06 release (branch and tag `rrea-pinned-26.06`, never moved) plus one commit
+with the RREA call sites. The OLIVIA build helper uses the same refs and commits.
 
 `upstream/Geant4-10.7.4` pins the reference source.
 `tools/generate_charged_tables` extracts restricted ionization stopping,
@@ -29,12 +30,12 @@ The packed schema-6 bundle is tracked and travels with every clone and
 the C++ loader (`RreaInteractionTables::Load`), which rejects a bundle the
 engine cannot run.
 
-1. Prepare a fresh source/build directory from the pinned submodules, compile
+1. Configure a fresh build directory on the WarpX submodule itself, compile
    the full production WarpX RZ executable, and run the registered RREA tests.
    Run `python3 -m pytest -q scripts` under Linux/WSL for Python checks;
    Windows skips POSIX launcher fixtures. These do not replace native tests.
-   `scripts/prepare_rrea_warpx_source.py` defaults to the pinned WarpX
-   submodule; configure CMake with `-DWarpX_DIMS=RZ`,
+   There is no source-preparation step: `cmake -S <repo>/upstream/WarpX-26.06`
+   compiles the overlay in place from this checkout. Configure with `-DWarpX_DIMS=RZ`,
    `-DWarpX_amrex_src=<repo>/upstream/AMReX-26.06`,
    `-DRREA_AMREX_OVERLAY=<repo>/native_amrex_rrea`, and
    `-DRREA_AMREX_BUILD_TESTS=ON`. Limit the build to 12 parallel jobs.
@@ -48,7 +49,9 @@ The seed scenarios are described in the README. The PARMA source
 `python scripts/rrea_parma_source.py --source-radius-m <m> --probe <build>/bin/rrea_interaction_table_probe`)
 is configured by the `parma_continuous_source` block: latitude/longitude,
 minimum energy, and `macro_count`, one knob for stream and bath resolution
-together. The source cylinder reaches the outermost radius where the ambient
+together: that many charged macros and that many photon macros per interval,
+or in the bath of either when it holds more than an interval brings.
+The charged source cylinder reaches the outermost radius where the ambient
 field attains the local runaway threshold, and at least the taper start;
 `--parma-source-radius-m` overrides it for comparisons, and a restart keeps
 the radius of its first launch.
@@ -63,7 +66,7 @@ the pulse and bath once and append only future PARMA events; old pulse-only
 captures are not converted. Continuous seeding does not guarantee new pulses.
 
 A FRESH PARMA start builds the vendored Fortran evaluator with gfortran,
-queries the ensemble drag and the engine's own knock-on and annihilation rates
+queries the continuous drag and the engine's own event rates and yields
 through `rrea_interaction_table_probe` (built beside `warpx.rz`), and stores
 the result as `parma_source_table.txt` in the run
 directory; every restart regenerates the schedule from that stored table
@@ -189,7 +192,9 @@ python scripts/olivia.py script cluster/olivia/submit_gpu.sh CPUS=48 QOS=devel W
 The report keeps resampled and unit-weight ensembles in separate groups. A
 resampled result stands on the 90 kV/m bridge: its M must match the
 unit-weight M within the quadrature sum of the two 95% CI half-widths
-(`JOURNAL.md` records it).
+(`JOURNAL.md` records it). Run nine resampled realizations, ids 0-2 and
+100-105: thinning adds about 0.5% of scatter per run, and three alone sat
+0.9% high by chance.
 A timestep ladder may run engineering realizations 0-2 with
 `--cd-diagnostic-seed-count <n> --cd-diagnostic-reason <text>`: the report
 gives the paired coarse/fine ratio of each dt step with its 95% CI and never

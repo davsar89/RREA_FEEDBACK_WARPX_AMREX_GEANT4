@@ -18,9 +18,10 @@ are input-driven. What the coupling computes and why is documented in
 
 ## Build and checks
 
-Use `scripts/prepare_rrea_warpx_source.py` to create a prepared source tree
-from the pinned pristine WarpX source and this overlay. Build products stay outside the
-repository.
+Configure CMake on the pinned WarpX submodule (`upstream/WarpX-26.06`, the
+26.06 release plus one commit of RREA call sites) with
+`-DRREA_AMREX_OVERLAY=<repo>/native_amrex_rrea`; the overlay is compiled in
+place, nothing is copied. Build products stay outside the repository.
 
 Building the native targets with `-DRREA_AMREX_BUILD_TESTS=ON` registers every
 smoke in this directory as a `ctest` test. Building them is not running them:

@@ -14,7 +14,7 @@
 namespace {
 
 std::string const header =
-    "case_id,macro_index,time_s,x_m,y_m,z_m,r_m,kinetic_energy_eV,"
+    "case_id,macro_index,time_s,x_m,y_m,z_m,kinetic_energy_eV,"
     "ux,uy,uz,weight_real_electrons\n";
 
 std::string row(
@@ -23,7 +23,6 @@ std::string row(
     std::string const& x_m,
     std::string const& y_m,
     std::string const& z_m,
-    std::string const& r_m,
     std::string const& energy_eV,
     std::string const& ux,
     std::string const& uy,
@@ -32,7 +31,7 @@ std::string row(
 {
     std::ostringstream output;
     output << "case," << macro_index << ',' << time_s << ',' << x_m << ','
-           << y_m << ',' << z_m << ',' << r_m << ',' << energy_eV << ','
+           << y_m << ',' << z_m << ',' << energy_eV << ','
            << ux << ',' << uy << ',' << uz << ',' << weight << '\n';
     return output.str();
 }
@@ -80,10 +79,9 @@ using rrea::smoke::require;
 //  (1) EXACT hand-derivable pin: E = rest/4 gives gamma = 1.25 exactly
 //      (rest/4 and its ratio are exact in binary FP), gamma^2 - 1 =
 //      0.5625 = 9/16, sqrt = 0.75 exact, so u == 0.75 * c BIT-FOR-BIT.
-//  (2) Closure through the INVERSE identity the production validator
-//      uses (E = rest * q * (q / (gamma + 1)) with gamma = hypot(1, q))
-//      -- different algebra, so a transcription error in either
-//      direction breaks the round trip.
+//  (2) Closure through the INVERSE identity E = rest * q * (q / (gamma + 1))
+//      with gamma = hypot(1, q) -- different algebra, so a transcription
+//      error breaks the round trip.
 void exercise_proper_velocity_conversion()
 {
     using rrea::RreaElectronProperVelocityFromKineticEv;
@@ -107,49 +105,37 @@ void exercise_proper_velocity_conversion()
             std::abs(e_back - e_eV)
                 <= 64.0 * std::numeric_limits<double>::epsilon()
                     * (e_eV + rest_eV),
-            "proper velocity does not close through the validator inverse");
+            "proper velocity does not close through the inverse");
     }
     require(RreaElectronProperVelocityFromKineticEv(0.0) == 0.0
             && RreaElectronProperVelocityFromKineticEv(-5.0) == 0.0,
         "nonpositive energy must map to zero proper velocity");
 }
 
-// The magnitude-dispatch rule.  Hand-stated outcomes on both sides of the
-// 1e6 m/s cliff and at the boundary itself (the guard is strict <, so
-// exactly 1e6 passes through).
-void exercise_seed_momentum_dispatch()
+// Momentum along a direction of any magnitude: u(K) for a charged particle,
+// E in eV for a photon; a zero direction means +z.
+void exercise_momentum_along()
 {
-    using rrea::RreaNormalizeSeedMomentum;
-    using rrea::RreaSeedDirectionHintMaxMPerS;
-    constexpr double c = rrea::c_m_per_s;
+    using rrea::RreaMomentumAlong;
     double const u_1mev =
         rrea::RreaElectronProperVelocityFromKineticEv(1.0e6);
-    // Direction hint (production path): magnitude replaced, direction
-    // kept.  Norm of (3,0,4) is exactly 5, so expected components use the
-    // same (u_mag * u) / norm operation order as the primitive -- the
-    // CHECK is the dispatch branch and direction preservation, not the
-    // arithmetic.
-    auto const hint = RreaNormalizeSeedMomentum(3.0, 0.0, 4.0, 1.0e6);
-    require(
-        hint.ux == (u_1mev * 3.0) / 5.0 && hint.uy == 0.0
-            && hint.uz == (u_1mev * 4.0) / 5.0,
-        "direction hint must rescale to proper velocity along itself");
-    // Exactly at the cliff: passthrough (strict <).
-    auto const at = RreaNormalizeSeedMomentum(
-        0.0, 0.0,
-        static_cast<double>(RreaSeedDirectionHintMaxMPerS), 1.0e6);
-    require(
-        at.uz == static_cast<double>(RreaSeedDirectionHintMaxMPerS),
-        "|u| exactly at the hint ceiling must pass through unchanged");
-    // Proper-velocity input (validated branch): passthrough.
-    auto const pv = RreaNormalizeSeedMomentum(0.0, 0.0, 0.9 * c, 1.0e6);
-    require(pv.uz == 0.9 * c, "m/s input must pass through unchanged");
-    // Hazard pins (documented, deliberate): zero/negative energy or zero
-    // norm disables the rescale and hands the raw triple through.
-    require(RreaNormalizeSeedMomentum(0.0, 0.0, 2.78, 0.0).uz == 2.78,
-        "zero energy must disable the rescale (documented hazard)");
-    require(RreaNormalizeSeedMomentum(0.0, 0.0, 0.0, 1.0e6).uz == 0.0,
-        "zero direction must pass through unchanged");
+    for (double const scale : {1.0, 1.0e7}) {
+        auto const charged = RreaMomentumAlong(
+            3.0 * scale, 0.0, 4.0 * scale, 1.0e6, false);
+        require(std::abs(charged.ux / u_1mev - 0.6) <= 1.0e-14 && charged.uy == 0.0
+                    && std::abs(charged.uz / u_1mev - 0.8) <= 1.0e-14,
+            "a charged particle must carry u(K) along its direction");
+        auto const photon = RreaMomentumAlong(
+            3.0 * scale, 0.0, -4.0 * scale, 2.0e6, true);
+        require(std::abs(photon.ux - 1.2e6) <= 1.0e-9 && photon.uy == 0.0
+                    && std::abs(photon.uz + 1.6e6) <= 1.0e-9,
+            "a photon must carry its energy along its direction");
+    }
+    require(RreaMomentumAlong(0.0, 0.0, 0.0, 1.0e6, false).uz == u_1mev
+            && RreaMomentumAlong(0.0, 0.0, 0.0, 2.0e6, true).uz == 2.0e6,
+        "a zero direction must mean +z");
+    require(RreaMomentumAlong(0.0, 0.0, 1.0, 0.0, false).uz == 0.0,
+        "a charged particle without kinetic energy is at rest");
 }
 
 // Window classifier boundaries: begin-inclusive, end-exclusive.
@@ -180,80 +166,64 @@ int main()
 {
     try {
         exercise_proper_velocity_conversion();
-        exercise_seed_momentum_dispatch();
+        exercise_momentum_along();
         exercise_seed_event_window();
         auto const path = std::filesystem::temp_directory_path()
             / "rrea_seed_schedule_smoke.csv";
-        constexpr double rest_eV = rrea::me_c2_eV;
-        constexpr double c = rrea::c_m_per_s;
-        double const proper_1MeV = c * std::sqrt(
-            std::pow(1.0 + 1.0e6 / rest_eV, 2) - 1.0);
         write_file(
             path,
-            row(0, "0", "1", "0", "0", "1", "1000", "0", "0", "1", "1")
-            + row(1, "1", "2", "0", "1", "2", "10000000000", "0", "0", "1", "2")
-            + row(2, "2", "3", "0", "2", "3", "1000000", "0", "0",
-                  number(proper_1MeV), "3")
-            // Off-axis position (y != 0, r = hypot nontrivial) with a full
-            // 3-D downward direction hint -- the general continuous-source
-            // row shape (PARMA cosmic seeds).
-            + row(3, "3", "3", "4", "1", "5", "2500000",
+            row(0, "0", "1", "0", "0", "1000", "0", "0", "1", "1")
+            + row(1, "1", "2", "0", "1", "10000000000", "0", "0", "1", "2")
+            // Off-axis position with a full 3-D downward direction -- the
+            // general continuous-source row shape (PARMA cosmic seeds).
+            + row(3, "3", "3", "4", "1", "2500000",
                   "0.3", "-0.4", "-0.866", "4"));
         validate(path);
 
         auto const base = row(
-            0, "0", "1", "0", "0", "1", "1000", "0", "0", "1", "1");
+            0, "0", "1", "0", "0", "1000", "0", "0", "1", "1");
         require_invalid(
             path,
-            row(0, "0", "1", "0", "0", "1",
+            row(0, "0", "1", "0", "0",
                 number(std::nextafter(1.0e3, 0.0)), "0", "0", "1", "1"),
             "below minimum energy");
         require_invalid(
             path,
-            row(0, "0", "1", "0", "0", "1",
+            row(0, "0", "1", "0", "0",
                 number(std::nextafter(1.0e10, INFINITY)), "0", "0", "1", "1"),
             "above maximum energy");
         require_invalid(
             path,
-            row(0, "0", "1", "0", "0", "1", "nan", "0", "0", "1", "1"),
+            row(0, "0", "1", "0", "0", "nan", "0", "0", "1", "1"),
             "NaN energy");
         require_invalid(
             path,
-            row(0, "-1", "1", "0", "0", "1", "1000", "0", "0", "1", "1"),
+            row(0, "-1", "1", "0", "0", "1000", "0", "0", "1", "1"),
             "negative time");
         require_invalid(
             path,
-            row(0, "0", "1", "0", "0", "1", "1000", "0", "0", "1", "0"),
+            row(0, "0", "1", "0", "0", "1000", "0", "0", "1", "0"),
             "zero weight");
         require_invalid(
             path,
-            row(-1, "0", "1", "0", "0", "1", "1000", "0", "0", "1", "1"),
+            row(-1, "0", "1", "0", "0", "1000", "0", "0", "1", "1"),
             "negative macro index");
         require_invalid(path, base + base, "duplicate macro index");
         require_invalid(
             path,
-            row(0, "0", "10", "0", "0", "10", "1000", "0", "0", "1", "1"),
+            row(0, "0", "10", "0", "0", "1000", "0", "0", "1", "1"),
             "position on high boundary");
         require_invalid(
             path,
-            row(0, "0", "1", "0", "0", "2", "1000", "0", "0", "1", "1"),
-            "declared radius mismatch");
-        require_invalid(
-            path,
-            row(0, "0", "1", "0", "0", "1", "1000", "0", "0", "0", "1"),
+            row(0, "0", "1", "0", "0", "1000", "0", "0", "0", "1"),
             "zero direction");
-        require_invalid(
-            path,
-            row(0, "0", "1", "0", "0", "1", "1000", "0", "0",
-                number(c), "1"),
-            "proper velocity energy mismatch");
 
         // species_id column: absent (all fixtures above) pins the electron
-        // default; present it must be 1 or 2 -- a positron row (PARMA
-        // cosmic seeds) loads and validates through the same primitives.
+        // default; present it must be 1, 2 or 3 -- positron and photon rows
+        // (PARMA cosmic seeds) load and validate through the same primitives.
         auto const write_species_file = [&](std::string const& body) {
             std::ofstream output(path, std::ios::binary | std::ios::trunc);
-            output << "case_id,macro_index,time_s,x_m,y_m,z_m,r_m,"
+            output << "case_id,macro_index,time_s,x_m,y_m,z_m,"
                       "kinetic_energy_eV,ux,uy,uz,weight_real_electrons,"
                       "species_id\n"
                    << body;
@@ -263,17 +233,13 @@ int main()
             }
         };
         write_species_file(
-            "case,0,0,1,0,0,1,1000,0,0,1,1,1\n"
-            "case,1,1,3,4,1,5,2500000,0.3,-0.4,-0.866,4,2\n");
+            "case,0,0,1,0,0,1000,0,0,1,1,1\n"
+            "case,1,1,3,4,1,2500000,0.3,-0.4,-0.866,4,2\n"
+            "case,2,1,3,4,1,2500000,0.3,-0.4,-0.866,4,3\n");
         validate(path);
-        write_species_file("case,0,0,1,0,0,1,1000,0,0,1,1,3\n");
-        bool species_rejected = false;
-        try {
-            validate(path);
-        } catch (std::exception const&) {
-            species_rejected = true;
-        }
-        require(species_rejected, "species_id=3 must be rejected");
+        write_species_file("case,0,0,1,0,0,1000,0,0,1,1,4\n");
+        rrea::smoke::require_throws(
+            [&]() { validate(path); }, "species_id=4 must be rejected");
 
         std::filesystem::remove(path);
         std::cout << "PASS: schema-6 retained seed schedule validation\n";

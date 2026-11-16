@@ -197,7 +197,7 @@ void compatible_gradient_has_zero_curl()
                 + std::abs((f.Er(i, j) - f.Er(i, j - 1)) / f.dz));
         }
     }
-    check(worst <= 2.0e-13 * std::max(scale, 1.0),
+    check(worst <= 2.0e-13 * scale,
           "compatible face gradient has zero discrete curl");
 }
 
@@ -226,7 +226,7 @@ void divergence_of_curl_is_zero()
                 + (std::abs(f.Ez(i, j + 1)) + std::abs(f.Ez(i, j))) / f.dz);
         }
     }
-    check(worst <= 2.0e-12 * std::max(scale, 1.0),
+    check(worst <= 2.0e-12 * scale,
           "discrete divergence of the Maxwell curl is zero");
 }
 
@@ -247,7 +247,7 @@ void axis_radial_curl_limit()
     for (double const value : f.ez) {
         worst = std::max(worst, std::abs(value - expected));
     }
-    check(worst <= 2.0e-13 * std::max(std::abs(expected), 1.0),
+    check(worst <= 2.0e-13 * std::abs(expected),
           "axis (1/r)d(rBtheta)/dr limit equals 2 dBtheta/dr");
 }
 
@@ -283,25 +283,6 @@ void gauss_constraint_follows_continuity_current()
           "continuity-consistent current preserves discrete Gauss law");
 }
 
-void huygens_surface_is_inset_from_the_absorber()
-{
-    check(rrea::kRreaEmSurfaceMarginCells >= 2,
-          "EM Huygens surface is inset from the absorbing boundary");
-
-    auto f = make_mesh(40, 40, 5.0, 5.0);
-    for (int j = 0; j < f.nz; ++j) {
-        for (int i = 0; i <= f.nr; ++i) {
-            f.Er(i, j) = 3.0 + 0.25 * ((j + 0.5) * f.dz);   // linear in z
-        }
-    }
-    int const j_face = f.nz - rrea::kRreaEmSurfaceMarginCells;
-    double const interpolated =
-        0.5 * (f.Er(7, j_face - 1) + f.Er(7, j_face));
-    double const exact = 3.0 + 0.25 * (j_face * f.dz);
-    check(std::abs(interpolated - exact) < 1.0e-12,
-          "inset surface gets tangential E by exact interpolation");
-}
-
 void ambient_relative_energy_includes_cross_term()
 {
     auto scattered = make_mesh(5, 7, 5.0, 7.0);
@@ -324,8 +305,7 @@ void ambient_relative_energy_includes_cross_term()
     double const got = rrea::MaxwellFieldEnergy(scattered, &ambient);
     double const reference = rrea::MaxwellFieldEnergy(total)
         - rrea::MaxwellFieldEnergy(ambient);
-    check(std::abs(got - reference)
-              <= 2.0e-13 * std::max(std::abs(reference), 1.0),
+    check(std::abs(got - reference) <= 2.0e-13 * std::abs(reference),
           "ambient-relative energy equals U(total)-U(ambient)");
     check(got < 0.0,
           "screening lowers physical energy despite positive scattered energy");
@@ -418,9 +398,19 @@ void joule_and_poynting_close_the_open_step()
           "Ampere substep closes dU_E + dU_B + dt(Joule + Poynting) exactly");
 }
 
+// On an 8x8 mesh the Huygens surface sits n/4 = 2 cells inside the open
+// boundaries, so its z faces lie at 2dz and 6dz.  Er linear in z must be
+// recorded there exactly: the two-row average of a linear field is exact.
 void boundary_record_restart_recovers_complete_history()
 {
     auto field = make_mesh(8, 8, 1.0, 2.0);
+    auto fill_er = [&field](double offset) {
+        for (int j = 0; j < field.nz; ++j) {
+            for (int i = 0; i <= field.nr; ++i) {
+                field.Er(i, j) = offset + 0.25 * (j + 0.5) * field.dz;
+            }
+        }
+    };
     auto const directory = std::filesystem::temp_directory_path()
         / ("rrea_em_record_" + std::to_string(
             std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -428,7 +418,7 @@ void boundary_record_restart_recovers_complete_history()
     auto const path = directory / "rrea_em_boundary.bin";
     double const times[] = {0.0, 1e-8, 2e-8, 3e-8, 4e-8};
     for (int index = 0; index < 5; ++index) {
-        std::fill(field.er.begin(), field.er.end(), 10.0 * index);
+        fill_er(10.0 * index);
         rrea::AppendMaxwellBoundaryRecord(
             field, directory.string(), times[index]);
     }
@@ -437,18 +427,22 @@ void boundary_record_restart_recovers_complete_history()
     try { rrea::AppendMaxwellBoundaryRecord(field, directory.string(), 2e-8); }
     catch (std::runtime_error const&) { rejected = true; }
     check(rejected, "unaligned EM append requires restart recovery");
-    std::fill(field.er.begin(), field.er.end(), 60.0);
+    fill_er(60.0);
     rrea::AppendMaxwellBoundaryRecord(field, directory.string(), 2e-8, true);
     std::ifstream record(path, std::ios::binary);
     record.seekg(56);
     double const expected_times[] = {0.0, 1e-8, 2e-8};
     double const expected_er[] = {0.0, 10.0, 60.0};
     for (int index = 0; index < 3; ++index) {
+        // Er at i=0 on the top face (z=6dz) is frame[1], on the bottom face
+        // (z=2dz) it follows the 7 Er, 6 Ez and 7 Btheta top samples.
         double frame[55] = {};
         record.read(reinterpret_cast<char*>(frame), sizeof(frame));
         check(record.good() && frame[0] == expected_times[index]
-              && frame[1] == expected_er[index],
-              "EM recovery preserves complete frames and replacement values");
+              && frame[1] == expected_er[index] + 0.25 * 6.0 * field.dz
+              && frame[21] == expected_er[index] + 0.25 * 2.0 * field.dz,
+              "EM record holds tangential Er at the inset surface and "
+              "recovery preserves complete frames and replacement values");
     }
     record.close();
     check(std::filesystem::file_size(path) == 56 + 3 * 55 * 8,
@@ -518,7 +512,6 @@ int main()
     divergence_of_curl_is_zero();
     axis_radial_curl_limit();
     gauss_constraint_follows_continuity_current();
-    huygens_surface_is_inset_from_the_absorber();
     ambient_relative_energy_includes_cross_term();
     closed_domain_energy_is_conserved();
     joule_and_poynting_close_the_open_step();

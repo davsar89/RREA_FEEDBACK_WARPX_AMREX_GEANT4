@@ -244,8 +244,12 @@ inline std::size_t RreaCicResampleRemovalCapacity(
         particles.data(),particles.size()});
 }
 
-// draw(draw_index) must return a deterministic uniform in (0,1).  Calls are
-// made only for successful null-space steps and draw_index begins at zero.
+// Each pass over the live particles (in the caller's order: momentum in
+// production) reduces k = min(blocks, still requested) disjoint blocks of five
+// consecutive ones, spread evenly from a random cyclic offset, so every
+// particle is equally likely to be touched and absorbs removed weight at most
+// once per pass.  draw(i) returns a deterministic uniform in (0,1) for the
+// i-th offset or endpoint draw.
 template <class Particle, typename UniformDraw>
 RREA_HOST_DEVICE RreaCicResampleResult RreaThinCicWeights(
     rrea::KineticSpan<Particle> particles,
@@ -253,8 +257,7 @@ RREA_HOST_DEVICE RreaCicResampleResult RreaThinCicWeights(
     UniformDraw&& draw) noexcept
 {
     RreaCicResampleResult result;
-    std::array<std::size_t,5> active{};
-    std::size_t live=0, window=0, cursor=0;
+    rrea::KineticVector<std::size_t> order;
     for (std::size_t i = 0; i < particles.size(); ++i) {
         auto const& particle = particles[i];
         if (!std::isfinite(particle.fraction_r)
@@ -266,18 +269,39 @@ RREA_HOST_DEVICE RreaCicResampleResult RreaThinCicWeights(
             return result;
         }
         if (particle.weight > 0.0) {
-            ++live;
+            order.push_back(i);
         }
     }
+    auto uniform = [&]() {
+        double const value = static_cast<double>(draw(result.draws++));
+        return std::isfinite(value) && value > 0.0 && value < 1.0 ? value : -1.0;
+    };
 
-    while (result.removed < maximum_removals && live >= 2) {
-        while(window<5 && cursor<particles.size()) {
-            if(particles[cursor].weight>0.0)active[window++]=cursor;
-            ++cursor;
+    std::size_t blocks = 0, selected = 0, next = 0, offset = 0;
+    while (result.removed < maximum_removals) {
+        if (next == selected) {
+            std::size_t keep = 0;
+            for (std::size_t i = 0; i < order.size(); ++i)
+                if (particles[order[i]].weight > 0.0) order[keep++] = order[i];
+            order.resize(keep);
+            if (keep < 2) break;
+            blocks = rrea::kinetic::max<std::size_t>(1, keep / 5);
+            selected = rrea::kinetic::min(blocks, maximum_removals - result.removed);
+            next = 0;
+            double const u = keep > 5 ? uniform() : 0.0;  // <= 5: one block, no draw
+            if (u < 0.0) {
+                result.valid = false;
+                return result;
+            }
+            offset = rrea::kinetic::min(keep - 1, static_cast<std::size_t>(u * static_cast<double>(keep)));
         }
-        std::size_t const n=window;
+        std::size_t const live = order.size();
+        std::size_t const n = rrea::kinetic::min<std::size_t>(5, live);
+        std::size_t const first = offset + 5 * (next++ * blocks / selected);
+        std::array<std::size_t, 5> active{};
         std::array<cic_resample_detail::CicColumn<RreaCicWide>, 5> columns{};
         for (std::size_t c = 0; c < n; ++c) {
+            active[c] = order[(first + c) % live];
             columns[c] = cic_resample_detail::column<RreaCicWide>(particles[active[c]]);
         }
         std::array<RreaCicWide, 5> direction{};
@@ -320,16 +344,15 @@ RREA_HOST_DEVICE RreaCicResampleResult RreaThinCicWeights(
             return result;
         }
 
-        double const uniform = static_cast<double>(draw(result.draws));
-        if (!std::isfinite(uniform) || !(uniform > 0.0) || !(uniform < 1.0)) {
+        double const u = uniform();
+        if (!(u > 0.0)) {
             result.valid = false;
             return result;
         }
-        ++result.draws;
         RreaCicWide const plus_probability =
             alpha_minus / (alpha_plus + alpha_minus);
         bool const take_plus =
-            static_cast<RreaCicWide>(uniform) < plus_probability;
+            static_cast<RreaCicWide>(u) < plus_probability;
         RreaCicWide const alpha = take_plus ? alpha_plus : -alpha_minus;
         std::size_t const guaranteed_zero = take_plus ? hit_plus : hit_minus;
 
@@ -362,12 +385,10 @@ RREA_HOST_DEVICE RreaCicResampleResult RreaThinCicWeights(
                 updated > RreaCicWide(0.0) ? static_cast<double>(updated) : 0.0;
         }
 
-        std::size_t keep=0;
-        for(std::size_t i=0;i<window;++i)
-            if(particles[active[i]].weight!=0.0)active[keep++]=active[i];
-        std::size_t const removed_now=window-keep;
-        window=keep;
-        live-=removed_now;
+        std::size_t removed_now = 0;
+        for (std::size_t c = 0; c < n; ++c) {
+            removed_now += particles[active[c]].weight == 0.0 ? 1U : 0U;
+        }
         if (removed_now == 0) {
             result.valid = false;
             return result;
@@ -455,6 +476,31 @@ RREA_HOST_DEVICE inline int RreaGlobalCicSupportOwner(
         : -1;
 }
 
+// Shares one thinning request among supports: each gives up the same fraction
+// of its removable capacity, so the thinning noise follows the population
+// instead of cutting the first supports in the caller's order (in production
+// the ones nearest the axis) to their floor.  The floor division's remainder
+// goes one per support in that order.  Returns what found no capacity: zero
+// unless the request exceeds the summed capacity.  Ceiling: the integer
+// product wraps above 4e9 removable macros; widen it before a run holds that.
+template <class Supports>
+inline std::uint64_t RreaShareThinningRequest(
+    Supports& supports, std::uint64_t request, std::uint64_t capacity) noexcept
+{
+    std::uint64_t const placed = std::min(request, capacity);
+    for (auto& support : supports) {
+        support.request = capacity > 0 ? placed * support.capacity / capacity : 0;
+        request -= support.request;
+    }
+    for (auto& support : supports) {
+        if (request > 0 && support.request < support.capacity) {
+            ++support.request;
+            --request;
+        }
+    }
+    return request;
+}
+
 template <typename StoredReal>
 RREA_HOST_DEVICE inline bool RreaRoundAndVerifyCicWeights(
     rrea::KineticVector<RreaCicResampleParticle> const& before,
@@ -518,10 +564,11 @@ inline bool RreaRoundAndVerifyCicWeights(
 // support: the owner rank groups survivors and staged candidates by support
 // (RreaCouplingPopulation) and routes the updates back by source_rank, which
 // never enters the physics.  Ordering by (phase, candidate, stable id) makes
-// the plan independent of the MPI decomposition.  draw(group_id,
-// reduction_index) returns a uniform in (0,1).  All mutations stay in local
-// temporaries until the StoredReal rounding and the four deposited moments
-// have been rechecked.
+// the plan independent of the MPI decomposition; phase is a fine momentum key,
+// so the ids only break exact ties.  draw(group_id, reduction_index) returns a
+// uniform in (0,1), with group_id the support key (the caller's draw adds seed,
+// step and species).  All mutations stay in local temporaries until the
+// StoredReal rounding and the four deposited moments have been rechecked.
 template <typename StoredReal,typename UniformDraw>
 RREA_HOST_DEVICE RreaKineticGlobalCicPlan RreaPlanGlobalCicThinning(
     rrea::KineticVector<RreaGlobalCicParticle> const& input,
@@ -564,12 +611,8 @@ RREA_HOST_DEVICE RreaKineticGlobalCicPlan RreaPlanGlobalCicThinning(
     if (plan.requested == 0) {
         return plan;
     }
-    auto const& first = particles[0];
-    std::uint64_t const group_id = rrea::splitmix64(
-        RreaGlobalCicSupportKey(first.support_r, first.support_z, stream_key)
-        ^ rrea::splitmix64(first.stable_id_high)
-        ^ rrea::splitmix64(first.stable_id)
-        ^ static_cast<std::uint64_t>(first.candidate));
+    std::uint64_t const group_id = RreaGlobalCicSupportKey(
+        particles[0].support_r, particles[0].support_z, stream_key);
     auto planned = before;
     auto const result = RreaThinCicWeights(
         planned, plan.requested,

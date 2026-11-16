@@ -72,6 +72,11 @@ def load_rrea_defaults(path: Path = DEFAULTS_PATH) -> dict[str, Any]:
             raise SystemExit(f"{path}: {key!r} must be a non-negative integer (got {value!r})")
     if defaults["seed_macro_count"] <= 0:
         raise SystemExit(f"{path}: seed_macro_count must be positive")
+    photon_factor = defaults.get("population_target_photon_factor")
+    if not isinstance(photon_factor, (int, float)) or not 1.0 <= photon_factor < math.inf:
+        raise SystemExit(
+            f"{path}: population_target_photon_factor must be a number >= 1 (got {photon_factor!r})"
+        )
     factors = defaults.get("population_ceiling_factors")
     if not isinstance(factors, dict):
         raise SystemExit(f"{path}: population_ceiling_factors must be an object")
@@ -138,6 +143,7 @@ RREA_DEFAULTS = load_rrea_defaults()
 DEFAULT_POPULATION_TARGET_ELECTRON_MACROS = int(
     RREA_DEFAULTS["population_target_electron_macros"]
 )
+POPULATION_TARGET_PHOTON_FACTOR = float(RREA_DEFAULTS["population_target_photon_factor"])
 DEFAULT_POPULATION_CONTROL_INTERVAL = int(RREA_DEFAULTS["population_control_interval"])
 DEFAULT_POPULATION_CONTROLLER_RNG_SALT = int(
     RREA_DEFAULTS["population_controller_rng_salt"]
@@ -228,19 +234,24 @@ def population_overrides(
     if population_target <= 0.0:
         return [
             "rrea.population_ceiling_policy=strict_abort_v1",
-            "rrea.population_target_electron_macros=0",
             *(f"rrea.max_{species}_macros={value}"
               for species, value in (strict_ceilings or {}).items()),
         ]
     target = int(round(population_target))
+    # Positrons are thinned and split at the electron target.  Photons are
+    # thinned only as a memory backstop, a factor above it: at the electron
+    # target thinning cost a tenfold photon N_eff and saved no time
+    # (journal 2026-11-14).
+    targets = dict.fromkeys(POPULATION_CEILING_FACTORS, target)
+    targets["photon"] = int(round(POPULATION_TARGET_PHOTON_FACTOR * target))
     return [
         "rrea.population_ceiling_policy=adaptive_resample_v1",
-        f"rrea.population_target_electron_macros={target}",
+        *(f"rrea.population_target_{species}_macros={value}"
+          for species, value in targets.items()),
         f"rrea.population_control_interval={control_interval}",
         f"rrea.population_split_min_weight={split_min_weight:.17g}",
-        f"rrea.max_electron_macros={int(round(POPULATION_CEILING_FACTORS['electron'] * target))}",
-        f"rrea.max_photon_macros={int(round(POPULATION_CEILING_FACTORS['photon'] * target))}",
-        f"rrea.max_positron_macros={int(round(POPULATION_CEILING_FACTORS['positron'] * target))}",
+        *(f"rrea.max_{species}_macros={int(round(factor * target))}"
+          for species, factor in POPULATION_CEILING_FACTORS.items()),
     ]
 
 
@@ -251,7 +262,6 @@ def profiled_overrides(
     run_dir: Path,
     schedule: Path,
     e0_v_per_m: float,
-    injected_real_particles: float,
     stop_time_s: float,
     max_step: int,
     transport_config: Path,
@@ -259,7 +269,7 @@ def profiled_overrides(
     population_target: float,
     population_control_interval: int,
     population_controller_rng_salt: int,
-    population_split_min_weight: float | None,
+    population_split_min_weight: float,
     population_ceilings: dict[str, int] | None,
 ) -> list[str]:
     """Build the shared neutral profiled-atmosphere engine configuration.
@@ -268,11 +278,6 @@ def profiled_overrides(
     resulting observables stay in their callers.  This function owns only the
     realistic profile/mesh/time/population controls.
     """
-    split_min_weight = (
-        population_split_min_weight
-        if population_split_min_weight is not None
-        else injected_real_particles / args.macro_count
-    )
     return [
         f"rrea.case_id={case_id}",
         f"rrea.seed_schedule_path={schedule}",
@@ -289,7 +294,7 @@ def profiled_overrides(
         *population_overrides(
             population_target=population_target,
             control_interval=population_control_interval,
-            split_min_weight=split_min_weight,
+            split_min_weight=population_split_min_weight,
             strict_ceilings=population_ceilings,
         ),
         f"rrea.population_controller_rng_salt={population_controller_rng_salt}",
@@ -311,8 +316,6 @@ def profiled_overrides(
         f"max_step={max_step}",
         f"stop_time={stop_time_s:.17g}",
         f"warpx.const_dt={args.dt_s:.17g}",
-        "my_constants.seed_macro_particle_weight="
-        f"{injected_real_particles / args.macro_count:.17g}",
     ]
 
 

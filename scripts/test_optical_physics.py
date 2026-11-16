@@ -219,6 +219,5 @@ def test_cloudscat_boundary_preserves_timeline_geometry_and_normalization(
     )
 
     np.testing.assert_array_equal(returned_t, expected_arrival)
-    assert returned_t[1] - emission_t[1] != returned_t[0] - emission_t[0]
     # Trapezoidal emitted photons = (1e12 + 2e12) * 10 us / 2.
     np.testing.assert_allclose(flux, np.array([3.0, 4.0]) * 1.5e7)

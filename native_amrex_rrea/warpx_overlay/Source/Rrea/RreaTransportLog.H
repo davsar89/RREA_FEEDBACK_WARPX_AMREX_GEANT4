@@ -135,8 +135,7 @@ struct BasicTransportSideEffects {
 
     RREA_HOST_DEVICE void BeginGroup(
         RreaSecondaryProcess process,
-        bool remove_parent = false,
-        bool parent_still_valid_at_preflight = false)
+        bool remove_parent = false)
     {
         if (group_open) {
             rrea::KineticFail("RREA secondary transaction attempted to nest groups");
@@ -148,8 +147,6 @@ struct BasicTransportSideEffects {
         current_group.process = process;
         current_group.remove_parent = remove_parent;
         current_group.parent_is_transient = parent_is_transient;
-        current_group.parent_still_valid_at_preflight =
-            parent_still_valid_at_preflight;
         group_open = true;
     }
 
