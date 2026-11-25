@@ -48,7 +48,7 @@ struct MaterialPathInterval {
 // exponential atmosphere chi ~ exp(-z/H) the relative error over a chord of
 // length h is (1/24)(h/H)^2 = 3.7e-10 at h = 0.75 m, H ~ 8 km -- more than seven
 // orders below the percent-level cross-section accuracy.
-RREA_HOST_DEVICE inline MaterialPathInterval build_material_path_interval(
+inline MaterialPathInterval build_material_path_interval(
     KineticEnvironment const& coupling,
     RreaTransportPathSegment const& path)
 {
@@ -66,14 +66,14 @@ RREA_HOST_DEVICE inline MaterialPathInterval build_material_path_interval(
 }
 
 // L_chi over [begin, end], clamped to the chord's in-domain span.
-RREA_HOST_DEVICE inline amrex::Real density_path_m(
+inline amrex::Real density_path_m(
     MaterialPathInterval const& interval,
     RreaTransportPathSegment const& path,
     amrex::Real begin_fraction,
     amrex::Real end_fraction)
 {
-    amrex::Real const begin = rrea::kinetic::max(interval.begin_fraction, begin_fraction);
-    amrex::Real const end = rrea::kinetic::min(interval.end_fraction, end_fraction);
+    amrex::Real const begin = std::max(interval.begin_fraction, begin_fraction);
+    amrex::Real const end = std::min(interval.end_fraction, end_fraction);
     return end > begin
         ? path.full_length_m * (end - begin) * interval.density_ratio
         : amrex::Real(0.0);
@@ -83,7 +83,7 @@ RREA_HOST_DEVICE inline amrex::Real density_path_m(
 // begin_fraction first reaches target_m.  Exact because chi is constant on
 // the span; returns the (span-clamped) end when the span is shorter than the
 // target.
-RREA_HOST_DEVICE inline amrex::Real fraction_at_density_path_m(
+inline amrex::Real fraction_at_density_path_m(
     MaterialPathInterval const& interval,
     RreaTransportPathSegment const& path,
     amrex::Real begin_fraction,
@@ -94,8 +94,8 @@ RREA_HOST_DEVICE inline amrex::Real fraction_at_density_path_m(
         || target_m < amrex::Real(0.0)) {
         rrea::KineticFail("RREA sampled material density path is invalid");
     }
-    amrex::Real const begin = rrea::kinetic::max(interval.begin_fraction, begin_fraction);
-    amrex::Real const end = rrea::kinetic::min(interval.end_fraction, end_fraction);
+    amrex::Real const begin = std::max(interval.begin_fraction, begin_fraction);
+    amrex::Real const end = std::min(interval.end_fraction, end_fraction);
     if (!(end > begin) || !(interval.density_ratio > amrex::Real(0.0))) {
         return end;
     }
@@ -107,7 +107,7 @@ RREA_HOST_DEVICE inline amrex::Real fraction_at_density_path_m(
 // L_chi of one of `subcycles` uniform slices of the in-domain span (chi is
 // constant on it, so every slice has the same path).  A channel's worst
 // per-substep optical depth is this times its frozen sigma_stp.
-RREA_HOST_DEVICE inline amrex::Real max_uniform_subcycle_density_path_m(
+inline amrex::Real max_uniform_subcycle_density_path_m(
     MaterialPathInterval const& interval,
     RreaTransportPathSegment const& path,
     std::uint64_t subcycles)
@@ -123,7 +123,7 @@ RREA_HOST_DEVICE inline amrex::Real max_uniform_subcycle_density_path_m(
 // stopping power) per unit density ratio.  Constructing one is where a table
 // is read; multiplying it by a density path is all the transport loops do
 // afterwards, so the finiteness/sign check belongs here and nowhere else.
-[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaFrozenStpRate(amrex::Real stp_value)
+[[nodiscard]] inline amrex::Real RreaFrozenStpRate(amrex::Real stp_value)
 {
     if (!std::isfinite(static_cast<double>(stp_value))
         || stp_value < amrex::Real(0.0)) {

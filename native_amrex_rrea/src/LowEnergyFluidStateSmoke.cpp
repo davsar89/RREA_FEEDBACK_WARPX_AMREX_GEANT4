@@ -312,8 +312,10 @@ void run_smoke()
     }
 
     // Exact ion-ion pair loss (dn+/dt = dn-/dt = -alpha n+ n-) against
-    // high-precision RK4 over four regimes:
-    // equal densities, strongly unequal, weak reaction, stiff reaction.
+    // high-precision RK4 over six regimes:
+    // equal densities, strongly unequal, weak reaction, stiff reaction, and
+    // two near-neutral pairs at the production coefficient and call length,
+    // where the loss (1.25e7) is 1e-7 of the density.
     {
         struct PairRegime { double np0; double nn0; double alpha; double dt; };
         PairRegime const regimes[] = {
@@ -321,6 +323,8 @@ void run_smoke()
             {1000.0, 1.0, 0.01, 0.1},
             {10.0, 7.0, 1.0e-6, 0.1},
             {100.0, 90.0, 1.0, 1.0},
+            {1.0e14, 1.0e14 - 1.0e3, 2.0e-12, 0.625e-9},
+            {1.0e14, 1.0e14 - 1000.051, 2.0e-12, 0.625e-9},
         };
         for (auto const& regime : regimes) {
             rrea::LowEnergyFluidState pair(
@@ -486,16 +490,9 @@ void run_smoke()
                 front_er,
                 front_ez,
                 front_config);
-            auto const& front_drift =
-                front_fluid.LastCarrierDriftDiagnostics();
             require(
-                std::abs(front_drift.max_drift_speed_m_per_s - 1.0) < 1.0e-12,
-                "sharp-front drift diagnostic divided by recipient density");
-            require(
-                std::abs(front_drift.cfl_dt_s - 0.5) < 1.0e-12
-                    && std::abs(front_drift.max_outgoing_cfl - front_dt)
-                        < 1.0e-12
-                    && front_drift.substeps == 1,
+                std::abs(front_fluid.LastCarrierDriftDiagnostics().max_outgoing_cfl
+                         - front_dt) < 1.0e-12,
                 "sharp-front drift diagnostic changed the physical CFL");
         }
 
@@ -661,9 +658,6 @@ void run_smoke()
             center_z(all_disabled.NegativeIonDensity(), domain.geom),
             disabled_n_z0,
             "all-disabled drift moved negative ions");
-        require(
-            all_disabled.LastCarrierDriftDiagnostics().substeps == 0,
-            "all-disabled drift performed an advection substep");
     }
 
     auto domain_zero = make_domain(8, 16, 4.0, 16.0);

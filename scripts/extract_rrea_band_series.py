@@ -16,13 +16,16 @@ an unreduced capture still pulls cleanly.
     python scripts/extract_rrea_band_series.py <capture_dir>
 
 writes both species at their default bands in one pass; each frame
-contributes one contiguous block of mesh rows per species.
+contributes one contiguous block of mesh rows per species. It also writes the
+ion share of the fluid current per mesh row (ion_current_row_moments_A_m),
+which the engine reports only summed with the low-energy electrons.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -30,6 +33,11 @@ from typing import Any, NamedTuple
 import numpy as np
 
 from render_rrea_profiled_video import frame_array_indices, load_frames
+from rrea_profiled_atmosphere import (
+    RHO_LOSCHMIDT_KG_M3, capture_density_profile, load_air_density_profile,
+    read_csv_rows)
+from rrea_run_support import ELEMENTARY_CHARGE
+from rrea_video_stream import dedup_reduced_rows_by_step
 
 # One altitude band per species, echoed into every row. Keyed by the
 # frame_array_indices key, which IS the species name, so there is no second
@@ -250,6 +258,87 @@ def load_band_series(capture_dir: Path, species: str) -> dict[str, Any] | None:
     }
 
 
+ION_CURRENT_FILE = "ion_current_rows.npz"
+
+
+def ion_current_row_moments_A_m(
+    n_pos_m3: np.ndarray, abs_e_v_per_m: np.ndarray, *,
+    ring_volumes_m3: np.ndarray, density_ratio: np.ndarray,
+    k_pos_m2_per_vs: float, k_neg_m2_per_vs: float,
+    neg_over_pos: float, density_floor: float,
+) -> np.ndarray:
+    """|Vertical current moment| of both ion species per mesh row [A m].
+
+    The rows sum to the frame's ion moment; a row divided by dz is the ion
+    current through the horizontal planes in it.
+
+    J = e (n+ mu+ + n- mu-) E with the engine's law mu = K / max(rho/rho_L,
+    floor) (MobilityLaw::At, LowEnergyFluidState.H; rho/rho_L as in
+    RreaWarpXCoupling::MobilityDensityRatio). Frames hold only n+ and |E|, so
+    n- = (N-/N+) n+ with the domain ratio, and |E| stands for |Ez|. Arrays are
+    (z, r); density_ratio is per z row. On the E125 PARMA pulse it exceeds the
+    fluid moment minus e N_e v_d (closure drift at the electron-weighted E/N)
+    by 1.3-4 % at 120-700 us, as |E| >= |Ez| implies, and with e N_e v_d it
+    closes the fluid moment to 1-10 % in the 65-66 us burst. Both use the
+    engine closure, so this checks the estimate, not the closure.
+    """
+    mobility = (k_pos_m2_per_vs + neg_over_pos * k_neg_m2_per_vs) / np.maximum(
+        density_ratio, density_floor)
+    return ELEMENTARY_CHARGE * np.einsum(
+        "zr,zr,z,r->z", n_pos_m3, abs_e_v_per_m, mobility, ring_volumes_m3)
+
+
+def ion_current_series(
+    capture_dir: Path, frames: np.ndarray, frame_meta: list[dict[str, Any]],
+    capture_meta: dict[str, Any],
+) -> dict[str, Any]:
+    """ion_current_row_moments_A_m per frame, with the capture's own
+    mobilities (command.json), density profile and N-/N+ (rrea_reduced.csv)."""
+    args = json.loads((capture_dir / "command.json").read_text(encoding="utf-8"))[
+        "metadata"]["resolved_driver_arguments"]
+    if args["ion_mobility_model"] != "reduced_stp_density_scaled":
+        raise SystemExit(f"ion current: unsupported ion_mobility_model "
+                         f"{args['ion_mobility_model']!r}")
+    rows = dedup_reduced_rows_by_step(
+        read_csv_rows(capture_dir / "rrea_reduced.csv"), source="rrea_reduced.csv")
+    t_s = np.array([float(row["time_s"]) for row in rows])
+    n_pos = np.array([float(row["N_pos_real"]) for row in rows])
+    n_neg = np.array([float(row["N_neg_real"]) for row in rows])
+    neg_over_pos = np.divide(n_neg, n_pos, out=np.ones_like(n_pos), where=n_pos > 0)
+    density = load_air_density_profile(capture_density_profile(capture_dir))
+    nz, z_min = int(capture_meta["nz"]), float(capture_meta["z_min_m"])
+    dz = (float(capture_meta["z_max_m"]) - z_min) / nz
+    altitudes = (float(capture_meta["altitude_msl_at_z0_m"]) + z_min
+                 + (np.arange(nz) + 0.5) * dz)
+    density_ratio = np.array(
+        [density.interpolate(float(z)) for z in altitudes]) / RHO_LOSCHMIDT_KG_M3
+    indices = frame_array_indices(capture_meta, frames)
+    volumes = ring_volumes_m3(capture_meta)
+    times = np.array([float(row["time_s"]) for row in frame_meta])
+    ratio = np.interp(times, t_s, neg_over_pos)
+    moments = np.array([
+        ion_current_row_moments_A_m(
+            np.asarray(frames[i, indices["positive_ion"]], dtype=float),
+            np.asarray(frames[i, indices["field"]], dtype=float) * 1e3,
+            ring_volumes_m3=volumes, density_ratio=density_ratio,
+            k_pos_m2_per_vs=float(args["positive_ion_reduced_mobility_stp_m2_per_vs"]),
+            k_neg_m2_per_vs=float(args["negative_ion_reduced_mobility_stp_m2_per_vs"]),
+            neg_over_pos=float(ratio[i]),
+            density_floor=float(args["ion_mobility_density_ratio_floor"]))
+        for i in range(frames.shape[0])])
+    return {"time_s": times, "step": np.array([int(float(row["step"])) for row in frame_meta]),
+            "row_moment_A_m": moments}
+
+
+def load_ion_current_rows(capture_dir: Path) -> dict[str, np.ndarray] | None:
+    """The written ion rows (frames, nz), or None when not yet reduced."""
+    path = Path(capture_dir) / "rrea_video" / ION_CURRENT_FILE
+    if not path.exists():
+        return None
+    with np.load(path) as data:
+        return {name: data[name] for name in ("time_s", "step", "row_moment_A_m")}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("capture_dir", type=Path)
@@ -286,6 +375,14 @@ def main() -> None:
             f"{counts[peak]:.3e} at t = {series['time_s'][peak] * 1e6:.2f} us"
             if counts.size else f"wrote {path}: no frames"
         )
+
+    ions = ion_current_series(args.capture_dir, frames, frame_meta, capture_meta)
+    path = args.capture_dir / "rrea_video" / ION_CURRENT_FILE
+    np.savez(path, **ions)
+    moments = ions["row_moment_A_m"].sum(axis=1)
+    peak = int(np.argmax(moments))
+    print(f"wrote {path}: {moments.size} frames, peak ion moment "
+          f"{moments[peak]:.3e} A m at t = {ions['time_s'][peak] * 1e6:.2f} us")
 
 
 if __name__ == "__main__":

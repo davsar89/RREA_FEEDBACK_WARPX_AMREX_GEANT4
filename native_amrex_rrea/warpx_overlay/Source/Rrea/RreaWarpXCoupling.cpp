@@ -134,9 +134,6 @@ void RreaWarpXCoupling::EnsurePreviousPositionComponents(WarpX& warpx)
     if (m_previous_position_components_ready) {
         return;
     }
-#if !defined(WARPX_DIM_RZ)
-    amrex::Abort("RREA schema-6 position capture currently requires WarpX RZ");
-#else
     auto ensure = [](WarpXParticleContainer& species, char const* name) {
         auto const names = species.GetRealSoANames();
         if (std::find(names.begin(), names.end(), name) == names.end()) {
@@ -159,7 +156,6 @@ void RreaWarpXCoupling::EnsurePreviousPositionComponents(WarpX& warpx)
     add_for_species(m_photon_species_name);
     add_for_species(m_positron_species_name);
     m_previous_position_components_ready = true;
-#endif
 }
 
 void RreaWarpXCoupling::CaptureRreaPositionsBeforePush(WarpX& warpx, int step)
@@ -170,7 +166,6 @@ void RreaWarpXCoupling::CaptureRreaPositionsBeforePush(WarpX& warpx, int step)
     }
     InitFromWarpX(warpx);
     EnsurePreviousPositionComponents(warpx);
-#if defined(WARPX_DIM_RZ)
     auto capture = [&](std::string const& species_name) {
         auto& species =
             warpx.GetPartContainer().GetParticleContainerFromName(species_name);
@@ -215,7 +210,6 @@ void RreaWarpXCoupling::CaptureRreaPositionsBeforePush(WarpX& warpx, int step)
         m_advance->PrimeMaxwellContinuityReference();
         m_maxwell_continuity_reprime_required = false;
     }
-#endif
     m_positions_captured_for_step = true;
     m_positions_captured_step = step;
     m_transport_completed_for_step = false;

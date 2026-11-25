@@ -16,9 +16,9 @@ using namespace rrea::warpx;
 using namespace rrea::smoke;
 struct TestId {
     long long* value;
-    RREA_HOST_DEVICE bool is_valid()const{return *value>0;}
-    RREA_HOST_DEVICE void make_invalid(){*value=-std::abs(*value);}
-    RREA_HOST_DEVICE operator long long()const{return *value;}
+    bool is_valid()const{return *value>0;}
+    void make_invalid(){*value=-std::abs(*value);}
+    operator long long()const{return *value;}
 };
 struct Particles {
     std::array<GpuVector<double>,14> a;
@@ -30,7 +30,7 @@ struct Particles {
 };
 struct AdvanceLive {
     ChargedSoAView soa;long long* ids;int species;
-    RREA_HOST_DEVICE void operator()(KineticStep const& k,long i,
+    void operator()(KineticStep const& k,long i,
                                      TransportSideEffects& fx)const {
         if(species==2)k.Photon(fx,soa,i,TestId{ids+i},0);
         else k.Charged(fx,soa,i,TestId{ids+i},0,species==1);
@@ -38,7 +38,7 @@ struct AdvanceLive {
 };
 struct AdvanceNewborn {
     RreaSecondaryParticle* payload;int* survive;
-    RREA_HOST_DEVICE void operator()(KineticStep const& k,long i,
+    void operator()(KineticStep const& k,long i,
                                      TransportSideEffects& fx)const {
         survive[i]=k.AdvanceNewborn(payload[i],fx);
     }
@@ -294,6 +294,22 @@ void CheckHistoryPins(KineticStep k) {
         require(c.size()==3 && !c[0].at_least_one_mev && c[1].at_least_one_mev
                 && c[2].at_least_one_mev,
                 "C&D plane crossing must carry the physical energy on the kicked chord");
+    }
+    // A stop by the leading half-kick comes before the chord is flown: the
+    // field has done no work, so all of K thermalizes.  10.2 keV against
+    // 10 kV/m (cutoff 10 keV, half-kick -4.9 keV) demotes, or annihilates
+    // at rest, with 10.2 keV.
+    for(auto species:{RreaSecondarySpecies::Electron,RreaSecondarySpecies::Positron}) {
+        bool const pos=species==RreaSecondarySpecies::Positron;
+        auto const kick=RunBoth(k,species,250,0,0,1.02e4,0,0,pos?1:-1);
+        for(auto const* fx:{&kick.live,&kick.newborn}) {
+            bool thermalized=false;
+            for(auto const& g:fx->groups)
+                thermalized|=g.process==(pos?RreaSecondaryProcess::PositronAnnihilation
+                                            :RreaSecondaryProcess::LowEnergyDemotion)
+                    && std::abs(g.conservation.parent_energy_before_eV-1.02e4)<1;
+            require(thermalized,"a leading-kick stop must thermalize the pre-kick energy");
+        }
     }
 }
 }

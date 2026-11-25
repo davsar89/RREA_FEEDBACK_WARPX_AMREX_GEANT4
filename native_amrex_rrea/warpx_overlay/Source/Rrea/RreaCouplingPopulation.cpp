@@ -7,7 +7,6 @@
 #include "RreaParticleInteraction.H"
 #include "RreaParticleSweep.H"
 #include "RreaPopulationRecord.H"
-#include "RreaPopulationParticles.H"
 #include "RreaRng.H"
 
 #include "rrea/RreaCicConservingResample.H"
@@ -180,7 +179,6 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
     char const* origin,
     int step)
 {
-#if defined(WARPX_DIM_RZ)
     struct LiveSlot {
         std::uint64_t id = 0;
         std::uint64_t* idcpu = nullptr;
@@ -254,14 +252,12 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
         std::vector<rrea::RreaGlobalCicParticle> local;
         // Transport already invalidated this transaction's terminal parents,
         // so the live sweep holds the survivors only.
-        RreaMapLiveParticles<PopulationLiveRecord>(
-            species, BuildPopulationLiveRecord{species_record},
-            [&](PopulationLiveRecord const& p) {
-                local.push_back(p.particle);
-                auto const weight=static_cast<amrex::ParticleReal>(p.particle.weight);
-                result.live.push_back(LiveSlot{p.particle.stable_id,p.idcpu,p.weight,
-                    p.energy,weight,weight});
-            });
+        RreaForEachValidParticle(species, [&](RreaLiveParticle const& p) {
+            local.push_back(species_record(
+                p.r, p.z, p.ux, p.uy, p.uz, p.theta, p.weight, false, 0, p.idcpu));
+            result.live.push_back(LiveSlot{p.idcpu, &p.idcpu, &p.weight,
+                photon ? p.PhotonEnergyEv() : p.KineticEnergyEv(), p.weight, p.weight});
+        });
         for (std::size_t i = 0; i < candidates.size(); ++i) {
             auto const& candidate = candidates[i];
             if (candidate.species != secondary_species) continue;
@@ -546,10 +542,6 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
             return p.weight == amrex::Real(0.0);
         }),
         candidates.end());
-#else
-    amrex::ignore_unused(warpx, candidates, origin, step);
-    amrex::Abort("adaptive_resample_v1 requires the WarpX RZ build");
-#endif
 }
 
 void RreaWarpXCoupling::ApplyAdaptivePopulationControl(WarpX& warpx, int step)
@@ -582,7 +574,6 @@ void RreaWarpXCoupling::AdaptiveResampleOneSpecies(
     std::string const& species_name,
     long target)
 {
-#if defined(WARPX_DIM_RZ)
     auto& species =
         warpx.GetPartContainer().GetParticleContainerFromName(species_name);
     amrex::Long const count = species.TotalNumberOfParticles(true, false);
@@ -605,13 +596,16 @@ void RreaWarpXCoupling::AdaptiveResampleOneSpecies(
         amrex::Vector<amrex::ParticleReal> cpz;
         amrex::Vector<amrex::ParticleReal> cw;
         amrex::Vector<amrex::ParticleReal> counted;
-        RreaMapLiveParticles<PopulationSplitRecord>(species,
-            SplitPopulationParticle{split_min_w},[&](PopulationSplitRecord const& child) {
-                cx.push_back(child.x);cy.push_back(child.y);cz.push_back(child.z);
-                cpx.push_back(child.ux);cpy.push_back(child.uy);cpz.push_back(child.uz);
-                cw.push_back(child.weight);
-                counted.push_back(child.electron_counted);
-            });
+        RreaForEachValidParticle(species, [&](RreaLiveParticle const& p) {
+            auto const split = RreaAdaptiveResampleSplitOutcome(p.weight, split_min_w);
+            if (!split.split) return;
+            p.weight = static_cast<amrex::ParticleReal>(split.child_weight);
+            cx.push_back(p.r * std::cos(p.theta)); cy.push_back(p.r * std::sin(p.theta));
+            cz.push_back(p.z);
+            cpx.push_back(p.ux); cpy.push_back(p.uy); cpz.push_back(p.uz);
+            cw.push_back(p.weight);
+            counted.push_back(p.electron_counted);
+        });
         amrex::Long global_clone_count =
             static_cast<amrex::Long>(cx.size());
         amrex::ParallelDescriptor::ReduceLongSum(global_clone_count);
@@ -639,10 +633,6 @@ void RreaWarpXCoupling::AdaptiveResampleOneSpecies(
             m_resample_split_weight += clone_w_total;
         }
     }
-#else
-    amrex::ignore_unused(warpx, species_name, target);
-    amrex::Abort("adaptive_resample_v1 requires the WarpX RZ build");
-#endif
 }
 
 }  // namespace rrea::warpx

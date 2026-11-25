@@ -412,7 +412,7 @@ int main(int argc, char** argv)
         return EXIT_FAILURE;
     }
     g_hard_secondary_eV = static_cast<double>(tables.HardMollerSecondaryThresholdEv());
-    std::vector<double> const energies_MeV = {0.3, 1.0, 5.0, 20.0, 100.0};
+    std::vector<double> const energies_MeV = {0.3, rrea::me_c2_eV * 1e-6, 1.0, 5.0, 20.0, 100.0};
     int const n_u = 200001;
 
     // ---- Moller secondary spectrum ----------------------------------------

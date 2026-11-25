@@ -241,10 +241,6 @@ void query_real(amrex::ParmParse& pp, char const* name, T& value)
 
 void validate_rrea_particle_boundary_contract(WarpX const& warpx)
 {
-#if !defined(WARPX_DIM_RZ)
-    amrex::ignore_unused(warpx);
-    amrex::Abort("RREA schema-6 transport boundary contract requires WarpX RZ");
-#else
     auto const& lo = WarpX::particle_boundary_lo;
     auto const& hi = WarpX::particle_boundary_hi;
     bool const axis_none = lo[0] == ParticleBoundaryType::None;
@@ -265,15 +261,10 @@ void validate_rrea_particle_boundary_contract(WarpX const& warpx)
                 << " zhi=" << static_cast<int>(hi[1]);
         amrex::Abort(message.str());
     }
-#endif
 }
 
 void validate_rrea_field_boundary_contract(WarpX const& warpx)
 {
-#if !defined(WARPX_DIM_RZ)
-    amrex::ignore_unused(warpx);
-    amrex::Abort("RREA schema-6 field-boundary contract requires WarpX RZ");
-#else
     auto const& lo = WarpX::field_boundary_lo;
     auto const& hi = WarpX::field_boundary_hi;
     bool const radial_axis_pec =
@@ -296,7 +287,6 @@ void validate_rrea_field_boundary_contract(WarpX const& warpx)
             << " zhi=" << static_cast<int>(hi[1]);
         amrex::Abort(message.str());
     }
-#endif
 }
 
 [[noreturn]] void abort_rrea_external_field(std::string const& key)
@@ -562,6 +552,7 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query("material_reaction_guard", m_advance_config.material_reaction_guard);
     pp.query("material_min_substeps", m_advance_config.material_min_substeps);
     pp.query("material_max_substeps", m_advance_config.material_max_substeps);
+    pp.query("charging_current_A", m_advance_config.charging_current_a);
     pp.query("positive_ion_mobility_m2_per_vs", m_advance_config.fluid.positive_ion_mobility_m2_per_vs);
     pp.query("negative_ion_mobility_m2_per_vs", m_advance_config.fluid.negative_ion_mobility_m2_per_vs);
     m_advance_config.fluid.ion_drift_enable = query_bool(pp, "ion_drift_enable", false);
@@ -841,6 +832,9 @@ void RreaWarpXCoupling::InitFromWarpX(WarpX& warpx)
                    << ", density_profile=" << (m_transport_density_profile_enabled ? 1 : 0)
                    << ", altitude_z0_msl_m=" << m_profile_altitude_msl_at_z0_m
                    << ", rng_scheme=" << m_rng_scheme
+                   << ", charging_current_A=" << m_advance_config.charging_current_a
+                   << ", ambient_charge_C=" << m_advance->AmbientChargeC()
+                   << ", ambient_charge_scale=" << m_advance->AmbientScale()
                    << "\n";
 }
 
@@ -867,10 +861,6 @@ void RreaWarpXCoupling::ValidateSeedSchedule(WarpX const& warpx) const
         // are no certified table ranges to validate against.
         return;
     }
-#if !defined(WARPX_DIM_RZ)
-    amrex::ignore_unused(warpx);
-    amrex::Abort("RREA production seed validation requires WarpX RZ geometry");
-#else
     auto const charged_range =
         m_interaction_tables.ChargedCertifiedEnergyRangeEv();
     auto const& geometry = warpx.Geom(0);
@@ -887,7 +877,6 @@ void RreaWarpXCoupling::ValidateSeedSchedule(WarpX const& warpx) const
             std::string("RREA seed schedule production validation failed: ")
             + error.what());
     }
-#endif
 }
 
 bool RreaWarpXCoupling::InteractionTablesRequired() const

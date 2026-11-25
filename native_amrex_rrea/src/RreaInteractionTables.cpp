@@ -1439,8 +1439,12 @@ void RreaInteractionTables::BuildKineticStorage()
     v.m_gs_few_collision_threshold=m_gs_few_collision_threshold;
     v.m_gs_isotropic_above_n=m_gs_isotropic_above_n;
     v.m_gs_wentzel_transition_energy_eV=m_gs_wentzel_transition_energy_eV;
+    // The spans point into the loaded tables; size() is signed, as in Interpolate.
+    auto const span=[](amrex::Vector<amrex::Real> const& a) {
+        return KineticSpan<amrex::Real const>{a.data(),static_cast<std::size_t>(a.size())};
+    };
     std::size_t hot_index=0;
-#define RREA_BUILD_VIEW(id,name) { auto const& t=Require(name); v.m_hot[hot_index++]={t.mode,s.Keep(t.energy_eV),s.Keep(t.values),s.Keep(t.log_energy),s.Keep(t.log_values)}; }
+#define RREA_BUILD_VIEW(id,name) { auto const& t=Require(name); v.m_hot[hot_index++]={t.mode,span(t.energy_eV),span(t.values),span(t.log_energy),span(t.log_values)}; }
     RREA_HOT_TABLES(RREA_BUILD_VIEW)
 #undef RREA_BUILD_VIEW
     // Slot order is RreaConditionalCdf.
@@ -1450,17 +1454,17 @@ void RreaInteractionTables::BuildKineticStorage()
     for (std::size_t slot = 0; slot < s.conditional.size(); ++slot) {
         if (auto it = m_conditional_cdfs.find(conditional_names[slot]); it != m_conditional_cdfs.end()) {
             for (auto const& g : it->second) {
-                s.conditional[slot].push_back({g.primary_energy_eV, s.Keep(g.cdf_u), s.Keep(g.values)});
+                s.conditional[slot].push_back({g.primary_energy_eV, span(g.cdf_u), span(g.values)});
             }
         }
         v.m_conditional_cdfs[slot] = {s.conditional[slot].data(), s.conditional[slot].size()};
     }
-    v.m_electron_elastic_mfp={s.Keep(m_electron_elastic_mfp.energy_eV),s.Keep(m_electron_elastic_mfp.elastic_mfp_m_stp),s.Keep(m_electron_elastic_mfp.screening_eta)};
-    v.m_positron_elastic_mfp={s.Keep(m_positron_elastic_mfp.energy_eV),s.Keep(m_positron_elastic_mfp.elastic_mfp_m_stp),s.Keep(m_positron_elastic_mfp.screening_eta)};
-    v.m_electron_gs_angle={s.Keep(m_electron_gs_angle.energy_eV),s.Keep(m_electron_gs_angle.path_n),s.Keep(m_electron_gs_angle.cdf_u),s.Keep(m_electron_gs_angle.one_minus_cos)};
-    v.m_positron_gs_angle={s.Keep(m_positron_gs_angle.energy_eV),s.Keep(m_positron_gs_angle.path_n),s.Keep(m_positron_gs_angle.cdf_u),s.Keep(m_positron_gs_angle.one_minus_cos)};
-    v.m_electron_wentzel_angle={s.Keep(m_electron_wentzel_angle.energy_eV),s.Keep(m_electron_wentzel_angle.path_n),s.Keep(m_electron_wentzel_angle.cdf_u),s.Keep(m_electron_wentzel_angle.one_minus_cos)};
-    v.m_positron_wentzel_angle={s.Keep(m_positron_wentzel_angle.energy_eV),s.Keep(m_positron_wentzel_angle.path_n),s.Keep(m_positron_wentzel_angle.cdf_u),s.Keep(m_positron_wentzel_angle.one_minus_cos)};
+    v.m_electron_elastic_mfp={span(m_electron_elastic_mfp.energy_eV),span(m_electron_elastic_mfp.elastic_mfp_m_stp),span(m_electron_elastic_mfp.screening_eta)};
+    v.m_positron_elastic_mfp={span(m_positron_elastic_mfp.energy_eV),span(m_positron_elastic_mfp.elastic_mfp_m_stp),span(m_positron_elastic_mfp.screening_eta)};
+    v.m_electron_gs_angle={span(m_electron_gs_angle.energy_eV),span(m_electron_gs_angle.path_n),span(m_electron_gs_angle.cdf_u),span(m_electron_gs_angle.one_minus_cos)};
+    v.m_positron_gs_angle={span(m_positron_gs_angle.energy_eV),span(m_positron_gs_angle.path_n),span(m_positron_gs_angle.cdf_u),span(m_positron_gs_angle.one_minus_cos)};
+    v.m_electron_wentzel_angle={span(m_electron_wentzel_angle.energy_eV),span(m_electron_wentzel_angle.path_n),span(m_electron_wentzel_angle.cdf_u),span(m_electron_wentzel_angle.one_minus_cos)};
+    v.m_positron_wentzel_angle={span(m_positron_wentzel_angle.energy_eV),span(m_positron_wentzel_angle.path_n),span(m_positron_wentzel_angle.cdf_u),span(m_positron_wentzel_angle.one_minus_cos)};
     for(auto const& g:m_photoelectric_subshell_cdf) {
         s.photo_rows.emplace_back(); auto& rows=s.photo_rows.back();
         for(auto const& r:g.rows) rows.push_back({r.cdf_u,r.subshell_probability,r.element_Z,r.binding_energy_eV,r.relaxation_energy_eV});
@@ -1468,9 +1472,8 @@ void RreaInteractionTables::BuildKineticStorage()
     }
     v.m_photoelectric_subshell_cdf={s.photo.data(),s.photo.size()};
     for(auto const& g:m_pair_empirical_blocks) {
-        s.pair_rows.emplace_back(g.training_records.begin(),g.training_records.end());
-        auto const& rows=s.pair_rows.back();
-        s.pair.push_back({g.channel,g.primary_energy_eV,{rows.data(),rows.size()}});
+        s.pair.push_back({g.channel,g.primary_energy_eV,
+            {g.training_records.data(),static_cast<std::size_t>(g.training_records.size())}});
     }
     v.m_pair_empirical_blocks={s.pair.data(),s.pair.size()};
 }

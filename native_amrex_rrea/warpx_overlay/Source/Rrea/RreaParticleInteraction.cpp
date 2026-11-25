@@ -20,10 +20,8 @@ void RreaParticleInteraction::Apply(
     RequireHybridManagedMemory();
     TransportStep ctx{
         warpx, coupling, tables, m_config, step, time_s, dt_s, warpx.Geom(0)};
-#if defined(WARPX_DIM_RZ)
     // Keep nested MFIter permission active across every transport phase.
     ScopedMultipleMFIters allow_nested_mesh_access;
-#endif
     ctx.ApplyElectronTransport();
     ctx.ApplyPhotonTransport();
     ctx.ApplyPositronTransport();

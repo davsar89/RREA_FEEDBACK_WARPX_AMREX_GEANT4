@@ -40,7 +40,7 @@ namespace rrea::warpx {
 // Fold one scalar tally into another: every ledger count and real is an
 // order-independent sum, max_transport_subcycles a running maximum;
 // low_energy_cutoff_eV is configuration, not state, and is never folded.
-RREA_HOST_DEVICE inline void RreaFoldEventLedger(
+inline void RreaFoldEventLedger(
     rrea::RreaEventLedger& into, rrea::RreaEventLedger const& from)
 {
 #define RREA_FOLD_SUM(f) into.f += from.f;
@@ -48,7 +48,7 @@ RREA_HOST_DEVICE inline void RreaFoldEventLedger(
     RREA_LEDGER_REALS(RREA_FOLD_SUM)
 #undef RREA_FOLD_SUM
     into.max_transport_subcycles =
-        rrea::kinetic::max(into.max_transport_subcycles, from.max_transport_subcycles);
+        std::max(into.max_transport_subcycles, from.max_transport_subcycles);
 }
 
 // Every spawn carries the elapsed outer-step fraction of its creating event
@@ -74,12 +74,11 @@ using DeferredCdElectronPlaneCrossing = rrea::RreaPlaneFluxCrossing;
 
 // Ordered side-effect log. All transport thread counts collect records first;
 // callers merge and replay them in a fixed order.
-template<class Group, template<class> class Sequence>
-struct BasicTransportSideEffects {
+struct TransportSideEffects {
     using OpKind = RreaLedgerOpKind;
     using Op = RreaLedgerEntry;
 
-    Sequence<Group> groups;
+    std::vector<RreaSecondaryGroup> groups;
     std::uint64_t parent_key = 0;
     RreaSecondarySpecies parent_species = RreaSecondarySpecies::Electron;
     bool parent_is_transient = false;
@@ -87,14 +86,14 @@ struct BasicTransportSideEffects {
     std::uint64_t continuous_group_epoch = 0;
     std::size_t continuous_group_index =
         std::numeric_limits<std::size_t>::max();
-    Group current_group;
+    RreaSecondaryGroup current_group;
     bool group_open = false;
     bool invalidated = false;
     bool repositioned = false;
     // Observation-only crossings are deferred with the physical side effects.
     // The complete batch is previewed (including cumulative overflow) before
     // any physical commit, then installed by a no-fail swap after replay.
-    Sequence<DeferredCdElectronPlaneCrossing> cd_electron_plane_crossings;
+    std::vector<DeferredCdElectronPlaneCrossing> cd_electron_plane_crossings;
 
     // RNG lineage is stamped onto every charged/photon spawn so a newborn
     // draws on its root ancestor's stream within its own lineage; the
@@ -107,13 +106,13 @@ struct BasicTransportSideEffects {
     // order; the step log folds into the coupling ledger once, at replay.
     rrea::RreaEventLedger tally;
 
-    RREA_HOST_DEVICE explicit BasicTransportSideEffects(
+    explicit TransportSideEffects(
         amrex::Real low_energy_cutoff_eV = amrex::Real(0.0))
     {
         tally.low_energy_cutoff_eV = low_energy_cutoff_eV;
     }
 
-    RREA_HOST_DEVICE void SetParentContext(
+    void SetParentContext(
         std::uint64_t key,
         RreaSecondarySpecies species,
         bool transient = false)
@@ -133,7 +132,7 @@ struct BasicTransportSideEffects {
         spawn_transient_lineage = 0;
     }
 
-    RREA_HOST_DEVICE void BeginGroup(
+    void BeginGroup(
         RreaSecondaryProcess process,
         bool remove_parent = false)
     {
@@ -141,7 +140,7 @@ struct BasicTransportSideEffects {
             rrea::KineticFail("RREA secondary transaction attempted to nest groups");
         }
         continuous_group_index = std::numeric_limits<std::size_t>::max();
-        current_group = Group{};
+        current_group = RreaSecondaryGroup{};
         current_group.parent_key = parent_key;
         current_group.parent_species = parent_species;
         current_group.process = process;
@@ -150,17 +149,17 @@ struct BasicTransportSideEffects {
         group_open = true;
     }
 
-    RREA_HOST_DEVICE void EndGroup()
+    void EndGroup()
     {
         if (!group_open) {
             rrea::KineticFail("RREA secondary transaction ended without an open group");
         }
         groups.push_back(std::move(current_group));
-        current_group = Group{};
+        current_group = RreaSecondaryGroup{};
         group_open = false;
     }
 
-    RREA_HOST_DEVICE void SetInteractionConservationClosure(
+    void SetInteractionConservationClosure(
         amrex::Real parent_weight,
         amrex::Real parent_energy_before_eV,
         amrex::Real parent_energy_after_eV)
@@ -183,7 +182,7 @@ struct BasicTransportSideEffects {
             : amrex::Real(0.0);
     }
 
-    RREA_HOST_DEVICE void SetExplicitZeroConservationClosure()
+    void SetExplicitZeroConservationClosure()
     {
         if (!group_open) {
             rrea::KineticFail(
@@ -197,7 +196,7 @@ struct BasicTransportSideEffects {
         closure.mode = RreaConservationClosureMode::ExplicitZero;
     }
 
-    RREA_HOST_DEVICE void AddLocalConservationEnergy(
+    void AddLocalConservationEnergy(
         amrex::Real macro_weight,
         amrex::Real energy_per_particle_eV)
     {
@@ -209,7 +208,7 @@ struct BasicTransportSideEffects {
             += macro_weight * energy_per_particle_eV;
     }
 
-    RREA_HOST_DEVICE void AddEscapedConservationEnergy(
+    void AddEscapedConservationEnergy(
         amrex::Real macro_weight,
         amrex::Real energy_per_particle_eV)
     {
@@ -221,7 +220,7 @@ struct BasicTransportSideEffects {
             += macro_weight * energy_per_particle_eV;
     }
 
-    RREA_HOST_DEVICE void SetChargedEscapeConservationClosure(
+    void SetChargedEscapeConservationClosure(
         amrex::Real parent_weight,
         amrex::Real parent_kinetic_energy_eV)
     {
@@ -246,7 +245,7 @@ struct BasicTransportSideEffects {
             amrex::Real(0.0));
     }
 
-    void AppendGroupsFrom(BasicTransportSideEffects& other)
+    void AppendGroupsFrom(TransportSideEffects& other)
     {
         if (other.group_open) {
             rrea::KineticFail("RREA secondary transaction merge saw an unfinished group");
@@ -266,7 +265,7 @@ struct BasicTransportSideEffects {
         RreaFoldEventLedger(tally, other.tally);
     }
 
-    RREA_HOST_DEVICE void DeferCdElectronPlaneCrossing(
+    void DeferCdElectronPlaneCrossing(
         std::size_t plane_index,
         int direction,
         amrex::Real weight,
@@ -284,7 +283,7 @@ struct BasicTransportSideEffects {
                 at_least_one_mev});
     }
 
-    RREA_HOST_DEVICE Group& TargetGroup()
+    RreaSecondaryGroup& TargetGroup()
     {
         if (group_open) {
             return current_group;
@@ -317,12 +316,12 @@ struct BasicTransportSideEffects {
         return group;
     }
 
-    RREA_HOST_DEVICE void AppendOp(Op op)
+    void AppendOp(Op op)
     {
         TargetGroup().ledger_entries.push_back(std::move(op));
     }
 
-    RREA_HOST_DEVICE void AccumulateElectronCreation(
+    void AccumulateElectronCreation(
         amrex::Real r, amrex::Real z, amrex::Real weight, bool injected = false)
     {
         Op op;
@@ -332,14 +331,14 @@ struct BasicTransportSideEffects {
         AppendOp(op);
     }
 
-    RREA_HOST_DEVICE void AppendMaterialSource(RreaMaterialSource source, Op op)
+    void AppendMaterialSource(RreaMaterialSource source, Op op)
     {
         auto& group = TargetGroup();
         group.material_sources.push_back(std::move(source));
         group.ledger_entries.push_back(std::move(op));
     }
 
-    RREA_HOST_DEVICE void AddSecondary(RreaSecondarySpecies species, Spawn const& spawn)
+    void AddSecondary(RreaSecondarySpecies species, Spawn const& spawn)
     {
         TargetGroup().particles.push_back(RreaSecondaryParticle{
             species,
@@ -351,7 +350,7 @@ struct BasicTransportSideEffects {
             parent_species});
     }
 
-    RREA_HOST_DEVICE void AccumulateIonizationEvent(
+    void AccumulateIonizationEvent(
         amrex::Real r_m, amrex::Real z_m, amrex::Real event_weight,
         amrex::Real secondary_energy_eV)
     {
@@ -364,7 +363,7 @@ struct BasicTransportSideEffects {
                 r_m, z_m, event_weight, secondary_energy_eV},
             std::move(op));
     }
-    RREA_HOST_DEVICE void AccumulateLowEnergyElectron(
+    void AccumulateLowEnergyElectron(
         amrex::Real r_m, amrex::Real z_m, amrex::Real electron_weight)
     {
         Op op;
@@ -376,7 +375,7 @@ struct BasicTransportSideEffects {
                 r_m, z_m, electron_weight},
             std::move(op));
     }
-    RREA_HOST_DEVICE void AccumulatePositiveIonSourceOnly(
+    void AccumulatePositiveIonSourceOnly(
         amrex::Real r_m, amrex::Real z_m, amrex::Real ion_weight)
     {
         Op op;
@@ -388,37 +387,32 @@ struct BasicTransportSideEffects {
                 r_m, z_m, ion_weight},
             std::move(op));
     }
-    RREA_HOST_DEVICE void RecordComptonInteraction(
+    void RecordComptonInteraction(
         amrex::Real event_weight,
-        amrex::Real photon_energy_eV,
         amrex::Real recoil_energy_eV,
-        amrex::Real scattered_photon_energy_eV,
         amrex::Real charged_transfer_energy_eV,
         amrex::Real local_deposit_energy_eV)
     {
         Op op;
         op.kind = OpKind::RecordComptonInteraction;
-        op.a = {event_weight, photon_energy_eV, recoil_energy_eV,
-                scattered_photon_energy_eV, charged_transfer_energy_eV,
-                local_deposit_energy_eV, amrex::Real(0.0)};
+        op.a = {event_weight, recoil_energy_eV, charged_transfer_energy_eV,
+                local_deposit_energy_eV};
         AppendOp(std::move(op));
     }
-    RREA_HOST_DEVICE void RecordPhotoelectricInteraction(
+    void RecordPhotoelectricInteraction(
         amrex::Real event_weight,
         amrex::Real photon_energy_eV,
         amrex::Real electron_energy_eV,
-        amrex::Real binding_energy_eV,
         amrex::Real charged_transfer_energy_eV,
         amrex::Real local_deposit_energy_eV)
     {
         Op op;
         op.kind = OpKind::RecordPhotoelectricInteraction;
         op.a = {event_weight, photon_energy_eV, electron_energy_eV,
-                binding_energy_eV, charged_transfer_energy_eV,
-                local_deposit_energy_eV, amrex::Real(0.0)};
+                charged_transfer_energy_eV, local_deposit_energy_eV};
         AppendOp(std::move(op));
     }
-    RREA_HOST_DEVICE void RecordPairProduction(
+    void RecordPairProduction(
         amrex::Real event_weight, amrex::Real photon_energy_eV,
         amrex::Real electron_energy_eV, amrex::Real positron_energy_eV,
         amrex::Real recoil_electron_energy_eV,
@@ -434,7 +428,7 @@ struct BasicTransportSideEffects {
         op.b0 = triplet_channel;
         AppendOp(std::move(op));
     }
-    RREA_HOST_DEVICE void RecordPositronAnnihilation(
+    void RecordPositronAnnihilation(
         amrex::Real event_weight, amrex::Real local_deposit_energy_eV,
         amrex::Real photon1_energy_eV, amrex::Real photon2_energy_eV,
         bool at_rest_or_below_cutoff)
@@ -453,7 +447,7 @@ struct BasicTransportSideEffects {
     // ordered per-chunk log gives the deposit the SAME deterministic
     // chunk-order merge as every other side effect.  charge_e_weight is the
     // signed charge in elementary charges times the macro weight.
-    RREA_HOST_DEVICE void AccumulateChargedSegment(
+    void AccumulateChargedSegment(
         amrex::Real r0_m, amrex::Real z0_m,
         amrex::Real r1_m, amrex::Real z1_m,
         amrex::Real charge_e_weight, std::uint64_t channels)
@@ -469,7 +463,7 @@ struct BasicTransportSideEffects {
     // One atomic escape deposit: the net prefix ends at the actual final
     // microchord's start, that microchord reaches the exact clipped face, and
     // the boundary-cloud closure removes its remaining valid-cell CIC support.
-    RREA_HOST_DEVICE void AccumulateChargedEscape(
+    void AccumulateChargedEscape(
         amrex::Real trajectory_start_r_m,
         amrex::Real trajectory_start_z_m,
         RreaChargedBoundaryCrossing const& crossing,
@@ -519,11 +513,11 @@ struct BasicTransportSideEffects {
                 break;
             case OpKind::RecordComptonInteraction:
                 coupling.Ledger().RecordComptonInteraction(
-                    op.a[0], op.a[1], op.a[2], op.a[3], op.a[4], op.a[5]);
+                    op.a[0], op.a[1], op.a[2], op.a[3]);
                 break;
             case OpKind::RecordPhotoelectricInteraction:
                 coupling.Ledger().RecordPhotoelectricInteraction(
-                    op.a[0], op.a[1], op.a[2], op.a[3], op.a[4], op.a[5]);
+                    op.a[0], op.a[1], op.a[2], op.a[3], op.a[4]);
                 break;
             case OpKind::RecordPairProduction:
                 coupling.Ledger().RecordPairProduction(
@@ -549,8 +543,6 @@ struct BasicTransportSideEffects {
         }
     }
 };
-
-using TransportSideEffects=BasicTransportSideEffects<RreaSecondaryGroup, rrea::KineticVector>;
 
 }  // namespace rrea::warpx
 

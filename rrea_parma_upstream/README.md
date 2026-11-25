@@ -16,8 +16,9 @@ not vendored, so commands from the upstream project README do not apply here.
 electron/positron sampling, source normalization, and the production audit
 (run behaviour: `docs/RREA_RERUN_GUIDE.md`).
 
-The production integration uses electron ID 31, positron ID 32, and PARMA
-angular class 5. Its fixed solar, atmosphere, and geometry assumptions and its
+The production integration uses spectral IDs 31, 32 and 33 for electrons,
+positrons and photons. The charged species share angular class 5, and photons
+use class 6. Its fixed solar, atmosphere, and geometry assumptions and its
 configurable geographic inputs are documented with the governing equations in
 `scripts/rrea_parma_source.py`; run defaults live only in
 `config/rrea_defaults.json`.

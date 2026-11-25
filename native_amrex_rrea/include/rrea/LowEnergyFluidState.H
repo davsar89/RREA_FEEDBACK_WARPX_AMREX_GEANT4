@@ -166,9 +166,6 @@ void BuildElectronClosureCellFields(
     LowEnergyClosureFieldDiagnostics& diagnostics);
 
 struct LowEnergyCarrierDriftDiagnostics {
-    double max_drift_speed_m_per_s = 0.0;
-    double cfl_dt_s = 1.0e300;
-    int substeps = 0;
     double max_outgoing_cfl = 0.0;
     double unlimited_max_outgoing_cfl = 0.0;
     double min_outflow_scale = 1.0;

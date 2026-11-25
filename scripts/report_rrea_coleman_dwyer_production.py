@@ -38,6 +38,7 @@ from rrea_profiled_atmosphere import (  # noqa: E402
     load_density_ratio_profile,
     load_field_profile,
     load_threshold_profile,
+    local_profile,
     profiled_abs_field_v_per_m,
 )
 from rrea_cd_physics import (  # noqa: E402
@@ -251,17 +252,12 @@ def _final_spatial_moments(cap: Path) -> dict[str, float] | None:
 
 
 def profiles_for_case(case: dict) -> dict:
-    metadata = case["summary"].get("profiles", {})
-    profiles = {}
-    for label, loader in (
-        ("field", load_field_profile),
-        ("density", load_density_ratio_profile),
-        ("threshold", load_threshold_profile),
-    ):
-        path = Path(metadata.get(f"{label}_profile_path", ""))
-        profile = loader(path) if path.is_file() else loader()
-        profiles[label] = profile
-    return profiles
+    """The profiles the run recorded; a default would change the reference."""
+    metadata = case["summary"]["profiles"]
+    return {label: loader(local_profile(Path(metadata[f"{label}_profile_path"])))
+            for label, loader in (("field", load_field_profile),
+                                  ("density", load_density_ratio_profile),
+                                  ("threshold", load_threshold_profile))}
 
 
 def parse_case(run_dir: Path) -> dict | None:

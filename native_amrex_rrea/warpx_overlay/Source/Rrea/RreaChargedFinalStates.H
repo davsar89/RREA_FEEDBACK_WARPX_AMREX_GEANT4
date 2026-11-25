@@ -56,7 +56,7 @@ namespace rrea::warpx {
 // its table only where the gate is open and is exactly zero elsewhere, so the
 // competing-risk inversion can never select a closed channel and a closed
 // channel never queries a table outside the domain where it is defined.
-[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaChargedChannelStpRate(
+[[nodiscard]] inline amrex::Real RreaChargedChannelStpRate(
     rrea::RreaInteractionTablesView const& tables,
     bool is_positron,
     amrex::Real hard_secondary_threshold_eV,
@@ -99,7 +99,7 @@ namespace rrea::warpx {
 // electron).  Multiply by a segment's density path to get its optical depths:
 // every rate is exactly linear in the density ratio, so one lookup per
 // refreeze serves the whole chord.
-[[nodiscard]] RREA_HOST_DEVICE inline std::array<amrex::Real, 3> RreaChargedCompetingStpRates(
+[[nodiscard]] inline std::array<amrex::Real, 3> RreaChargedCompetingStpRates(
     rrea::RreaInteractionTablesView const& tables,
     bool is_positron,
     amrex::Real hard_secondary_threshold_eV,
@@ -120,7 +120,7 @@ namespace rrea::warpx {
 // update, and one group holding the tracked knock-on electron.  Only the
 // material source differs (see the two callers).
 template <class Effects>
-RREA_HOST_DEVICE inline void RreaCommitKnockOnFinalState(
+inline void RreaCommitKnockOnFinalState(
     Effects& fx,
     bool positron,
     amrex::Real azimuth_u,
@@ -146,7 +146,7 @@ RREA_HOST_DEVICE inline void RreaCommitKnockOnFinalState(
         azimuth_u,
         parent_dir_x, parent_dir_y, parent_dir_z,
         secondary_dir_x, secondary_dir_y, secondary_dir_z);
-    kinetic_energy_eV = rrea::kinetic::max(
+    kinetic_energy_eV = std::max(
         amrex::Real(0.0), primary_before_eV - secondary_energy_eV);
     dir_x = parent_dir_x;
     dir_y = parent_dir_y;
@@ -183,7 +183,7 @@ RREA_HOST_DEVICE inline void RreaCommitKnockOnFinalState(
 // from RreaSampleMollerLabDirections (cos^2(theta) = T(K+2mc^2)/(K(T+2mc^2))
 // for each outgoing electron, placed on opposite azimuths).
 template <class Effects, typename RngKeyFn>
-RREA_HOST_DEVICE inline void RreaApplyHardMollerFinalState(
+inline void RreaApplyHardMollerFinalState(
     Effects& fx,
     rrea::RreaInteractionTablesView const& tables,
     RngKeyFn&& rng_key,
@@ -199,9 +199,9 @@ RREA_HOST_DEVICE inline void RreaApplyHardMollerFinalState(
     amrex::Real secondary_energy_eV = tables.SampleMollerSecondaryEnergy(
         primary_before_eV,
         RreaRng::Uniform01(rng_key(RreaRngChannel::ElectronHardMollerEnergy)));
-    secondary_energy_eV = rrea::kinetic::max(
+    secondary_energy_eV = std::max(
         secondary_threshold_eV,
-        rrea::kinetic::min(
+        std::min(
             secondary_energy_eV, amrex::Real(0.5) * primary_before_eV));
     // The ionized neutral leaves an ion pair: an ionization-event source.
     RreaCommitKnockOnFinalState(
@@ -224,7 +224,7 @@ RREA_HOST_DEVICE inline void RreaApplyHardMollerFinalState(
 // electron becomes a tracked secondary while the atom it left keeps a positive
 // ion, so the source is a positive ion ONLY.
 template <class Effects, typename RngKeyFn>
-RREA_HOST_DEVICE inline void RreaApplyBhabhaFinalState(
+inline void RreaApplyBhabhaFinalState(
     Effects& fx,
     rrea::RreaInteractionTablesView const& tables,
     RngKeyFn&& rng_key,
@@ -237,11 +237,11 @@ RREA_HOST_DEVICE inline void RreaApplyBhabhaFinalState(
     amrex::Real& dir_z)
 {
     amrex::Real const primary_before_eV = kinetic_energy_eV;
-    amrex::Real const secondary_energy_eV = rrea::kinetic::min(
+    amrex::Real const secondary_energy_eV = std::min(
         tables.SamplePositronBhabhaSecondaryEnergy(
             primary_before_eV,
             RreaRng::Uniform01(rng_key(RreaRngChannel::PositronBhabhaEnergy))),
-        rrea::kinetic::max(amrex::Real(0.0), primary_before_eV));
+        std::max(amrex::Real(0.0), primary_before_eV));
     if (!(secondary_energy_eV > amrex::Real(0.0))
         || (secondary_threshold_eV > amrex::Real(0.0)
             && secondary_energy_eV < secondary_threshold_eV)) {
@@ -259,7 +259,7 @@ RREA_HOST_DEVICE inline void RreaApplyBhabhaFinalState(
 // RreaClassifyBremsEnergyDisposition absorbs it silently.  A residual above
 // 1e-6 relative means a broken table: warn once (from any OpenMP worker) so it
 // is visible rather than silently absorbed.
-RREA_HOST_DEVICE inline void RreaWarnOnBremsPhotonOvershoot(
+inline void RreaWarnOnBremsPhotonOvershoot(
     amrex::Real sampled_photon_energy_eV,
     amrex::Real parent_kinetic_energy_eV)
 {
@@ -268,16 +268,12 @@ RREA_HOST_DEVICE inline void RreaWarnOnBremsPhotonOvershoot(
               * (amrex::Real(1.0) + amrex::Real(1.0e-6)))) {
         return;
     }
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    printf("RREA brems warning: photon overshoot >1e-6; clamped as on CPU\n");
-#else
     static std::atomic<bool> warned_brems_overshoot{false};
     if (!warned_brems_overshoot.exchange(true)) {
         std::fputs(
             "RREA brems: sampled photon energy exceeds the parent kinetic "
             "energy by > 1e-6 (clamped); check the brems photon-energy CDF\n", stderr);
     }
-#endif
 }
 
 // Bremsstrahlung on air nuclei and atomic electrons, e- and e+ selected by
@@ -291,7 +287,7 @@ RREA_HOST_DEVICE inline void RreaWarnOnBremsPhotonOvershoot(
 // locally, and the parent loses exactly the emitted energy either way.
 // deposit_local(energy_eV) is the caller's local ion-pair sink at this site.
 template <class Effects, typename RngKeyFn, typename DepositLocal>
-RREA_HOST_DEVICE inline void RreaApplyBremsFinalState(
+inline void RreaApplyBremsFinalState(
     Effects& fx,
     rrea::RreaInteractionTablesView const& tables,
     RngKeyFn&& rng_key,

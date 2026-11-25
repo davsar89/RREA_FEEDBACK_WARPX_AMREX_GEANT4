@@ -200,6 +200,8 @@ def test_cloudscat_boundary_preserves_timeline_geometry_and_normalization(
         assert [p["time"] for p in points] == list(emission_t)
         assert [p["position"][2] for p in points] == list(altitude_m)
         assert config["params"]["sigma_ray"] == 0
+        observer = config["observers"][0]  # the window outlasts the source
+        assert observer["nsamples"] * observer["tsample"] >= emission_t[-1] + 4.0e-3
         return Path("unused")
 
     monkeypatch.setattr(cloud, "run_cached", record_config)

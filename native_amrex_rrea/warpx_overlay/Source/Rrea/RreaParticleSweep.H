@@ -40,35 +40,27 @@ struct RreaLiveParticle {
     amrex::ParticleReal uz;
     amrex::ParticleReal& weight;
     std::uint64_t& idcpu;
-    amrex::Long id;
-    int cpu;
     bool electron_counted = false;
 
-    [[nodiscard]] RREA_HOST_DEVICE amrex::Real KineticEnergyEv() const noexcept
+    [[nodiscard]] amrex::Real KineticEnergyEv() const noexcept
     {
         return RreaKineticEnergyEvFromProperVelocity(ux, uy, uz);
     }
     // gamma = sqrt(1 + u^2/c^2); v_z = u_z / gamma.
-    [[nodiscard]] RREA_HOST_DEVICE amrex::Real Gamma() const noexcept
+    [[nodiscard]] amrex::Real Gamma() const noexcept
     {
         return std::sqrt(amrex::Real(1.0)
             + (ux * ux + uy * uy + uz * uz) / (rrea::c_m_per_s * rrea::c_m_per_s));
     }
-    [[nodiscard]] RREA_HOST_DEVICE amrex::Real PhotonEnergyEv() const noexcept
+    [[nodiscard]] amrex::Real PhotonEnergyEv() const noexcept
     {
         return std::sqrt(ux * ux + uy * uy + uz * uz);
-    }
-    // The parent key the secondary transaction stages removals under.
-    [[nodiscard]] RREA_HOST_DEVICE std::uint64_t StableKey() const noexcept
-    {
-        return rrea::kinetic::stable_particle_key(id, cpu);
     }
 };
 
 template <typename Fn>
 void RreaForEachValidParticle(WarpXParticleContainer& species, Fn&& fn)
 {
-#if defined(WARPX_DIM_RZ)
     GpuSynchronize();  // this visitor and its dynamic bookkeeping are host-only
     for (WarpXParIter pti(species, 0); pti.isValid(); ++pti) {
         auto& tile = pti.GetParticleTile();
@@ -86,33 +78,14 @@ void RreaForEachValidParticle(WarpXParticleContainer& species, Fn&& fn)
         long const np = pti.numParticles();
         for (long ip = 0; ip < np; ++ip) {
             int const slot = static_cast<int>(ip);
-            auto const particle_id = tile.id(slot);
-            if (!particle_id.is_valid()) {
+            if (!tile.id(slot).is_valid()) {
                 continue;
             }
             fn(RreaLiveParticle{
                 r[ip], z[ip], theta[ip], ux[ip], uy[ip], uz[ip], w[ip],
-                tile_data.idcpu(slot),
-                static_cast<amrex::Long>(particle_id),
-                static_cast<int>(tile.cpu(slot)), counted && counted[ip] != 0});
+                tile_data.idcpu(slot), counted && counted[ip] != 0});
         }
     }
-#else
-    amrex::ignore_unused(species, fn);
-    amrex::Abort("RREA macroparticle sweeps require the WarpX RZ build");
-#endif
-}
-
-// Map each live particle into a plain record and hand the accepted ones to
-// the consumer, in tile/slot order, so RNG identities and insertion order are
-// stable.
-template<class Output,class Kernel,class Consume>
-void RreaMapLiveParticles(WarpXParticleContainer& species,Kernel kernel,Consume consume)
-{
-    RreaForEachValidParticle(species,[&](RreaLiveParticle const& p) {
-        Output result{};
-        if(kernel(p,result))consume(result);
-    });
 }
 
 }  // namespace rrea::warpx

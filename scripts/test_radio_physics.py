@@ -27,8 +27,8 @@ from plot_rrea_radio_multiband import (
     ground_theta_field,
     efcm_plate_field,
     lip_vertical_field,
+    shared_source_time_limits_us,
 )
-from render_rrea_profiled_video import shared_source_time_limits_us
 
 
 def _boundary_frames(nr: int = 2, nz: int = 2, count: int = 20, dt: float = 1e-8):

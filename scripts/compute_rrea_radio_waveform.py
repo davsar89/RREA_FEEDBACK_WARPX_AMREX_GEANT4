@@ -141,7 +141,8 @@ def load_current_profile(path: Path) -> dict:
     bins of one row sum to the corresponding global_jz_* value, so the
     finite-source retarded integral can treat each bin as a vertical current
     element at its bin-center altitude.  Rows a restart re-appended are
-    deduplicated by step, keeping the last.
+    deduplicated by step, keeping the last.  fluid_face_overlap says how the
+    fluid bins were made (fluid_profile_face_weights).
     """
     ordered = dedup_reduced_rows_by_step(read_csv_rows(path), source=path)
     first = ordered[0]
@@ -150,6 +151,8 @@ def load_current_profile(path: Path) -> dict:
     out = {
         "time_s": np.array([as_float(r, "time_s") for r in ordered]),
         "z_centers_m": z_lo + (np.arange(nbins) + 0.5) * (z_hi - z_lo) / nbins,
+        "slab_m": (z_hi - z_lo) / nbins,
+        "fluid_face_overlap": "fluid_face_overlap" in first,
     }
     for comp in ("jz_fluid_A_m", "jz_kinetic_e_A_m", "jz_positron_A_m"):
         cols = [f"{comp}_b{b}" for b in range(nbins)]
@@ -160,6 +163,28 @@ def load_current_profile(path: Path) -> dict:
                 "non-finite value")
         out[comp] = values
     return out
+
+
+def fluid_profile_face_weights(nz: int, nbins: int, face_overlap: bool) -> np.ndarray:
+    """(nz+1, nbins) share of Ez face j's moment in each fluid profile bin.
+
+    Mirrors MaxwellJzMomentProfile (RreaMaxwellTMRZ.H): face j at z = j dz
+    owns [j-1/2, j+1/2] dz clipped to the domain. Profiles with the
+    fluid_face_overlap column share it by overlap, so every bin is an exact
+    slab; older engines gave it whole to bin j*nbins//nz, so with nz = 1440
+    and 128 bins the slabs held 12/11/11/11 faces. Weights times the face
+    heights give each fluid bin's real height.
+    """
+    j = np.arange(nz + 1)
+    if not face_overlap:
+        weights = np.zeros((nz + 1, nbins))
+        weights[j, np.minimum(j * nbins // nz, nbins - 1)] = 1.0
+        return weights
+    lo = np.maximum(j - 0.5, 0.0) * nbins / nz
+    hi = np.minimum(j + 0.5, nz) * nbins / nz
+    edges = np.arange(nbins + 1)
+    overlap = np.minimum(hi[:, None], edges[1:]) - np.maximum(lo[:, None], edges[:-1])
+    return np.clip(overlap, 0.0, None) / (hi - lo)[:, None]
 
 
 def load_capture_extents(path: Path) -> dict:

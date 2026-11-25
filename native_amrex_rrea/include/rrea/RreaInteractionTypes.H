@@ -19,7 +19,7 @@ struct RreaCertifiedEnergyRange {
     amrex::Real min_eV = 0.0;
     amrex::Real max_eV = 0.0;
 
-    [[nodiscard]] RREA_HOST_DEVICE bool Contains(amrex::Real energy_eV) const noexcept
+    [[nodiscard]] bool Contains(amrex::Real energy_eV) const noexcept
     {
         return energy_eV >= min_eV && energy_eV <= max_eV;
     }
@@ -35,7 +35,7 @@ struct RreaPhotonProcessInverseLengths {
     amrex::Real pair_nuclear_per_m = 0.0;
     amrex::Real pair_triplet_per_m = 0.0;
 
-    [[nodiscard]] RREA_HOST_DEVICE amrex::Real TotalPerM() const noexcept
+    [[nodiscard]] amrex::Real TotalPerM() const noexcept
     {
         return compton_per_m + photoelectric_per_m
             + pair_nuclear_per_m + pair_triplet_per_m;
@@ -102,7 +102,7 @@ enum class RreaTable : int {
     Count
 };
 
-// Device slots of the conditional inverse CDFs, in load order.
+// Slots of the conditional inverse CDFs, in load order.
 enum class RreaConditionalCdf { ElectronBrems, PositronBrems, PositronBhabha, ElectronMoller };
 
 struct RreaConditionalCdfGroup {

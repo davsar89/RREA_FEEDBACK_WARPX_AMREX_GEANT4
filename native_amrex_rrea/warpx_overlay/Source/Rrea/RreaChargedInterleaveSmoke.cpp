@@ -156,7 +156,7 @@ void exercise_moller_lab_directions()
                     1.0e-14,
                     "scattered parent sits on its own two-body cone");
                 // Opposite azimuths: the two transverse components must be
-                // exactly anti-parallel (the UnitCycle(u + 0.5) convention).
+                // exactly anti-parallel (the RreaUnitCycle(u + 0.5) convention).
                 double const cs = dot(sx, sy, sz, ix, iy, iz);
                 double const cp = dot(px, py, pz, ix, iy, iz);
                 double tsx = sx - cs * ix, tsy = sy - cs * iy, tsz = sz - cs * iz;

@@ -457,7 +457,8 @@ void boundary_record_restart_recovers_complete_history()
 }
 
 // A uniform Jz over the whole cylinder has the moment Jz pi R^2 L; the
-// binned profile must sum to it exactly (the dual volumes tile the domain).
+// binned profile must sum to it exactly (the dual volumes tile the domain),
+// and with nz = 6 not a multiple of 4 bins each bin must still hold a quarter.
 void jz_moment_profile_sums_to_the_moment()
 {
     auto const f = make_mesh(4, 6, 1.0, 2.0);
@@ -467,6 +468,10 @@ void jz_moment_profile_sums_to_the_moment()
     double const exact = 3.0 * rrea::pi * 16.0 * 12.0;
     check(std::abs(total - exact) <= 1.0e-12 * exact,
           "binned Jz moment sums to Jz pi R^2 L");
+    for (double const bin : bins) {
+        check(std::abs(bin - 0.25 * exact) <= 1.0e-12 * exact,
+              "each Jz profile bin is an equal slab of the domain");
+    }
 }
 
 // The checkpointed scattered state carries the cumulative signed continuity

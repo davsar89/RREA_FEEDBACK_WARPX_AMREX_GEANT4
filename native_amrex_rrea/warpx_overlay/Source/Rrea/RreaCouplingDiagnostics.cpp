@@ -648,6 +648,9 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
         columns.emplace_back(
             "maxwell_jz_moment_A_m",
             static_cast<amrex::Real>(advance_diag.maxwell_jz_moment_a_m));
+        columns.emplace_back(
+            "ambient_charge_scale",
+            static_cast<amrex::Real>(m_advance->AmbientScale()));
     }
     {
         std::vector<amrex::Real> sums;
@@ -702,7 +705,11 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
     if (!current_profile_fluid.empty() && !m_video_diag_output_dir.empty()) {
         std::string const profile_path =
             join_path(m_video_diag_output_dir, "current_profile.csv");
-        std::string profile_header = "step,time_s,z_lo_m,z_hi_m,nbins";
+        // fluid_face_overlap = 1: MaxwellJzMomentProfile shares each Ez face
+        // between slabs by overlap, so every fluid bin is an exact slab.
+        // Streams without the column gave whole faces to bin j*nbins/nz.
+        std::string profile_header =
+            "step,time_s,z_lo_m,z_hi_m,nbins,fluid_face_overlap";
         for (char const* prefix :
              {"jz_fluid_A_m_b", "jz_kinetic_e_A_m_b", "jz_positron_A_m_b"}) {
             for (int b = 0; b < kRreaCurrentProfileBins; ++b) {
@@ -730,7 +737,7 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
         profile << std::setprecision(17)
                 << step << "," << time_s << ","
                 << current_profile_z_lo << "," << current_profile_z_hi << ","
-                << kRreaCurrentProfileBins;
+                << kRreaCurrentProfileBins << ",1";
         for (auto const* vec : {&current_profile_fluid,
                                 &current_profile_kinetic_e,
                                 &current_profile_positron}) {

@@ -242,7 +242,8 @@ def build_config(
         "observers": [{
             "position": [0.0, 0.0, float(observer_alt_m)],
             "tsample": float(tsample_s),
-            "nsamples": int(nsamples),
+            # nsamples follow the last emission; a longer diffusion tail is cut.
+            "nsamples": int(nsamples + np.ceil(t_s[-1] / tsample_s)),
             "fov": OBSERVER_FOV_HALF_DIAGONAL_DEG,
             "pixels": 8,
         }],

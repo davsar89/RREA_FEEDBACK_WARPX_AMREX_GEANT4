@@ -7,8 +7,8 @@ X-rays, gamma rays, and positrons. WarpX owns the entire kinetic part of the
 model: it transports electrons, positrons, and photons using the Geant4-derived
 cross sections and final-state data for their interactions.
 AMReX evolves the low-energy carrier fluid and electric field. The vendored
-JAEA PARMA model adds realistic cosmic-ray secondary electron, positron and
-photon seeding.
+JAEA PARMA model supplies the target cosmic-ray electron, positron and photon
+distributions used for seeding.
 
 The goal is to reproduce the observed range of high-energy thunderstorm
 phenomena, including terrestrial gamma-ray flashes (TGFs), flickering gamma-ray
@@ -45,10 +45,10 @@ code by hand.
 `seed_source_model` in `config/rrea_defaults.json` selects one of two production
 scenarios:
 
-- `parma_continuous_column` (default): a continuous cosmic-ray secondary
-  electron, positron and photon source plus its stationary background at t = 0, derived
-  from PARMA (`scripts/rrea_parma_source.py`). This is the realistic
-  thunderstorm seeding environment and the default production mode.
+- `parma_continuous_column` (default) initializes electrons, positrons and photons
+  from the PARMA bath and supplies a continuous source. With the field off, the
+  full-energy cascade raises the interior seed population most strongly at lower altitudes.
+  The field-off controls and their altitude dependence are recorded in [the journal](JOURNAL.md).
 - `parma_plus_1mev_pulse`: the same PARMA bath and continuous background plus
   one 1 MeV electron pulse in a narrow source region, representing an intense
   cosmic-ray shower. PARMA injection continues after the pulse and any quenching.

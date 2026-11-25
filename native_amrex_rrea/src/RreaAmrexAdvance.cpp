@@ -357,8 +357,30 @@ void RreaAmrexAdvance::InitializeBackgroundState(
             "max |curl_theta| = " + std::to_string(curl_max)
             + " against gradient scale " + std::to_string(scale_max));
     }
+    m_ambient_charge_c = MaxwellAmbientChargeC(m_ambient);
     m_background_field_initialized = true;
-    CommitMaxwellTotalField();
+    double const restored_scale = m_ambient_scale;
+    m_ambient_scale = 1.0;
+    SetAmbientScale(restored_scale);   // commits the total field
+}
+
+void RreaAmrexAdvance::SetAmbientScale(double scale)
+{
+    if (!std::isfinite(scale) || !(scale > 0.0)) {
+        throw std::runtime_error(
+            "storm-charge ambient scale must be finite and positive, got "
+            + std::to_string(scale));
+    }
+    if (m_background_field_initialized) {
+        double const factor = scale / m_ambient_scale;
+        for (auto* face : {&m_ambient.er, &m_ambient.ez}) {
+            double* const data = face->data();
+            GpuFor(GpuModule::Fluid, face->size(),
+                [=] RREA_HOST_DEVICE(std::size_t f) noexcept { data[f] *= factor; });
+        }
+        CommitMaxwellTotalField();
+    }
+    m_ambient_scale = scale;
 }
 
 void RreaAmrexAdvance::EvaluateClosureFields(
@@ -513,6 +535,12 @@ void RreaAmrexAdvance::AdvanceOneStep(
             "the Maxwell TM step requires the kinetic net-chord current to "
             "be bound before AdvanceOneStep");
     }
+    // Storm charging dQ/dt = I (MaxwellAmbientChargeC), held constant within
+    // the step so the energy ledger below closes against one ambient.
+    if (config.charging_current_a != 0.0) {
+        SetAmbientScale(m_ambient_scale
+            + config.charging_current_a * dt_s / m_ambient_charge_c);
+    }
     // Kinetic transport is a retained host stage. Its outer-step current is
     // constant during all adaptive fluid/Maxwell substeps: stage it once.
     GpuSynchronize();
@@ -521,7 +549,6 @@ void RreaAmrexAdvance::AdvanceOneStep(
         m_kinetic_pad_cells, m_kinetic_charge_per_index_flux_c,
         *m_kinetic_jr_index, *m_kinetic_jz_index, m_jr_kinetic, m_jz_kinetic);
 
-    m_last_diagnostics.max_normalized_reaction_charge_residual = 0.0;
     m_last_diagnostics.closure_evaluated = false;
     m_last_diagnostics.closure_max_en_td = 0.0;
     m_last_diagnostics.maxwell_charge_continuity_max_relative = 0.0;
@@ -617,9 +644,6 @@ void RreaAmrexAdvance::AdvanceOneStep(
             0.5 * coupling_dt_s, config.fluid, level.density_ratio,
             attachment_table ? m_nu_att_cell.get() : nullptr,
             clear_sources);
-        m_last_diagnostics.max_normalized_reaction_charge_residual = std::max(
-            m_last_diagnostics.max_normalized_reaction_charge_residual,
-            fluid.LastReactionChargeConservationResidual());
     };
     for (int substep = 0; substep < coupling_substeps; ++substep) {
         advance_half_reaction(false);
@@ -936,6 +960,11 @@ void RreaAmrexAdvance::ValidateEvolutionConfig(
         || !(config.maximum_represented_charge_e > 0.0)) {
         throw std::runtime_error(
             "RreaAmrexAdvance requires a positive finite maximum represented charge");
+    }
+    if (!std::isfinite(config.charging_current_a)
+        || (config.charging_current_a != 0.0 && !(m_ambient_charge_c > 0.0))) {
+        throw std::runtime_error(
+            "storm charging needs a finite current and a charged ambient (Q0 > 0)");
     }
     double const controls[] = {
         config.material_conduction_target,

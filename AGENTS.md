@@ -56,6 +56,10 @@ project rules here, never in a project `CLAUDE.md`. Procedures are indexed by
 
 - An unqualified radio plot means the standard multiband figure; a video means
   the standard project render. Do not substitute diagnostics.
+- The video's bottom strips share one source-time axis, the span of its
+  frames. A longer series (the cloud-scattered optical tail) is cut at the
+  last frame; it never gets its own axis or widens the shared one. Adding a
+  strip never resizes the map panels.
 - Video capture cadence is 1 microsecond. Receive user approval before changing
   it; storage or performance optimization does not authorize a change.
 - Download products to repo-root `eNNN_radio/` and `eNNN_videos/` (gitignored;

@@ -29,7 +29,6 @@ import numpy as np
 
 from rrea_cloud_scattering import OBSERVER_ALTITUDE_M_MSL
 from extract_rrea_band_series import band_label, load_band_series
-from render_rrea_profiled_video import shared_source_time_limits_us
 from compute_rrea_em_radio import (
     load_observer_series, resolved_max_hz)
 from compute_rrea_optical_emissions import (
@@ -93,6 +92,24 @@ PANEL_LIP = PANEL_EFCM_FIRST + len(EFCM_CHANNELS)
 PANEL_RADIO_FIRST = PANEL_LIP + 1
 PANEL_SPECTRA = PANEL_RADIO_FIRST + len(BANDS)
 PANEL_COUNT = PANEL_SPECTRA + 1
+
+
+def shared_source_time_limits_us(*time_arrays: np.ndarray) -> tuple[float, float]:
+    """Union of finite source-time records: every time-domain panel of the
+    radio figure shares it."""
+    finite = [
+        np.asarray(values, dtype=float)[np.isfinite(values)]
+        for values in time_arrays
+        if values is not None
+    ]
+    finite = [values for values in finite if values.size]
+    if not finite:
+        raise ValueError("shared source-time limits require finite samples")
+    lo = min(float(np.min(values)) for values in finite)
+    hi = max(float(np.max(values)) for values in finite)
+    if not hi > lo:
+        raise ValueError("shared source-time limits require a positive span")
+    return lo, hi
 
 
 def mask_unsupported(
@@ -349,10 +366,6 @@ def main() -> None:
                              "(Kochkin et al. 2021), so the instrument has "
                              "an EXACT null for a vertical dipole at nadir "
                              "-- 0 shows that null, not a prediction")
-    parser.add_argument("--optical-distance-km", type=float, default=None,
-                        help="observer distance for the optical irradiance "
-                             "panel ONLY; by default it uses the nadir/LIP "
-                             "geometry (ER-2 directly overhead)")
     add_cloud_arguments(parser)
     args = parser.parse_args()
 
@@ -513,14 +526,10 @@ def main() -> None:
     )
 
     ax = axes[PANEL_OPTICAL_IRRADIANCE]
-    if args.optical_distance_km is not None:
-        dist_m = args.optical_distance_km * 1e3
-        dist_label = f"{args.optical_distance_km:.0f} km"
-    else:
-        # Nadir, NOT the EFCM's ahead-of-source geometry: FEGS looks straight
-        # down; coupling this to --efcm-offset-km would make an unrelated
-        # instrument geometry change the optical panel.
-        dist_m, dist_label = lip_r_m, lip_label
+    # Nadir, NOT the EFCM's ahead-of-source geometry: FEGS looks straight
+    # down; coupling this to --efcm-offset-km would make an unrelated
+    # instrument geometry change the optical panel.
+    dist_m, dist_label = lip_r_m, lip_label
     irr_337 = E_PHOTON_337_J / (4.0 * math.pi * dist_m**2) * 1e3  # mW/m^2 per ph/s
     irr_777 = E_PHOTON_777_J / (4.0 * math.pi * dist_m**2) * 1e3
     ax.plot(t_opt_us, optical["r337"] * irr_337,
@@ -529,9 +538,8 @@ def main() -> None:
                     np.clip(optical["r777_hi"] * irr_777, 1e-9, None),
                     color="#d62728", alpha=0.25, label="777.4 nm")
     if scattered is not None:
-        # The transport observer is the nadir aircraft geometry (lip_r_m),
-        # regardless of any --optical-distance-km override on the free-space
-        # curves, so the constant delay removed must be lip_r_m/c.
+        # The transport observer is the same nadir aircraft geometry, so the
+        # constant delay removed is lip_r_m/c.
         captured_fraction, irradiance_end_us = draw_scattered_overlay(
             ax, scattered, shared_time_xlim_us,
             lip_r_m / C_LIGHT * 1e6)

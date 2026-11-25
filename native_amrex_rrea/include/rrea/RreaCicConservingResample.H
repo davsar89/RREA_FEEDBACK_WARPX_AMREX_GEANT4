@@ -31,16 +31,9 @@
 #include <vector>
 
 namespace rrea {
-// CUDA has native binary64 but no extended-precision long double. Name the
-// working type explicitly so rank tolerances use the ACTUAL arithmetic, not
-// the host long-double epsilon accidentally folded into a device constant.
-// Stored weights and the final deposited-moment guard remain binary64.
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-using RreaCicWide=double;
-#else
+// Working precision of the elimination and of the rank tolerances.  Stored
+// weights and the final deposited-moment guard remain binary64.
 using RreaCicWide=long double;
-#endif
-
 
 struct RreaCicResampleParticle {
     double fraction_r = 0.0;
@@ -59,7 +52,7 @@ namespace cic_resample_detail {
 template<typename Wide> using CicColumn = std::array<Wide, 4>;
 
 template<typename Wide,class Particle>
-RREA_HOST_DEVICE inline CicColumn<Wide> column(Particle const& particle) noexcept
+inline CicColumn<Wide> column(Particle const& particle) noexcept
 {
     Wide const fr = static_cast<Wide>(particle.fraction_r);
     Wide const fz = static_cast<Wide>(particle.fraction_z);
@@ -73,7 +66,7 @@ RREA_HOST_DEVICE inline CicColumn<Wide> column(Particle const& particle) noexcep
 // Reduced-row-echelon elimination on a 4 x n matrix (n <= 5).  When the
 // columns are dependent, direction receives one non-zero null vector.
 template<typename Wide>
-RREA_HOST_DEVICE inline bool null_direction(
+inline bool null_direction(
     std::array<CicColumn<Wide>, 5> const& columns,
     std::size_t n,
     std::array<Wide, 5>& direction) noexcept
@@ -104,7 +97,7 @@ RREA_HOST_DEVICE inline bool null_direction(
             continue;
         }
         if (pivot != rank) {
-            rrea::kinetic::swap(matrix[pivot], matrix[rank]);
+            std::swap(matrix[pivot], matrix[rank]);
         }
         Wide const scale = matrix[rank][c];
         for (std::size_t j = 0; j < n; ++j) {
@@ -157,7 +150,7 @@ RREA_HOST_DEVICE inline bool null_direction(
 
     Wide max_abs = Wide(0.0);
     for (std::size_t c = 0; c < n; ++c) {
-        max_abs = rrea::kinetic::max(max_abs, std::abs(direction[c]));
+        max_abs = std::max(max_abs, std::abs(direction[c]));
     }
     if (!(max_abs > Wide(0.0)) || !std::isfinite(max_abs)) {
         return false;
@@ -175,7 +168,7 @@ RREA_HOST_DEVICE inline bool null_direction(
 }
 
 template<typename Wide,class Particles>
-RREA_HOST_DEVICE inline std::size_t constraint_rank(
+inline std::size_t constraint_rank(
     Particles const& particles) noexcept
 {
     std::array<std::array<Wide, 4>, 4> basis{};
@@ -221,7 +214,7 @@ RREA_HOST_DEVICE inline std::size_t constraint_rank(
 }  // namespace cic_resample_detail
 
 template<class Particle>
-RREA_HOST_DEVICE inline std::size_t RreaCicResampleRemovalCapacity(rrea::KineticSpan<Particle> particles) noexcept
+inline std::size_t RreaCicResampleRemovalCapacity(rrea::KineticSpan<Particle> particles) noexcept
 {
     std::size_t live=0;
     for(auto const& particle:particles)if(particle.weight>0.0)++live;
@@ -229,14 +222,6 @@ RREA_HOST_DEVICE inline std::size_t RreaCicResampleRemovalCapacity(rrea::Kinetic
     return live>rank?live-rank:0;
 }
 
-// Host STL containers are adapted before entering device-callable numerics.
-// Never instantiate a __host__ __device__ function with std::vector methods.
-template<class Particle>
-RREA_HOST_DEVICE inline std::size_t RreaCicResampleRemovalCapacity(
-    rrea::KineticVector<Particle> const& particles) noexcept {
-    return RreaCicResampleRemovalCapacity(rrea::KineticSpan<Particle const>{
-        particles.data(),particles.size()});
-}
 template<class Particle,class Allocator>
 inline std::size_t RreaCicResampleRemovalCapacity(
     std::vector<Particle,Allocator> const& particles) noexcept {
@@ -251,13 +236,13 @@ inline std::size_t RreaCicResampleRemovalCapacity(
 // once per pass.  draw(i) returns a deterministic uniform in (0,1) for the
 // i-th offset or endpoint draw.
 template <class Particle, typename UniformDraw>
-RREA_HOST_DEVICE RreaCicResampleResult RreaThinCicWeights(
+RreaCicResampleResult RreaThinCicWeights(
     rrea::KineticSpan<Particle> particles,
     std::size_t maximum_removals,
     UniformDraw&& draw) noexcept
 {
     RreaCicResampleResult result;
-    rrea::KineticVector<std::size_t> order;
+    std::vector<std::size_t> order;
     for (std::size_t i = 0; i < particles.size(); ++i) {
         auto const& particle = particles[i];
         if (!std::isfinite(particle.fraction_r)
@@ -285,18 +270,18 @@ RREA_HOST_DEVICE RreaCicResampleResult RreaThinCicWeights(
                 if (particles[order[i]].weight > 0.0) order[keep++] = order[i];
             order.resize(keep);
             if (keep < 2) break;
-            blocks = rrea::kinetic::max<std::size_t>(1, keep / 5);
-            selected = rrea::kinetic::min(blocks, maximum_removals - result.removed);
+            blocks = std::max<std::size_t>(1, keep / 5);
+            selected = std::min(blocks, maximum_removals - result.removed);
             next = 0;
             double const u = keep > 5 ? uniform() : 0.0;  // <= 5: one block, no draw
             if (u < 0.0) {
                 result.valid = false;
                 return result;
             }
-            offset = rrea::kinetic::min(keep - 1, static_cast<std::size_t>(u * static_cast<double>(keep)));
+            offset = std::min(keep - 1, static_cast<std::size_t>(u * static_cast<double>(keep)));
         }
         std::size_t const live = order.size();
-        std::size_t const n = rrea::kinetic::min<std::size_t>(5, live);
+        std::size_t const n = std::min<std::size_t>(5, live);
         std::size_t const first = offset + 5 * (next++ * blocks / selected);
         std::array<std::size_t, 5> active{};
         std::array<cic_resample_detail::CicColumn<RreaCicWide>, 5> columns{};
@@ -373,7 +358,7 @@ RREA_HOST_DEVICE RreaCicResampleResult RreaThinCicWeights(
             if (updated < RreaCicWide(0.0)
                 && -updated <= RreaCicWide(512.0) * std::numeric_limits<double>::epsilon()
                         * static_cast<RreaCicWide>(n)
-                        * rrea::kinetic::max(RreaCicWide(1.0), std::abs(static_cast<RreaCicWide>(
+                        * std::max(RreaCicWide(1.0), std::abs(static_cast<RreaCicWide>(
                               particles[active[c]].weight)))) {
                 updated = RreaCicWide(0.0);
             }
@@ -398,12 +383,6 @@ RREA_HOST_DEVICE RreaCicResampleResult RreaThinCicWeights(
     return result;
 }
 
-template<class Particle,typename UniformDraw>
-RREA_HOST_DEVICE RreaCicResampleResult RreaThinCicWeights(
-    rrea::KineticVector<Particle>& particles,std::size_t request,UniformDraw&& draw) noexcept {
-    return RreaThinCicWeights(rrea::KineticSpan<Particle>{particles.data(),particles.size()},
-        request,static_cast<UniformDraw&&>(draw));
-}
 template<class Particle,class Allocator,typename UniformDraw>
 RreaCicResampleResult RreaThinCicWeights(
     std::vector<Particle,Allocator>& particles,std::size_t request,UniformDraw&& draw) noexcept {
@@ -439,25 +418,21 @@ enum class RreaGlobalCicPlanStatus {
     InvalidReduction
 };
 
-template<template<class...>class Sequence>
-struct BasicGlobalCicPlan {
+struct RreaGlobalCicPlan {
     RreaGlobalCicPlanStatus status = RreaGlobalCicPlanStatus::Ready;
     std::size_t capacity = 0;
     std::size_t geometric_floor = 0;
     std::size_t requested = 0;
     std::size_t removed = 0;
-    Sequence<RreaGlobalCicUpdate> updates;
+    std::vector<RreaGlobalCicUpdate> updates;
 
-    [[nodiscard]] RREA_HOST_DEVICE bool valid() const noexcept
+    [[nodiscard]] bool valid() const noexcept
     {
         return status == RreaGlobalCicPlanStatus::Ready;
     }
 };
-using RreaGlobalCicPlan=BasicGlobalCicPlan<std::vector>;
-using RreaKineticGlobalCicPlan=BasicGlobalCicPlan<rrea::KineticVector>;
 
-
-RREA_HOST_DEVICE inline std::uint64_t RreaGlobalCicSupportKey(
+inline std::uint64_t RreaGlobalCicSupportKey(
     int support_r, int support_z, std::uint64_t stream_key = 0) noexcept
 {
     std::uint64_t const cells =
@@ -466,7 +441,7 @@ RREA_HOST_DEVICE inline std::uint64_t RreaGlobalCicSupportKey(
     return rrea::splitmix64(cells ^ rrea::splitmix64(stream_key));
 }
 
-RREA_HOST_DEVICE inline int RreaGlobalCicSupportOwner(
+inline int RreaGlobalCicSupportOwner(
     int support_r, int support_z, int ranks,
     std::uint64_t stream_key = 0) noexcept
 {
@@ -502,10 +477,10 @@ inline std::uint64_t RreaShareThinningRequest(
 }
 
 template <typename StoredReal>
-RREA_HOST_DEVICE inline bool RreaRoundAndVerifyCicWeights(
-    rrea::KineticVector<RreaCicResampleParticle> const& before,
-    rrea::KineticVector<RreaCicResampleParticle> const& planned,
-    rrea::KineticVector<StoredReal>& stored) noexcept
+inline bool RreaRoundAndVerifyCicWeights(
+    std::vector<RreaCicResampleParticle> const& before,
+    std::vector<RreaCicResampleParticle> const& planned,
+    std::vector<StoredReal>& stored) noexcept
 {
     if (before.size() != planned.size()) {
         return false;
@@ -524,7 +499,7 @@ RREA_HOST_DEVICE inline bool RreaRoundAndVerifyCicWeights(
         return cells;
     };
     auto const before_cells = moments(before);
-    rrea::KineticVector<RreaCicResampleParticle> rounded = planned;
+    std::vector<RreaCicResampleParticle> rounded = planned;
     stored.resize(planned.size());
     for (std::size_t i = 0; i < planned.size(); ++i) {
         stored[i] = static_cast<StoredReal>(planned[i].weight);
@@ -535,7 +510,7 @@ RREA_HOST_DEVICE inline bool RreaRoundAndVerifyCicWeights(
     }
     auto const after_cells = moments(rounded);
     for (std::size_t cell = 0; cell < 4; ++cell) {
-        RreaCicWide const scale = rrea::kinetic::max(RreaCicWide(1.0), std::abs(before_cells[cell]));
+        RreaCicWide const scale = std::max(RreaCicWide(1.0), std::abs(before_cells[cell]));
         RreaCicWide const tolerance = RreaCicWide(512.0)
             * std::numeric_limits<double>::epsilon()
             * static_cast<RreaCicWide>(before.size()) * scale;
@@ -545,19 +520,6 @@ RREA_HOST_DEVICE inline bool RreaRoundAndVerifyCicWeights(
         }
     }
     return true;
-}
-
-template<typename StoredReal>
-inline bool RreaRoundAndVerifyCicWeights(
-    std::vector<RreaCicResampleParticle> const& before,
-    std::vector<RreaCicResampleParticle> const& planned,
-    std::vector<StoredReal>& stored) noexcept {
-    rrea::KineticVector<RreaCicResampleParticle> a(before.begin(),before.end());
-    rrea::KineticVector<RreaCicResampleParticle> b(planned.begin(),planned.end());
-    rrea::KineticVector<StoredReal> out;
-    bool const valid=RreaRoundAndVerifyCicWeights(a,b,out);
-    stored.assign(out.begin(),out.end());
-    return valid;
 }
 
 // One support's thinning plan.  Every input particle shares one four-cell
@@ -570,13 +532,13 @@ inline bool RreaRoundAndVerifyCicWeights(
 // step and species).  All mutations stay in local temporaries until the
 // StoredReal rounding and the four deposited moments have been rechecked.
 template <typename StoredReal,typename UniformDraw>
-RREA_HOST_DEVICE RreaKineticGlobalCicPlan RreaPlanGlobalCicThinning(
-    rrea::KineticVector<RreaGlobalCicParticle> const& input,
+RreaGlobalCicPlan RreaPlanGlobalCicThinning(
+    std::vector<RreaGlobalCicParticle> const& input,
     std::size_t target_count,
     std::uint64_t stream_key,
     UniformDraw&& draw) noexcept
 {
-    RreaKineticGlobalCicPlan plan;
+    RreaGlobalCicPlan plan;
     for (auto const& particle : input) {
         if (!std::isfinite(particle.fraction_r)
             || !std::isfinite(particle.fraction_z)
@@ -588,7 +550,7 @@ RREA_HOST_DEVICE RreaKineticGlobalCicPlan RreaPlanGlobalCicThinning(
         }
     }
     auto particles = input;
-    rrea::kinetic::sort(
+    std::sort(
         particles.begin(), particles.end(),
         [](auto const& lhs, auto const& rhs) {
             if (lhs.phase != rhs.phase) return lhs.phase < rhs.phase;
@@ -598,14 +560,14 @@ RREA_HOST_DEVICE RreaKineticGlobalCicPlan RreaPlanGlobalCicThinning(
             }
             return lhs.stable_id < rhs.stable_id;
         });
-    rrea::KineticVector<RreaCicResampleParticle> before;
+    std::vector<RreaCicResampleParticle> before;
     before.reserve(particles.size());
     for (auto const& particle : particles) {
         before.push_back({particle.fraction_r, particle.fraction_z, particle.weight});
     }
     plan.capacity = RreaCicResampleRemovalCapacity(before);
     plan.geometric_floor = particles.size() - plan.capacity;
-    plan.requested = rrea::kinetic::min(
+    plan.requested = std::min(
         particles.size() > target_count ? particles.size() - target_count : 0U,
         plan.capacity);
     if (plan.requested == 0) {
@@ -621,7 +583,7 @@ RREA_HOST_DEVICE RreaKineticGlobalCicPlan RreaPlanGlobalCicThinning(
         plan.status = RreaGlobalCicPlanStatus::InvalidReduction;
         return plan;
     }
-    rrea::KineticVector<StoredReal> stored;
+    std::vector<StoredReal> stored;
     if (!RreaRoundAndVerifyCicWeights(before, planned, stored)) {
         plan.status = RreaGlobalCicPlanStatus::InvalidStoredMoment;
         return plan;
@@ -635,23 +597,6 @@ RREA_HOST_DEVICE RreaKineticGlobalCicPlan RreaPlanGlobalCicThinning(
             particles[i].stable_id_high});
     }
     return plan;
-}
-
-// Same equations and host long-double working precision; only the outer
-// application-owned containers are std::vector.
-template<typename StoredReal,typename UniformDraw>
-RreaGlobalCicPlan RreaPlanGlobalCicThinning(
-    std::vector<RreaGlobalCicParticle> const& input,std::size_t target_count,
-    std::uint64_t stream_key,UniformDraw&& draw) noexcept {
-    rrea::KineticVector<RreaGlobalCicParticle> particles(input.begin(),input.end());
-    auto const numeric=RreaPlanGlobalCicThinning<StoredReal>(particles,target_count,
-        stream_key,static_cast<UniformDraw&&>(draw));
-    RreaGlobalCicPlan result;
-    result.status=numeric.status;result.capacity=numeric.capacity;
-    result.geometric_floor=numeric.geometric_floor;result.requested=numeric.requested;
-    result.removed=numeric.removed;
-    if(!numeric.updates.empty())result.updates.assign(numeric.updates.begin(),numeric.updates.end());
-    return result;
 }
 
 }  // namespace rrea

@@ -8,12 +8,6 @@ the device. The energetic electron, positron and photon transport, the
 secondary transaction and population control always run on the host transport
 threads; there is no device kinetic path and no backend switch.
 
-**Historical:** a GPU kinetic backend (device histories, newborn waves and
-CIC support planning, selected by `rrea.kinetic_backend`) existed until
-November 2026. It never beat host kinetics at any measured scale (round R1 in
-the architecture guide) and was removed. Its code is not kept: the history was
-squashed on 2026-11-10.
-
 **Record the configuration actually measured.** The CUDA build defaults the
 fluid and Maxwell switches to the device. Laptop measurements in the journal
 describe their stated configurations, not GH200 performance. `gpu_fluid=0`
@@ -22,9 +16,10 @@ compiled AMReX backend.
 
 ## Validation and performance
 
-The architecture guide owns current timing tables, validation limits and the
-retained GH200 configuration (section "Execution backend and measured GPU
-scaling"); `JOURNAL.md` records retained/rejected rounds and evidence locations.
+The architecture guide owns current timing tables, validation limits, the
+retained GH200 configuration and the record of the removed GPU kinetic backend
+(section "Execution backend and measured GPU scaling"); `JOURNAL.md` records
+the retained and rejected rounds.
 
 CPU and CUDA builds run the same kinetic code on the host. Compare builds
 through physical observables and their statistical spread, not trajectory

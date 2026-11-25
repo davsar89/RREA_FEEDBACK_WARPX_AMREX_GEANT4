@@ -4,6 +4,7 @@
 #include <AMReX_REAL.H>
 
 #include "rrea/RreaKineticSupport.H"
+#include <cmath>
 
 namespace rrea {
 
@@ -24,24 +25,24 @@ struct RreaTransportPathSegment {
     amrex::Real domain_z_lo_m = 0.0;
     amrex::Real domain_z_hi_m = 0.0;
 
-    RREA_HOST_DEVICE void PointAtFullPathFraction(
+    void PointAtFullPathFraction(
         amrex::Real fraction,
         amrex::Real& x_m,
         amrex::Real& y_m,
         amrex::Real& z_m) const noexcept;
-    RREA_HOST_DEVICE void PointAtInDomainFraction(
+    void PointAtInDomainFraction(
         amrex::Real fraction,
         amrex::Real& x_m,
         amrex::Real& y_m,
         amrex::Real& z_m) const noexcept;
-    RREA_HOST_DEVICE [[nodiscard]] bool OutsideCertifiedDomain(
+    [[nodiscard]] bool OutsideCertifiedDomain(
         amrex::Real r_m, amrex::Real z_m) const noexcept;
 };
 
 // Clip a post-push RZ chord against the cylindrical physical domain.  The
 // captured start must be in-domain; radial and axial exits are clipped (the
 // coupling accepts only absorbing boundaries).
-[[nodiscard]] RREA_HOST_DEVICE inline RreaTransportPathSegment ClipRzTransportPath(
+[[nodiscard]] inline RreaTransportPathSegment ClipRzTransportPath(
     amrex::Real start_r_m,
     amrex::Real start_theta,
     amrex::Real start_z_m,
@@ -53,7 +54,7 @@ struct RreaTransportPathSegment {
     amrex::Real domain_z_lo_m,
     amrex::Real domain_z_hi_m);
 
-RREA_HOST_DEVICE inline bool RreaTransportPathSegment::OutsideCertifiedDomain(
+inline bool RreaTransportPathSegment::OutsideCertifiedDomain(
     amrex::Real r_m, amrex::Real z_m) const noexcept
 {
     if (!std::isfinite(static_cast<double>(r_m))
@@ -66,13 +67,13 @@ RREA_HOST_DEVICE inline bool RreaTransportPathSegment::OutsideCertifiedDomain(
     return z_m < domain_z_lo_m || z_m >= domain_z_hi_m;
 }
 
-RREA_HOST_DEVICE inline void RreaTransportPathSegment::PointAtFullPathFraction(
+inline void RreaTransportPathSegment::PointAtFullPathFraction(
     amrex::Real fraction,
     amrex::Real& x_m,
     amrex::Real& y_m,
     amrex::Real& z_m) const noexcept
 {
-    fraction = rrea::kinetic::max(amrex::Real(0.0), rrea::kinetic::min(amrex::Real(1.0), fraction));
+    fraction = std::max(amrex::Real(0.0), std::min(amrex::Real(1.0), fraction));
     x_m = start_x_m + fraction * (end_x_m - start_x_m);
     y_m = start_y_m + fraction * (end_y_m - start_y_m);
     z_m = start_z_m + fraction * (end_z_m - start_z_m);
@@ -81,22 +82,22 @@ RREA_HOST_DEVICE inline void RreaTransportPathSegment::PointAtFullPathFraction(
 // A point on the in-domain span, for density and field lookups: the fraction
 // is held inside the span and z inside the closed axial interval, so roundoff
 // at a clipped exit never looks up a point a few ulps outside the mesh.
-RREA_HOST_DEVICE inline void RreaTransportPathSegment::PointAtInDomainFraction(
+inline void RreaTransportPathSegment::PointAtInDomainFraction(
     amrex::Real fraction,
     amrex::Real& x_m,
     amrex::Real& y_m,
     amrex::Real& z_m) const noexcept
 {
-    fraction = rrea::kinetic::max(
+    fraction = std::max(
         in_domain_begin_fraction,
-        rrea::kinetic::min(in_domain_end_fraction, fraction));
+        std::min(in_domain_end_fraction, fraction));
     x_m = start_x_m + fraction * (end_x_m - start_x_m);
     y_m = start_y_m + fraction * (end_y_m - start_y_m);
     z_m = start_z_m + fraction * (end_z_m - start_z_m);
-    z_m = rrea::kinetic::max(domain_z_lo_m, rrea::kinetic::min(domain_z_hi_m, z_m));
+    z_m = std::max(domain_z_lo_m, std::min(domain_z_hi_m, z_m));
 }
 
-RREA_HOST_DEVICE inline RreaTransportPathSegment ClipRzTransportPath(
+inline RreaTransportPathSegment ClipRzTransportPath(
     amrex::Real start_r_m,
     amrex::Real start_theta,
     amrex::Real start_z_m,
@@ -139,10 +140,10 @@ RREA_HOST_DEVICE inline RreaTransportPathSegment ClipRzTransportPath(
     result.full_length_m = std::sqrt(dx * dx + dy * dy + dz * dz);
     result.in_domain_begin_fraction = amrex::Real(0.0);
 
-    amrex::Real const scale = rrea::kinetic::max(
+    amrex::Real const scale = std::max(
         amrex::Real(1.0),
-        rrea::kinetic::max(domain_r_hi_m,
-            rrea::kinetic::max(std::abs(domain_z_lo_m), std::abs(domain_z_hi_m))));
+        std::max(domain_r_hi_m,
+            std::max(std::abs(domain_z_lo_m), std::abs(domain_z_hi_m))));
     amrex::Real const tol = amrex::Real(64.0)
         * std::numeric_limits<amrex::Real>::epsilon() * scale;
     if (start_r_m < domain_r_lo_m - tol || start_r_m > domain_r_hi_m + tol
@@ -178,7 +179,7 @@ RREA_HOST_DEVICE inline RreaTransportPathSegment ClipRzTransportPath(
             if (discriminant < amrex::Real(0.0)) {
                 return;
             }
-            amrex::Real const root = std::sqrt(rrea::kinetic::max(discriminant, amrex::Real(0.0)));
+            amrex::Real const root = std::sqrt(std::max(discriminant, amrex::Real(0.0)));
             amrex::Real const inv_2a = amrex::Real(0.5) / a;
             amrex::Real const roots[2] = {
                 (-b - root) * inv_2a,
@@ -203,8 +204,8 @@ RREA_HOST_DEVICE inline RreaTransportPathSegment ClipRzTransportPath(
         }
     }
 
-    result.in_domain_end_fraction = rrea::kinetic::max(
-        amrex::Real(0.0), rrea::kinetic::min(amrex::Real(1.0), exit_fraction));
+    result.in_domain_end_fraction = std::max(
+        amrex::Real(0.0), std::min(amrex::Real(1.0), exit_fraction));
     result.in_domain_length_m = result.full_length_m
         * (result.in_domain_end_fraction - result.in_domain_begin_fraction);
     result.exits_domain = result.in_domain_end_fraction

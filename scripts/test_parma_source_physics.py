@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import math
 from bisect import bisect_right
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -27,17 +28,20 @@ from rrea_parma_source import (
     SPECIES_SEED_ID,
     SPEED_OF_LIGHT_CM_PER_S,
     _build_grids,
-    add_annihilation_line,
+    annihilation_line_flux,
+    _production_cumulative,
+    _invert_piecewise_linear_density,
     engine_balance,
     ensure_parma_source_table,
+    load_parma_source_table,
     parma_source_audit,
     relativistic_beta,
     write_parma_seed_schedule,
     write_parma_source_table,
 )
 from rrea_profiled_atmosphere import (
-    ALTITUDE_AT_Z0_M, DOMAIN_HEIGHT_M, DOMAIN_RADIUS_M, ELECTRON_REST_ENERGY_EV,
-    write_seed_schedule)
+    ALTITUDE_AT_Z0_M, DEFAULT_DENSITY_PROFILE, DOMAIN_HEIGHT_M, DOMAIN_RADIUS_M,
+    ELECTRON_REST_ENERGY_EV, atmospheric_depth_g_cm2, local_profile, write_seed_schedule)
 from rrea_run_support import load_rrea_defaults, DEFAULTS_PATH
 from run_rrea_profiled_video_capture import require_compatible_schedule
 
@@ -69,13 +73,17 @@ def synthetic_table(
     altitude_fn=lambda altitude_km: 1.0,
     ang_fn=lambda mu, energy_eV, altitude_km: 1.0,
     refine: int = 1,
+    with_line: bool = False,
+    energy_bounds: tuple[float, float] = (MIN_EV, MAX_EV),
 ) -> ParmaSourceTable:
     """Flux flux[s](E) altitude_fn(z) in the plain-rate medium, chi = 1."""
     altitude_km, energy_eV, angular_energy_eV, mu = _build_grids(
-        MIN_EV, MAX_EV, refine
+        *energy_bounds, refine
     )
     reference = {name: [flux[name](e) for e in energy_eV] for name in SPECIES}
-    loss, births = engine_balance(energy_eV, reference, plain_rates(energy_eV))
+    rates = plain_rates(energy_eV)
+    line = annihilation_line_flux(energy_eV, reference, rates) if with_line else 0.0
+    loss, births = engine_balance(energy_eV, reference, rates, line)
     law = [[[ang_fn(m, e, a) for m in mu] for e in angular_energy_eV]
            for a in altitude_km]
 
@@ -86,13 +94,14 @@ def synthetic_table(
     return ParmaSourceTable(
         latitude_deg=28.7,
         longitude_deg=-80.8,
-        minimum_energy_eV=MIN_EV,
-        maximum_energy_eV=MAX_EV,
+        minimum_energy_eV=energy_bounds[0],
+        maximum_energy_eV=energy_bounds[1],
         solar_w_index=50.0,
         rigidity_gv=2.0,
         altitude_km=altitude_km,
         energy_eV=energy_eV,
         spec_cm2_s_mev=per_altitude(reference),
+        line_flux_cm2_s=[altitude_fn(a) * line for a in altitude_km],
         angular_energy_eV=angular_energy_eV,
         mu=mu,
         angular={5: law, 6: law},
@@ -131,11 +140,14 @@ def test_engine_balance_closed_forms():
     _, energy_eV, _, _ = _build_grids(MIN_EV, MAX_EV)
     n = len(energy_eV)
     widths = [hi - lo for lo, hi in zip(energy_eV, energy_eV[1:])]
+    thresholds = [math.nextafter(e, math.inf) if j and e == energy_eV[j - 1] else e
+                  for j, e in enumerate(energy_eV)]
 
     def survivors(rate, lowest_primary_eV):
         """Interval means of a yield `rate` from primaries above a bound."""
-        return [rate * min(max((energy_eV[i + 1] - lowest_primary_eV(t)) / widths[i], 0.0), 1.0)
-                for t in energy_eV for i in range(n - 1)]
+        return [rate * (min(max((energy_eV[i + 1] - lowest_primary_eV(t)) / widths[i], 0.0), 1.0)
+                        if widths[i] else float(energy_eV[i] >= lowest_primary_eV(t)))
+                for t in thresholds for i in range(n - 1)]
 
     # Power laws with drag S, an absorber sigma and photons that leave an
     # electron above T when E' >= 2T (rate kappa):
@@ -158,7 +170,7 @@ def test_engine_balance_closed_forms():
         assert births["positron"][j] == 0.0
         assert births["photon"][j] == (
             2.0e-8 * DRAG_EV_PER_M * power["positron"][0]
-            if energy_eV[j] <= ELECTRON_REST_ENERGY_EV else 0.0)
+            if thresholds[j] <= ELECTRON_REST_ENERGY_EV else 0.0)
     # Events that lower a primary by a fraction f, less than one grid
     # interval, in a flat spectrum: sigma phi T f/(1 - f) cross T per volume,
     # which is phi times the drag sigma f T of those events as f -> 0.
@@ -170,16 +182,69 @@ def test_engine_balance_closed_forms():
     for j, t in enumerate(energy_eV[:-1]):
         assert loss["electron"][j] - births["electron"][j] == pytest.approx(
             1.0e-8 * ABSORPTION_PER_M * t * f / (1.0 - f), rel=1e-6)
-    # The 511 keV line of stopped positrons alone: 2 S phi_+ / sigma photons
-    # per cm^2 s within one node of m c^2, lost as fast as they are born.
-    line = {"electron": [0.0] * n, "positron": power["positron"], "photon": [0.0] * n}
-    add_annihilation_line(energy_eV, line, plain_rates(energy_eV))
-    (node,) = [i for i, value in enumerate(line["photon"]) if value]
-    assert energy_eV[node - 1] < ELECTRON_REST_ENERGY_EV < energy_eV[node + 1]
-    assert line["photon"][node] * 0.5e-6 * (widths[node - 1] + widths[node]) == pytest.approx(
-        2.0e-6 * DRAG_EV_PER_M * power["positron"][0] / ABSORPTION_PER_M, rel=1e-12)
-    loss, births = engine_balance(energy_eV, line, plain_rates(energy_eV))
-    assert 0.0 < births["photon"][0] == pytest.approx(loss["photon"][0], rel=1e-12)
+
+
+@pytest.mark.parametrize("nodes", [32, 64, 128])
+@pytest.mark.parametrize("slope", [-0.04, 0.04])
+def test_exact_line_balance_streaming_and_sampling(monkeypatch, nodes, slope):
+    import rrea_parma_source as source
+    monkeypatch.setattr(source, "SPECTRAL_ENERGY_NODE_COUNT", nodes)
+    a = 0.6
+    table = synthetic_table(
+        flux={"electron": lambda e: 0.0, "positron": lambda e: 1.0, "photon": lambda e: 0.0},
+        altitude_fn=lambda z: 1.0 + slope * (z - 6.0),
+        ang_fn=lambda mu, e, z: 1.0 + a * mu, with_line=True)
+    phi = 2.0e-6 * DRAG_EV_PER_M / ABSORPTION_PER_M
+    assert table.line_flux_cm2_s[0] == pytest.approx(phi, rel=1e-12)
+    prepared = PreparedParmaSource(table)
+    for iz, line in enumerate(table.line_flux_cm2_s):
+        assert table.loss_cm3_s["photon"][iz] == pytest.approx(table.births_cm3_s["photon"][iz], rel=1e-12)
+        assert prepared.bath_density_cm3["photon"][iz] == pytest.approx(line / SPEED_OF_LIGHT_CM_PER_S, rel=1e-12)
+        assert prepared.balance["photon"]["streaming"][iz][0] == pytest.approx(-phi * slope * a / 3e5, rel=2e-4)
+        assert prepared.production_rate["photon"][iz] == pytest.approx(max(-phi * slope * a / 3e5, 0.0), rel=2e-4)
+    for region, iz, sign in (("bottom", 0, -1), ("top", -1, 1)):
+        assert prepared.face_rate_cm2_s["photon"][region] == pytest.approx(
+            table.line_flux_cm2_s[iz] * (0.25 + sign * a / 6), rel=2e-4)
+    for region in ("bath", "top", "bottom") + (("cylinder",) if slope < 0 else ()):
+        for z in (6.0, 9.123, 16.0):
+            assert {prepared.sample_energy_eV("photon", region, (i + 0.5) / 31, z)
+                    for i in range(31)} == {ELECTRON_REST_ENERGY_EV}
+
+
+def test_line_fraction_between_altitudes_and_projected_counts():
+    # The continuous inverse must also retain precision as a slope vanishes.
+    assert _invert_piecewise_linear_density([0., 1.], [1., 1. + 1e-12],
+        [0., 1. + 0.5e-12], 0.37) == pytest.approx(0.37, abs=2e-13)
+    assert _invert_piecewise_linear_density([0., 1., 2., 3.], [1., 0., 0., 1.],
+        [0., 0.5, 0.5, 1.], 0.5) == 2.0
+    table = synthetic_table(with_line=True)
+    # Vary the atom independently of the continuum to expose quantile blending.
+    table = replace(table, line_flux_cm2_s=[(i + 1) ** 2 for i in range(len(table.altitude_km))])
+    prepared = PreparedParmaSource(table)
+    z = 0.25 * table.altitude_km[0] + 0.75 * table.altitude_km[1]
+    continuum = prepared.bath_density_cm3["photon"][0] * SPEED_OF_LIGHT_CM_PER_S - 1.0
+    expected = 3.25 / (3.25 + continuum)
+    energies = [prepared.sample_energy_eV("photon", "bath", (i + 0.5) / 2000, z) for i in range(2000)]
+    assert energies.count(ELECTRON_REST_ENERGY_EV) / 2000 == pytest.approx(expected, abs=1 / 2000)
+    # A positive jump is an atom; a negative one is removed by the same envelope
+    # as any other negative band. No derivative stencil moves it to neighbours.
+    assert _production_cumulative([9, 7, 3, 0]) == [0, 2, 6, 9]
+    assert _production_cumulative([9, 3, 7, 0]) == [0, 2, 2, 9]
+
+
+@pytest.mark.parametrize("bounds", [(1e5, 3e5), (1e6, 1e7),
+                                     (ELECTRON_REST_ENERGY_EV, 1e7), (1e5, ELECTRON_REST_ENERGY_EV)])
+def test_line_at_or_outside_source_bounds(tmp_path, bounds):
+    table = synthetic_table(with_line=True, energy_bounds=bounds)
+    has_line = bounds[0] <= ELECTRON_REST_ENERGY_EV <= bounds[1]
+    assert bool(table.line_flux_cm2_s[0]) == has_line
+    assert table.energy_eV.count(ELECTRON_REST_ENERGY_EV) == (2 if has_line else 0)
+    stored = tmp_path / "table.txt"
+    write_parma_source_table(table, stored)
+    assert load_parma_source_table(stored) == table
+    prepared = PreparedParmaSource(table)
+    assert all(bounds[0] <= prepared.sample_energy_eV("photon", "bath", (i + 0.5) / 100, 9.0) <= bounds[1]
+               for i in range(100))
 
 
 def test_streaming_and_face_inflow_of_a_linear_zenith_law():
@@ -328,7 +393,6 @@ def test_every_channel_is_an_exact_stratified_quantile_set(tmp_path):
         # face (the inward share of this law is the same at every energy);
         # bath: n = phi/(beta c), c cancels.
         energy_density = {
-            "cylinder": prepared.density[name]["cylinder"][0],
             "top": spectrum, "bottom": spectrum,
             "bath": [phi / (1.0 if name == "photon" else relativistic_beta(e))
                      for phi, e in zip(spectrum, table.energy_eV)]}
@@ -367,12 +431,15 @@ def test_every_channel_is_an_exact_stratified_quantile_set(tmp_path):
                     else:
                         z = faces["bottom"] + (1.0 - faces["bottom"] - faces["top"]) * z
                         assert math.isclose(z, want, rel_tol=0.0, abs_tol=1e-9), name
-            assert_quantiles(
-                [piecewise_linear_cdf(table.energy_eV, energy_density[region],
-                                      float(r["kinetic_energy_eV"]))
-                 for r, region in zip(block_rows, regions)],
-                "energy",
-            )
+            def energy_quantile(row, region):
+                energy = float(row["kinetic_energy_eV"])
+                if region != "cylinder":
+                    return piecewise_linear_cdf(table.energy_eV, energy_density[region], energy)
+                grid, cdf = table.energy_eV, prepared.cumulative[name][region][0]
+                j = min(bisect_right(grid, energy) - 1, len(grid) - 2)
+                f = (energy - grid[j]) / (grid[j + 1] - grid[j])
+                return (cdf[j] + f * (cdf[j + 1] - cdf[j])) / cdf[-1]
+            assert_quantiles([energy_quantile(r, region) for r, region in zip(block_rows, regions)], "energy")
             assert_quantiles(
                 [piecewise_linear_cdf(table.mu, zenith[region], -float(r["uz"]))
                  for r, region in zip(block_rows, regions)],
@@ -398,7 +465,7 @@ def test_every_channel_is_an_exact_stratified_quantile_set(tmp_path):
 
 
 def test_extensions_keep_the_original_bath_weights_and_events(tmp_path):
-    table = synthetic_table()
+    table = synthetic_table(with_line=True)
     interval, radius, count = 2e-6, 2000.0, 40
     arguments = dict(table=table, case_id="extension", macro_count=count,
                      realization_id=7, source_radius_m=radius)
@@ -528,7 +595,7 @@ def test_grid_refinement_converges_sub_percent():
 
 
 def test_stored_table_reloads_and_echo_fails_closed(tmp_path):
-    table = synthetic_table()
+    table = synthetic_table(with_line=True)
     stored = tmp_path / "parma_source_table.txt"
     write_parma_source_table(table, stored)
     query = dict(latitude_deg=28.7, longitude_deg=-80.8, minimum_energy_eV=MIN_EV,
@@ -536,6 +603,15 @@ def test_stored_table_reloads_and_echo_fails_closed(tmp_path):
     assert ensure_parma_source_table(stored, **query) == table
     with pytest.raises(SystemExit, match="latitude_deg"):
         ensure_parma_source_table(stored, **{**query, "latitude_deg": 60.0})
+
+
+def test_recorded_profile_is_used_or_refused(tmp_path):
+    # A moved capture finds its profile by name; PARMA's depth reads the run's.
+    assert local_profile(tmp_path / DEFAULT_DENSITY_PROFILE.name) == DEFAULT_DENSITY_PROFILE
+    with pytest.raises(SystemExit, match="not in"):
+        local_profile(tmp_path / "absent.csv")
+    with pytest.raises(FileNotFoundError):
+        atmospheric_depth_g_cm2([12000.0], tmp_path / "absent.csv")
 
 
 def test_defaults_validation_rejects_bad_parma_blocks(tmp_path):

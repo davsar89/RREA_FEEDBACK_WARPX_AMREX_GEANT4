@@ -18,7 +18,7 @@ struct RreaProperVelocity3 {
 // Relativistic Boris magnetic rotation. q_over_m_dt already carries the
 // charge sign and the duration of this kick. Magnetic work is identically
 // zero; the returned proper velocity has the input magnitude to round-off.
-[[nodiscard]] RREA_HOST_DEVICE inline RreaProperVelocity3 RreaBorisMagneticRotate(
+[[nodiscard]] inline RreaProperVelocity3 RreaBorisMagneticRotate(
     RreaProperVelocity3 const& u,
     amrex::Real q_over_m_dt,
     amrex::Real bx_t,

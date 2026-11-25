@@ -49,6 +49,9 @@ struct RreaAmrexAdvanceConfig {
     double material_reaction_guard = 0.1;
     int material_min_substeps = 2;
     int material_max_substeps = 64;
+    // Storm charging current (A) through the plane between the main charge
+    // layers (MaxwellAmbientChargeC); 0 keeps the ambient fixed.
+    double charging_current_a = 0.0;
     // Non-owning binding for the en_table_* fluid models; must outlive the
     // advance and be Loaded() whenever either table model is selected.
     LowEnergyElectronClosure const* electron_closure = nullptr;
@@ -62,7 +65,6 @@ struct RreaAmrexAdvanceConfig {
 };
 
 struct RreaAmrexAdvanceDiagnostics {
-    double max_normalized_reaction_charge_residual = 0.0;
     // Largest realized E/N when an en_table_* closure evaluated this call,
     // over the chemistry field and all fluid/Maxwell substeps.  Above-range
     // or invalid states abort before any commit, so they never appear here.
@@ -114,8 +116,8 @@ struct RreaAmrexAdvanceDiagnostics {
 // runs the adaptive material substeps and owns the material-continuity
 // gate.  The field equations themselves live in RreaMaxwellTMRZ.H.
 //
-// Physics: d(scattered E)/dt = c^2 curl B - J_total/eps0 with the static
-// ambient profile carried separately; conduction enters through the
+// Physics: d(scattered E)/dt = c^2 curl B - J_total/eps0 with the ambient
+// profile (static unless storm charging scales it) carried separately; conduction enters through the
 // fluid's own committed face currents (which respond to E_total), so there
 // is no sigma term to double count and fluid continuity and the field share
 // one current exactly.  State is replicated on every rank; each substep
@@ -135,6 +137,12 @@ public:
     // field every consumer reads.  Fresh runs enter with a zero scattered
     // field; restarts after ReadMaxwellState.
     void InitializeBackgroundState(FieldInitializerConfig const& config);
+    // Storm-charge scale s = Q/Q0 of the ambient (1 when never charged).  Set
+    // before InitializeBackgroundState (restart), it is applied once the
+    // ambient is built; afterwards it rescales the ambient and recommits.
+    void SetAmbientScale(double scale);
+    [[nodiscard]] double AmbientScale() const noexcept { return m_ambient_scale; }
+    [[nodiscard]] double AmbientChargeC() const noexcept { return m_ambient_charge_c; }
 
     void AdvanceOneStep(
         double dt_s,
@@ -266,7 +274,9 @@ private:
     std::string m_maxwell_boundary_dir;
     bool m_maxwell_boundary_record_ready = false;
     MaxwellTMRZ m_maxwell;   // scattered Er/Ez/Btheta, replicated
-    MaxwellTMRZ m_ambient;   // static curl-free ambient Er/Ez (no Btheta)
+    MaxwellTMRZ m_ambient;   // curl-free ambient Er/Ez (no Btheta), at scale s
+    double m_ambient_scale = 1.0;
+    double m_ambient_charge_c = 0.0;   // Q0 of the unit-scale ambient
     // Faces shared by adjacent boxes are counted once per owner in the
     // replicated reduction; the multiplicities are mesh geometry, fixed once.
     GpuVector<double> m_er_face_count;

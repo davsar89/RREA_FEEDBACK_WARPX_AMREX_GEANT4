@@ -8,19 +8,735 @@ Commit hashes quoted in entries up to and including 2026-11-10 belong to a
 history that was squashed to ten dated commits on that day; they no longer
 resolve and serve only as labels.
 
-## 2026-11-16: Side branches brought to main
+## 2026-11-25: Multi-pulse search with storm charging (OLIVIA, C20)
 
-- `worktree-radio-noise-check`: its one commit is on main (entry of
-  2026-11-15 below); the analysis scripts were scratch and stay out.
-- `quiz` (2026-11-12): the corrections its review found in the guide and in
-  comments, each checked against today's code: the transport runs from the
-  pre-push snapshot and does not read WarpX's pushed chord; photons do not
-  annihilate; the drag minimum that sets the threshold is at 1.16 MeV
-  (scattering smoke), not 1.7; the C&D integral clamps at zero; a
-  strict-ceiling abort can be any species; the closure range gate fires after
-  the coefficient fields are filled. The quiz itself (6.7k lines) stays on
-  its branch.
-- `population-control-v2`: nothing left; main took both commits on 2026-11-14.
+Why: find an FGF-like multi-pulse regime cheaply. Exe b8a8016, C20 (504 x
+360 cells of 19.7 m x 27.8 m, dt 10 ns, electron target 50k), PARMA seeding,
+single realizations unless stated.
+
+**C20 qualification.** C&D E90 with resampling allowed, three realizations:
+M = 13.70 (95% CI 13.55--13.84) against the 13.68 anchor. In the E125 pulse
+the peak times match C10 and a 12.5k target, but C10's first and second
+N>=1MeV peaks are 18% lower and 50% higher: C20 is fit for timing and
+topology, not discharge amplitudes. C&D needs a target of at least 40,001
+(electron ceiling 2.5 x target against 100k seeds).
+
+**Feedback threshold.** In C&D impulse runs to 60 us the generation-2 to
+generation-1 peak ratio of N>=1MeV is < 0.009 at E100, 0.026 at E105 and 0.153
+at E110 (gen-3/gen-2 0.147). ln(ratio) extrapolates to 113--115 kV/m in the
+default geometry. At E110 a PARMA column glows at 3--7e9 without running away.
+
+**10 km domain: one pulse at every charging rate.** From E110 at 1e5, 3e4
+and 1e4 A (`fgf_e110_i1e5`, `fgf_e110_i3e4_hr`, `fgf_e110_i1e4_hr`) the
+runaway onset falls (s = 1.157, 1.11, 1.083) and the N>=1MeV peak drops
+(5.4e17, about 2e17, 1e17), but every crossing collapses the 12.5--13 km band
+to 40--57 kV/m, below the local RREA threshold (about 61). The lateral fringe
+reaches threshold at E0 x s of about 130 kV/m (s <= 1.18), short of the
+s = 1.22 a refire would need. With charging stopped at 210 us
+(`fgf_e110_i1e5_hold`, to 500 us) N>=1MeV decays to the PARMA background
+(3--10e9) by 340 us. The collapsed band relaxes with tau = 300--390 us (its
+ions, about 1e11 m^-3, recombine over seconds); a one-cell conduction
+enhancement below it (E/E_th 2.56) never fires.
+
+**15 km domain** (`fgf_r15_e110_i225k`, jobs 3164757 and 3166714, 760 x 360
+cells, taper 3--15 km, 2.25e5 A for the same ds/dt as i1e5, PARMA radius 10
+km with 331k macros, to 875 us at s = 1.748). It ran from an OLIVIA-side copy,
+`runs/fgf_keep/repo_r15km` (b8a8016 with only `domain_radius_m = 15000`),
+where the fringe stays at 0.54 of threshold per unit s, so s can reach 1.75.
+Five pulses (N>=1MeV from the 0.5 us CSV rows; the pulses are spiky and 1 us
+sampling understates them):
+
+| Pulse | Peak | t (us) | s | Next trough | t (us) | s |
+|---|---|---|---|---|---|---|
+| 1 | 1.2e18 | 195.5 | 1.167 | 7.3e15 | 295 | 1.252 |
+| 2 | 9.5e17 | 420 | 1.359 | 1.5e16 | 460 | 1.393 |
+| 3 | 9.3e17 | 549 | 1.469 | 4.6e15 | 614.5 | 1.525 |
+| 4 | 8.9e17 | 706.5 | 1.604 | 1.5e16 | 763.5 | 1.653 |
+| 5 | 7.6e17 | 869 | 1.743 | run end | | |
+
+- Pulse 1 is one extended discharge (above 1e17 from 170 to 241 us, with 2x
+  ripple at 8--20 us). It collapses 12.25--13.25 km and spreads outward as a
+  front that stalls near the feedback radius, 6.4--6.5 km, where
+  E0 x s x taper(r) = 113--115 kV/m.
+- The later pulses fire in the layer below (11--12 km) at r = 3.5--6.5 km,
+  moving down: the column-max E/E_th goes from 2.19 at 11.7 km (358 us) to
+  2.82 at 11.0 km (869 us), about 30 Td, inside the 60 Td closure table.
+  Pulse 5 starts in the core (0--2.5 km).
+- The troughs are 40--200x below the peaks but stay about six decades above
+  the PARMA background. Each cycle takes ds = 0.13--0.14 (34--37 C; 150--165
+  us at this current).
+
+**Charging, not conduction, re-arms the layer.** The control
+`fgf_r15_e110_i225k_hold` restarts chk025000 (250 us) with I = 0; N>=1MeV
+decays monotonically to 5.3e10 at 555 us. Conduction raises the bottom of
+the 11--12 km layer (+5 kV/m from 300 to 550 us) but erodes its top
+(12.0--12.25 km falls to E/E_th 1.01), so at 550 us the layer is still below
+the charged run's at 330 us, just before pulse 2. Charging raises the whole
+layer and keeps its top supercritical.
+
+**Seed check.** `fgf_r15_e110_i225k_salt1` (chk025000, controller salt 1
+against 0) was stopped at 346 us: its trough (8.9e15 at 291.5 us, against
+7.3e15 at 295) and the rise into pulse 2 repeat. No C10 repeat was run.
+
+**Conclusion.** The charged column is a relaxation oscillator: each pulse
+drains about the charge the generator supplies per cycle, and pulsing goes on
+as long as the charging does. At a real 1 A a cycle takes at least 34--37 s
+(more, since residual ion conduction leaks current between pulses): flash
+spacing, not FGF spacing (ms). Over such an interval the glow decays to the
+background (the control fell four decades in 300 us), so each pulse would
+restart from cosmic-ray seeding as a separate discharge; the shallow troughs
+here come from the compressed current. Figures:
+`e110_videos/multipulse_N1MeV.png` (log) and `multipulse_N1MeV_linear.png`.
+
+**Operational.** A restart may not stop before the copied video schedule, so
+branches from chk025000 kept the 875 us stop and were cancelled by hand. The
+controller salt is not checked on restart. Checkpoints worth keeping are in
+`runs/fgf_keep/` (R15 chk025000; i1e5 at 80 and 100 us). The driver's restart
+trim wrote CRLF rows ahead of the engine's LF rows (fixed).
+
+## 2026-11-24: Optional storm charging current; first coarse-mesh timing
+
+Why: every run so far gives one pulse, and nothing recharges the fixed
+ambient after a discharge. `--charging-current-A` (default 0) scales the
+ambient as s = 1 + I t/Q0 (architecture guide, imposed-background section).
+
+**Checks.** ctest 28/28, with the new advance-smoke case (uniform-field Q0,
+growth without a scattered field, restart order); it fails when the scale is
+not applied. pytest 135 passed. End to end, E125 with 1e6 A on a coarse mesh
+(504 x 360 cells, 19.8 m x 27.8 m, dt 10 ns, electron target 50k, PARMA only,
+2 ranks x 3 threads):
+- Engine Q0 = 132.96 C, as estimated by hand.
+- s in the reduced CSV matches 1 + I t/Q0 within 1.5e-12 at every row.
+- A restart from 1 us at 2e6 A restored s = 1.0075211 and reached 1.0225633
+  at 2 us, as expected. No epoch flag was needed.
+- Video |E| in r < 2 km rose by s(t)/s(10 ns) in every cell (1.007445,
+  1.022486).
+
+At 1 A the peak field rises 0.94 V/m per ms. Multi-pulse tests therefore need
+compressed currents near the feedback onset, then extrapolation through the
+1/I scaling of the pulse spacing.
+
+**Coarse-mesh cost (quiet phase).** 2.2 s per step at 1.5 us on 6 local
+cores, with 68k electron, 309k photon and 26k positron macros. That is 220 s
+per simulated us, or about 2.5 days per ms locally. The PARMA bath (100k
+macros per interval), not the electron target, sets the quiet-phase
+population. The 10 ns step raised no transport-subcycle abort. Timestep and
+mesh convergence of this configuration are not yet measured.
+
+## 2026-11-23: Four production controls with the exact line
+
+All four fresh V7 controls completed 20 us: full 10 GeV input and a 1 GeV
+input taper, each with source IDs 0/1 and transport keys 7100001/7100002.
+The mesh was 2000 x 1440 over r = 0-10 km and altitude 6-16 km, dt = 2.5 ns,
+six MPI ranks with one OpenMP thread each, and a 10 km source radius for
+every species. Charged/photon macro weights were about 7255/5657, matched
+between inputs within 0.1%. The engine retained its 10 GeV transport range;
+the taper zeros the input spectrum at 1 GeV and rebuilds all source channels.
+Each run exited successfully with nine complete checkpoints, 21 frames at
+the unchanged 1 us cadence, and no thinning or splitting. Maximum recorded
+E/N was 5.963e-11 Td, so acceleration cannot explain the excess.
+
+**Photons at 20 us / integrated target bath**, inside r < 4 km. Each cell
+shows realization 0 / 1. This interior is outside the unfed wall's light
+cone through 20 us; vertical transport and the fed endcaps remain active.
+
+| Altitude (km) | Energy (MeV) | Full 10 GeV input | 1 GeV input taper |
+|---|---|---:|---:|
+| 6-8.5 | 0.100-0.172 | 1.628 / 1.669 | 1.070 / 1.191 |
+| 6-8.5 | 0.172-0.486 | 1.646 / 1.848 | 1.165 / 1.150 |
+| 6-8.5 | 1-3 | 1.339 / 1.605 | 1.063 / 1.014 |
+| 11-13.5 | 0.100-0.172 | 1.183 / 1.249 | 1.014 / 1.102 |
+| 11-13.5 | 0.172-0.486 | 1.293 / 1.278 | 1.104 / 1.173 |
+| 11-13.5 | 1-3 | 1.071 / 1.098 | 0.924 / 1.079 |
+
+At field altitude, all photons above 1 MeV are 17.3-18.0% above target in
+the full runs, versus -4.3% to +5.1% with the taper. Full-run electron and
+positron ratios there are 1.153-1.329 and 1.246-1.330; tapered ratios are
+0.967-1.032 and 0.968-1.008. Initial sampling matters: the tapered bottom
+1-3 MeV populations grow by 16.9% / 10.1% relative to their sampled starts,
+but finish only 6.3% / 1.4% above target. The second full run is 12.5% below
+target in that band at 10 us, then 60.5% above at 20 us. Its initial bath
+inside 4 km has expected counts of only about 16 electron, 35 positron and
+64 photon macros above 1 GeV. Keep the individual histories; two realizations
+and the separately measured yield uncertainty do not calibrate a background.
+
+**Angular evidence.** Exact-line photons (within 1e-4 eV of 510998.95 eV)
+have whole-column mean downward cosines 0.0089 / 0.0045 in the full runs
+and 0.0228 / 0.0136 with the taper, against the target 0.2459. This agrees
+in direction with the independent first-moment calculation below. For
+bottom-quarter 1-3 MeV photons, the actual mean cosine exceeds the source
+law conditioned on each photon's energy and altitude by 0.129-0.142 in all
+four runs. Spectral or altitude mixing alone therefore does not explain it.
+The chosen local line strength and generic photon angular law remain model
+assumptions, in the engine's scope without Rayleigh scattering.
+
+The correction removes the grid-dependent line spike; the large late excess
+survives it. The taper reduces the excess but also changes compensating
+1-3 MeV photon injection from 0.230 to 1.463 cm^-2 s^-1, so it does not
+uniquely isolate clipping. A small omitted incoming charged current at the
+full input's 10 GeV edge is a deficit of 1.705 MeV cm^-2 s^-1, not a source
+of the 217.287 projection-error power. No new cutoff or angular model was
+adopted as a production default. The next physical source choice must address
+angular consistency as well as the signed residual; a taper alone is insufficient.
+
+**Reproduction and integration.** The executable used `4f15d5a`; the later
+`50f9752` source guard only defines an otherwise singular plateau quantile.
+The controls are under `~/rrea_runs/parma_line_v7_20261123` in WSL.
+The existing investigation directory named below contains `line_v7_control.py`
+and `line_v7_results.py`; its `line_v7/` subdirectory contains the full
+checkpoint reductions, `control_counts.csv` (target and initial ratios),
+`photon_directions.csv`, `line_photons.csv` and the six-panel comparison.
+The GitLab video/current-diagnostic updates were merged with both histories
+preserved; the 110 relevant Python checks pass on that merged checkout.
+Its full local production RZ build succeeds with eight jobs, and all 28
+native checks pass, including actual WarpX continuity and transport checks.
+The PARMA source/probe change is net +50 lines including documentation,
+with no new production module or dependency.
+
+## 2026-11-23: Exact annihilation line and independent yield uncertainty
+
+The user approved the line correction and a two-realization full/1 GeV
+comparison after the two external reviews. The source now stores the
+integrated 510998.95 eV line separately from PARMA's continuum. Two
+coincident energy edges carry its inclusive/exclusive cumulative limits;
+the existing native event-yield primitive evaluates the zero-width parent
+interval. Losses, births, streaming, bath and faces use the same atom.
+The volume CDF comes directly from the monotone envelope of Q, so its band
+counts are preserved without differentiating and reintegrating. Altitude
+interpolation acts on the CDF before inversion and cannot smear the line.
+The strength is still the chosen local uncollided closure. Its comparison
+with PARMA's line does not establish an atmospheric upper bound.
+
+**Real-table convergence.** At 80,000 final states per channel and probe
+seed 0, 256 / 512 / 1024 continuum nodes inject 0.2778 / 0.2768 / 0.2755
+photons cm^-2 s^-1 in 0.486-0.531 MeV. The old 1024-node spike was 7.5163.
+The corrected one-sided column Q values at the line converge from
+2.6153 / 3.6697 to 2.6206 / 3.6748 cm^-2 s^-1. The line strength itself
+is grid-independent. Both broad removal bands remain at every altitude.
+
+Changing the probe's random key separately from the energy grid matters.
+Four keys at 20,000 samples give projection-error power 227.6 +/- 10.2
+MeV cm^-2 s^-1; at 80,000, 225.7 +/- 6.6. These are sample standard
+deviations across four keys, not atmospheric uncertainties. Photon volume
+injection in 1-3 MeV is 0.2547 +/- 0.0640 and 0.2597 +/- 0.0420 cm^-2 s^-1,
+respectively. A small net source has much greater fractional uncertainty
+than the individual event rates. Near-zero 3-10 MeV residuals change sign;
+the broad sub-MeV and >10 MeV removal requirements do not.
+
+The 1 GeV input taper still strongly reduces the table-derived excess
+power: seed 0 gives 217.287 -> 18.667 MeV cm^-2 s^-1 at 20,000 samples and
+219.151 -> 18.518 at 80,000. The 256-node production defaults are retained
+for the matched controls; these checks support the large sensitivity, not
+a percent-level calibration. The taper rebuilds the bath, faces and volume
+source and cannot uniquely isolate clipping.
+
+**Line angular closure.** The exact line inherits the continuum photon
+zenith law. Its initial column mean downward cosine is 0.24585, whereas
+rest-annihilation pairs have zero net first angular moment. With mu positive
+downward, the external first moment required to preserve the target is
+`Q1 = Phi_bottom <mu^2>_bottom - Phi_top <mu^2>_top + integral dz_cm chi Sigma_511_cm^-1 Phi_511 <mu>`.
+The production cross section gives Q1 = 3.4621 cm^-2 s^-1; the projected
+volume source supplies zero line photons. Including the initial number
+growth gives d<mu>/dt = -0.21011 per us. Doubling deterministic angular
+quadrature from 4096 to 8192 quantiles changes that slope by less than
+1e-8 per us. The check also covers a uniform isotropic line, uniform
+anisotropy damped at c Sigma, and transparent-column streaming. Thus exact
+energy treatment does not make the prescribed line angular law stationary.
+This uses the engine's scope without Rayleigh scattering and retains the
+chosen local line strength; it does not establish an atmospheric line model.
+`line_v7_audit.py:line_angular_balance` and `line_angular_balance.json`
+preserve the calculation alongside the tables below.
+
+**Checks and reproduction.** The full local production WarpX RZ target
+builds with eight jobs; all 28 native smokes pass, including the added
+exact-line energy in the analytic scattering checks. The source, restart,
+C&D and transport Python suites pass 60 checks. Source-table V7 starts
+fresh; its stored continuum and line regenerate continuations without a
+probe or Fortran query. V6 tables have no migration path. The source and
+probe reuse their existing owners; no dependency or compatibility layer
+was added. The final sampler review also checks a vanishing density slope
+and a quantile exactly on a zero-density plateau; the shared inverse avoids
+cancellation and division by zero. The 22 source checks pass after that fix.
+The one-investigation script `line_v7_audit.py`, twelve tables,
+native rate arrays and numerical summaries are under
+`C:\Users\david\rrea_session_recovery\parma_handoff\field_off_audit\line_v7`;
+the script itself is in its parent directory. Earlier review archives are
+unchanged. The completed production controls are recorded above.
+
+## 2026-11-23: Where the field-off PARMA photon excess comes from
+
+Both full-energy realizations developed a large late photon excess in the
+lowest quarter. Removing parents above 10 MeV and recomputing their
+replacement source suppressed the excess in both realizations. Photon
+counts at 20 us divided by the sampled initial bath, inside 4 km, are
+shown as source ID 0 / ID 1.
+
+| Altitude (km) | 0.100–0.172 MeV, full | 10 MeV cap | 1–3 MeV, full | 10 MeV cap |
+|---|---:|---:|---:|---:|
+| 6–8.5 | 1.609 / 1.623 | 0.985 / 0.959 | 1.450 / 1.629 | 0.985 / 1.014 |
+| 8.5–11 | 1.323 / 1.415 | 1.038 / 0.956 | 1.229 / 1.424 | 1.063 / 0.989 |
+| 11–13.5 | 1.108 / 1.225 | 1.007 / 0.939 | 1.106 / 1.101 | 0.981 / 0.973 |
+| 13.5–16 | 1.095 / 1.015 | 0.994 / 1.034 | 0.921 / 0.927 | 1.008 / 0.987 |
+
+Bottom-quarter counting errors on the 1–3 MeV ratios are 0.10 and 0.12
+for the full runs, and 0.07 and 0.08 for the caps. Shower fluctuations
+also affect timing. At 10 us the full-run ratios there were 1.26 and 0.97.
+At field altitude (11–13.5 km, r < 7 km), the first-to-last frames give
+full-run increases above 1 MeV of 10.9–13.6% for photons, 17.1–25.7%
+for electrons and 14.5–31.0% for positrons. The capped photon ratios
+are 0.969 and 0.976. Capped charged ratios range from 0.853 to 1.041.
+These ranges describe the two realizations. They do not determine a
+percent-level calibration or an equilibrium.
+
+**Geometry and streaming.**
+The field-off control of 2026-11-11 has an interior excess even inside
+`r < 4 km`, where the unfed wall is more than 20 light-microseconds away.
+At 20 us the photon counts above 1 MeV, divided by their first frame,
+are 1.51, 1.43, 1.14 and 1.02 from the bottom quarter to the top. At
+5 us the bottom ratios are 1.15 and 1.06 in the two macro-weight runs.
+Both runs have inward directions for every scheduled face entry. The
+20 us schedule supplies 8.574 photons cm^-2 s^-1 through the top and
+0.309 through the bottom. At 1–3 MeV the top admits 1.099 against a
+requested 1.103 cm^-2 s^-1, with mean downward cosine 0.681 in both.
+Integrating the streaming term gives the bottom minus top net downward
+current to within 1e-10 cm^-2 s^-1 at every threshold for all species.
+Refining the zenith grid from 33 energies × 129 cosines to 65 × 257
+changes photon streaming by at most 0.009 cm^-2 s^-1 at 0.1, 0.172,
+1 and 10 MeV. The largest archived field was below 9.3e-11 kV/m.
+
+**Which energies need external particles?** A fresh PARMA and native yield
+query at d9a5e6d (28.7° N, 80.8° W, 506–114 g/cm² from 6 to 16 km)
+reproduces the archived V5 balance in all 22 species/energy bands
+at the reported precision. On its nearest nodes the photon removal
+terms are 5.538 and 1.500 cm^-2 s^-1 for the two bands around the line.
+Differencing the signed cumulative source at fixed band edges gives the following volume
+rates in photons cm^-2 s^-1. Positive rates supply photons. The faces
+are accounted for separately.
+
+| MeV | requested, 256 nodes | injected, 256 nodes | requested, 1024 nodes with exact line |
+|---|---:|---:|---:|
+| 0.100–0.172 | +4.43 | 0 | +4.51 |
+| 0.172–0.486 | −5.41 | 0 | −5.44 |
+| 0.486–0.531 | −1.45 | 0.075 | −1.63 |
+| 0.531–1 | +2.87 | 2.90 | +3.04 |
+| 1–3 | +1.18 | 0.24 | +1.19 |
+| 3–10 | −0.009 | 0 | −0.007 |
+| 10–10,000 | −1.00 | 0.004 | −1.00 |
+
+With the exact line, both the 0.172–0.486 and the 10–10,000 MeV bands
+require removal at all 29 heights on all three grids. A source that only
+adds particles cannot hold this target with the specified collision
+operator and zenith laws. The Geant4-informed photon transport excludes
+coherent Rayleigh scattering throughout these controls.
+
+**Line and energy resolution.** Only the spectral grid was changed.
+At 256, 512 and 1024 nodes the triangle peaks at 508.02, 506.41 and
+511.33 keV. The balance counts stopped-positron births at their exact
+energy and integrates the triangle's losses across the threshold. The
+cumulative column rate at its peak flips from −4.99 and −4.87 to +10.74.
+The positive envelope turns the last spike into real injection. The
+0.486–0.531 MeV band receives 0.075, 0.174 and 7.516 cm^-2 s^-1.
+Giving the same integrated line its monoenergetic loss, event yields
+and current at 510.999 keV gives 0.075, 0.174 and 0.272. Monoenergetic
+line photons produce 3.88 recoil electrons cm^-2 s^-1 at 0.2–0.3 MeV
+and 2.59 at 0.3–0.341 MeV. The effect on the electron source survives
+the exact line. In the adjacent original grid bands (0.197–0.296 and
+0.296–0.508 MeV), it requests 1.13 and 0.36 and injects 0.05 and 1.93.
+Omitting just the line's electron births in the audit reduces each
+injected-minus-requested difference to 0.02 cm^-2 s^-1 or less.
+At the column density extremes, continuous slowing
+from 100 to 1 keV takes at most 0.24–0.82 m of path and 1.9–6.6 ns
+in zero field. The source's immediate at-rest treatment has little
+distance over which to shift the line. Both the probe balance and the
+transport multiply reference-density rates by the local density ratio.
+Interpolating that ratio on the 29 source heights differs from the run
+profile by at most 0.027% on a 1 m altitude grid.
+
+Grouping four fine intervals and varying only the within-group continuum
+flux weights isolates the error from multiplying a mean yield by the
+total flux. At the 100 keV photon threshold it changes the column balance
+by −0.096 cm^-2 s^-1 against an external term of +0.665. For electron
+events crossing 5.75 MeV by less than one coarse interval, using either
+edge of each fine cell for the incident energy gives 0.74–0.87 cm^-2 s^-1.
+The flux-weighting bias for those crossings alone is −0.0084 against an
+external term of −0.014. This exceeds the previous docstring's estimate
+of a tenth of the external rate. The text was corrected. Above 10 MeV the
+photon imbalance varies by less than 0.01 cm^-2 s^-1 across the three grids.
+
+**Cascade response at 20 us.** Propagate each signed source error through
+the native three-species yields and realised charged drag at fixed altitude.
+In the bottom quarter inside 4 km the stream under-supplies both bands
+below. The four contributions and their sum are percentage points of the
+initial photon bath in each band. The last column is the archived control.
+
+| MeV | sampled / wanted volume births per us | photons >10 MeV | photons 0.172–0.531 MeV | charged | other photons | sum | observed |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0.100–0.172 | 0 / 311,000 | +28.6 | +10.8 | +0.6 | −7.8 | +32.2 | +65 ± 7 |
+| 1–3 | 53,000 / 97,000 | +27.1 | 0.0 | +0.7 | −4.7 | +23.1 | +38 ± 10 |
+
+Counting errors use the squared macro weights and omit shower correlations.
+The initially empty 50–100 keV band holds 12.3, 26.8, 35.9 and 42.2
+million photons from the bottom to the top quarter inside 4 km. At 6
+and 16 km the mean time to the first interaction is 0.49 and 1.65 us
+at 0.30 MeV, against 3.09 and 10.46 us at 102 MeV.
+
+Going to 512 nodes moves the two calculated totals by less than one
+point. Halving the 0.1 us integration step moves the 256-node photon-band
+responses by less than 0.06 points. Vertical transport matters. The
+fixed-altitude estimate gives +9% in the top 1–3 MeV band, where the
+control gives −1 ± 3%. Its mean downward cosine rises from 0.41 to
+0.50 at the top and from 0.55 to 0.69 at the bottom.
+The 0.172–0.531 MeV photon error carries 2.77 MeV cm^-2 s^-1
+on the production grid. Above 10 MeV it carries 208 MeV cm^-2 s^-1
+on all three grids, or 23.6% of the predicted
+three-species input including the faces (0.881 GeV cm^-2 s^-1, against
+0.875 from the actual 20 us schedule). The earlier
+27% used one representative energy per decade. Neither power fraction
+measures how many descendants occupy a particular altitude or band.
+
+**Production control, November 22–23.** Fresh E0 = 0 captures use the 10 km radius,
+2.5 ns step and 20 us duration of the archived control. The four captures
+are `~/rrea_runs/parma_fieldoff_20261122/{full,cap10}_r{0,1}`. The pairs
+use source IDs 0 and 1 and transport seeds 7100001 and 7100002. The 10 MeV cap
+retains the full run's spectral nodes below it and its zenith grid.
+Tapering the target flux to zero over the last interval (9.56–10 MeV)
+closes the incoming charged slowing current at the cap. Dropping the
+tail at a nonzero endpoint would leave 5.66 electrons and 3.02 positrons
+cm^-2 s^-1 of that current unspecified. The taper changes the inferred
+1–3 MeV photon source by 0.7% relative to the abrupt cutoff.
+
+Recomputing the bath, both faces and the volume source raises the requested
+1–3 MeV photon volume supply from 1.18 to 9.53 cm^-2 s^-1. The fixed-altitude
+calculation predicts less than 0.1 percentage point of 1–3 MeV drift in
+each quarter with the cap. The full/capped comparison tests the consequence
+of including hard parents and rebalancing the source. The signed-response
+calculation isolates the clipping contribution. The two groups retain the
+full-run macro weights (7,255 for charged particles and 5,657 for photons).
+The production engine transports all descendants in both cases.
+
+**Candidate remedy, pending the source-tail check below.** Retain the full parent
+spectrum and use a measured field-off equilibrium as the field-on initial
+condition. Supply the inward current at the cylindrical wall during
+spin-up and subsequent field-on evolution, and measure the background's
+altitude- and energy-resolved offset from PARMA. For a normalized zenith
+law and uniform azimuth, the inward radial current weights the scalar
+flux by the mean of sqrt(1 − mu²)/pi. On the 10 km cylinder this adds
+6.39 photons, 0.31 electrons and 0.15 positrons cm^-2 s^-1 per unit
+footprint. The photon rate is 53% of today's combined face and volume
+photon stream. One 33.4 us light crossing costs about 4.8 local hours at
+the measured full-run speed, before the extra particles. Determine the
+spin-up time from successive stable spectra and vertical currents in the
+field region across independent realizations. This
+would establish an engine-consistent reference. Its accuracy against the
+natural atmosphere and the equilibrium seed rate remain unmeasured.
+
+**Independent website reviews.** ChatGPT Pro and Claude Fable 5.2 High
+received the same review ZIP. Both reproduced the 256-node balance,
+control ratios and local response. Pro favors spin-up as an operational
+reference. Fable favors testing the GeV tail first. Their reviews used
+the supplied aggregates and source, with no new production transport runs.
+[Pro review](https://chatgpt.com/c/6b03fbe1-2af0-83ed-aaba-0717c42fb0a1)
+[Fable review](https://claude.ai/chat/3a6285b6-f9c1-4cab-86a2-cc2e649573f3)
+
+Fable's supplied table-arithmetic scan reproduces locally. Tapering the
+inputs at 1 GeV and rebuilding the source reduces the total three-species
+projection-error power from 217.2 to 18.7 MeV cm^-2 s^-1, while input
+power falls from 881 to 662. Its local column prediction at 20 us for
+1–3 MeV photons falls from +14.4% to +1.5%. A direct query of the vendored
+Fortran evaluator gives e+/e- = 1.44, 2.30 and 3.78 at 11 km and 1, 3
+and 9 GeV, rising to 6.82 at 16 km and 9 GeV. These ratios therefore
+precede schedule sampling. Fable's suggested physical bound of about 1.3
+was recalled from memory and remains unverified.
+
+The column comparison strengthens the residual explanation. Locally
+recomputed predictions versus the two observed changes inside 4 km are
++21.8% versus +18.5/+20.5% at 0.100–0.172 MeV, and +14.4% versus
++8.5/+12.7% at 1–3 MeV. It still leaves the altitude redistribution and
+open end-face fluxes unresolved. Likewise, agreement of initial
+deposition with the table-derived balance is a consistency check. An
+absolute energy budget needs actual escape and changing stored energy.
+The source's angular integral alone does not fix its directional balance.
+
+The next discriminating production control is the same 1 GeV taper,
+with independent realizations and a recomputed source. It would test
+tail sensitivity before choosing spin-up. It retains the cap's source
+confound, so a unique attribution to clipping would still need the
+full spatial response to its signed residual at a fixed target.
+The line strength also uses a local uncollided closure. Its comparison
+with PARMA's line does not alone establish an atmospheric upper bound.
+
+## 2026-11-23: Video strips back on one time axis
+
+The cloud-scattered optical strip had its own observer-arrival axis (0 to
+4.5 ms, from 2026-11-11), so its cursor and features did not line up with the
+gamma and current strips. The user rejected that: all bottom strips share the
+source-time span of the frames. The optical series drops the direct light
+delay (25 us for an E125 source under a 20 km observer), as the radio figure
+does, and its tail past the last frame is cut. With four strips, constrained
+layout had also shrunk the map panels by 2 to 4%; the maps now sit in their own
+subfigure, sized as without strips.
+
+## 2026-11-20: Step cost on OLIVIA, population control and feedback tallies, PARMA photon spectrum
+
+Asked for: whatever needs no more than a few hundred CPU hours on OLIVIA.
+Used 12.6 billing hours (build 0.7, profile 11.9); the rest ran on the
+workstation at nice 19. Analysis scripts were scratch and are not committed.
+
+**Build.** a76f468: clean local production build (276 s at 12 jobs, ctest
+28/28, 315 overlay warnings), then the OLIVIA build with its 28 smokes.
+
+**Step cost on OLIVIA.** The 11 us checkpoint of `radio_noise_e125/long_s4`
+(355d76a, 4 ranks) continued on a76f468 in the production layout, 8 ranks x
+4 threads, 64-cell boxes, for 600 steps (restart epoch broken: rank count and
+engine). 2.198 s per step over steps 6-600 (sd 0.10), rising from 2.16 to
+2.23 s with the population (500k electron, 3.85M photon, 51k positron macros at
+12.5 us): 7.8 billing hours per us. Peak memory 11.1 GiB; CPU use 32% of the
+32 cores. Profile: transport 55%; the particle handshake 17% on the rank
+that waits longest (0.5 to 226 s across ranks); MaxwellAdvance 2.6%,
+CurrentAllreduce 2.2%, CommitMaxwellTotalField 0.6%. `FluidAndMaxwell` keeps
+5.4% unattributed, which holds replicated whole-mesh passes (B restagger,
+three field energies, current conversion and averages) with fluid set-up, so
+the replicated Maxwell share is 5.2 to 10.6%. Photons still grow after
+12.5 us, so the share falls through a pulse.
+- Replicated Maxwell (act at 10% of the mature step, 2026-11-11): not acted
+  on.
+- CPU use fits eight polling ranks plus transport threads at the 1.6 times
+  thread gain measured in August (the side-effect logs replay in order); the
+  launch gives each rank its four cores. The transport region holds the
+  collectives of the secondary commit and population control, so its equal
+  time on every rank does not show balance: the cause of the handshake wait
+  is not separated. 7.8 hours per us is what this layout delivered, not a
+  floor.
+- A 100 us pulse costs at least 780 billing hours at this rate, more as
+  photons grow; the direct radio-noise check (two realizations through a
+  pulse) at least 1,600. Not run.
+
+**Population control and the feedback tallies** (open since 2026-11-14).
+Six thinned twins of the six unthinned continuations of 2026-11-15: the same
+8 us checkpoint of the E125 trunk, 355d76a binary, 4 ranks x 2 threads and
+transport seeds 7100021-26, with production control (electron target 400k,
+positrons split) against target 4M and no split. 400 steps (1 us) each.
+Electrons are thinned about 12 times per twin from the eleventh step,
+positrons split from the first; photons are thinned in neither (2.6-3.0M
+macros at 9 us, band 8M). The
+split positrons change annihilation photons within two steps, so the pairing
+removes only about half of the natural variance. Paired relative difference,
+mean and standard error over six pairs, and the spread of the thinned
+realizations over the unthinned:
+
+| over 8-9 us | thinned / unthinned - 1 | spread ratio |
+|---|---|---|
+| photon-seeded electron weight | -0.05% +/- 0.11% | 1.01 |
+| pair production weight | -0.2% +/- 1.9% | 0.63 |
+| positron creation weight | -0.4% +/- 1.7% | 0.69 |
+| positrons at 9 us | +1.2% +/- 2.4% | 0.42 |
+| electrons >= 1 MeV at 9 us | -0.01% +/- 0.06% | 1.05 |
+| M at 9 us | -0.01% +/- 0.02% | 1.41 |
+
+- None of the 23 tallies compared moved by more than 1.2 standard errors.
+  95% bounds on a bias: 0.3% for photon-seeded electrons, 0.15% for
+  electrons above 1 MeV, 0.05% for M, 5% for pairs, 6% for positrons.
+- With six runs a side a ratio of spreads is uncertain by a factor of 2.7 at
+  95%, so the spread column is an indication only. Established: splitting
+  keeps 4.4 times the positron sample size (N_eff 2,952 against 666 at 9 us).
+- The twins create 38% fewer photon macros at the same photon weight, so
+  pair events fall 4% in count.
+- After four pairs pair production read -2.3% (t = -2.8, 3 dof); the last two
+  took it to -0.2%. Four runs do not decide a 2% question here.
+- Not covered: photon thinning (inactive at production settings; whether a
+  pulse reaches 8M photon macros is unknown), times beyond 1 us, escaping
+  spectra.
+
+**PARMA photon spectrum.** The 20 us field-off control of 2026-11-11: photons
+of its checkpoints against the t = 0 bath of its seed schedule, weighted
+number inside r < 5 km per band and quarter of the column, at 20 us:
+
+| z (km) | 0.1-0.3 MeV | 0.3-1 | 1-3 | 3-10 | 10-30 | 30-100 | 100-1000 |
+|---|---|---|---|---|---|---|---|
+| 0-2.5 | 1.7-2.0 | 1.80 | 1.60 | 1.74 | 1.57 | 2.08 | 2.65 |
+| 2.5-5 | 1.4-1.5 | 1.36 | 1.22 | 1.34 | 1.28 | 1.39 | 1.52 |
+| 5-7.5 | 1.1-1.2 | 1.14 | 1.07 | 1.15 | 1.13 | 1.29 | 1.23 |
+| 7.5-10 | 1.0-1.1 | 1.08 | 0.96 | 1.02 | 0.95 | 1.02 | 1.09 |
+
+Counting errors 2-10% up to 100 MeV, 7-25% above; they understate the
+scatter of showers, and there is one seed. The same reader gives 1.157 for
+all photons above 1 MeV inside r < 5 km, the 1.16 of 2026-11-11. At 10 us
+the lowest quarter is already at 1.1-2.0. The excess is in every band, not
+only above 10 MeV where the source cannot remove photons; in the lower half
+it is larger above 30 MeV. A high-energy surplus cascading down the
+column would look like this; one run cannot tell it from an imbalance at
+lower energy. The remedy stays a decision.
+
+## 2026-11-19: External bloat audit
+
+A read-only audit listed code, memory and document bloat in five areas. Each
+claim was checked at 1f47c27. Its largest item was real and was listed as not
+done on 2026-11-10: the GPU kinetic backend went that day, its support layer
+stayed. Several savings were overstated: the 351 device annotations are tokens,
+not lines (700 to 1,000 lines expected from that item, 320 found); deleting
+tracked papers does not shrink the Git history; moving guide sections here
+relocates text.
+
+Done, 433 code lines fewer:
+
+- **Tables without the copy** (fbb012b). `BuildKineticStorage` copied every
+  loaded table into a second store. The views now span the loaded arrays. The
+  audit put the saving at 55 to 60 MB per rank; the table probe measures
+  24.5 MB of live memory (276.4 to 251.9 MB, allocator set to return freed
+  pages). The resident size right after loading does not move (302.5 MB):
+  glibc keeps the heap freed by the JSON parse.
+- **Kinetic kernels on the standard library** (2bb747a, 320 lines).
+  `RreaKineticSupport.H` held a hand-written vector, a heapsort, bounds and
+  min/max, and 31 host-only files carried 351 `RREA_HOST_DEVICE`. Now
+  `std::vector` and `<algorithm>`; the header keeps the failure exit, the span,
+  the mixer and the particle key (236 to 62 lines). Three structs templated on
+  a container with one instantiation, the copy-in/copy-out overloads of the CIC
+  plan, two functor structs, `RreaPopulationParticles.H` and three ledger
+  parameters that nothing read went with it. The ten files with device kernels
+  keep their annotations.
+- **Write-only diagnostics and RZ guards** (dca734a, 100 lines).
+  `max_normalized_reaction_charge_residual` copied a residual the fluid gates
+  itself; `max_drift_speed_m_per_s`, `cfl_dt_s` and `substeps` cost a device
+  reduction on every material substep and were read by one smoke. Thirteen
+  `WARPX_DIM_RZ` blocks in eight overlay files aborted at run time; one
+  `#error` in `RreaWarpXCoupling.H` stops a non-RZ build at compile time.
+- **One ring list for the Huygens surface** (ee9348e, 18 lines). Both radio
+  observers enumerated the surface rings and trapezoid weights; they share
+  `_surface_rings`. The reduction outputs of `long_s4` for the nadir observer
+  and for one at 30 km are byte-identical before and after.
+- Two guide pointers said job IDs are in this file; they are not kept.
+
+At the next checkpoint format change, not now:
+`m_positron_annihilation_weight`, `m_positron_annihilation_local_deposit_eV`
+and `m_ledger.max_transport_subcycles` are written and checkpointed and read
+by nothing in production. Three scalars do not justify ending the local E125
+and C&D checkpoints. The audit's 78 unread reduced columns were not checked
+and belong to the same batch.
+
+Left, real but not worth the change: the photon `rrea_prev_ux/uy/uz`
+attributes (unused, 24 bytes per photon, under 1% of a job; removing them
+splits one three-species path in four places and changes the particle
+checkpoint layout); `m_netchord_grid.rho` (23 MB per rank, read by a smoke);
+five setup path strings; the smoke-only witnesses.
+
+Rejected: the continuity fixture in the production library (the test runs the
+production executable); fusing the diagnostics sweeps (one estimator per
+function); a bidirectional checkpoint visitor (restore carries checks capture
+has not); the two buffers of `AppendMaterialSource` (closure check and ordered
+replay are two owners); the two `load_reduced` (different columns and checks);
+moving the SI constants (saves no line); removing `docs/papers` and the GIF
+(no history saving; the 18.6 MB PDF is the Dutton 1975 source of the closure
+anchors); the table metadata files; moving guide sections here; halving this
+file. Not examined: driver provenance files, the C&D CPU planner, the Markdown
+overlaps, the explainer.
+
+Checks, for each engine commit: production build with unchanged warnings,
+ctest 28/28, and three E125 launches compared cell by cell with the binary of
+3c4537a in the 116 reduced columns: 25 steps from `chk004400` of `long_s4`
+(a thinning round removes 37,498 electron macros and splits 5,131), a fresh
+launch to step 150 through a restart at 100, the same at a 40,000 electron
+target. Every cell is equal outside the continuity statistics below. Step
+time on the mature checkpoint, old and new kinetic binary alternated three
+times: new/old 0.996 (0.991 to 1.001). pytest 117. On the final binary 120
+steps from `chk004400` (five thinning rounds, 180,743 macros removed, 19,016
+splits) equal the 120 steps of the 3c4537a engine cell by cell.
+
+The local hybrid CUDA build (nvcc 12.6, MPI off, host calls from device code
+are errors) passes its 24 native tests at 3c4537a and after. At dca734a nvcc
+printed a warning the old tree had not, "long double is treated as double in
+device code", five times in each of the five units that use the photoelectron
+angle sampler. nvcc compiles lambdas for the device as well, the primitive of
+the Sauter-Gavrila density was a lambda in extended precision, and the removed
+layer had switched that type to double for the device pass. The primitive is
+now the function `RreaSauterGavrilaPrimitive` (5 lines more): the warning is
+gone, the host arithmetic is the same, and 25 mature steps with 7,166
+photoelectric events equal the reference.
+
+**The continuity statistics follow thread timing, not the binary.** With
+two threads per rank `em_charge_continuity_signed_accum_e` differs at every
+step between two runs of the same executable: by 3e-9 to 4e-7 of its value on
+the mature checkpoint (-1.7e-3 e), by up to 18% on a fresh launch, where the
+sum is 1e-8 e. In two
+of five fresh launches (the binaries of the first two commits, not the
+reference run twice nor the last binary) `em_charge_continuity_max_abs_e_per_cell`
+took a second value at one step of 150 (1.6e-4). The other columns are
+identical. With one thread per rank the first and last binaries agree in all
+116 columns over 110 steps through a restart, that step included. WarpX adds
+the per-thread charge buffers in the order the threads arrive (`lockAdd` in
+`WarpXParticleContainer::DepositCharge`), and only the continuity and Gauss
+diagnostics read that density; the Maxwell source is the segment-deposited
+current. A refactor check therefore compares the other columns, or runs one
+thread per rank. The size is rounding of the particle density: the largest
+cell residual is 1e-8 e.
+
+The OLIVIA build is still 355d76a; the next campaign needs a clean local
+build and a new OLIVIA build.
+
+## 2026-11-19: Second external review of d295dba
+
+A second model reviewed d295dba plus a working-tree diff that is not in this
+tree. Each claim was checked at 70a6926. Fixed:
+
+- **Pair recombination lost its reaction term to rounding.** The survivor was
+  written (L-S) r/(1-r), r = (S/L) exp(-x), x = alpha (L-S) dt; below
+  x ~ 1e-13 the reaction sits in the last bits of r. It is now
+  k S L/(1 + k S), k = alpha dt (1 - exp(-x))/x through `expm1`, the same
+  solution. On the E125 checkpoints at 10 and 11 us (`radio_noise_e125/long_s4`,
+  355d76a, 2.88 M cells) the summed ion-ion loss was 1.3% and 1.1% high at a
+  0.625 ns call and 1.9 times too large at 0.02 ns, with all but 0.05% of
+  the cells off by more than 0.1%. The reaction removes 2e-15 of the ion
+  content per call there, so the error was a few ulp of density and no
+  stored number moves. Cells neutral to better
+  than 1e-7 hold 1.5e-6 of the ion content. A mature pulse was not checked:
+  the local checkpoints end at 11 us.
+- **Stop on the leading half-kick.** A particle taken under the cutoff by the
+  leading half-kick stopped where the chord began with its energy after the
+  kick, so up to |W|/2 (5 keV by the impulse floor) went neither to the field,
+  no chord being flown, nor to ion pairs. Its energy before the kick now
+  thermalizes. The stop is right: at the top of the domain (16 km, density
+  ratio 0.191) the drag at 10 keV is 0.45 MeV/m against 0.13 MeV/m for
+  130 kV/m.
+- **Newborn guard.** The commit skipped `AdvanceNewborn` at a birth fraction
+  of exactly 1. A charged secondary gets there by rounding only (about 1e-16
+  per birth), and would then have been counted as an injected electron one
+  step late. The guard is gone; annihilation photons of an end-of-step stop
+  now take a zero-length history, one subcycle count each.
+- **Scripts.** `--optical-distance-km` rescaled the free-space curves of the
+  irradiance panel and not the CloudScat ones on the same axis; nothing used
+  it and it is removed (figure of `long_s4` identical pixel for pixel). The
+  submitter passes `CPUS_PER_TASK` as the transport thread count, so the
+  layout lost a key. The guide names the photon container for seeds.
+
+Left as it is:
+
+- The substep count is set once per step from the starting energy and kept
+  after a hard loss. Only the bremsstrahlung tip removes more than half of K,
+  and resizing would re-index every random stream.
+- One seed-energy bound for the three species (PARMA seeds span 100 keV to
+  10 GeV; a seed under a cutoff thermalizes in place); the elastic table's
+  interpolation label; no echo of the density profile in the PARMA table (a
+  path echo would refuse a moved run).
+- The review's video-strip finding belongs to the diff: the strips have had
+  separate axes since e9df968.
+
+Local production build, ctest 28/28, pytest 117. Both new smoke pins fail on
+the old code, the stop pin for each charged species separately. A copy of
+`long_s4` restarted from `chk004400` on the new binary ran 120 production
+steps without abort: charge continuity 3e-16, energy residual 1e-11 J against
+0.028 J of Joule work, Gauss residual 4.5e-5, all at the level of the 120
+steps before. The OLIVIA build is still 355d76a.
+
+## 2026-11-17: External review of d295dba
+
+Six script defects fixed, no engine change. Sizes of what was left as it is:
+
+- A seed born inside a step flies the whole step: up to dt early, once per
+  seed, +0.04% on a fixed-time amplitude at e-fold 3.3 us. Stated at
+  `RreaSeedEventWindowClass`; the exact route is the transient FIFO.
+- Charged seeds are created in place: 4.7 nC in 1 ms over the 5.7 km disc
+  against 0.91 C for 1 kV/m (5e-9). No screening or radio term.
+- Optical totals start at the first diagnostic row (0.125 us): 0.6% of a flat
+  20 us source, nothing for a discharge.
 
 ## 2026-11-16: Thinned C&D bridge on the current code
 
@@ -76,7 +792,7 @@ OLIVIA cores, about 15 h on the workstation at this layout.
 
 Asked for: the item left open twice on 2026-11-14, "the radio-current noise
 of resampling is unmeasured". No engine or script change; the analysis was
-scratch and is not committed. Work on branch `worktree-radio-noise-check`.
+scratch and is not committed. Done on a side branch, since removed.
 
 **Setup.** E125, production defaults read back from `command.json` (PARMA
 source, electron target 400k, photon target 6.4M, interval 10, dt 2.5 ns),
@@ -312,17 +1028,12 @@ User decisions: photons are thinned; positrons are controlled like electrons,
 split included. The driver first gave the three species one target; after the
 pair below the photon target became 16 times the electron target.
 
-**Design.** Photons reuse the null-space kernel unchanged. A photon deposits
-nothing on the grid, so its group is a stratum: a block of 128x128 cells
-(640 m), the sign of uz and the binade of E. The two kernel fractions are E
-inside its binade (linear in E) and |uz|/E, so every thinning event keeps a
-stratum's photon number, energy, sum of w mu_z and sum of w E mu_z, and E[w]
-of every photon. The photon energy ledger needs no new term: created energy is
-tallied from the birth payloads, and thinning acts on live photons and
-transported newborns together. A stratum is ordered by the Morton index of the
-cell. Per-cell groups would leave nothing removable. Photons are never split.
-A species that cannot be above its band is no longer gathered. Rank-state
-version 11: older checkpoints cannot be continued.
+**Design.** Photons reuse the null-space kernel unchanged, on strata in place
+of cell supports (definition and conserved moments: guide, fail-closed
+section). The two kernel fractions are E inside its binade (linear in E) and
+|uz|/E. Per-cell groups would leave nothing removable. Photons are never
+split. A species that cannot be above its band is no longer gathered.
+Rank-state version 11: older checkpoints cannot be continued.
 
 **Checks.** Smoke: stratum moments through the production planner to 1e-12,
 strata separation, Morton order, RNG channel, a two-weight tie. Engine fixture,
@@ -1059,18 +1770,13 @@ restart. An empty species now renders as an empty panel.
 
 ## 2026-09-28: Storage cleanup under PRDR
 
-User-authorized deletions in `warpx_rrea_smoke` (118 paths, about 190 GiB): 98
-`runs/profiled_video_schema6_*` archive copies from August to 3 September
-(superseded development engines), the August scratch development runs
-(`scratch_maxwell_e125_200us*`, `scratch_mgs*_probe`, `scratch_e125_*`,
-`scratch_cd_e90_r0`, `e125_v4_handoff_test`) and the pre-PARMA
-`scratch_e130_200us`; the second copy of the E130 PARMA run
-(`profiled_video_schema6_2129357` and its `_latest` link; the working copy
-`scratch_parma_e130_200us` stays); and the raw benchmark captures
-`runs/cpu_gpu_20260921`, `gpu_route_candidate`, `cpu_optimization_20260921`
-and `cpu_reference_20260919` (their timings live in the guide and this file).
-Kept: the E120 PARMA and pulse runs, the E130 PARMA run, both C&D ensembles,
-the referenced GPU benchmark runs, builds, sources, the products venv and logs.
+User-authorized deletions in `warpx_rrea_smoke` (118 paths, about 190 GiB):
+the archive copies and scratch runs of the August and early-September
+development engines, the pre-PARMA E130 run, the second copy of the E130
+PARMA run (`scratch_parma_e130_200us` stays) and the raw benchmark captures
+(their timings live in the guide and this file). Kept: the E120 PARMA and
+pulse runs, the E130 PARMA run, both C&D ensembles, the referenced GPU
+benchmark runs, builds, sources, the products venv and logs.
 
 ## 2026-09-26: Radio review against the E120 capture (main 8850c69)
 
@@ -1150,80 +1856,24 @@ thin air's threshold (1.03-1.34x at 16.5-18 km, thousands of pockets), so only
 the bottom moved (9 -> 6 km). Not yet done: a CUDA build and an OLIVIA C&D
 engineering cohort at 90/105/119 kV/m to confirm the merge leaves M unchanged.
 
-## 2026-09-21 -- E120 final products at 200 us
+## 2026-09-20..21 -- E120 to 200 us on one GH200; final products
 
-Final video and multiband radio figure: `results/e120_gh200_final_200us_20260921/`;
-remote `runs/scratch_e120_gh200/products/final_200us`. Video: 1681 frames through
-199.92 us (the last scheduled frame), 70.042 s, 5868x2880, 24 fps; full decode
-and middle/final-frame visual checks passed. All three observer traces have
-finite physical fields and increasing times; optical normalization, arrival
-and scaling checks passed. Radio figure visually checked; short-record VLF
-and cloud-delay qualifications remain on the figure.
-Products cost 2.085 GPU h: radio 2297775 (stopped after the figure to avoid a
-duplicate render), video 2297868, caption correction 2298019.
-The rerun guide records the standard commands without another wrapper;
-ARM CloudScat selection is automatic and sub-unity ratios no longer print as
-zero. Validation: 53 focused Python checks and Ruff E9/F passed.
-
-## 2026-09-20 -- Documentation and test audit
-
-Reviewed the 18 tracked Markdown/TeX files and 248 Python docstrings, with
-implementation/reference checks and native-test review. Corrected CUDA status,
-arena ownership, Gauss/injection and boundary caveats, Huygens versus fallback
-products, and the index's 7300-kV avalanche-integral denominator. Removed
-unreferenced phase instrumentation and duplicate GPU campaign narrative.
-Replaced self-derived geometry/closure assertions and local-capture-dependent
-optical checks; added band-volume, codec-layout/corruption, source-coupling
-units and missing-smoke-output coverage. Missing tracked tables now fail tests.
-Validation: 138 WSL Python tests, 28 existing native smokes, Ruff E9/F,
-and both TeX builds; edited pages visually checked. Numerical runtime unchanged.
-
-## 2026-09-20 -- Storage cleanup and E120 continuation
-
-User-authorized deletions under PRDR: old `warpx_rrea_smoke/gpu_cuda` and
-`opt` builds, `dsarria/backups_20260714`, the two-stage CORSIKA
-`output/SUPERSEDED_pre_gulf_14km_20260915` archive, and RREA runs
-`branches_b950577_chk016160` and `scratch_maxwell_e125_200us_03bb285`.
-Old CPU replays may require rebuilding. Pinhole cleanup removed 16.14 GiB of
-superseded results and old event files covered by retained response databases;
-newer campaigns and shared libraries remain. Cache cleanup saved 8.80 GiB.
-
-Job 2295447 completed E120 from chk043080 (107.7 us) to step 80000 / 200 us,
-one GH200 + 48 host transport threads, retained R6 configuration and unchanged
-epoch/capture schedule. Full local production build and 28 native checks passed.
-Complete chk080000 and native exit 0 confirmed September 21. Final continuity
-residual 1.18e-16, Gauss residual 1.14e-11; recent diagnostics finite.
+E120 continued from chk043080 (107.7 us) to step 80000 / 200 us on one GH200
+with 48 host transport threads (retained R6 configuration, job 2295447,
+20.0 GPU h); final continuity residual 1.18e-16, Gauss residual 1.14e-11.
 Capture: `$PRDR/dsarria/warpx_rrea_smoke/runs/scratch_e120_gh200/capture`.
-Command and launch script: `tmp/olivia_gpu_rounds_20260919/e120_200us_command.json`
-and `e120_to_200us.sh`, mirrored in remote `runs/gpu_rounds_20260919`.
+The final video and multiband radio figure (1681 frames through 199.92 us;
+2.1 GPU h) were removed on 2026-11-17, locally and on OLIVIA; the capture
+remains. ARM product setup is in `docs/OLIVIA_GPU.md`.
 
-Attempt 2295170 failed at 108 us with ENOSPC writing chk043200, costing
-0.2033 GPU h. Diagnostics remained finite (continuity 1.91e-16, Gauss 2.55e-8,
-energy residual 6.15e-11 J). Another GPU node reproduced the work-filesystem
-write failure despite ample reported space; PRDR writes succeeded. Cause
-remains unresolved. The incomplete checkpoint was excluded on transfer.
-The obsolete work copy at `/cluster/work/projects/nn9526k/dsarria/e120_200us_20260920`
-can be removed once its replacement PRDR checkpoints are confirmed.
+A first attempt failed at 108 us with ENOSPC writing a checkpoint on the work
+filesystem; another GPU node reproduced it despite ample reported space, and
+PRDR writes succeeded. Cause unresolved.
 
-Continuation cost: 19.9736 GPU h (71905 s), within the initial 18--20 h estimate.
-Use `sacct -X -j 2295170,2295442,2295443,2295445,2295447 --format=JobID,State,ElapsedRaw,AllocTRES`;
-GPU h = allocated GPUs times ElapsedRaw / 3600. Storage probes cost 0.00083 GPU h.
-No further optimization round started.
-
-## 2026-09-20 -- E120 preview products complete
-
-Job 2293277 continued chk042480 (106.2 us) to clean stop chk042842 (107.105 us),
-one GH200/host48, preserving the 200 us capture schedule and original local run.
-Cost 0.1875 GPU h; native exit 0. Seven new diagnostic rows were finite:
-max continuity 2.06e-16, Gauss 3.00e-8, energy residual 4.63e-11 J.
-
-Standard video/radio products: `results/e120_gh200_preview_20260920/`;
-remote `runs/scratch_e120_gh200/products`. Video: 901 frames through 107.1 us,
-37.542 s, 5868x2880, fully decoded and visually checked. Radio fields were finite
-with increasing time; optical fluence (2.22e-16 relative error), arrival-time
-and scaling checks passed. Short-record VLF/optical-delay qualifications remain.
-ARM product setup is in `docs/OLIVIA_GPU.md`. Preview/setup/products cost
-1.371 GPU h including retries; commands/accounting in `tmp/olivia_gpu_rounds_20260919/`.
+User-authorized deletions under PRDR on 2026-09-20: old `gpu_cuda` and `opt`
+builds, `dsarria/backups_20260714`, the superseded two-stage CORSIKA archive,
+two old RREA runs, and 25 GiB of superseded pinhole results and caches. Old
+CPU replays may require rebuilding.
 
 ## 2026-09-19 -- GH200 optimization rounds (Round 7 complete)
 
@@ -1236,19 +1886,15 @@ eight matched continuation seeds against the local six-rank CPU run: 76
 comparisons, 1% bounds on bulk quantities and 5% on sampled energy bands and
 feedback counts, intervals inside the bounds. These are implementation
 equivalence checks on sampled observables, not validation of the model or of
-rare tails. Evidence (patches, scripts, summaries `rN_*.json`):
-`tmp/olivia_gpu_rounds_20260919/`, mirrored on OLIVIA under
-`warpx_rrea_smoke/runs/gpu_rounds_20260919/`. Total cost about 4.1 GPU hours.
+rare tails. The evidence (patches, scripts, summaries) was removed on
+2026-11-17, its OLIVIA mirror being gone already. Total cost about 4.1 GPU
+hours.
 
-| round | change | s/step before -> after | speedup, 95% CI | verdict |
-|---|---|---|---|---|
-| R1 | host kinetics (12 threads) instead of GPU kinetics; GPU fluid/Maxwell | 10.198 -> 9.172 | 1.112 [1.110, 1.114] | kept |
-| R2 | try the last valid box before scanning (9 lines) | 8.439 -> 2.051 | 4.115 [4.107, 4.123] | kept |
-| R3 | reuse of phase-local count/offset/summary buffers | 3.007 -> 3.041 (GPU kinetics) | 0.989 [0.967, 1.011] | rejected, removed |
-| R4 | 48 host transport threads instead of 12 | 2.049 -> 1.802 | 1.137 [1.111, 1.164] | kept |
-| R5 | `GOMP_SPINCOUNT=0` | 1.830 -> 1.828 | 1.001 [0.988, 1.014] | rejected |
-| R6 | two-entry valid-box cache (8 lines) | 1.868 -> 1.705 | 1.095 [1.063, 1.128] | kept |
-| R7 | two GH200s instead of one | 1.671 -> 1.556 | 1.074 [1.066, 1.083] | one GPU stays the default |
+Times, speedups and intervals per round are in the guide's table of
+optimization and scaling rounds. Kept: R1 (host kinetics), R2 (try the last
+valid box before scanning), R4 (48 host threads), R6 (two-entry valid-box
+cache). Rejected: R3 (reuse of phase-local buffers, measured with GPU
+kinetics; removed) and R5 (`GOMP_SPINCOUNT=0`). R7: one GPU stays the default.
 
 - **R0, profiling.** 65% of user CPU samples (31394 of 48309) were in the
   local-box scan of `AddToRecipientCell`; that is what R2 removed. The 13 KiB
@@ -1294,9 +1940,8 @@ local production build) and a 1/2/3-GPU replay of the E120 checkpoint, two
 repeats each, 20 steps, distinct GPU per rank; the four-GPU job was cancelled
 while pending. The scaling numbers and their interpretation are in the
 architecture guide (section "Execution backend and measured GPU scaling");
-raw timings, commands, telemetry and conservation diagnostics are in
-`tmp/olivia_gpu_scaling_20260919/` and remote
-`warpx_rrea_smoke/runs/gpu_scaling_20260919/`.
+the raw timings, commands, telemetry and conservation diagnostics were removed
+on 2026-11-17, their OLIVIA mirror being gone already.
 
 An earlier non-MPI GH200 run averaged 10.056 s/step against 6.968 on the local
 CPU over steps 42486-42510 (another timing window and executable than the

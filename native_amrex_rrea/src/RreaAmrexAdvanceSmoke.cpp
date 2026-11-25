@@ -435,6 +435,54 @@ void run_conditioned_continuity_smoke()
         seed_macro_charge_e, 0.0, 0.0, 0.0, false, 3.0e11, seed_macro_charge_e);
 }
 
+// Storm charging in vacuum: Q0 is the column flux of a uniform field, the
+// ambient grows as 1 + I t/Q0 with no scattered field, and a restart that sets
+// the scale before building the ambient reproduces the charged field.
+void run_storm_charging_smoke()
+{
+    auto domain = make_domain();
+    amrex::MultiFab rho(domain.ba, domain.dm, 1, 0);
+    amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
+    amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
+    rho.setVal(0.0);
+    rrea::RreaAmrexLevelBinding binding{
+        domain.geom, domain.ba, domain.dm, &rho, &er, &ez, nullptr};
+    rrea::RreaAmrexAdvanceConfig config;
+    config.maximum_represented_charge_e = 1.0;
+    config.field_initializer.ez_acceleration_v_per_m = -4.0e5;
+    config.field_initializer.acceleration_z_max_m = 64.0;
+    rrea::RreaAmrexAdvance advance(binding, 1);
+    advance.InitializeBackgroundState(config.field_initializer);
+    double const q0 = rrea::eps0 * 4.0e5 * rrea::pi * 16.0 * 16.0;
+    rrea::smoke::require_close_rel(advance.AmbientChargeC() / q0, 1.0, 1.0e-14,
+        "ambient charge is not the column flux of the uniform field");
+    double constexpr dt_s = 1.0e-9;
+    int constexpr steps = 5;
+    config.charging_current_a = 1.0e-3 * q0 / dt_s;   // 0.1% per step
+    advance.PrimeMaxwellContinuityReference();
+    std::vector<double> jr(static_cast<std::size_t>(16 + 3) * (32 + 4), 0.0);
+    std::vector<double> jz(static_cast<std::size_t>(16 + 2) * (32 + 5), 0.0);
+    for (int n = 0; n < steps; ++n) {
+        advance.BindKineticCurrent(&jr, &jz, 2, rrea::qe);
+        advance.AdvanceOneStep(dt_s, config);
+    }
+    double const expected = -4.0e5 * (1.0 + 1.0e-3 * steps);
+    auto const require_field = [&](char const* label) {
+        rrea::smoke::require_close_rel(ez.min(0) / expected, 1.0, 1.0e-12, label);
+        rrea::smoke::require_close_rel(ez.max(0) / expected, 1.0, 1.0e-12, label);
+    };
+    require_field("charged ambient is not (1 + I t/Q0) E0");
+    require(advance.LastDiagnostics().maxwell_btheta_max_t == 0.0
+                && advance.LastDiagnostics().maxwell_energy_balance_residual_j == 0.0,
+            "storm charging produced a scattered field");
+    rrea::RreaAmrexAdvance restarted(binding, 1);
+    restarted.SetAmbientScale(advance.AmbientScale());
+    restarted.InitializeBackgroundState(config.field_initializer);
+    require_field("restart did not restore the charged ambient");
+    require_throws([&]() { restarted.SetAmbientScale(0.0); },
+                   "a non-positive storm-charge scale was accepted");
+}
+
 }  // namespace
 
 int main(int argc, char** argv)
@@ -445,6 +493,7 @@ int main(int argc, char** argv)
         run_maxwell_material_continuity_smoke();
         run_tapered_field_smoke();
         run_conditioned_continuity_smoke();
+        run_storm_charging_smoke();
         amrex::Print() << "rrea_amrex_advance_smoke passed\n";
     } catch (std::exception const& exc) {
         result = 1;

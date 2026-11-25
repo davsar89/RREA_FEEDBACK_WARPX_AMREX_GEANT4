@@ -36,7 +36,11 @@ std::unique_ptr<amrex::MultiFab> make_scalar_field(
 //   da/dt = db/dt = -alpha*a*b.
 // The difference a-b is invariant.  Returning the shared decrement lets the
 // electron-ion and ion-ion channels use one reviewed equation without
-// conflating their coefficients or species.
+// conflating their coefficients or species.  With S = min, L = max and
+// x = alpha (L - S) dt the decrement is k S L / (1 + k S),
+// k = alpha dt (1 - e^-x) / x; x -> 0 is the equal-density limit.  Written as
+// S - (L - S) r / (1 - r), r = (S/L) e^-x, it loses the reaction below
+// x ~ 1e-13, which is nearly every cell of a young discharge.
 AMREX_GPU_HOST_DEVICE AMREX_FORCE_INLINE
 double exact_pair_loss(
     double a,
@@ -49,18 +53,9 @@ double exact_pair_loss(
     if (!(small > 0.0) || !(alpha > 0.0) || !(dt > 0.0)) {
         return 0.0;
     }
-    double const delta = large - small;
-    double remaining_small;
-    if (delta <= 1.0e-12 * amrex::max(large, 1.0)) {
-        remaining_small = small / (1.0 + alpha * small * dt);
-    } else {
-        double const ratio0 = small / large;
-        double const ratio = ratio0 * std::exp(-alpha * delta * dt);
-        remaining_small = ratio >= 1.0
-            ? small
-            : delta * ratio / (1.0 - ratio);
-    }
-    return small - amrex::min(amrex::max(remaining_small, 0.0), small);
+    double const x = alpha * (large - small) * dt;
+    double const k = alpha * dt * (x > 0.0 ? -std::expm1(-x) / x : 1.0);
+    return amrex::min(small * (k * large) / (1.0 + k * small), small);
 }
 
 }  // namespace

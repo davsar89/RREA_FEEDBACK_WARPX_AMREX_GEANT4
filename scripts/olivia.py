@@ -302,17 +302,17 @@ def _step(checkpoint: str) -> int:
 
 
 def _refuse_older(newest_at_destination: int, chosen: str, destination: str) -> None:
-    """A transfer rewrites the destination streams in place, so sending an
-    older checkpoint over a newer continuation would destroy its progress."""
-    if newest_at_destination > _step(chosen):
+    """A transfer rewrites the destination in place, so a checkpoint sent over
+    a continuation at the same or a later step would destroy its progress."""
+    if newest_at_destination >= _step(chosen):
         raise SystemExit(
             f"{destination} already holds COMPLETE chk{newest_at_destination:06d}, "
-            f"newer than {chosen.rsplit('/', 1)[-1]}; decide which side is "
+            f"not older than {chosen.rsplit('/', 1)[-1]}; decide which side is "
             "authoritative and remove the other before transferring")
 
 
-def _newest_complete_checkpoint(remote_dir: str, name: str) -> str:
-    """Return a complete checkpoint path in either supported run layout."""
+def _newest_complete_checkpoint(remote_dir: str, name: str, missing_ok: bool = False) -> str:
+    """A complete checkpoint path in either run layout ("" if missing_ok and none)."""
     roots = (remote_dir + "/capture", remote_dir)
     if name == "auto":
         listing = text(["bash", "-c", "ls -d " + " ".join(
@@ -327,6 +327,8 @@ def _newest_complete_checkpoint(remote_dir: str, name: str) -> str:
     for candidate in candidates:
         if f"{candidate}/rrea_checkpoint/COMPLETE" in complete:
             return candidate
+    if missing_ok:
+        return ""
     raise SystemExit(f"no COMPLETE chk* under {remote_dir}")
 
 
@@ -470,11 +472,8 @@ def cmd_push_restart(args: argparse.Namespace) -> None:
     chosen = max(found, key=lambda d: _step(d.name))
 
     dest = f"{BASE}/runs/{args.run}"
-    try:
-        remote_newest = _step(_newest_complete_checkpoint(dest, "auto"))
-    except SystemExit:
-        remote_newest = -1
-    _refuse_older(remote_newest, chosen.name, dest)
+    _refuse_older(_step(_newest_complete_checkpoint(dest, "auto", missing_ok=True)),
+                  chosen.name, dest)
     # One remote mkdir covers every target: rsync creates the checkpoint
     # directory itself, and rrea_video is the only nested capture parent.
     ssh(["mkdir", "-p", f"{dest}/capture/rrea_video"])

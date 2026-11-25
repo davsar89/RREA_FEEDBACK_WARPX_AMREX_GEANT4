@@ -17,7 +17,7 @@ struct TransportDensityView {
     rrea::RreaAltitudeProfileView profile;
     amrex::Real scalar_ratio=1, reference_density=1, altitude_at_z0=0;
     bool profile_enabled=false;
-    RREA_HOST_DEVICE amrex::Real RatioAtZ(amrex::Real z) const {
+    amrex::Real RatioAtZ(amrex::Real z) const {
         if(!profile_enabled)return scalar_ratio;
         if(!(reference_density>0))rrea::KineticFail("RREA transport reference density invalid");
         return profile.Interpolate(altitude_at_z0+z)/reference_density;
@@ -31,16 +31,16 @@ struct KineticEnvironment {
     amrex::Real low_cutoff=0, moller_cutoff=0, photon_cutoff=0;
     bool planes_enabled=false;
     bool electron_creation_enabled=false;
-    RREA_HOST_DEVICE std::uint64_t RngSeed() const {return seed;}
-    RREA_HOST_DEVICE amrex::Real LowEnergyCutoffEv() const {return low_cutoff;}
-    RREA_HOST_DEVICE amrex::Real HardMollerSecondaryThresholdEv() const {return moller_cutoff;}
-    RREA_HOST_DEVICE amrex::Real PhotonCutoffEv() const {return photon_cutoff;}
-    RREA_HOST_DEVICE bool CdPlaneDiagnosticsEnabled() const {return planes_enabled;}
-    RREA_HOST_DEVICE auto const& CdPlaneZ() const {return planes;}
-    RREA_HOST_DEVICE amrex::Real TransportDensityRatioAtZ(amrex::Real z) const {
+    std::uint64_t RngSeed() const {return seed;}
+    amrex::Real LowEnergyCutoffEv() const {return low_cutoff;}
+    amrex::Real HardMollerSecondaryThresholdEv() const {return moller_cutoff;}
+    amrex::Real PhotonCutoffEv() const {return photon_cutoff;}
+    bool CdPlaneDiagnosticsEnabled() const {return planes_enabled;}
+    auto const& CdPlaneZ() const {return planes;}
+    amrex::Real TransportDensityRatioAtZ(amrex::Real z) const {
         return density.RatioAtZ(z);
     }
-    RREA_HOST_DEVICE RreaFieldSample GatherFieldRZ(double r,double z) const {
+    RreaFieldSample GatherFieldRZ(double r,double z) const {
         if(!field.field.er || !field.field.ez || !field.field.btheta)
             rrea::KineticFail("RREA kinetic field gather has no initialized field");
         double er,ez,bt;

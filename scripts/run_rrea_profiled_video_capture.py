@@ -199,7 +199,7 @@ def commit_csv_trim(path: Path, header: list[str], kept: list[list[str]]) -> Non
     # Write beside, then replace: a kill mid-write must not lose the stream.
     partial = path.with_name(path.name + ".trim")
     with partial.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
+        writer = csv.writer(handle, lineterminator="\n")  # the engine appends LF rows
         writer.writerow(header)
         writer.writerows(kept)
     os.replace(partial, path)
@@ -940,6 +940,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
                 maximum_energy_eV=SCHEMA6_CHARGED_ENERGY_MAX_EV,
                 probe=args.warpx_exe.parent / "rrea_interaction_table_probe",
                 transport_config=transport_config,
+                density_profile=args.density_profile,
             )
             background, parma_audit = write_parma_seed_schedule(
                 target,
@@ -956,14 +957,8 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             total += background
         return total
 
-    if restart_chk is None:
-        # Every input is validated (profiles, above-threshold region, taper
-        # fringe and closure range), so it is safe to wipe/create the output dir.
-        args.output_dir = prepare_fresh_output_directory(
-            args.output_dir,
-            run_root=args.run_root,
-            overwrite=args.overwrite_output,
-        )
+    max_step = resolve_max_step(args.max_step, args.stop_time_s, args.dt_s)
+    user_overrides = validate_user_warpx_overrides(args.extra_warpx_arg)
     capture_rows, render_map = build_frame_schedule(
         dt_s=args.dt_s,
         frame_interval_s=args.video_frame_interval_s,
@@ -977,6 +972,14 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         append_after_step=(int(restart_chk.name[3:]) if restart_chk is not None else 0),
     )
     print(f"video capture schedule: {len(capture_rows)} frames", flush=True)
+    if restart_chk is None:
+        # Every argument is validated (profiles, threshold region, taper, closure,
+        # step budget, overrides, frame schedule): safe to wipe/create the output.
+        args.output_dir = prepare_fresh_output_directory(
+            args.output_dir,
+            run_root=args.run_root,
+            overwrite=args.overwrite_output,
+        )
     frame_schedule = args.output_dir / "video_capture_steps.csv"
     # Generate each schedule once. On restart, check both numeric prefixes
     # before replacing either stored schedule with its validated extension.
@@ -1003,7 +1006,6 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
     if update_frames:
         write_json(args.output_dir / "video_render_map.json", render_map)
 
-    max_step = resolve_max_step(args.max_step, args.stop_time_s, args.dt_s)
     command = [
         *launcher_prefix(args.launcher, args.ranks, args.cpus_per_rank, args.nice),
         str(args.warpx_exe),
@@ -1037,7 +1039,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             video_dir=video_dir,
             frame_schedule=frame_schedule,
         ),
-        *validate_user_warpx_overrides(args.extra_warpx_arg),
+        *user_overrides,
         *([f"amr.restart={restart_chk}"] if restart_chk is not None else []),
     ]
     omp_threads = args.cpus_per_rank if args.omp_threads is None else args.omp_threads
@@ -1208,8 +1210,9 @@ def require_together(args: argparse.Namespace, flag: str, reason: str) -> None:
 ELECTRON_MOBILITY_MODEL = "en_table_flux_v1"
 FLUID_ATTACHMENT_MODEL = "en_table_attachment_v1"
 # Ion drift, lumped dry-air chemistry (effective O4+ electron-ion loss,
-# separate ion-ion loss, detachment; see LowEnergyFluidState.cpp) and the
-# material-update accuracy controls: (driver option, engine key, type).
+# separate ion-ion loss, detachment; see LowEnergyFluidState.cpp), the
+# material-update accuracy controls and the storm charging current (A; 0 is
+# off, MaxwellAmbientChargeC): (driver option, engine key, type).
 # Defaults come from config/rrea_defaults.json capture_defaults, late-resolved
 # after parsing; the attempt record keeps the resolved values.
 FLUID_KNOBS = (
@@ -1233,6 +1236,7 @@ FLUID_KNOBS = (
     ("material_reaction_guard", "material_reaction_guard", finite_float),
     ("material_min_substeps", "material_min_substeps", int),
     ("material_max_substeps", "material_max_substeps", int),
+    ("charging_current_A", "charging_current_A", finite_float),
 )
 
 

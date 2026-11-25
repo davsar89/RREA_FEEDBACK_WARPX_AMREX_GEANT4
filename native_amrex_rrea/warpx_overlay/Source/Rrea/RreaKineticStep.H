@@ -13,19 +13,20 @@
 #include "rrea/RreaPlaneFlux.H"
 #include "rrea/RreaLorentzPush.H"
 #include "rrea/RreaSeedSchedule.H"
+#include <type_traits>
 
 namespace rrea::warpx {
 
 // Substeps needed to keep `amount` at or below `per_substep` in each one, never
 // fewer than one.
-RREA_HOST_DEVICE inline std::uint64_t substep_driver_count(amrex::Real amount, amrex::Real per_substep)
+inline std::uint64_t substep_driver_count(amrex::Real amount, amrex::Real per_substep)
 {
     return static_cast<std::uint64_t>(
-        rrea::kinetic::max(amrex::Real(1.0), std::ceil(amount / per_substep)));
+        std::max(amrex::Real(1.0), std::ceil(amount / per_substep)));
 }
 
 // Cartesian point plus cylindrical radius at a full-path fraction of one chord.
-RREA_HOST_DEVICE inline void point_and_radius_at_fraction(
+inline void point_and_radius_at_fraction(
     RreaTransportPathSegment const& path,
     amrex::Real path_fraction,
     amrex::Real& event_x,
@@ -37,17 +38,17 @@ RREA_HOST_DEVICE inline void point_and_radius_at_fraction(
     event_r = std::hypot(event_x, event_y);
 }
 
-RREA_HOST_DEVICE inline std::uint64_t selected_subcycles(
+inline std::uint64_t selected_subcycles(
     amrex::Real max_tau,
     RreaParticleInteractionConfig const& config,
     bool& cap_violation)
 {
     amrex::Real const target = config.max_optical_depth_per_substep;
     std::uint64_t const requested = static_cast<std::uint64_t>(
-        rrea::kinetic::max(amrex::Real(1.0), std::ceil(max_tau / target)));
+        std::max(amrex::Real(1.0), std::ceil(max_tau / target)));
     std::uint64_t const cap = config.max_subcycles;
     cap_violation = requested > cap;
-    return rrea::kinetic::min(requested, cap);
+    return std::min(requested, cap);
 }
 
 // Substeps small enough that no uniform slice of the chord carries more than
@@ -55,7 +56,7 @@ RREA_HOST_DEVICE inline std::uint64_t selected_subcycles(
 // frozen inverse length of every channel in the competition, so the worst
 // slice is that times the slice's density path -- one geometric measurement
 // per candidate count, independent of how many channels compete.
-RREA_HOST_DEVICE inline std::uint64_t selected_material_subcycles(
+inline std::uint64_t selected_material_subcycles(
     amrex::Real max_total_tau,
     MaterialPathInterval const& material,
     RreaTransportPathSegment const& path,
@@ -72,7 +73,7 @@ RREA_HOST_DEVICE inline std::uint64_t selected_material_subcycles(
             * max_uniform_subcycle_density_path_m(material, path, subcycles);
         amrex::Real const tolerance = amrex::Real(64.0)
             * std::numeric_limits<amrex::Real>::epsilon()
-            * rrea::kinetic::max(amrex::Real(1.0), target);
+            * std::max(amrex::Real(1.0), target);
         if (maximum <= target + tolerance) {
             return subcycles;
         }
@@ -89,14 +90,14 @@ RREA_HOST_DEVICE inline std::uint64_t selected_material_subcycles(
         } else if (estimate > static_cast<rrea::RreaKineticWide>(next)) {
             next = static_cast<std::uint64_t>(estimate);
         }
-        subcycles = rrea::kinetic::min(next, cap);
+        subcycles = std::min(next, cap);
     }
 }
 
 // Elastic COLLISION rate at STP, 1/lambda_el(E), in inverse metres.  The
 // Goudsmit-Saunderson path variable is n = s/lambda_el = this times the
 // segment's density path.
-RREA_HOST_DEVICE inline amrex::Real elastic_inverse_length_stp(
+inline amrex::Real elastic_inverse_length_stp(
     rrea::RreaInteractionTablesView const& tables,
     bool is_positron,
     amrex::Real kinetic_energy_eV)
@@ -114,7 +115,7 @@ RREA_HOST_DEVICE inline amrex::Real elastic_inverse_length_stp(
 // and whether |E| there exceeds the local ensemble drag
 // (RreaLocalRunawayFieldMagnitudeGate).
 template<class Effects>
-RREA_HOST_DEVICE inline void defer_cd_electron_plane_crossings(
+inline void defer_cd_electron_plane_crossings(
     Effects& effects,
     KineticEnvironment const& coupling,
     rrea::RreaInteractionTablesView const& tables,
@@ -157,11 +158,11 @@ RREA_HOST_DEVICE inline void defer_cd_electron_plane_crossings(
                 fixed_energy_stp_eV_per_m
                 * density_path_m(
                     material, path, begin_fraction, crossing_fraction);
-            amrex::Real const kinetic_energy_at_crossing_eV = rrea::kinetic::max(
+            amrex::Real const kinetic_energy_at_crossing_eV = std::max(
                 amrex::Real(0.0),
                 static_cast<amrex::Real>(rrea::PhysicalEnergyOnKickedChord(
                     kinetic_energy_before_segment_eV
-                        - rrea::kinetic::min(segment_drag_loss_eV, raw_loss_to_crossing_eV),
+                        - std::min(segment_drag_loss_eV, raw_loss_to_crossing_eV),
                     chord_work_eV, crossing_fraction,
                     path.in_domain_begin_fraction, path.in_domain_end_fraction)));
 
@@ -209,7 +210,7 @@ struct GsScatterChannels {
 // frozen (midpoint) energy supplied by the caller.  RNG identity is a caller
 // policy: gs_key maps (channel, inner draw index) to the key.
 template <typename KeyFn>
-RREA_HOST_DEVICE void apply_gs_elastic_scatter(
+void apply_gs_elastic_scatter(
     MaterialPathInterval const& material,
     RreaTransportPathSegment const& path,
     amrex::Real begin_fraction,
@@ -333,8 +334,8 @@ enum class HistoryEnd { Survive, Escape, Consumed };
 // object or WarpX singleton is dereferenced by a particle kernel.
 struct KineticGeometry {
     amrex::Real lo[2]{0,0},hi[2]{0,0};
-    RREA_HOST_DEVICE amrex::Real ProbLo(int d) const {return lo[d];}
-    RREA_HOST_DEVICE amrex::Real ProbHi(int d) const {return hi[d];}
+    amrex::Real ProbLo(int d) const {return lo[d];}
+    amrex::Real ProbHi(int d) const {return hi[d];}
 };
 struct KineticStep {
     rrea::RreaInteractionTablesView tables;
@@ -343,7 +344,7 @@ struct KineticStep {
     int step=0;
     amrex::Real time_s=0,dt_s=0;
     KineticGeometry geom;
-    RREA_HOST_DEVICE bool TransientEnergyIsCertified(RreaSecondaryParticle const& p) const {
+    bool TransientEnergyIsCertified(RreaSecondaryParticle const& p) const {
 
             // Contains is false for a NaN energy; the loader owns the ranges.
             return (p.species == RreaSecondarySpecies::Photon
@@ -358,7 +359,7 @@ struct KineticStep {
         // so it can run on an OpenMP worker thread; the log is replayed in
         // deterministic chunk order afterwards.
         template<class Effects>
-        RREA_HOST_DEVICE void deposit_local_energy_as_ion_pairs(
+        void deposit_local_energy_as_ion_pairs(
                 Effects& fx,
                 amrex::Real r_m,
                 amrex::Real z_m,
@@ -381,7 +382,7 @@ struct KineticStep {
         }
 
         template<class Effects>
-        RREA_HOST_DEVICE void spawn_positron_annihilation(
+        void spawn_positron_annihilation(
             Effects& fx,
             amrex::Real x_m,
             amrex::Real y_m,
@@ -408,19 +409,19 @@ struct KineticStep {
             // kinetic energy in the two-photon final state.
             amrex::Real const annihilation_kinetic_eV = at_rest_or_below_cutoff
                 ? amrex::Real(0.0)
-                : rrea::kinetic::max(positron_kinetic_energy_eV, amrex::Real(0.0));
+                : std::max(positron_kinetic_energy_eV, amrex::Real(0.0));
             auto const annihilation_state = tables.SamplePositronAnnihilationFinalState(
                 annihilation_kinetic_eV,
                 RreaRng::Uniform01(RreaRngKey{
                     coupling.RngSeed(),
                     rng_particle_id,
-                    static_cast<std::uint64_t>(rrea::kinetic::max(step, 0)),
+                    static_cast<std::uint64_t>(std::max(step, 0)),
                     interaction_index,
                     static_cast<std::uint64_t>(RreaRngChannel::PositronAnnihilationPolar)}),
                 RreaRng::Uniform01(RreaRngKey{
                     coupling.RngSeed(),
                     rng_particle_id,
-                    static_cast<std::uint64_t>(rrea::kinetic::max(step, 0)),
+                    static_cast<std::uint64_t>(std::max(step, 0)),
                     interaction_index,
                     static_cast<std::uint64_t>(RreaRngChannel::PositronAnnihilationAzimuth)}));
             amrex::Real photon1_dir_x;
@@ -435,17 +436,17 @@ struct KineticStep {
                 photon1_dir_x,
                 photon1_dir_y,
                 photon1_dir_z);
-            amrex::Real photon1_energy_eV = rrea::kinetic::max(
+            amrex::Real photon1_energy_eV = std::max(
                 annihilation_state.photon1_energy_eV,
                 amrex::Real(0.0));
-            amrex::Real photon2_energy_eV = rrea::kinetic::max(
+            amrex::Real photon2_energy_eV = std::max(
                 annihilation_state.photon2_energy_eV,
                 amrex::Real(0.0));
             amrex::Real photon2_dir_x = -photon1_dir_x;
             amrex::Real photon2_dir_y = -photon1_dir_y;
             amrex::Real photon2_dir_z = -photon1_dir_z;
             if (!annihilation_state.at_rest && photon2_energy_eV > amrex::Real(0.0)) {
-                amrex::Real const p_eV = std::sqrt(rrea::kinetic::max(
+                amrex::Real const p_eV = std::sqrt(std::max(
                     amrex::Real(0.0),
                     annihilation_kinetic_eV
                         * (annihilation_kinetic_eV
@@ -532,7 +533,7 @@ struct KineticStep {
     // as the time budget, the RNG namespace, the birth state policy and the
     // Created flag on the net chord.
     template<class Effects>
-    RREA_HOST_DEVICE HistoryEnd AdvanceChargedHistory(
+    HistoryEnd AdvanceChargedHistory(
         Effects& fx, ParticleHistory& h) const
     {
         bool const pos = h.species == RreaSecondarySpecies::Positron;
@@ -555,7 +556,7 @@ struct KineticStep {
 
         auto rng_key = [&](std::uint64_t index, RreaRngChannel channel) {
             return RreaRngKey{coupling.RngSeed(), h.rng_particle_id,
-                static_cast<std::uint64_t>(rrea::kinetic::max(step, 0)), index,
+                static_cast<std::uint64_t>(std::max(step, 0)), index,
                 static_cast<std::uint64_t>(channel)};
         };
         // A newborn draws on its root's stream within its own lineage.
@@ -580,7 +581,7 @@ struct KineticStep {
                 K, cutoff_eV, hard_threshold_eV,
                 std::hypot(field.er_v_per_m, field.ez_v_per_m),
                 tables.ElectronEnsembleDrag(
-                    rrea::kinetic::max(K, cutoff_eV),
+                    std::max(K, cutoff_eV),
                     coupling.TransportDensityRatioAtZ(z)));
         };
 
@@ -655,7 +656,7 @@ struct KineticStep {
             if (driver.valid && driver.path.in_domain_length_m > amrex::Real(0.0)) {
                 auto const& dp = driver.path;
                 auto const di = build_material_path_interval(coupling, dp);
-                amrex::Real const span = rrea::kinetic::max(
+                amrex::Real const span = std::max(
                     dp.in_domain_end_fraction, amrex::Real(1.0e-6));
                 amrex::Real const density_path = density_path_m(
                     di, dp, dp.in_domain_begin_fraction, dp.in_domain_end_fraction) / span;
@@ -667,13 +668,13 @@ struct KineticStep {
                     total_stp * density_path, di, dp, m_config, violation, total_stp);
                 // GS and impulse drivers clamp silently at the cap: benign
                 // refinement, not an optical-depth violation.
-                substeps = rrea::kinetic::min(
-                    rrea::kinetic::max({substeps,
+                substeps = std::min(
+                    std::max({substeps,
                         substep_driver_count(
-                            rrea::kinetic::min(
+                            std::min(
                                 elastic_inverse_length_stp(tables, pos, K) * density_path,
                                 m_config.transport_gs_total_collision_cap),
-                            rrea::kinetic::max(
+                            std::max(
                                 m_config.transport_max_gs_collisions_per_substep,
                                 amrex::Real(1.0))),
                         substep_driver_count(
@@ -682,9 +683,9 @@ struct KineticStep {
                                 amrex::Real(0.0), amrex::Real(1.0)).work_eV) / span
                                 + tables.ChargedRealizedDrag(pos, K, amrex::Real(1.0))
                                     * density_path,
-                            rrea::kinetic::max(
+                            std::max(
                                 m_config.transport_max_field_impulse_fraction * K,
-                                rrea::kinetic::max(
+                                std::max(
                                     m_config.transport_field_impulse_floor_eV,
                                     amrex::Real(1.0))))}),
                     m_config.max_subcycles);
@@ -804,7 +805,7 @@ struct KineticStep {
                 }
                 K = plan.reaches_cutoff
                     ? cutoff_eV
-                    : rrea::kinetic::max(amrex::Real(0.0), K - plan.drag_loss_eV);
+                    : std::max(amrex::Real(0.0), K - plan.drag_loss_eV);
                 if (!plan.reaches_cutoff) {
                     apply_gs_elastic_scatter(
                         material, path, b, plan.effective_end_fraction, tables, pos,
@@ -963,8 +964,12 @@ struct KineticStep {
                         tables.ChargedRealizedDrag(pos, K, amrex::Real(1.0))
                             * density_path_m(material, path, begin, end),
                         cutoff_eV);
+                    amrex::Real const K_begin = K;
                     half_kick();
                     if (K < cutoff_eV) {
+                        // Stopped before the chord is flown: the field did no
+                        // work, so the whole pre-kick energy thermalizes.
+                        K = K_begin;
                         mark_stopped_at(begin);
                         return false;
                     }
@@ -1073,7 +1078,7 @@ struct KineticStep {
     // that runs out without an event escapes by the clipped endpoint policy
     // or survives at its end.  Coherent Rayleigh scattering is excluded.
     template<class Effects>
-    RREA_HOST_DEVICE HistoryEnd AdvancePhotonHistory(
+    HistoryEnd AdvancePhotonHistory(
         Effects& fx, ParticleHistory& h) const
     {
         amrex::Real const w = h.weight;
@@ -1085,7 +1090,7 @@ struct KineticStep {
             fx.BeginGroup(RreaSecondaryProcess::LowEnergyDemotion, true);
             deposit_local_energy_as_ion_pairs(
                 fx, std::hypot(h.x_m, h.y_m), h.z_m,
-                rrea::kinetic::max(w, amrex::Real(0.0)), E);
+                std::max(w, amrex::Real(0.0)), E);
             if (w > amrex::Real(0.0)) {
                 fx.SetInteractionConservationClosure(w, E, amrex::Real(0.0));
             } else {
@@ -1119,7 +1124,7 @@ struct KineticStep {
             }
             auto rng_key = [&](RreaRngChannel channel) {
                 return RreaRngKey{coupling.RngSeed(), h.rng_particle_id,
-                    static_cast<std::uint64_t>(rrea::kinetic::max(step, 0)),
+                    static_cast<std::uint64_t>(std::max(step, 0)),
                     index.value, static_cast<std::uint64_t>(channel)};
             };
             bool const first = ordinal == 0U;
@@ -1163,9 +1168,9 @@ struct KineticStep {
             amrex::Real ez = amrex::Real(0.0);
             amrex::Real er = amrex::Real(0.0);
             point_and_radius_at_fraction(path, hazard.event_fraction, ex, ey, ez, er);
-            RreaInteractionSite const site{ex, ey, ez, er, rrea::kinetic::min(
+            RreaInteractionSite const site{ex, ey, ez, er, std::min(
                 amrex::Real(1.0),
-                elapsed_start + distance_m / rrea::kinetic::max(
+                elapsed_start + distance_m / std::max(
                     c_m_per_s * dt_s, std::numeric_limits<amrex::Real>::min()))};
             auto deposit_local = [&](amrex::Real local_eV) {
                 deposit_local_energy_as_ion_pairs(fx, er, ez, w, local_eV);
@@ -1183,7 +1188,7 @@ struct KineticStep {
                     return HistoryEnd::Consumed;
                 }
                 h.scattered = true;
-                path = chord_from(ex, ey, ez, rrea::kinetic::max(
+                path = chord_from(ex, ey, ez, std::max(
                     amrex::Real(0.0), path.full_length_m - distance_m));
                 elapsed_start = site.elapsed_step_fraction;
                 continue;
@@ -1216,7 +1221,7 @@ struct KineticStep {
     // composes for segments chained end to end; theta with r, or the
     // Cartesian identity rotates against the direction.
     template<class Effects, class Id>
-    RREA_HOST_DEVICE void Charged(
+    void Charged(
         Effects& fx, ChargedSoAView const& soa, long ip, Id particle_id,
         int particle_cpu, bool is_positron) const
     {
@@ -1277,7 +1282,7 @@ struct KineticStep {
     // history's escape policy judged; only a Compton scatter moves it off
     // WarpX's line, possibly across a tile, hence the Redistribute flag.
     template<class Effects, class Id>
-    RREA_HOST_DEVICE void Photon(
+    void Photon(
         Effects& fx, ChargedSoAView const& soa, long ip, Id particle_id,
         int particle_cpu) const
     {
@@ -1326,7 +1331,7 @@ struct KineticStep {
     // on its root's RNG stream, and a survivor joins the population at the
     // end of the step.
     template<class Effects>
-    RREA_HOST_DEVICE bool AdvanceNewborn(RreaSecondaryParticle& p, Effects& fx) const
+    bool AdvanceNewborn(RreaSecondaryParticle& p, Effects& fx) const
     {
         fx.SetParentContext(p.root_rng_particle_id, p.species, /*transient=*/true);
         if (!RreaCartesianPositionInHalfOpenRzDomain(

@@ -54,7 +54,7 @@ struct RreaEventLedger {
 #undef RREA_LEDGER_DECLARE_REAL
     std::uint64_t max_transport_subcycles = 0;
 
-    RREA_HOST_DEVICE void RecordTransportIonization(
+    void RecordTransportIonization(
         amrex::Real event_weight,
         amrex::Real energy_loss_eV,
         bool low_energy_secondary,
@@ -64,7 +64,7 @@ struct RreaEventLedger {
             return;
         }
         transport_ionization_weight += event_weight;
-        transport_energy_loss_eV += event_weight * rrea::kinetic::max(energy_loss_eV, amrex::Real(0.0));
+        transport_energy_loss_eV += event_weight * std::max(energy_loss_eV, amrex::Real(0.0));
         if (low_energy_secondary) {
             transport_low_secondary_weight += event_weight;
         }
@@ -73,7 +73,7 @@ struct RreaEventLedger {
         }
     }
 
-    RREA_HOST_DEVICE void RecordContinuousSoftBrems(
+    void RecordContinuousSoftBrems(
         amrex::Real event_weight,
         amrex::Real energy_eV)
     {
@@ -82,14 +82,14 @@ struct RreaEventLedger {
         }
     }
 
-    RREA_HOST_DEVICE void RecordHardMollerEvent(amrex::Real event_weight)
+    void RecordHardMollerEvent(amrex::Real event_weight)
     {
         if (event_weight > amrex::Real(0.0)) {
             ++hard_moller_event_count;
         }
     }
 
-    RREA_HOST_DEVICE void RecordPhotonInteraction(amrex::Real event_weight)
+    void RecordPhotonInteraction(amrex::Real event_weight)
     {
         if (event_weight <= amrex::Real(0.0)) {
             return;
@@ -98,7 +98,7 @@ struct RreaEventLedger {
         photon_interaction_weight += event_weight;
     }
 
-    RREA_HOST_DEVICE void RecordPhotonEscape(
+    void RecordPhotonEscape(
         amrex::Real event_weight,
         amrex::Real photon_energy_eV)
     {
@@ -107,7 +107,7 @@ struct RreaEventLedger {
         }
     }
 
-    RREA_HOST_DEVICE void RecordBremsPhoton(
+    void RecordBremsPhoton(
         amrex::Real event_weight,
         amrex::Real photon_energy_eV)
     {
@@ -119,7 +119,7 @@ struct RreaEventLedger {
     }
 
     // A photon-seeded electron is kinetic at or above the charged cutoff.
-    RREA_HOST_DEVICE void RecordPhotonSeededElectron(
+    void RecordPhotonSeededElectron(
         amrex::Real event_weight, amrex::Real energy_eV)
     {
         photon_seeded_electron_weight += event_weight;
@@ -130,15 +130,12 @@ struct RreaEventLedger {
         }
     }
 
-    RREA_HOST_DEVICE void RecordComptonInteraction(
+    void RecordComptonInteraction(
         amrex::Real event_weight,
-        amrex::Real photon_energy_eV,
         amrex::Real recoil_energy_eV,
-        amrex::Real scattered_photon_energy_eV,
         amrex::Real charged_transfer_energy_eV,
         amrex::Real local_deposit_energy_eV)
     {
-        rrea::kinetic::ignore_unused(photon_energy_eV, scattered_photon_energy_eV);
         RecordPhotonInteraction(event_weight);
         ++compton_interaction_count;
         compton_interaction_weight += event_weight;
@@ -146,42 +143,40 @@ struct RreaEventLedger {
             RecordPhotonSeededElectron(event_weight, recoil_energy_eV);
         }
         photon_to_charged_energy_eV += event_weight
-            * rrea::kinetic::max(charged_transfer_energy_eV, amrex::Real(0.0));
+            * std::max(charged_transfer_energy_eV, amrex::Real(0.0));
         photon_local_deposit_energy_eV += event_weight
-            * rrea::kinetic::max(local_deposit_energy_eV, amrex::Real(0.0));
+            * std::max(local_deposit_energy_eV, amrex::Real(0.0));
         transport_energy_loss_eV += event_weight
-            * (rrea::kinetic::max(charged_transfer_energy_eV, amrex::Real(0.0))
-               + rrea::kinetic::max(local_deposit_energy_eV, amrex::Real(0.0)));
+            * (std::max(charged_transfer_energy_eV, amrex::Real(0.0))
+               + std::max(local_deposit_energy_eV, amrex::Real(0.0)));
     }
 
-    RREA_HOST_DEVICE void RecordPhotoelectricInteraction(
+    void RecordPhotoelectricInteraction(
         amrex::Real event_weight,
         amrex::Real photon_energy_eV,
         amrex::Real electron_energy_eV,
-        amrex::Real binding_energy_eV,
         amrex::Real charged_transfer_energy_eV,
         amrex::Real local_deposit_energy_eV)
     {
-        rrea::kinetic::ignore_unused(binding_energy_eV);
         RecordPhotonInteraction(event_weight);
         ++photoelectric_interaction_count;
         photoelectric_interaction_weight += event_weight;
         if (electron_energy_eV >= amrex::Real(0.0)) {
             RecordPhotonSeededElectron(event_weight, electron_energy_eV);
         }
-        photon_absorbed_energy_eV += event_weight * rrea::kinetic::max(photon_energy_eV, amrex::Real(0.0));
+        photon_absorbed_energy_eV += event_weight * std::max(photon_energy_eV, amrex::Real(0.0));
         photon_to_charged_energy_eV += event_weight
-            * rrea::kinetic::max(charged_transfer_energy_eV, amrex::Real(0.0));
+            * std::max(charged_transfer_energy_eV, amrex::Real(0.0));
         photon_local_deposit_energy_eV += event_weight
-            * rrea::kinetic::max(local_deposit_energy_eV, amrex::Real(0.0));
+            * std::max(local_deposit_energy_eV, amrex::Real(0.0));
         // Photoelectric absorption transfers the full photon energy to local
         // charged/relaxation energy. The photoelectron kinetic energy excludes the
         // shell binding energy, so using electron_energy_eV here undercounts the
         // transport energy ledger for shell-resolved events.
-        transport_energy_loss_eV += event_weight * rrea::kinetic::max(photon_energy_eV, amrex::Real(0.0));
+        transport_energy_loss_eV += event_weight * std::max(photon_energy_eV, amrex::Real(0.0));
     }
 
-    RREA_HOST_DEVICE void RecordPairProduction(
+    void RecordPairProduction(
         amrex::Real event_weight,
         amrex::Real photon_energy_eV,
         amrex::Real electron_energy_eV,
@@ -214,23 +209,23 @@ struct RreaEventLedger {
             RecordPhotonSeededElectron(event_weight, recoil_electron_energy_eV);
         }
         pair_recoil_electron_energy_eV += event_weight
-            * rrea::kinetic::max(recoil_electron_energy_eV, amrex::Real(0.0));
+            * std::max(recoil_electron_energy_eV, amrex::Real(0.0));
         pair_local_deposit_energy_eV += event_weight
-            * rrea::kinetic::max(local_deposit_energy_eV, amrex::Real(0.0));
-        photon_absorbed_energy_eV += event_weight * rrea::kinetic::max(photon_energy_eV, amrex::Real(0.0));
+            * std::max(local_deposit_energy_eV, amrex::Real(0.0));
+        photon_absorbed_energy_eV += event_weight * std::max(photon_energy_eV, amrex::Real(0.0));
         photon_local_deposit_energy_eV += event_weight
-            * rrea::kinetic::max(local_deposit_energy_eV, amrex::Real(0.0));
+            * std::max(local_deposit_energy_eV, amrex::Real(0.0));
         photon_to_charged_energy_eV += event_weight
-            * rrea::kinetic::max(charged_transfer_energy_eV, amrex::Real(0.0));
+            * std::max(charged_transfer_energy_eV, amrex::Real(0.0));
         static constexpr amrex::Real electron_rest_energy_eV = amrex::Real(rrea::me_c2_eV);
         transport_energy_loss_eV += event_weight
-            * rrea::kinetic::max(
+            * std::max(
                 charged_transfer_energy_eV + local_deposit_energy_eV
                     - amrex::Real(2.0) * electron_rest_energy_eV,
                 amrex::Real(0.0));
     }
 
-    RREA_HOST_DEVICE void RecordPositronTransport(
+    void RecordPositronTransport(
         amrex::Real event_weight,
         amrex::Real energy_loss_eV,
         bool thermalized)
@@ -239,20 +234,20 @@ struct RreaEventLedger {
             return;
         }
         positron_transport_energy_loss_eV += event_weight
-            * rrea::kinetic::max(energy_loss_eV, amrex::Real(0.0));
+            * std::max(energy_loss_eV, amrex::Real(0.0));
         if (thermalized) {
             ++positron_thermalized_count;
         }
     }
 
-    RREA_HOST_DEVICE void RecordPositronBhabhaEvent(amrex::Real event_weight)
+    void RecordPositronBhabhaEvent(amrex::Real event_weight)
     {
         if (event_weight > amrex::Real(0.0)) {
             ++positron_bhabha_event_count;
         }
     }
 
-    RREA_HOST_DEVICE void RecordPositronBremsPhoton(
+    void RecordPositronBremsPhoton(
         amrex::Real event_weight,
         amrex::Real photon_energy_eV)
     {
@@ -263,9 +258,9 @@ struct RreaEventLedger {
         total_brems_photon_energy_eV += event_weight * photon_energy_eV;
     }
 
-    RREA_HOST_DEVICE void RecordTransportSubcycles(std::uint64_t subcycles)
+    void RecordTransportSubcycles(std::uint64_t subcycles)
     {
-        max_transport_subcycles = rrea::kinetic::max(max_transport_subcycles, subcycles);
+        max_transport_subcycles = std::max(max_transport_subcycles, subcycles);
     }
 };
 

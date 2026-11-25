@@ -9,17 +9,17 @@ struct RreaKineticFieldView {
     MaxwellTMRZConstView ambient;
     double prob_lo_r=0.0, prob_lo_z=0.0;
     int lo[2]{0,0}, hi[2]{0,0};
-    RREA_HOST_DEVICE double MaxwellBthetaAt(double r_m, double z_m) const noexcept {
+    double MaxwellBthetaAt(double r_m, double z_m) const noexcept {
 
     if (r_m <= 0.0) {
         return 0.0;
     }
-    double const fr = rrea::kinetic::clamp(r_m / field.dr, 0.0,
+    double const fr = std::clamp(r_m / field.dr, 0.0,
         static_cast<double>(field.nr));
-    double const fz = rrea::kinetic::clamp((z_m - field.z_lo) / field.dz, 0.0,
+    double const fz = std::clamp((z_m - field.z_lo) / field.dz, 0.0,
         static_cast<double>(field.nz));
-    int const i0 = rrea::kinetic::min(static_cast<int>(std::floor(fr)), field.nr - 1);
-    int const j0 = rrea::kinetic::min(static_cast<int>(std::floor(fz)), field.nz - 1);
+    int const i0 = std::min(static_cast<int>(std::floor(fr)), field.nr - 1);
+    int const j0 = std::min(static_cast<int>(std::floor(fz)), field.nz - 1);
     int const i1 = i0 + 1;
     int const j1 = j0 + 1;
     double const tr = fr - i0;
@@ -29,7 +29,7 @@ struct RreaKineticFieldView {
         + tr * ((1.0 - tz) * field.Bt(i1, j0)
                 + tz * field.Bt(i1, j1));
     }
-    RREA_HOST_DEVICE void Gather(double r_m, double z_m, double& er, double& ez, double& btheta) const noexcept {
+    void Gather(double r_m, double z_m, double& er, double& ez, double& btheta) const noexcept {
 
     auto const build = RreaFieldGatherStencilFor(
         RreaCellCenteredGatherIndexCoordinate(

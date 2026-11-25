@@ -41,7 +41,7 @@ struct RreaPathFieldSubRange {
 // after which the magnitude is renormalized to the running kinetic energy, so
 // direction and energy can never disagree.  Returns the half-step work in eV for the callers that keep
 // a field-work ledger.
-[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaApplyChargedFieldHalfKick(
+[[nodiscard]] inline amrex::Real RreaApplyChargedFieldHalfKick(
     RreaPathFieldSubRange const& field_range,
     amrex::Real half_dt_s,
     amrex::Real charge_sign,
@@ -77,7 +77,7 @@ struct RreaPathFieldSubRange {
     }
     amrex::Real const half_work_eV = amrex::Real(0.5) * field_range.work_eV;
     kinetic_energy_eV =
-        rrea::kinetic::max(amrex::Real(0.0), kinetic_energy_eV + half_work_eV);
+        std::max(amrex::Real(0.0), kinetic_energy_eV + half_work_eV);
     return half_work_eV;
 }
 
@@ -86,11 +86,11 @@ struct RreaPathFieldSubRange {
 // chord's field work and S L its drag, never below the cutoff.  Freezing at
 // the post-kick K_n + W/2 would lower the effective runaway threshold energy
 // by W/2 wherever the drag falls with energy.
-[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaChargedMidpointFreezeEnergy(
+[[nodiscard]] inline amrex::Real RreaChargedMidpointFreezeEnergy(
     amrex::Real start_eV, amrex::Real work_eV, amrex::Real drag_eV,
     amrex::Real cutoff_eV) noexcept
 {
-    return rrea::kinetic::max(
+    return std::max(
         cutoff_eV, start_eV + amrex::Real(0.5) * (work_eV - drag_eV));
 }
 
@@ -99,7 +99,7 @@ struct RreaPathFieldSubRange {
 // stop would book its sources on the excluded half-open face (which the
 // collective transaction validator turns into an abort after every rank has
 // finished transport).
-[[nodiscard]] RREA_HOST_DEVICE inline bool RreaChargedStopIsEscape(
+[[nodiscard]] inline bool RreaChargedStopIsEscape(
     bool path_exits_domain,
     amrex::Real path_fraction,
     amrex::Real in_domain_end_fraction) noexcept
@@ -112,7 +112,7 @@ struct RreaPathFieldSubRange {
 // caller's emit places and books them.  (chi is constant on the span, so the
 // whole collision share belongs to that one point.)
 template <typename EmitIonPairs>
-RREA_HOST_DEVICE inline void RreaPartitionContinuousIonPairs(
+inline void RreaPartitionContinuousIonPairs(
     amrex::Real span_begin_fraction,
     amrex::Real span_end_fraction,
     amrex::Real begin_fraction,
@@ -122,13 +122,13 @@ RREA_HOST_DEVICE inline void RreaPartitionContinuousIonPairs(
     amrex::Real w_air_eV_per_pair,
     EmitIonPairs&& emit)
 {
-    amrex::Real const begin = rrea::kinetic::max(begin_fraction, span_begin_fraction);
-    amrex::Real const end = rrea::kinetic::min(end_fraction, span_end_fraction);
+    amrex::Real const begin = std::max(begin_fraction, span_begin_fraction);
+    amrex::Real const end = std::min(end_fraction, span_end_fraction);
     if (!(segment_collision_loss_eV > amrex::Real(0.0)) || !(end > begin)) {
         return;
     }
     amrex::Real const pair_weight = particle_weight * segment_collision_loss_eV
-        / rrea::kinetic::max(w_air_eV_per_pair, amrex::Real(1.0));
+        / std::max(w_air_eV_per_pair, amrex::Real(1.0));
     if (pair_weight > amrex::Real(0.0)) {
         emit(amrex::Real(0.5) * (begin + end), pair_weight);
     }
@@ -171,7 +171,7 @@ struct RreaContinuousDragSegmentPlan {
 };
 
 template <typename DensityPath, typename FrozenStopping>
-[[nodiscard]] RREA_HOST_DEVICE inline RreaContinuousDragSegmentPlan
+[[nodiscard]] inline RreaContinuousDragSegmentPlan
 RreaPlanContinuousDragSegment(
     amrex::Real begin_fraction,
     amrex::Real end_fraction,
@@ -208,19 +208,19 @@ RreaPlanContinuousDragSegment(
     amrex::Real const path_m =
         density_path(begin_fraction, plan.effective_end_fraction);
     plan.raw_collision_loss_eV = collision_stp_eV_per_m * path_m;
-    amrex::Real const available_eV = rrea::kinetic::max(
+    amrex::Real const available_eV = std::max(
         amrex::Real(0.0), kinetic_energy_eV - low_energy_cutoff_eV);
     plan.drag_loss_eV = limit.reaches_cutoff
         ? available_eV
-        : rrea::kinetic::min(total_stp_eV_per_m * path_m, available_eV);
-    plan.collision_loss_eV = rrea::kinetic::min(
+        : std::min(total_stp_eV_per_m * path_m, available_eV);
+    plan.collision_loss_eV = std::min(
         plan.raw_collision_loss_eV, plan.drag_loss_eV);
-    plan.soft_radiative_loss_eV = rrea::kinetic::max(
+    plan.soft_radiative_loss_eV = std::max(
         amrex::Real(0.0), plan.drag_loss_eV - plan.collision_loss_eV);
     return plan;
 }
 
-RREA_HOST_DEVICE inline void RreaNormalizeDirection(
+inline void RreaNormalizeDirection(
     amrex::Real& ux, amrex::Real& uy, amrex::Real& uz)
 {
     amrex::Real const norm = std::sqrt(ux * ux + uy * uy + uz * uz);
@@ -235,7 +235,7 @@ RREA_HOST_DEVICE inline void RreaNormalizeDirection(
     uz /= norm;
 }
 
-RREA_HOST_DEVICE inline void RreaTransverseBasis(
+inline void RreaTransverseBasis(
     amrex::Real dir_x,
     amrex::Real dir_y,
     amrex::Real dir_z,
@@ -266,7 +266,7 @@ RREA_HOST_DEVICE inline void RreaTransverseBasis(
     RreaNormalizeDirection(basis2_x, basis2_y, basis2_z);
 }
 
-RREA_HOST_DEVICE inline void RreaSampleConeDirection(
+inline void RreaSampleConeDirection(
     amrex::Real axis_x,
     amrex::Real axis_y,
     amrex::Real axis_z,
@@ -279,9 +279,9 @@ RREA_HOST_DEVICE inline void RreaSampleConeDirection(
     RreaNormalizeDirection(axis_x, axis_y, axis_z);
     amrex::Real b1x, b1y, b1z, b2x, b2y, b2z;
     RreaTransverseBasis(axis_x, axis_y, axis_z, b1x, b1y, b1z, b2x, b2y, b2z);
-    cos_theta = rrea::kinetic::min(amrex::Real(1.0), rrea::kinetic::max(amrex::Real(-1.0), cos_theta));
+    cos_theta = std::min(amrex::Real(1.0), std::max(amrex::Real(-1.0), cos_theta));
     amrex::Real const sin_theta =
-        std::sqrt(rrea::kinetic::max(amrex::Real(0.0), amrex::Real(1.0) - cos_theta * cos_theta));
+        std::sqrt(std::max(amrex::Real(0.0), amrex::Real(1.0) - cos_theta * cos_theta));
     amrex::Real const phi = amrex::Real(2.0 * rrea::pi) * azimuth_u;
     amrex::Real const cphi = std::cos(phi);
     amrex::Real const sphi = std::sin(phi);
@@ -295,7 +295,7 @@ RREA_HOST_DEVICE inline void RreaSampleConeDirection(
 // (few-collision branch; mean < GsFewCollisionThreshold so
 // exp(-mean) is safe).  Callers set k_max = ceil(3*threshold), so at the
 // production threshold (10) P(K > k_max) < 1e-7.  Consumes exactly one uniform regardless of k_max.
-RREA_HOST_DEVICE inline int RreaPoissonSampleCapped(amrex::Real mean, amrex::Real u, int k_max)
+inline int RreaPoissonSampleCapped(amrex::Real mean, amrex::Real u, int k_max)
 {
     if (mean <= amrex::Real(0.0)) return 0;
     amrex::Real p = std::exp(-mean);
@@ -309,7 +309,7 @@ RREA_HOST_DEVICE inline int RreaPoissonSampleCapped(amrex::Real mean, amrex::Rea
     return k;
 }
 
-RREA_HOST_DEVICE inline amrex::Real RreaUnitCycle(amrex::Real u)
+inline amrex::Real RreaUnitCycle(amrex::Real u)
 {
     u -= std::floor(u);
     return u < amrex::Real(0.0) ? u + amrex::Real(1.0) : u;
@@ -320,7 +320,7 @@ RREA_HOST_DEVICE inline amrex::Real RreaUnitCycle(amrex::Real u)
 //   cos^2 theta = T (T0 + 2 m c^2) / (T0 (T + 2 m c^2)).
 // The knock-on takes T, the scattered primary T0 - T; a vanishing outgoing
 // energy is taken as forward.
-RREA_HOST_DEVICE inline amrex::Real RreaMollerCosThetaLab(
+inline amrex::Real RreaMollerCosThetaLab(
     amrex::Real primary_kinetic_eV,
     amrex::Real outgoing_kinetic_eV)
 {
@@ -330,14 +330,14 @@ RREA_HOST_DEVICE inline amrex::Real RreaMollerCosThetaLab(
     amrex::Real const value = outgoing_kinetic_eV
         * (primary_kinetic_eV + amrex::Real(2.0) * me_c2_eV)
         / (primary_kinetic_eV * (outgoing_kinetic_eV + amrex::Real(2.0) * me_c2_eV));
-    return std::sqrt(rrea::kinetic::min(amrex::Real(1.0), rrea::kinetic::max(amrex::Real(0.0), value)));
+    return std::sqrt(std::min(amrex::Real(1.0), std::max(amrex::Real(0.0), value)));
 }
 
 // Shared Moller AND Bhabha outgoing-direction sampler: the two lab angles are
 // placed on opposite azimuths (the 0.5 cycle offset), each from its own
 // two-body cosine.  Transverse momentum balance between the pair is a
 // modelling choice deliberately NOT enforced here.
-RREA_HOST_DEVICE inline void RreaSampleMollerLabDirections(
+inline void RreaSampleMollerLabDirections(
     amrex::Real parent_dir_x,
     amrex::Real parent_dir_y,
     amrex::Real parent_dir_z,
@@ -373,7 +373,7 @@ RREA_HOST_DEVICE inline void RreaSampleMollerLabDirections(
         scattered_parent_dir_z);
 }
 
-RREA_HOST_DEVICE inline void RreaApplyPhotonRecoilToChargedDirection(
+inline void RreaApplyPhotonRecoilToChargedDirection(
     amrex::Real initial_kinetic_eV,
     amrex::Real photon_energy_eV,
     amrex::Real photon_dir_x,
@@ -383,14 +383,14 @@ RREA_HOST_DEVICE inline void RreaApplyPhotonRecoilToChargedDirection(
     amrex::Real& charged_dir_y,
     amrex::Real& charged_dir_z)
 {
-    photon_energy_eV = rrea::kinetic::max(photon_energy_eV, amrex::Real(0.0));
+    photon_energy_eV = std::max(photon_energy_eV, amrex::Real(0.0));
     if (initial_kinetic_eV <= amrex::Real(0.0) || photon_energy_eV <= amrex::Real(0.0)) {
         return;
     }
     RreaNormalizeDirection(charged_dir_x, charged_dir_y, charged_dir_z);
     RreaNormalizeDirection(photon_dir_x, photon_dir_y, photon_dir_z);
     amrex::Real const p_initial =
-        std::sqrt(rrea::kinetic::max(
+        std::sqrt(std::max(
             amrex::Real(0.0),
             initial_kinetic_eV * (initial_kinetic_eV + amrex::Real(2.0) * me_c2_eV)));
     amrex::Real const px = p_initial * charged_dir_x - photon_energy_eV * photon_dir_x;
@@ -405,7 +405,7 @@ RREA_HOST_DEVICE inline void RreaApplyPhotonRecoilToChargedDirection(
     }
 }
 
-RREA_HOST_DEVICE inline void RreaRotateLocalDirectionToAxis(
+inline void RreaRotateLocalDirectionToAxis(
     amrex::Real axis_x,
     amrex::Real axis_y,
     amrex::Real axis_z,
@@ -461,7 +461,7 @@ template <
     typename EventPointAt,
     typename ChannelOpenAt,
     typename FinalState>
-RREA_HOST_DEVICE inline void RreaRunChargedEventInterleave(
+inline void RreaRunChargedEventInterleave(
     amrex::Real subcycle_begin,
     amrex::Real subcycle_end,
     amrex::Real const& kinetic_energy_eV,
@@ -591,7 +591,7 @@ template <
     typename FinishSubstep,
     typename AdvancePosition,
     typename PathExitsDomain>
-RREA_HOST_DEVICE inline void RreaRunChargedSubstepInterleave(
+inline void RreaRunChargedSubstepInterleave(
     std::uint64_t subcycles,
     amrex::Real const& kinetic_energy_eV,
     amrex::Real cutoff_energy_eV,

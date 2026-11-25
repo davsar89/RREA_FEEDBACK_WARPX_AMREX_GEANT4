@@ -184,24 +184,23 @@ def load_field_profile(path: Path = DEFAULT_FIELD_PROFILE) -> Profile:
     )
 
 
+def local_profile(recorded: Path) -> Path:
+    """A run's recorded profile path on this machine: a capture moved between
+    machines resolves the same file name beside this checkout's defaults."""
+    local = recorded if recorded.is_file() else DEFAULT_DENSITY_PROFILE.parent / recorded.name
+    if not local.is_file():
+        raise SystemExit(f"profile {recorded.name} is not in {DEFAULT_DENSITY_PROFILE.parent}")
+    return local
+
+
 def capture_density_profile(capture_dir: Path) -> Path:
     """The density profile a capture ran with, for its post-processing.
-
-    command.json records the path on the machine that ran it; a capture moved
-    between machines resolves the same file name beside this checkout's
-    default.  A capture with no recorded command used the default.
-    """
+    A capture with no recorded command used the default."""
     command = capture_dir / "command.json"
     if not command.is_file():
         return DEFAULT_DENSITY_PROFILE
-    recorded = Path(json.loads(command.read_text(encoding="utf-8"))
-                    ["metadata"]["density_profile"])
-    local = recorded if recorded.is_file() else DEFAULT_DENSITY_PROFILE.parent / recorded.name
-    if not local.is_file():
-        raise SystemExit(
-            f"{capture_dir} ran with density profile {recorded.name}, which is "
-            f"not in {DEFAULT_DENSITY_PROFILE.parent}")
-    return local
+    return local_profile(Path(json.loads(command.read_text(encoding="utf-8"))
+                              ["metadata"]["density_profile"]))
 
 
 def load_air_density_profile(path: Path = DEFAULT_DENSITY_PROFILE) -> Profile:
@@ -216,14 +215,15 @@ def load_air_density_profile(path: Path = DEFAULT_DENSITY_PROFILE) -> Profile:
     )
 
 
-def atmospheric_depth_g_cm2(altitudes_m: list[float]) -> list[float]:
+def atmospheric_depth_g_cm2(
+        altitudes_m: list[float], path: Path = DEFAULT_DENSITY_PROFILE) -> list[float]:
     """Vertical column mass above each altitude [g/cm^2] in the run's own
     atmosphere: trapezoid integral of the density profile to its top, plus the
     hydrostatic column above it, p_top / g = rho_top R_air T_top / g.  PARMA
     is evaluated at these depths."""
-    density = load_air_density_profile()
+    density = load_air_density_profile(path)
     temperature_top_k = read_profile(
-        DEFAULT_DENSITY_PROFILE, altitude_column="altitude_km_MSL",
+        path, altitude_column="altitude_km_MSL",
         value_column="temperature_K", altitude_scale=1000.0,
         value_scale=1.0).values[-1]
     z, rho = density.altitude_m, density.values
@@ -326,6 +326,7 @@ def taper_weight_deriv(r_m: float, r_start_m: float, r_end_m: float) -> float:
 # ratios are one to that accuracy).
 # Hence E/N [Td] = (|E|/E_th,local) * E_th,STP0C/n_Loschmidt = ratio * 10.27 Td.
 N_LOSCHMIDT_M3 = 2.6868e25
+RHO_LOSCHMIDT_KG_M3 = N_LOSCHMIDT_M3 * 28.96546e-3 / 6.02214076e23
 EN_TD_PER_THRESHOLD_RATIO = (
     RREA_THRESHOLD_STP_KV_PER_M * 1.0e3 * 1.0e21 / N_LOSCHMIDT_M3
 )

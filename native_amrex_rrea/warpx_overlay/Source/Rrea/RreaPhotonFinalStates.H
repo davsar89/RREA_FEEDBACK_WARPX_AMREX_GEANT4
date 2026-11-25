@@ -47,7 +47,7 @@ namespace rrea::warpx {
 // deposit_local: the low-energy fluid consumes mesh carriers at face value,
 // so without the cascade the yield would be short by up to E_cutoff/W_air.
 template <class Effects, typename DepositLocal>
-RREA_HOST_DEVICE inline void RreaEmitPhotonFreedElectron(
+inline void RreaEmitPhotonFreedElectron(
     Effects& fx,
     DepositLocal&& deposit_local,
     RreaInteractionSite const& site,
@@ -84,7 +84,7 @@ RREA_HOST_DEVICE inline void RreaEmitPhotonFreedElectron(
 // false the group has already removed the parent and deposited the residual
 // energy locally.  photon_energy_eV and the direction are updated in place.
 template <class Effects, typename RngKeyFn, typename DepositLocal>
-[[nodiscard]] RREA_HOST_DEVICE inline bool RreaApplyComptonFinalState(
+[[nodiscard]] inline bool RreaApplyComptonFinalState(
     Effects& fx,
     rrea::RreaInteractionTablesView const& tables,
     RngKeyFn&& rng_key,
@@ -132,9 +132,8 @@ template <class Effects, typename RngKeyFn, typename DepositLocal>
         low_energy_cutoff_eV,
         photon_cutoff_eV);
     fx.RecordComptonInteraction(
-        particle_weight, incident_eV,
+        particle_weight,
         state.recoil_electron_energy_eV,
-        state.scattered_photon_energy_eV,
         flow.charged_kinetic_rest_mass_eV,
         flow.local_recoil_binding_subcutoff_eV);
     photon_energy_eV = state.scattered_photon_energy_eV;
@@ -170,7 +169,7 @@ template <class Effects, typename RngKeyFn, typename DepositLocal>
 // relaxation) is also what closes the ledger when a subshell row carries
 // relaxation < binding.  Terminal: the parent photon is always removed.
 template <class Effects, typename RngKeyFn, typename DepositLocal>
-RREA_HOST_DEVICE inline void RreaApplyPhotoelectricFinalState(
+inline void RreaApplyPhotoelectricFinalState(
     Effects& fx,
     rrea::RreaInteractionTablesView const& tables,
     RngKeyFn&& rng_key,
@@ -186,7 +185,7 @@ RREA_HOST_DEVICE inline void RreaApplyPhotoelectricFinalState(
     auto const state = tables.SamplePhotoelectricFinalState(
         photon_energy_eV,
         RreaRng::Uniform01(rng_key(RreaRngChannel::Photoelectric)));
-    amrex::Real const electron_energy_eV = rrea::kinetic::min(
+    amrex::Real const electron_energy_eV = std::min(
         state.photoelectron_energy_eV, photon_energy_eV);
     bool const photoelectron_tracked =
         electron_energy_eV >= low_energy_cutoff_eV;
@@ -215,7 +214,6 @@ RREA_HOST_DEVICE inline void RreaApplyPhotoelectricFinalState(
         electron_energy_eV, state.binding_energy_eV, low_energy_cutoff_eV);
     fx.RecordPhotoelectricInteraction(
         particle_weight, photon_energy_eV, electron_energy_eV,
-        state.binding_energy_eV,
         flow.charged_kinetic_rest_mass_eV,
         flow.local_recoil_binding_subcutoff_eV);
     fx.SetInteractionConservationClosure(
@@ -237,7 +235,7 @@ RREA_HOST_DEVICE inline void RreaApplyPhotoelectricFinalState(
 // policy transported positrons use.  Terminal: the parent photon is always
 // removed.
 template <class Effects, typename RngKeyFn, typename DepositLocal, typename AnnihilatePositron>
-RREA_HOST_DEVICE inline void RreaApplyPairFinalState(
+inline void RreaApplyPairFinalState(
     Effects& fx,
     rrea::RreaInteractionTablesView const& tables,
     RngKeyFn&& rng_key,

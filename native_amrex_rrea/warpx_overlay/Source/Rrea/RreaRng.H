@@ -94,9 +94,9 @@ enum class RreaRngChannel : std::uint64_t {
 
 class RreaRng {
 public:
-    RREA_HOST_DEVICE static char const* Scheme() noexcept;
-    RREA_HOST_DEVICE static std::uint64_t Counter(RreaRngKey key) noexcept;
-    RREA_HOST_DEVICE static double Uniform01(RreaRngKey key) noexcept;
+    static char const* Scheme() noexcept;
+    static std::uint64_t Counter(RreaRngKey key) noexcept;
+    static double Uniform01(RreaRngKey key) noexcept;
 };
 
 enum class RreaAdaptiveResampleSpecies : std::uint64_t {
@@ -105,7 +105,7 @@ enum class RreaAdaptiveResampleSpecies : std::uint64_t {
     Photon = 2,
 };
 
-[[nodiscard]] RREA_HOST_DEVICE inline double RreaAdaptiveResampleCicUniform(
+[[nodiscard]] inline double RreaAdaptiveResampleCicUniform(
     std::uint64_t rng_seed,
     std::uint64_t stable_group_id,
     std::uint64_t step,
@@ -129,7 +129,7 @@ enum class RreaAdaptiveResampleSpecies : std::uint64_t {
 // Deterministic, no RNG.
 enum class RreaResampleAction { None, Thin, Split };
 
-[[nodiscard]] RREA_HOST_DEVICE inline RreaResampleAction RreaAdaptiveResampleAction(
+[[nodiscard]] inline RreaResampleAction RreaAdaptiveResampleAction(
     long count, long target, double split_min_weight) noexcept
 {
     if (count > target + target / 4) {
@@ -145,7 +145,7 @@ enum class RreaResampleAction { None, Thin, Split };
 // between them once it is nearer its strict ceiling than its target, so growth
 // inside one interval is thinned before the ceiling aborts the run.  Ceiling:
 // a species its floor holds above that midpoint is planned at every step.
-[[nodiscard]] RREA_HOST_DEVICE inline bool RreaThinningPlanDue(
+[[nodiscard]] inline bool RreaThinningPlanDue(
     long count, long target, long ceiling, bool control_step) noexcept
 {
     return RreaAdaptiveResampleAction(count, target, 0.0) == RreaResampleAction::Thin
@@ -164,7 +164,7 @@ struct RreaSplitOutcome {
     double child_weight = 0.0;  // parent's new weight AND the clone weight
 };
 
-[[nodiscard]] RREA_HOST_DEVICE inline RreaSplitOutcome RreaAdaptiveResampleSplitOutcome(
+[[nodiscard]] inline RreaSplitOutcome RreaAdaptiveResampleSplitOutcome(
     double weight, double split_min_weight) noexcept
 {
     if (!(split_min_weight > 0.0) || weight < 2.0 * split_min_weight) {
@@ -174,12 +174,12 @@ struct RreaSplitOutcome {
 }
 
 
-RREA_HOST_DEVICE inline char const* RreaRng::Scheme() noexcept
+inline char const* RreaRng::Scheme() noexcept
 {
     return "counter_splitmix64_v1";
 }
 
-RREA_HOST_DEVICE inline std::uint64_t RreaRng::Counter(RreaRngKey key) noexcept
+inline std::uint64_t RreaRng::Counter(RreaRngKey key) noexcept
 {
     std::uint64_t state = rrea::splitmix64(key.seed);
     state ^= rrea::splitmix64(key.particle_id + 0x100000001b3ULL);
@@ -189,7 +189,7 @@ RREA_HOST_DEVICE inline std::uint64_t RreaRng::Counter(RreaRngKey key) noexcept
     return rrea::splitmix64(state);
 }
 
-RREA_HOST_DEVICE inline double RreaRng::Uniform01(RreaRngKey key) noexcept
+inline double RreaRng::Uniform01(RreaRngKey key) noexcept
 {
     // Midpoint sampling on the top 52 bits with exact double arithmetic.
     // A uint64-to-double conversion near 2^64 can round to exactly 1.0, and

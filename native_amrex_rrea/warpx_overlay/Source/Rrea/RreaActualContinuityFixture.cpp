@@ -55,7 +55,6 @@ void RreaWarpXCoupling::InjectActualContinuityFixtureParticles(
     WarpX& warpx,
     int step)
 {
-#if defined(WARPX_DIM_RZ)
     if (!m_debug_actual_continuity_fixture
         || m_actual_continuity_fixture_injected) {
         return;
@@ -98,17 +97,12 @@ void RreaWarpXCoupling::InjectActualContinuityFixtureParticles(
     m_maxwell_continuity_reprime_required = true;
     amrex::Print()
         << "RREA actual-continuity fixture initialized: electrons=2, positrons=2\n";
-#else
-    amrex::ignore_unused(warpx, step);
-    amrex::Abort("actual-continuity fixture requires WarpX RZ");
-#endif
 }
 
 void RreaWarpXCoupling::RunActualContinuityFixtureStep(
     WarpX& warpx,
     int step)
 {
-#if defined(WARPX_DIM_RZ)
     if (!m_debug_actual_continuity_fixture
         || !m_actual_continuity_fixture_injected
         || m_actual_continuity_fixture_steps_completed > 2) {
@@ -442,11 +436,6 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
     // This control step's transaction: nothing staged, the live electrons are planned.
     std::vector<RreaSecondaryParticle> none;
     thin_and_commit(RreaSecondarySpecies::Electron, none);
-
-#else
-    amrex::ignore_unused(warpx, step);
-    amrex::Abort("actual-continuity fixture requires WarpX RZ");
-#endif
 }
 
 void RreaWarpXCoupling::VerifyActualContinuityFixtureAfterAdvance(

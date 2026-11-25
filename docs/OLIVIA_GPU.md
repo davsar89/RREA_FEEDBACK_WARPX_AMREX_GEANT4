@@ -76,8 +76,7 @@ bills all four reserved GPUs throughout; `n*Tn` describes the cost of a
 production job requesting only its needed `n` GPUs.
 
 Measured scaling and its limits are in the architecture TeX guide, section
-"Execution backend and measured GPU scaling". `JOURNAL.md` locates the raw
-commands, timings, telemetry and conservation diagnostics.
+"Execution backend and measured GPU scaling".
 
 ## Monitor, stop, retrieve, restart
 

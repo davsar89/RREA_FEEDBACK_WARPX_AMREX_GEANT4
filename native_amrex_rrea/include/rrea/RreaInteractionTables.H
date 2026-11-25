@@ -6,18 +6,15 @@
 #include <string>
 #include <vector>
 namespace rrea {
+// The view and its group records.  Every numerical array stays in the loaded
+// tables: they are immutable after Load() and keep their buffers when the
+// owner is moved, so the spans point at them and nothing is copied.
 struct RreaInteractionTableStorage {
     RreaInteractionTablesView view;
-    std::vector<GpuVector<amrex::Real>> reals;
-    std::array<GpuVector<RreaConditionalCdfGroupView>,4> conditional;
-    GpuVector<RreaPhotoelectricSubshellCdfGroupView> photo;
-    std::vector<GpuVector<RreaPhotoelectricSubshellCdfRowView>> photo_rows;
-    GpuVector<RreaPairEmpiricalBlockView> pair;
-    std::vector<GpuVector<RreaPairEmpiricalRecord>> pair_rows;
-    template<class Sequence> KineticSpan<amrex::Real const> Keep(Sequence const& a) {
-        reals.emplace_back(a.begin(),a.end());
-        return {reals.back().data(),reals.back().size()};
-    }
+    std::array<std::vector<RreaConditionalCdfGroupView>,4> conditional;
+    std::vector<RreaPhotoelectricSubshellCdfGroupView> photo;
+    std::vector<std::vector<RreaPhotoelectricSubshellCdfRowView>> photo_rows;
+    std::vector<RreaPairEmpiricalBlockView> pair;
 };
 class RreaInteractionTables {
 public:

@@ -1,6 +1,11 @@
 #ifndef WARPX_RREA_WARPX_COUPLING_H
 #define WARPX_RREA_WARPX_COUPLING_H
 
+// The overlay is written for RZ only (theta attribute, TM Maxwell on r-z).
+#if !defined(WARPX_DIM_RZ)
+#  error "the RREA overlay requires WarpX_DIMS=RZ"
+#endif
+
 #include "RreaCheckpointRankState.H"
 #include "RreaParticleInteraction.H"
 #include "RreaSolvePurpose.H"

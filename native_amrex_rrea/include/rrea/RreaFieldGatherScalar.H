@@ -14,7 +14,7 @@ struct RreaFieldGatherStencil2D {
     int j1 = 0;
 };
 
-RREA_HOST_DEVICE inline amrex::Real RreaCellCenteredGatherIndexCoordinate(
+inline amrex::Real RreaCellCenteredGatherIndexCoordinate(
     amrex::Real position_m,
     amrex::Real prob_lo_m,
     amrex::Real cell_size_m,
@@ -27,14 +27,14 @@ RREA_HOST_DEVICE inline amrex::Real RreaCellCenteredGatherIndexCoordinate(
 
 
 // Odd-vector continuation from the first cell centre to the RZ axis.
-[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaOddRadialAxisScale(
+[[nodiscard]] inline amrex::Real RreaOddRadialAxisScale(
     amrex::Real r_m, amrex::Real prob_lo_r_m, amrex::Real dr_m) noexcept
 {
     amrex::Real const first_center = prob_lo_r_m + amrex::Real(0.5) * dr_m;
     if (r_m >= first_center) {
         return amrex::Real(1.0);
     }
-    return rrea::kinetic::max(
+    return std::max(
         amrex::Real(0.0),
         (r_m - prob_lo_r_m) / (amrex::Real(0.5) * dr_m));
 }
@@ -52,7 +52,7 @@ struct RreaFieldGatherStencilBuild {
     amrex::Real tz = amrex::Real(0.0);
 };
 
-[[nodiscard]] RREA_HOST_DEVICE inline RreaFieldGatherStencilBuild RreaFieldGatherStencilFor(
+[[nodiscard]] inline RreaFieldGatherStencilBuild RreaFieldGatherStencilFor(
     amrex::Real fx, amrex::Real fz,
     int radial_lo, int radial_hi,
     int axial_lo, int axial_hi) noexcept
@@ -62,14 +62,14 @@ struct RreaFieldGatherStencilBuild {
     RreaFieldGatherStencilBuild build;
     build.tx = fx - static_cast<amrex::Real>(ir0);
     build.tz = fz - static_cast<amrex::Real>(iz0);
-    build.stencil.i0 = rrea::kinetic::max(radial_lo, rrea::kinetic::min(radial_hi, ir0));
-    build.stencil.i1 = rrea::kinetic::max(radial_lo, rrea::kinetic::min(radial_hi, ir0 + 1));
-    build.stencil.j0 = rrea::kinetic::max(axial_lo, rrea::kinetic::min(axial_hi, iz0));
-    build.stencil.j1 = rrea::kinetic::max(axial_lo, rrea::kinetic::min(axial_hi, iz0 + 1));
+    build.stencil.i0 = std::max(radial_lo, std::min(radial_hi, ir0));
+    build.stencil.i1 = std::max(radial_lo, std::min(radial_hi, ir0 + 1));
+    build.stencil.j0 = std::max(axial_lo, std::min(axial_hi, iz0));
+    build.stencil.j1 = std::max(axial_lo, std::min(axial_hi, iz0 + 1));
     return build;
 }
 
-[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaBilinearFromCorners(
+[[nodiscard]] inline amrex::Real RreaBilinearFromCorners(
     amrex::Real f00, amrex::Real f01,
     amrex::Real f10, amrex::Real f11,
     amrex::Real tx, amrex::Real tz) noexcept
@@ -92,7 +92,7 @@ struct RreaAxialPlaneInterpolation {
     amrex::Real upper_weight = amrex::Real(0.0);
 };
 
-[[nodiscard]] RREA_HOST_DEVICE inline RreaAxialPlaneInterpolation RreaAxialPlaneInterpolationFor(
+[[nodiscard]] inline RreaAxialPlaneInterpolation RreaAxialPlaneInterpolationFor(
     amrex::Real coordinate, int axial_lo, int axial_hi) noexcept
 {
     if (coordinate <= static_cast<amrex::Real>(axial_lo)) {
@@ -109,16 +109,16 @@ struct RreaAxialPlaneInterpolation {
 // (it cancels from every area-weighted mean).  i_rel counts cells from
 // the radial domain edge.  Cell edges shared between neighbours make the
 // areas telescope exactly.
-[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaCoreAnnulusArea(
+[[nodiscard]] inline amrex::Real RreaCoreAnnulusArea(
     int i_rel,
     amrex::Real prob_lo_r_m,
     amrex::Real dx_r_m,
     amrex::Real core_radius_m) noexcept
 {
-    amrex::Real const r_lo = rrea::kinetic::max(
+    amrex::Real const r_lo = std::max(
         amrex::Real(0.0),
         prob_lo_r_m + static_cast<amrex::Real>(i_rel) * dx_r_m);
-    amrex::Real const r_hi = rrea::kinetic::min(
+    amrex::Real const r_hi = std::min(
         core_radius_m,
         prob_lo_r_m + static_cast<amrex::Real>(i_rel + 1) * dx_r_m);
     return r_hi > r_lo ? r_hi * r_hi - r_lo * r_lo : amrex::Real(0.0);

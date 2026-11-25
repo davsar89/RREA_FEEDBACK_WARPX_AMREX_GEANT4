@@ -13,25 +13,25 @@ struct PopulationRecordBuilder {
     bool photon=false;
     static constexpr int kPhotonBlockCells = 128;
     // Bits of v < 256 moved to the even positions (one half of a Morton index).
-    RREA_HOST_DEVICE static int Spread(int v) noexcept {
+    static int Spread(int v) noexcept {
         v = (v | (v << 4)) & 0x0F0F;
         v = (v | (v << 2)) & 0x3333;
         return (v | (v << 1)) & 0x5555;
     }
     // Thinning-block order: signs of uz and ur (the TM-RZ current components),
     // then |u| to 16 mantissa bits, so a block exchanges weight between similar momenta.
-    RREA_HOST_DEVICE static int PhaseBin(double ux, double uy, double uz, double theta) noexcept {
+    static int PhaseBin(double ux, double uy, double uz, double theta) noexcept {
         double const ur = ux * std::cos(theta) + uy * std::sin(theta);
         double const magnitude = std::sqrt(ux * ux + uy * uy + uz * uz);
         int exponent = magnitude > 0.0 && std::isfinite(magnitude)
             ? std::ilogb(magnitude) : -1024;
-        exponent = rrea::kinetic::max(-1024, rrea::kinetic::min(1023, exponent));
+        exponent = std::max(-1024, std::min(1023, exponent));
         int const mantissa = exponent > -1024
             ? static_cast<int>((std::scalbn(magnitude, -exponent) - 1.0) * 65536.0) : 0;
         return (((uz >= 0.0 ? 2 : 0) + (ur >= 0.0 ? 1 : 0)) << 27)
             + ((exponent + 1024) << 16) + mantissa;
     }
-    RREA_HOST_DEVICE rrea::RreaGlobalCicParticle operator()(double r, double z, double ux, double uy, double uz,
+    rrea::RreaGlobalCicParticle operator()(double r, double z, double ux, double uy, double uz,
                       double theta, double weight, bool candidate,
                       std::uint64_t high, std::uint64_t low) const noexcept {
         // Live particles lie inside the domain, so the support index fits.
@@ -59,14 +59,14 @@ struct PopulationRecordBuilder {
                 rrea::KineticFail("adaptive_resample_v1 found an invalid photon energy");
             }
             int const binade = std::ilogb(energy);
-            int const cell_r = rrea::kinetic::max(0, static_cast<int>(std::floor((r - plo[0]) / dx[0])));
-            int const cell_z = rrea::kinetic::max(0, static_cast<int>(std::floor((z - plo[1]) / dx[1])));
+            int const cell_r = std::max(0, static_cast<int>(std::floor((r - plo[0]) / dx[0])));
+            int const cell_z = std::max(0, static_cast<int>(std::floor((z - plo[1]) / dx[1])));
             result.support_r = 2 * (cell_r / kPhotonBlockCells) + (uz >= 0.0 ? 1 : 0);
             result.support_z = 4096 * (cell_z / kPhotonBlockCells) + binade + 1100;
             result.phase = Spread(cell_r % kPhotonBlockCells)
                 | (Spread(cell_z % kPhotonBlockCells) << 1);
             result.fraction_r = std::scalbn(energy, -binade) - 1.0;
-            result.fraction_z = rrea::kinetic::min(1.0, std::abs(uz) / energy);
+            result.fraction_z = std::min(1.0, std::abs(uz) / energy);
             return result;
         }
         auto const cr = rrea::cic_axis(r, plo[0], dx[0], small[0]);

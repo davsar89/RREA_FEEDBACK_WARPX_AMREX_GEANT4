@@ -47,7 +47,7 @@ namespace rrea::warpx {
 
 using PathFieldSubRange = RreaPathFieldSubRange;
 
-RREA_HOST_DEVICE inline PathFieldSubRange path_field_work_and_average(
+inline PathFieldSubRange path_field_work_and_average(
     KineticEnvironment const& coupling,
     RreaTransportPathSegment const& path,
     amrex::Real charge_sign,
@@ -58,8 +58,8 @@ RREA_HOST_DEVICE inline PathFieldSubRange path_field_work_and_average(
     if (!(path.full_length_m > amrex::Real(0.0))) {
         return result;
     }
-    begin_fraction = rrea::kinetic::max(path.in_domain_begin_fraction, begin_fraction);
-    end_fraction = rrea::kinetic::min(path.in_domain_end_fraction, end_fraction);
+    begin_fraction = std::max(path.in_domain_begin_fraction, begin_fraction);
+    end_fraction = std::min(path.in_domain_end_fraction, end_fraction);
     if (!(end_fraction > begin_fraction)) {
         return result;
     }

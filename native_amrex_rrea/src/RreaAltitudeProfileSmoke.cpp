@@ -39,10 +39,6 @@ constexpr char const* kGoodCsv =
 int main()
 {
     try {
-        // The profile stores its rows in the managed arena so device code can
-        // read them through a KineticSpan, so it cannot be loaded before AMReX
-        // brings that arena up: the allocator returns null and the first row
-        // construction faults.
         rrea::smoke::GpuSession const session;
         auto const good = write_csv("good", kGoodCsv);
         auto const zero = write_csv(

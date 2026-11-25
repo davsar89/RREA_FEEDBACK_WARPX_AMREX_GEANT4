@@ -229,24 +229,6 @@ def field_profile_x_max(*profiles: np.ndarray) -> float:
     return 1.5 * peak if peak > 0.0 else 1.0
 
 
-def shared_source_time_limits_us(*time_arrays: np.ndarray) -> tuple[float, float]:
-    """Union of finite source-time records: the video's bottom strips and
-    every time-domain panel of the radio figure share it."""
-    finite = [
-        np.asarray(values, dtype=float)[np.isfinite(values)]
-        for values in time_arrays
-        if values is not None
-    ]
-    finite = [values for values in finite if values.size]
-    if not finite:
-        raise ValueError("shared source-time limits require finite samples")
-    lo = min(float(np.min(values)) for values in finite)
-    hi = max(float(np.max(values)) for values in finite)
-    if not hi > lo:
-        raise ValueError("shared source-time limits require a positive span")
-    return lo, hi
-
-
 def display_extent_and_xlabel(
     extent: list[float],
     *,
@@ -639,6 +621,24 @@ DEFAULT_LIGHTCURVE_SPECIES = "photon"
 LIGHTCURVE_STALE_FRACTION = 0.01
 
 
+def sidecar_usable(name: str, times_s: np.ndarray | None,
+                   frames_end_s: float | None) -> bool:
+    """A frame-stream reduction (extract_rrea_band_series.py) drives a strip
+    only when it exists and reaches the last frame drawn."""
+    advice = " -- run scripts/extract_rrea_band_series.py on the capture host"
+    if times_s is None:
+        print(f"strip disabled: this capture has no {name}{advice}", file=sys.stderr)
+        return False
+    if frames_end_s is not None and len(times_s):
+        end_s, span_s = float(times_s[-1]), frames_end_s - float(times_s[0])
+        if span_s > 0.0 and frames_end_s - end_s > LIGHTCURVE_STALE_FRACTION * span_s:
+            print(f"strip disabled: {name} stops at t={end_s * 1e6:.3f} us but "
+                  f"the render draws frames to t={frames_end_s * 1e6:.3f} us{advice}",
+                  file=sys.stderr)
+            return False
+    return True
+
+
 def lightcurve_strip_series(
     input_dir: Path,
     species: str = DEFAULT_LIGHTCURVE_SPECIES,
@@ -661,26 +661,9 @@ def lightcurve_strip_series(
     )
 
     band = load_band_series(input_dir, species)
-    if band is None:
-        print(
-            f"lightcurve strip disabled: this capture has no "
-            f"{BAND_SPECIES[species][3]} -- run "
-            f"scripts/extract_rrea_band_series.py on the capture host",
-            file=sys.stderr)
+    if not sidecar_usable(BAND_SPECIES[species][3],
+                          None if band is None else band["time_s"], frames_end_s):
         return None
-    if frames_end_s is not None and len(band["time_s"]):
-        band_end_s = float(band["time_s"][-1])
-        span_s = frames_end_s - float(band["time_s"][0])
-        if span_s > 0.0 and (
-            frames_end_s - band_end_s > LIGHTCURVE_STALE_FRACTION * span_s
-        ):
-            print(
-                f"lightcurve strip disabled: {BAND_SPECIES[species][3]} stops "
-                f"at t={band_end_s * 1.0e6:.3f} us but the render draws frames "
-                f"to t={frames_end_s * 1.0e6:.3f} us -- re-run "
-                f"scripts/extract_rrea_band_series.py on the capture host",
-                file=sys.stderr)
-            return None
     title, y_label = band_label(band, species)
     return (
         band["time_s"] * 1.0e6,
@@ -690,27 +673,148 @@ def lightcurve_strip_series(
     )
 
 
+# Bottom-strip curves, label -> colour; the optical blue/red and the
+# lightcurve cyan are not reused.
+CURRENT_STRIP_COLOURS = {
+    "total": "#ffffff",
+    "low-energy electrons": "#ffb74d",
+    "ions": "#81c784",
+    "tracked (runaway) electrons": "#ce93d8",
+}
+
+
+def current_strip_series(
+    input_dir: Path, frames_end_s: float | None = None,
+) -> tuple[np.ndarray, dict[str, np.ndarray]] | None:
+    """|Vertical current moment| per carrier for the bottom strip [kA km].
+
+    Total is the moment Ampere's law is sourced from; positrons are omitted.
+    The engine sums low-energy electrons and ions into one fluid moment, so
+    the ions come from extract_rrea_band_series.ion_current_row_moments_A_m
+    and the electrons are the remainder. None without a current ion file.
+    """
+    from compute_rrea_radio_waveform import load_reduced
+    from extract_rrea_band_series import ION_CURRENT_FILE, load_ion_current_rows
+
+    ions = load_ion_current_rows(input_dir)
+    if not sidecar_usable(ION_CURRENT_FILE, None if ions is None else ions["time_s"],
+                          frames_end_s):
+        return None
+    reduced = load_reduced(input_dir / "rrea_reduced.csv")
+    t_s = reduced["time_s"]
+    ion = np.interp(t_s, ions["time_s"], ions["row_moment_A_m"].sum(axis=1))
+    curves = {
+        "total": np.abs(reduced["maxwell_jz_moment_A_m"]),
+        "low-energy electrons": np.abs(reduced["global_jz_fluid_A_m"]) - ion,
+        "ions": ion,
+        "tracked (runaway) electrons": np.abs(reduced["global_jz_kinetic_e_A_m"]),
+    }
+    return t_s * 1e6, {name: values * 1e-6 for name, values in curves.items()}
+
+
+def plane_current_strip_series(
+    input_dir: Path, frames_end_s: float | None = None,
+) -> tuple[np.ndarray, dict[str, np.ndarray], float] | None:
+    """Largest current through a horizontal plane per carrier [kA], every row
+    of rrea_video/current_profile.csv, and the slab height [m].
+
+    A bin moment over its height is the mean current through the planes of
+    that slab; each carrier's curve is its own maximum over altitude. The
+    fluid bins use their real heights (fluid_profile_face_weights); the ion
+    rows are put on the same faces (each mesh row half to each bounding face)
+    and interpolated from frames to profile rows, so low-energy electrons are
+    the fluid minus the ions slab by slab. None without the profile or a
+    current ion file.
+    """
+    from compute_rrea_radio_waveform import fluid_profile_face_weights, load_current_profile
+    from extract_rrea_band_series import ION_CURRENT_FILE, load_ion_current_rows
+
+    ions = load_ion_current_rows(input_dir)
+    if not sidecar_usable(ION_CURRENT_FILE, None if ions is None else ions["time_s"],
+                          frames_end_s):
+        return None
+    path = input_dir / "rrea_video" / "current_profile.csv"
+    if not path.exists():
+        print(f"strip disabled: this capture has no {path.name}", file=sys.stderr)
+        return None
+    profile = load_current_profile(path)
+    rows = ions["row_moment_A_m"]
+    nz, nbins, slab = rows.shape[1], len(profile["z_centers_m"]), profile["slab_m"]
+    weights = fluid_profile_face_weights(nz, nbins, profile["fluid_face_overlap"])
+    face_height = np.full(nz + 1, slab * nbins / nz)
+    face_height[[0, -1]] *= 0.5
+    fluid_height = face_height @ weights
+    faces = 0.5 * (np.pad(rows, ((0, 0), (1, 0))) + np.pad(rows, ((0, 0), (0, 1))))
+    ion_frames = faces @ weights / fluid_height
+    t_s = profile["time_s"]
+    ion = np.column_stack([np.interp(t_s, ions["time_s"], ion_frames[:, b])
+                           for b in range(nbins)])
+    fluid = profile["jz_fluid_A_m"] / fluid_height
+    charged = (profile["jz_kinetic_e_A_m"] + profile["jz_positron_A_m"]) / slab
+    curves = {
+        "total": np.abs(fluid + charged).max(axis=1),
+        "low-energy electrons": (np.abs(fluid) - ion).max(axis=1),
+        "ions": ion.max(axis=1),
+        "tracked (runaway) electrons": np.abs(profile["jz_kinetic_e_A_m"]).max(axis=1) / slab,
+    }
+    return t_s * 1e6, {name: values * 1e-3 for name, values in curves.items()}, slab
+
+
+def time_synced_strip_axes(parent: Any, names: list[str],
+                           window_us: tuple[float, float]) -> dict[str, Any]:
+    """Full-width bottom strips stacked on ONE time axis.
+
+    sharex ties the strips together: zooming changes window_us for all of
+    them at once, and no strip can get its own time scale. A series longer
+    than the window (the millisecond cloud-scattered optical tail) is cut at
+    its end. Every strip keeps its own tick labels.
+    """
+    axes = np.atleast_1d(parent.subplots(len(names), 1, sharex=True))
+    for ax in axes:
+        ax.tick_params(labelbottom=True)
+    axes[0].set_xlim(*window_us)
+    return dict(zip(names, axes, strict=True))
+
+
+def draw_carrier_strip(ax, t_us: np.ndarray, curves: dict[str, np.ndarray], *,
+                       title: str, unit: str) -> None:
+    """One log-scale carrier strip: three decades below the total's peak."""
+    for name, values in curves.items():
+        ax.plot(t_us, np.where(values > 0.0, values, np.nan),
+                lw=0.8, color=CURRENT_STRIP_COLOURS[name], label=name)
+    peak = float(np.nanmax(curves["total"]))
+    ax.set_yscale("log")
+    ax.set_ylim(1e-3 * peak, 2.0 * peak)
+    ax.set_xlabel("t (us)", fontsize=8)
+    ax.set_ylabel(unit, fontsize=8)
+    ax.tick_params(labelsize=7)
+    ax.set_title(title, fontsize=8)
+    ax.grid(alpha=0.2)
+    ax.legend(loc="upper right", fontsize=7, ncol=4)
+
+
 def optical_strip_series(
     input_dir: Path,
     cloud_scattering: bool = False,
     observer_alt_m: float = OBSERVER_ALTITUDE_M_MSL,
     cloud_photons: int = 1_000_000,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, str, float | None] | None:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, str] | None:
     """337.1 / 777.4 nm optical series for the video's strip panel.
 
     Reuses compute_rrea_optical_emissions.optical_series on the capture
-    directory's own CSV. Returns (times_us, blue_337, red_777, title, y_unit,
-    cursor_shift_us) or None when the capture has no reduced CSV.
+    directory's own CSV. Returns (times_us, blue_337, red_777, title, y_unit)
+    or None when the capture has no reduced CSV.
     Presentation: 337 = degradation term (the solid curve of the figures),
     777 = x/3-band center; the strip is drawn on a LINEAR y scale.
 
     With cloud_scattering the panel switches from source rate (ph/s) to the
     irradiance an observer at observer_alt_m actually records (mW/m^2) after
     cloudscat transport, which is a different quantity on a different scale --
-    the title and y unit travel with the series so they cannot disagree. That
-    curve is in absolute observer-arrival time, so cursor_shift_us is the
-    direct light-travel time (z_observer - z_source)/c from the
-    emission-weighted source altitude; it is None for a source-time strip.
+    the title and y unit travel with the series so they cannot disagree.
+    CloudScat gives observer-arrival time; subtracting the direct light-travel
+    time (z_observer - z_source)/c from the emission-weighted source altitude
+    puts it on the source-time axis every strip shares, as the radio figure
+    does, so any later light is in-cloud scattering delay.
     """
     try:
         from compute_rrea_optical_emissions import (
@@ -734,21 +838,16 @@ def optical_strip_series(
             # scattered_irradiance is uW/m^2; the strip reads mW/m^2.
             blue = np.asarray(scattered["irr337"]) * 1e-3
             red = np.asarray(scattered["irr777"]) * 1e-3
-            # CloudScat's arrival grid is a fixed window far longer than the
-            # signal: keep the samples above 1e-3 of the peak, one beyond each end.
-            signal = np.maximum(blue, red)
-            lit = np.flatnonzero(signal >= 1e-3 * signal.max())
-            keep = slice(max(lit[0] - 1, 0), lit[-1] + 2)
             direct_delay_us = 1.0e6 * (observer_alt_m - emission_weighted_altitude(
                 series["alt_m"], series["r337"])) / C
             return (
-                np.asarray(scattered["t_s"])[keep] * 1.0e6, blue[keep], red[keep],
+                np.asarray(scattered["t_s"]) * 1.0e6 - direct_delay_us, blue, red,
                 f"optical irradiance at {observer_alt_m/1e3:.0f} km MSL "
-                "(linear, cloudscat cloud transport, observer arrival time; "
-                "cursor = direct-light arrival of the frame): "
-                "337.1 nm blue + 777.4 nm red\n" + series["swarm"]["note"],
+                f"(linear, cloudscat cloud transport; arrival time minus the "
+                f"{direct_delay_us:.1f} us direct light delay, so later light is "
+                "in-cloud scattering delay): 337.1 nm blue + 777.4 nm red\n"
+                + series["swarm"]["note"],
                 "mW/m$^2$",
-                direct_delay_us,
             )
         print("optical strip: falling back to source rates", file=sys.stderr)
     return (
@@ -758,7 +857,6 @@ def optical_strip_series(
         "optical source rate (linear): 337.1 nm N2 2P(0,0) blue "
         "(degradation term) + 777.4 nm OI red (x/3-band center)\n" + series["swarm"]["note"],
         "ph/s",
-        None,
     )
 
 
@@ -786,8 +884,10 @@ def render_plan_to_mp4(
     crf: int,
     preset: str,
     dpi: int,
-    optical_strip: tuple[np.ndarray, np.ndarray, np.ndarray, str, str, float | None] | None = None,
-    lightcurve_strip: tuple[np.ndarray, np.ndarray, str] | None = None,
+    optical_strip: tuple[np.ndarray, np.ndarray, np.ndarray, str, str] | None = None,
+    lightcurve_strip: tuple[np.ndarray, np.ndarray, str, str] | None = None,
+    current_strip: tuple[np.ndarray, dict[str, np.ndarray]] | None = None,
+    plane_current_strip: tuple[np.ndarray, dict[str, np.ndarray], float] | None = None,
 ) -> None:
     plt = apply_style()
 
@@ -850,39 +950,35 @@ def render_plan_to_mp4(
 
     nrows = len(panels_grid)
     ncols = max(len(row) for row in panels_grid)
+    # Full-width strips go below the maps, 1.9 in each. The maps keep their own
+    # subfigure, sized as without strips, so adding a strip never resizes them.
+    strips = {name: strip for name, strip in (
+        ("lightcurve", lightcurve_strip), ("optical", optical_strip),
+        ("current", current_strip), ("plane", plane_current_strip))
+        if strip is not None}
     # Wide per-column budget because aspect="auto" gives extra width to maps.
-    figsize = (10.0 * ncols + 2.6, 6.1 * nrows)
-    n_strips = (
-        (1 if lightcurve_strip is not None else 0)
-        + (1 if optical_strip is not None else 0)
-    )
-    lightcurve_axis = None
-    optical_axis = None
-    if n_strips:
-        # Extra full-width strips along the bottom, time-synced: the selected
-        # band population and optical (337.1/777.4 nm) source rates.
-        figsize = (figsize[0], figsize[1] + 1.9 * n_strips)
-        fig = plt.figure(figsize=figsize, dpi=dpi, constrained_layout=True)
-        gs = fig.add_gridspec(
-            nrows + n_strips,
-            ncols + 1,
-            width_ratios=[0.32] + [1.0] * ncols,
-            height_ratios=[1.0] * nrows + [0.30] * n_strips,
-        )
-        strip_row = nrows
-        if lightcurve_strip is not None:
-            lightcurve_axis = fig.add_subplot(gs[strip_row, :])
-            strip_row += 1
-        if optical_strip is not None:
-            optical_axis = fig.add_subplot(gs[strip_row, :])
-            strip_row += 1
-    else:
-        fig = plt.figure(figsize=figsize, dpi=dpi, constrained_layout=True)
-        gs = fig.add_gridspec(nrows, ncols + 1, width_ratios=[0.32] + [1.0] * ncols)
+    maps_height_in = 6.1 * nrows
+    fig_height_in = maps_height_in + 1.9 * len(strips)
+    fig = plt.figure(figsize=(10.0 * ncols + 2.6, fig_height_in), dpi=dpi, layout="constrained")
+    # Constrained-layout row gaps are a fraction of the whole figure: scale the
+    # default 0.02 to the map block so strips do not widen the gaps between maps.
+    fig.get_layout_engine().set(hspace=0.02 * maps_height_in / fig_height_in)
+    # The strips' time window is the span of the video's frames.
+    strip_time_xlim_us = (plan[0]["time_us"], plan[-1]["time_us"])
+    maps, strip_axes = fig, {}
+    if strips:
+        maps, strip_fig = fig.subfigures(
+            2, 1, height_ratios=[maps_height_in, 1.9 * len(strips)], hspace=0.0)
+        strip_axes = time_synced_strip_axes(strip_fig, list(strips), strip_time_xlim_us)
+    lightcurve_axis = strip_axes.get("lightcurve")
+    optical_axis = strip_axes.get("optical")
+    current_axis = strip_axes.get("current")
+    plane_axis = strip_axes.get("plane")
+    gs = maps.add_gridspec(nrows, ncols + 1, width_ratios=[0.32] + [1.0] * ncols)
     # Leftmost column, spanning the image rows: on-axis |E|(z) altitude
     # profile, updated every frame alongside the image panels.
-    profile_axis = fig.add_subplot(gs[:nrows, 0])
-    axs = [[fig.add_subplot(gs[i, j + 1]) for j in range(ncols)] for i in range(nrows)]
+    profile_axis = maps.add_subplot(gs[:, 0])
+    axs = [[maps.add_subplot(gs[i, j + 1]) for j in range(ncols)] for i in range(nrows)]
     artists: list[tuple[str, Any, Any]] = []
     electron_axis = None
     for i, row in enumerate(panels_grid):
@@ -975,18 +1071,16 @@ def render_plan_to_mp4(
     profile_axis.set_title("Field magnitude profiles |E|(z)")
     profile_axis.legend(loc="lower right", fontsize=7, framealpha=0.4)
 
-    fig.suptitle(title, fontsize=13)
+    maps.suptitle(title, fontsize=13)
 
     cursor_min_us = None
     cursors: list[Any] = []
 
-    def add_cursor(ax: Any, lo: float, hi: float, lw: float = 0.9,
-                   shift_us: float = 0.0) -> None:
-        """Frame-time marker on a time axis; shift_us moves it onto an axis
-        that is not in source time."""
-        line = ax.axvline(min(max(first["time_us"] + shift_us, lo), hi),
+    def add_cursor(ax: Any, lo: float, hi: float, lw: float = 0.9) -> None:
+        """Frame-time marker on a time axis."""
+        line = ax.axvline(min(max(first["time_us"], lo), hi),
                           lw=lw, color="white", alpha=0.85)
-        cursors.append((line, lo, hi, shift_us))
+        cursors.append((line, lo, hi))
 
     # Draw the inset only when the full-width lightcurve strip is absent.
     if lightcurve_strip is None:
@@ -1031,22 +1125,12 @@ def render_plan_to_mp4(
             )
         finish_inset(inset, "N >= 1 MeV (linear)")
 
-    # A cloud-transported optical strip is in observer-arrival time: it keeps
-    # its own axis and its cursor is shifted by the direct light-travel delay.
-    opt_shift_us = None if optical_strip is None else optical_strip[5]
-    source_times = [strip[0] for strip in (
-        lightcurve_strip, optical_strip if opt_shift_us is None else None)
-        if strip is not None]
-    strip_time_xlim_us = (
-        shared_source_time_limits_us(*source_times) if source_times else None)
 
     if lightcurve_axis is not None and lightcurve_strip is not None:
         lc_t_us, lc_n, lc_label, lc_y_label = lightcurve_strip
         lightcurve_axis.plot(
             lc_t_us, lc_n, lw=0.8, color="#40c4ff"
         )
-        assert strip_time_xlim_us is not None
-        lightcurve_axis.set_xlim(*strip_time_xlim_us)
         lightcurve_axis.set_ylim(bottom=0.0)
         if optical_axis is None:
             lightcurve_axis.set_xlabel("t (us)", fontsize=8)
@@ -1057,9 +1141,7 @@ def render_plan_to_mp4(
         add_cursor(lightcurve_axis, *strip_time_xlim_us)
 
     if optical_axis is not None and optical_strip is not None:
-        opt_t_us, opt_337, opt_777, opt_label, opt_unit, _ = optical_strip
-        opt_xlim_us = (strip_time_xlim_us if opt_shift_us is None
-                       else shared_source_time_limits_us(opt_t_us))
+        opt_t_us, opt_337, opt_777, opt_label, opt_unit = optical_strip
         optical_axis.plot(
             opt_t_us, opt_337, lw=0.8,
             color="#64b5f6", label="337.1 nm",
@@ -1068,17 +1150,29 @@ def render_plan_to_mp4(
             opt_t_us, opt_777, lw=0.8,
             color="#ef5350", label="777.4 nm",
         )
-        assert opt_xlim_us is not None
-        optical_axis.set_xlim(*opt_xlim_us)
         optical_axis.set_ylim(bottom=0.0)
-        optical_axis.set_xlabel(
-            "t (us)" if opt_shift_us is None else "arrival t (us)", fontsize=8)
+        optical_axis.set_xlabel("t (us)", fontsize=8)
         optical_axis.set_ylabel(opt_unit, fontsize=8)
         optical_axis.tick_params(labelsize=7)
         optical_axis.set_title(opt_label, fontsize=8)
         optical_axis.grid(alpha=0.2)
         optical_axis.legend(loc="upper right", fontsize=7)
-        add_cursor(optical_axis, *opt_xlim_us, shift_us=opt_shift_us or 0.0)
+        add_cursor(optical_axis, *strip_time_xlim_us)
+
+    if current_axis is not None and current_strip is not None:
+        draw_carrier_strip(
+            current_axis, *current_strip, unit="kA km",
+            title="vertical current moment |M| (log): fluid minus frame-estimated "
+                  "ions gives the low-energy electrons; positrons omitted")
+        add_cursor(current_axis, *strip_time_xlim_us)
+    if plane_axis is not None and plane_current_strip is not None:
+        plane_t_us, plane_curves, slab_m = plane_current_strip
+        draw_carrier_strip(
+            plane_axis, plane_t_us, plane_curves, unit="kA",
+            title=f"largest current through a horizontal plane (log; {slab_m:.0f} m "
+                  "slab means, each carrier's own maximum over altitude; positrons "
+                  "only in the total)")
+        add_cursor(plane_axis, *strip_time_xlim_us)
 
     fig.canvas.draw()
     buffer = np.asarray(fig.canvas.buffer_rgba())
@@ -1114,8 +1208,8 @@ def render_plan_to_mp4(
                     title_obj.set_text(
                         f"{config_by_kind[kind]['title_prefix']}\ntime = {entry['time_us']:.3f} us"
                     )
-            for cursor, x_lo, x_hi, shift_us in cursors:
-                cursor_x = min(max(float(entry["time_us"]) + shift_us, x_lo), x_hi)
+            for cursor, x_lo, x_hi in cursors:
+                cursor_x = min(max(float(entry["time_us"]), x_lo), x_hi)
                 cursor.set_xdata([cursor_x, cursor_x])
             fig.canvas.draw()
             buffer = np.asarray(fig.canvas.buffer_rgba())
@@ -1161,6 +1255,7 @@ def render(
     dpi: int,
     lightcurve_species: str = DEFAULT_LIGHTCURVE_SPECIES,
     cloud_scattering: bool | None,
+    plane_current: bool = False,
 ) -> dict[str, Any]:
     frames, frame_meta, capture_meta, render_map = load_frames(input_dir)
     if cloud_scattering is None:
@@ -1176,11 +1271,12 @@ def render(
             file=sys.stderr,
         )
     optical_strip = optical_strip_series(input_dir, cloud_scattering=cloud_scattering)
+    frames_end_s = max(float(row["time_s"]) for row in frame_meta)
     lightcurve_strip = lightcurve_strip_series(
-        input_dir,
-        lightcurve_species,
-        frames_end_s=max(float(row["time_s"]) for row in frame_meta),
-    )
+        input_dir, lightcurve_species, frames_end_s=frames_end_s)
+    current_strip = current_strip_series(input_dir, frames_end_s=frames_end_s)
+    plane_current_strip = (plane_current_strip_series(input_dir, frames_end_s=frames_end_s)
+                           if plane_current else None)
     output_dir.mkdir(parents=True, exist_ok=True)
     if r_max_display_m is None:
         # The capture spans the full domain; the default display crop focuses
@@ -1261,6 +1357,8 @@ def render(
         dpi=dpi,
         optical_strip=optical_strip,
         lightcurve_strip=lightcurve_strip,
+        current_strip=current_strip,
+        plane_current_strip=plane_current_strip,
     )
     print(f"rendered {output_path}", file=sys.stderr)
     summary = {
@@ -1277,6 +1375,8 @@ def render(
             "preset": preset,
             "dpi": dpi,
             "cloud_scattering": cloud_scattering,
+            "current_strip": current_strip is not None,
+            "plane_current_strip": plane_current_strip is not None,
             "peak_energetic_weight": peak_energetic,
             "field_profile_limit_kVpm": field_profile_limit_kvpm,
         },
@@ -1341,6 +1441,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--no-cloud-scattering", dest="cloud_scattering", action="store_false",
         help="force the optical strip to the raw source photon rate (ph/s)")
+    parser.add_argument(
+        "--plane-current-strip", action="store_true",
+        help="add a strip with each carrier's largest current through a "
+             "horizontal plane (rrea_video/current_profile.csv)")
     # Neither flag: derived in render() -- ON when the capture is complete
     # (final render), OFF for a mid-run preview snapshot.
     parser.set_defaults(cloud_scattering=None)
@@ -1372,6 +1476,7 @@ def main() -> None:
         preset=args.preset,
         dpi=args.dpi,
         lightcurve_species=args.lightcurve_species,
+        plane_current=args.plane_current_strip,
         cloud_scattering=args.cloud_scattering,
     )
     print(json.dumps(summary, indent=2))

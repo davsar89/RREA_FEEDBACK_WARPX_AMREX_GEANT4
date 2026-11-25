@@ -1,7 +1,6 @@
 #pragma once
 
 #include <array>
-#include "rrea/RreaGpu.H"
 #include <cstddef>
 #include <utility>
 
@@ -18,7 +17,7 @@ inline constexpr long double kRreaGl2Node =
 // limits belong to the consumer in RreaPathFieldWork.H.
 // Samples are evaluated in the fixed order (-, +).
 template <typename Real, std::size_t N, typename Function>
-RREA_HOST_DEVICE std::array<Real, N> RreaGaussLegendre2IntegrateArray(
+std::array<Real, N> RreaGaussLegendre2IntegrateArray(
     Real begin,
     Real end,
     Function&& function)

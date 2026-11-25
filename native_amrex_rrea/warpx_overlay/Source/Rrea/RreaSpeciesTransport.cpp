@@ -14,31 +14,11 @@
 
 namespace rrea::warpx {
 
-struct ChargedHistoryCall {
-    bool is_positron = false;
-    template <class Effects, class Id>
-    RREA_HOST_DEVICE void operator()(KineticStep const& k, Effects& fx,
-        ChargedSoAView const& soa, long ip, Id id, int cpu) const
-    {
-        k.Charged(fx, soa, ip, id, cpu, is_positron);
-    }
-};
-
-struct PhotonHistoryCall {
-    template <class Effects, class Id>
-    RREA_HOST_DEVICE void operator()(KineticStep const& k, Effects& fx,
-        ChargedSoAView const& soa, long ip, Id id, int cpu) const
-    {
-        k.Photon(fx, soa, ip, id, cpu);
-    }
-};
-
 template <class History>
 void TransportStep::TransportSpecies(
     std::string const& species, bool& invalidated, bool& repositioned,
     History history)
 {
-#if defined(WARPX_DIM_RZ)
     auto& particles = warpx.GetPartContainer().GetParticleContainerFromName(species);
     PreviousRzComponentIndices const previous =
         require_previous_rz_components(particles, species);
@@ -84,28 +64,30 @@ void TransportStep::TransportSpecies(
             merge(fx);
         }
     }
-#else
-    amrex::ignore_unused(species, invalidated, repositioned, history);
-    amrex::Abort("RREA production transport requires WarpX RZ");
-#endif
 }
 
 void TransportStep::ApplyElectronTransport()
 {
     TransportSpecies(coupling.ElectronSpeciesName(), invalidated_particles,
-                     repositioned_electrons, ChargedHistoryCall{false});
+        repositioned_electrons, [](KineticStep const& k, TransportSideEffects& fx,
+            ChargedSoAView const& soa, long ip, auto id, int cpu) {
+            k.Charged(fx, soa, ip, id, cpu, false); });
 }
 
 void TransportStep::ApplyPositronTransport()
 {
     TransportSpecies(coupling.PositronSpeciesName(), invalidated_positrons,
-                     repositioned_positrons, ChargedHistoryCall{true});
+        repositioned_positrons, [](KineticStep const& k, TransportSideEffects& fx,
+            ChargedSoAView const& soa, long ip, auto id, int cpu) {
+            k.Charged(fx, soa, ip, id, cpu, true); });
 }
 
 void TransportStep::ApplyPhotonTransport()
 {
     TransportSpecies(coupling.PhotonSpeciesName(), invalidated_photons,
-                     repositioned_photons, PhotonHistoryCall{});
+        repositioned_photons, [](KineticStep const& k, TransportSideEffects& fx,
+            ChargedSoAView const& soa, long ip, auto id, int cpu) {
+            k.Photon(fx, soa, ip, id, cpu); });
 }
 
 }  // namespace rrea::warpx

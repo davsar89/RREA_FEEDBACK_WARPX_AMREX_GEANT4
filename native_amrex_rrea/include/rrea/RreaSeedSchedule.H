@@ -19,7 +19,7 @@ namespace rrea {
 
 // u = gamma beta c = c sqrt(gamma^2 - 1), gamma = 1 + T / (m_e c^2).
 // Pinned by u(rest/4) == 3c/4 and the inverse algebra.
-[[nodiscard]] RREA_HOST_DEVICE inline amrex::Real RreaElectronProperVelocityFromKineticEv(
+[[nodiscard]] inline amrex::Real RreaElectronProperVelocityFromKineticEv(
     amrex::Real kinetic_energy_eV) noexcept
 {
     constexpr amrex::Real electron_rest_energy_eV = amrex::Real(rrea::me_c2_eV);
@@ -30,7 +30,7 @@ namespace rrea {
     amrex::Real const gamma =
         amrex::Real(1.0) + kinetic_energy_eV / electron_rest_energy_eV;
     return c_m_per_s
-        * std::sqrt(rrea::kinetic::max(
+        * std::sqrt(std::max(
             gamma * gamma - amrex::Real(1.0), amrex::Real(0.0)));
 }
 
@@ -44,7 +44,7 @@ struct RreaSeedMomentum {
 // magnitude is ignored: the proper velocity u(K) of an electron or positron
 // of kinetic energy K, or p = E dir in the eV momentum convention of the
 // photon species.  A zero direction means +z.
-[[nodiscard]] RREA_HOST_DEVICE inline RreaSeedMomentum RreaMomentumAlong(
+[[nodiscard]] inline RreaSeedMomentum RreaMomentumAlong(
     amrex::Real ux,
     amrex::Real uy,
     amrex::Real uz,
@@ -64,13 +64,14 @@ struct RreaSeedMomentum {
     return {magnitude * ux / norm, magnitude * uy / norm, magnitude * uz / norm};
 }
 
-// Injection-window classification for one schedule event against the step
-// window [begin, end): before begin the event is stale (missed -- skip
-// and advance the cursor), at or beyond end it belongs to a later step,
-// otherwise it injects this step.
+// One schedule event against the step window [begin, end): before begin it is
+// stale (missed -- skip and advance the cursor), at or beyond end it belongs to
+// a later step, otherwise it injects at begin and flies the whole step: up to
+// dt early (c dt = 0.75 m at 2.5 ns), once per seed.  Exact timing would hand
+// it to the transient FIFO at birth fraction (t - begin)/dt.
 enum class RreaSeedWindowClass { SkipStale, Inject, BeyondWindow };
 
-[[nodiscard]] RREA_HOST_DEVICE inline RreaSeedWindowClass RreaSeedEventWindowClass(
+[[nodiscard]] inline RreaSeedWindowClass RreaSeedEventWindowClass(
     amrex::Real event_time_s,
     amrex::Real window_begin_s,
     amrex::Real window_end_s) noexcept

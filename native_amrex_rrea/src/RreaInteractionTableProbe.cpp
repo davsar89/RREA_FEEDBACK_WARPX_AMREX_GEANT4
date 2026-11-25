@@ -3,9 +3,12 @@
 #include "rrea/RreaInteractionTables.H"
 
 #include <cstdlib>
+#include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 // The engine's own rates for the cosmic-ray source balance
@@ -17,9 +20,9 @@ int main(int argc, char** argv)
 {
     rrea::smoke::GpuSession gpu_runtime;
     try {
-        if (argc != 2) {
+        if (argc != 2 && argc != 4) {
             std::cerr << "usage: rrea_interaction_table_probe "
-                         "<transport_physics.json> < energies_eV\n";
+                         "<transport_physics.json> [samples seed] < energies_eV\n";
             return EXIT_FAILURE;
         }
         rrea::RreaInteractionTables tables;
@@ -30,8 +33,32 @@ int main(int argc, char** argv)
             energies_eV.push_back(energy_eV);
         }
         long const n = static_cast<long>(energies_eV.size()), intervals = n - 1;
-        // 20000 final states per channel: 0.7% on a yield of half the rate.
-        int const samples = 20000;
+        if (n < 2) throw std::invalid_argument("at least two energy edges required");
+        auto thresholds = energies_eV;
+        for (long i = 0; i < n; ++i) {
+            auto const e = energies_eV[i];
+            if (!std::isfinite(e) || e <= 0.0 || (i && e < energies_eV[i - 1]))
+                throw std::invalid_argument("energy edges must be finite, positive and ordered");
+            if (i && e == energies_eV[i - 1]) {
+                if (e != rrea::me_c2_eV || (i > 1 && e == energies_eV[i - 2]))
+                    throw std::invalid_argument("only the two 511 keV line edges may coincide");
+                // The zero-width parent interval is monoenergetic. Its second
+                // threshold excludes the atom, without inventing a finite width.
+                thresholds[i] = std::nextafter(e, std::numeric_limits<amrex::Real>::infinity());
+            }
+        }
+        // Sampling uncertainty of K must be checked separately from energy resolution.
+        int samples = 20000;
+        std::uint64_t seed = 0U;
+        if (argc == 4) {
+            std::size_t end;
+            samples = std::stoi(argv[2], &end);
+            if (samples <= 0 || end != std::string(argv[2]).size())
+                throw std::invalid_argument("samples must be a positive integer");
+            seed = std::stoull(argv[3], &end);
+            if (argv[3][0] == '-' || end != std::string(argv[3]).size())
+                throw std::invalid_argument("seed must be a nonnegative integer");
+        }
         char const* const names[] = {"electron", "positron", "photon"};
         std::cout << std::setprecision(17);
         for (int p = 0; p < 2; ++p) {
@@ -49,7 +76,7 @@ int main(int argc, char** argv)
             for (long i = 0; i < intervals; ++i) {
                 discrete[i] = rrea::warpx::RreaEventYieldsAbove(
                     view, static_cast<rrea::warpx::RreaSecondarySpecies>(p),
-                    energies_eV[i], energies_eV[i + 1], energies_eV, samples, above[i]);
+                    energies_eV[i], energies_eV[i + 1], thresholds, samples, above[i], seed);
             }
             for (amrex::Real const rate : discrete) {
                 std::cout << "discrete_per_m_" << names[p] << "=" << rate << "\n";

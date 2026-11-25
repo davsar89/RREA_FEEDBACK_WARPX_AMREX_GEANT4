@@ -648,6 +648,7 @@ void RreaWarpXCoupling::WriteMetadata(std::string const& dir) const
            << m_interaction_tables.BremsAbsoluteCutoffEv() << ",\n";
     output << "  \"hard_moller_secondary_threshold_eV\": "
            << m_interaction_tables.HardMollerSecondaryThresholdEv() << ",\n";
+    output << "  \"ambient_charge_scale\": " << m_advance->AmbientScale() << ",\n";
     output << "  \"video_frame_write_count\": " << m_video_frame_write_count << ",\n";
     output << "  \"cd_plane_write_count\": "
            << (m_cd_plane_flux.Enabled() ? m_cd_plane_flux.WriteCount() : 0U);
@@ -698,6 +699,9 @@ void RreaWarpXCoupling::ReadMetadata(std::string const& root)
         amrex::Abort(
             "RREA checkpoint-v2 state/integrator/layout contract is incompatible");
     }
+    // Accumulated storm charge; checkpoints that predate charging read as 1.
+    m_advance->SetAmbientScale(rrea::json_text::number_or(
+        text, "ambient_charge_scale", 1.0, "RREA checkpoint metadata"));
 }
 
 void RreaWarpXCoupling::WriteCheckpoint(std::string const& dir)

@@ -2,7 +2,7 @@
 #define RREA_SECONDARY_VALIDATION_H
 #include "RreaKineticStep.H"
 namespace rrea::warpx {
-RREA_HOST_DEVICE inline bool RreaKnownSecondarySpecies(RreaSecondarySpecies species) {
+inline bool RreaKnownSecondarySpecies(RreaSecondarySpecies species) {
     return species == RreaSecondarySpecies::Electron
         || species == RreaSecondarySpecies::Photon
         || species == RreaSecondarySpecies::Positron;
@@ -10,7 +10,7 @@ RREA_HOST_DEVICE inline bool RreaKnownSecondarySpecies(RreaSecondarySpecies spec
 // Known species, finite state and positive weight: required of both a birth
 // record and a final survivor.
 template<class Particle>
-RREA_HOST_DEVICE bool RreaSecondaryStateValid(Particle const& p) {
+bool RreaSecondaryStateValid(Particle const& p) {
     return RreaKnownSecondarySpecies(p.species)
         && std::isfinite(static_cast<double>(p.x_m))
         && std::isfinite(static_cast<double>(p.y_m))
@@ -22,7 +22,7 @@ RREA_HOST_DEVICE bool RreaSecondaryStateValid(Particle const& p) {
         && p.weight > amrex::Real(0.0);
 }
 // Final insertion state is distinct from each immutable birth transaction.
-RREA_HOST_DEVICE inline bool KineticFinalSurvivorValid(
+inline bool KineticFinalSurvivorValid(
     KineticStep const& context,RreaSecondaryParticle const& survivor) {
     bool const valid_energy =
         survivor.species == RreaSecondarySpecies::Photon
@@ -38,9 +38,8 @@ RREA_HOST_DEVICE inline bool KineticFinalSurvivorValid(
 }
 // The complete group validator; the global MPI decision follows it, before
 // any material/ledger commit.
-template<class Group>
-RREA_HOST_DEVICE std::array<amrex::Long,4> ValidateKineticGroup(
-    KineticStep const& context,Group const& group) {
+inline std::array<amrex::Long,4> ValidateKineticGroup(
+    KineticStep const& context,RreaSecondaryGroup const& group) {
     auto position_in_domain=[&](amrex::Real r,amrex::Real z) {
         return RreaRzPositionInHalfOpenDomain(r,z,
             context.geom.ProbLo(0),context.geom.ProbHi(0),

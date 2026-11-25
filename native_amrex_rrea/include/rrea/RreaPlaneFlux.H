@@ -67,7 +67,7 @@ inline constexpr std::size_t RreaPlaneFluxValuesPerPlane =
     static_cast<std::size_t>(RreaPlaneFluxSelection::Count) * 2U + 4U;
 
 template<class Planes>
-[[nodiscard]] RREA_HOST_DEVICE inline bool RreaPlaneLocationsAreStrictlyIncreasingFinite(
+[[nodiscard]] inline bool RreaPlaneLocationsAreStrictlyIncreasingFinite(
     Planes const& plane_z_m) noexcept
 {
     for (std::size_t i = 0; i < plane_z_m.size(); ++i) {
@@ -95,7 +95,7 @@ template<class Planes>
 // The callback receives (plane index, plane z, segment fraction, direction),
 // where direction is +1 for upward and -1 for downward.
 template <class Planes, typename Callback>
-[[nodiscard]] RREA_HOST_DEVICE inline bool RreaForEachNonperiodicPlaneCrossing(
+[[nodiscard]] inline bool RreaForEachNonperiodicPlaneCrossing(
     amrex::Real z0_m,
     amrex::Real z1_m,
     Planes const& plane_z_m,
@@ -116,9 +116,9 @@ template <class Planes, typename Callback>
     // bracket it with two binary searches instead of scanning every plane.
     auto const begin = plane_z_m.begin();
     std::size_t const first = static_cast<std::size_t>(
-        rrea::kinetic::upper_bound(begin, plane_z_m.end(), rrea::kinetic::min(z0_m, z1_m)) - begin);
+        std::upper_bound(begin, plane_z_m.end(), std::min(z0_m, z1_m)) - begin);
     std::size_t const last = static_cast<std::size_t>(
-        rrea::kinetic::upper_bound(begin, plane_z_m.end(), rrea::kinetic::max(z0_m, z1_m)) - begin);
+        std::upper_bound(begin, plane_z_m.end(), std::max(z0_m, z1_m)) - begin);
     if (z1_m > z0_m) {
         for (std::size_t i = first; i < last; ++i) {
             callback(i, plane_z_m[i], (plane_z_m[i] - z0_m) * inverse_span, 1);

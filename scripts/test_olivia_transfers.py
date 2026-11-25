@@ -100,8 +100,16 @@ def test_push_sends_the_local_continuation_not_the_pulled_checkpoint(tmp_path, m
     assert copied[0][0] == (tmp_path / "capture/chk001000").as_posix() + "/"
 
 
-def test_push_refuses_to_overwrite_a_newer_remote_continuation(tmp_path, monkeypatch):
-    remote = olivia.BASE + "/runs/scratch_test/chk002000"
+@pytest.mark.parametrize("remote_step", [2000, 120])
+def test_push_refuses_a_remote_continuation_not_older(tmp_path, monkeypatch, remote_step):
+    remote = olivia.BASE + f"/runs/scratch_test/chk{remote_step:06d}"
     _local_run(tmp_path, monkeypatch, ["chk000120"], remote_listing=remote)
-    with pytest.raises(SystemExit, match="newer"):
+    with pytest.raises(SystemExit, match="not older"):
+        _push(tmp_path)
+
+
+def test_push_stops_when_the_remote_lookup_fails(tmp_path, monkeypatch):
+    _local_run(tmp_path, monkeypatch, ["chk000120"])
+    monkeypatch.setattr(olivia, "text", olivia.sys.exit)  # raises, as a dropped link does
+    with pytest.raises(SystemExit):
         _push(tmp_path)

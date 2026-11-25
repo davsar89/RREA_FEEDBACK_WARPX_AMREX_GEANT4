@@ -9,6 +9,7 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #include <zlib.h>
 
@@ -20,7 +21,7 @@ inline constexpr char electron_creation_attribute[] = "rrea_electron_counted";
 // Linear interpolation locates the crossing within a transport segment;
 // equal endpoint energies also cover an electron born above threshold.
 // The flag follows numerical splits and checkpoints, never physical daughters.
-RREA_HOST_DEVICE inline double ElectronFirstPassage(
+inline double ElectronFirstPassage(
     bool& counted, double begin_eV, double end_eV) noexcept
 {
     if (counted || (begin_eV < electron_creation_threshold_eV
@@ -33,7 +34,7 @@ RREA_HOST_DEVICE inline double ElectronFirstPassage(
 // Physical energy at a point of a Strang-split chord: undo the leading
 // half-kick and distribute its full work W along the chord,
 // K_phys(f) = K_split(f) + (f-1/2)*W, f the fraction of the chord flown.
-RREA_HOST_DEVICE inline double PhysicalEnergyOnKickedChord(
+inline double PhysicalEnergyOnKickedChord(
     double split_eV, double work_eV, double at, double chord_begin, double chord_end) noexcept
 {
     return split_eV + ((at-chord_begin)*(1/(chord_end-chord_begin))-0.5)*work_eV;
@@ -41,7 +42,7 @@ RREA_HOST_DEVICE inline double PhysicalEnergyOnKickedChord(
 
 // First passage on the physical energy, so an intermediate half-kick overshoot
 // is not counted when drag keeps the physical K below 1 MeV.
-RREA_HOST_DEVICE inline double ElectronFirstPassageInDragSegment(
+inline double ElectronFirstPassageInDragSegment(
     bool& counted, double split_begin_eV, double drag_eV, double work_eV,
     double begin, double end, double chord_begin, double chord_end) noexcept
 {

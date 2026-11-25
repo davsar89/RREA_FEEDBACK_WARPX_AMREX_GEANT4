@@ -19,8 +19,7 @@
   },
   "olivia_layout": {
     "mpi_ranks": 8,
-    "cpus_per_rank": 4,
-    "transport_omp_threads": 4
+    "cpus_per_rank": 4
   },
   "capture_defaults": {
     "dt_s": 2.5E-09,
@@ -54,6 +53,7 @@
     "material_reaction_guard": 0.1,
     "material_min_substeps": 2,
     "material_max_substeps": 64,
+    "charging_current_A": 0.0,
     "checkpoint_keep": 2,
     "max_grid_size": 64
   }

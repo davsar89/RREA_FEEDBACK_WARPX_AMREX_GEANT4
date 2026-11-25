@@ -36,7 +36,8 @@ inline amrex::Real RreaEventYieldsAbove(
     amrex::Real energy_hi_eV,
     std::vector<amrex::Real> const& thresholds_eV,
     int samples,
-    std::array<std::vector<amrex::Real>, 3>& above_per_m)
+    std::array<std::vector<amrex::Real>, 3>& above_per_m,
+    std::uint64_t seed = 0U)
 {
     using Species = RreaSecondarySpecies;
     amrex::Real const floor_eV = thresholds_eV.front();
@@ -77,7 +78,7 @@ inline amrex::Real RreaEventYieldsAbove(
             TransportSideEffects fx(floor_eV);
             fx.SetParentContext(static_cast<std::uint64_t>(i), primary);
             auto key = [&](RreaRngChannel draw) {
-                return RreaRngKey{0x59494C44U, static_cast<std::uint64_t>(i), 0U, channel,
+                return RreaRngKey{0x59494C44U, static_cast<std::uint64_t>(i), seed, channel,
                                   static_cast<std::uint64_t>(draw)};
             };
             amrex::Real after_eV = energy_eV, dx = 0.0, dy = 0.0, dz = 1.0;

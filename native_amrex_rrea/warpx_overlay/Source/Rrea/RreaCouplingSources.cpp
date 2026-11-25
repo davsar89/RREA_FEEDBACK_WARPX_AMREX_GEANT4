@@ -36,11 +36,6 @@ int append_rrea_previous_position_attributes(
     amrex::Vector<amrex::ParticleReal> const& uz,
     amrex::Vector<amrex::Vector<amrex::ParticleReal>>& attr_real)
 {
-#if !defined(WARPX_DIM_RZ)
-    amrex::ignore_unused(species, x, y, z, ux, uy, uz, attr_real);
-    amrex::Abort("RREA previous-position spawn initialization requires WarpX RZ");
-    return 0;
-#else
     if (!species.HasRealComp("rrea_prev_r")
         || !species.HasRealComp("rrea_prev_z")
         || !species.HasRealComp("rrea_prev_theta")
@@ -88,7 +83,6 @@ int append_rrea_previous_position_attributes(
     }
     // One built-in attribute (weight) plus every runtime attribute.
     return 1 + total_runtime_real;
-#endif
 }
 
 }  // namespace detail

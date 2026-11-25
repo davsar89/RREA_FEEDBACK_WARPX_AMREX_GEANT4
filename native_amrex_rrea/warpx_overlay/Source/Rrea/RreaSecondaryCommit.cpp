@@ -151,10 +151,7 @@ void TransportStep::DrainAndCommitSecondaries()
                         "transport-energy range; the uncommitted transaction is "
                         "rejected before any table query");
                 }
-                if (particle.birth_elapsed_step_fraction < amrex::Real(1.0)) {
-                    result.survives =
-                        kinetic.AdvanceNewborn(particle, result.effects);
-                }
+                result.survives = kinetic.AdvanceNewborn(particle, result.effects);
             }
             for (std::size_t i = 0; i < count; ++i) {
                 RreaSecondaryParticle particle =

@@ -27,8 +27,7 @@ done
 eval "$(python3 - "${REPO}/config/rrea_defaults.json" <<'PY'
 import json, sys
 layout = json.load(open(sys.argv[1]))['olivia_layout']
-print(f"LAYOUT_NTASKS={layout['mpi_ranks']} LAYOUT_CPUS={layout['cpus_per_rank']}"
-      f" LAYOUT_TRANSPORT_THREADS={layout['transport_omp_threads']}")
+print(f"LAYOUT_NTASKS={layout['mpi_ranks']} LAYOUT_CPUS={layout['cpus_per_rank']}")
 PY
 )"
 NTASKS="${NTASKS:-${LAYOUT_NTASKS}}"
@@ -59,6 +58,6 @@ fi
 
 JOB_ID="$(sbatch --parsable "${SBATCH_ARGS[@]}" \
     "${REPO}/cluster/olivia/slurm_rrea_profiled_video_capture.sbatch" \
-    --transport-omp-threads "${LAYOUT_TRANSPORT_THREADS}" "${DRIVER_ARGS[@]}")"
+    --transport-omp-threads "${CPUS_PER_TASK}" "${DRIVER_ARGS[@]}")"
 echo "job=${JOB_ID}"
 squeue -j "${JOB_ID}" --format='%.10i %.24j %.8T %.20E'

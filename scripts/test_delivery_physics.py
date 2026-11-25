@@ -417,26 +417,24 @@ def test_optical_strip_units_values_and_time_axis(monkeypatch, tmp_path, cloud_r
     source = {"t_s": np.array([0.0, 1e-6]), "r337": [2.0, 4.0],
               "swarm": {"note": "swarm unassessed"},
               "r777_mid": [3.0, 6.0], "alt_m": np.array([12.0e3, 12.0e3])}
-    # CloudScat's window is far longer than the signal: dark ends are trimmed
-    # to one sample beyond the lit ones.
     transported = {"t_s": np.array([0.0, 10e-6, 20e-6, 23e-6, 40e-6, 50e-6]),
                    "irr337": [0.0, 0.0, 2000.0, 4000.0, 0.0, 0.0],
                    "irr777": [0.0, 0.0, 3000.0, 6000.0, 0.0, 0.0]}
     monkeypatch.setattr(optical, "optical_series", lambda *a, **kw: source)
     monkeypatch.setattr(optical, "scattered_irradiance",
                         lambda *a, **kw: transported if cloud_result else None)
-    times, blue, red, title, unit, cursor_shift_us = optical_strip_series(
+    times, blue, red, title, unit = optical_strip_series(
         tmp_path, cloud_scattering=cloud_result is not False, observer_alt_m=20.0e3)
     if cloud_result:
-        np.testing.assert_allclose(times, [10.0, 20.0, 23.0, 40.0])
-        np.testing.assert_allclose(blue, [0.0, 2.0, 4.0, 0.0])
-        np.testing.assert_allclose(red, [0.0, 3.0, 6.0, 0.0])
-        assert cursor_shift_us == pytest.approx(8.0e3 / 299792458.0 * 1e6)
+        # Observer arrival minus the direct 8 km light delay: source time.
+        direct_us = 8.0e3 / 299792458.0 * 1e6
+        np.testing.assert_allclose(times, np.array([0.0, 10.0, 20.0, 23.0, 40.0, 50.0]) - direct_us)
+        np.testing.assert_allclose(blue, [0.0, 0.0, 2.0, 4.0, 0.0, 0.0])
+        np.testing.assert_allclose(red, [0.0, 0.0, 3.0, 6.0, 0.0, 0.0])
     else:
         np.testing.assert_allclose(times, [0.0, 1.0])
         np.testing.assert_allclose(blue, [2.0, 4.0])
         np.testing.assert_allclose(red, [3.0, 6.0])
-        assert cursor_shift_us is None
     assert unit == ("mW/m$^2$" if cloud_result else "ph/s")
     assert ("irradiance" if cloud_result else "source rate") in title
 
@@ -462,3 +460,112 @@ def test_band_population_uses_annular_volume_and_reports_selected_edges(species,
     assert result["n_ge1MeV_real"][0] == pytest.approx(density * math.pi * 4**2 * 20)
     assert (result["band_z_lo_m_msl"], result["band_z_hi_m_msl"],
             result["band_r_max_m"]) == (12010, 12030, 4)
+
+
+def test_ion_current_rows_are_conduction_current_with_floored_mobility():
+    from extract_rrea_band_series import ion_current_row_moments_A_m
+
+    volumes = math.pi * np.diff(np.array([0.0, 2.0, 4.0, 6.0]) ** 2) * 10.0
+    ratio = np.array([0.25, 0.01])  # the second row sits below the 0.05 floor
+    got = ion_current_row_moments_A_m(
+        np.full((2, 3), 1e9), np.full((2, 3), 5e4), ring_volumes_m3=volumes,
+        density_ratio=ratio, k_pos_m2_per_vs=1.4e-4, k_neg_m2_per_vs=1.9e-4,
+        neg_over_pos=0.5, density_floor=0.05)
+    k = 1.4e-4 + 0.5 * 1.9e-4
+    row = 1.602176634e-19 * 1e9 * 5e4 * math.pi * 36 * 10
+    assert got == pytest.approx([row * k / 0.25, row * k / 0.05], rel=1e-12)
+
+
+def write_ion_rows(capture, times_s, rows):
+    from extract_rrea_band_series import ION_CURRENT_FILE
+
+    (capture / "rrea_video").mkdir(exist_ok=True)
+    np.savez(capture / "rrea_video" / ION_CURRENT_FILE, time_s=np.array(times_s),
+             step=np.arange(len(times_s)), row_moment_A_m=np.array(rows, dtype=float))
+
+
+def test_current_strip_takes_low_energy_electrons_as_fluid_minus_ions(tmp_path):
+    from render_rrea_profiled_video import current_strip_series
+
+    columns = ["step", "time_s", "global_jz_kinetic_e_A_m", "global_jz_kinetic_e_ge_1MeV_A_m",
+               "global_jz_positron_A_m", "global_jz_fluid_A_m", "maxwell_jz_moment_A_m"]
+    with open(tmp_path / "rrea_reduced.csv", "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(columns)
+        for step, t_s in ((400, 1e-6), (800, 2e-6), (1200, 3e-6)):
+            writer.writerow([step, t_s, -2e7, -1.8e7, -1e3, -6e8, -6.2e8])
+    write_ion_rows(tmp_path, [1e-6, 3e-6], [[0.4e7, 0.6e7], [1.2e7, 1.8e7]])
+    t_us, curves = current_strip_series(tmp_path, frames_end_s=3e-6)
+    assert t_us == pytest.approx([1, 2, 3])
+    # kA km; the 1 us ion rows are summed and interpolated onto the reduced rows.
+    assert curves["ions"] == pytest.approx([10, 20, 30])
+    assert curves["low-energy electrons"] == pytest.approx([590, 580, 570])
+    assert curves["total"] == pytest.approx([620] * 3)
+    assert curves["tracked (runaway) electrons"] == pytest.approx([20] * 3)
+    assert current_strip_series(tmp_path, frames_end_s=10e-6) is None
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+def test_fluid_profile_bins_have_the_engine_heights(overlap):
+    from compute_rrea_radio_waveform import fluid_profile_face_weights
+
+    weights = fluid_profile_face_weights(1440, 128, overlap)
+    face = np.full(1441, 10000 / 1440)
+    face[[0, -1]] *= 0.5
+    heights = face @ weights
+    assert weights.sum(axis=1) == pytest.approx(np.ones(1441))
+    assert heights.sum() == pytest.approx(10000)
+    if overlap:  # exact slabs
+        assert heights == pytest.approx(np.full(128, 78.125))
+    else:  # whole faces to bin j*128//1440: 12/11/11/11 faces
+        assert heights[4:8] == pytest.approx(np.array([12, 11, 11, 11]) * 10000 / 1440)
+
+
+@pytest.mark.parametrize("overlap, fluid_height", [(True, [20, 20]), (False, [15, 25])])
+def test_plane_current_strip_divides_each_bin_by_its_height(tmp_path, overlap, fluid_height):
+    from render_rrea_profiled_video import plane_current_strip_series
+
+    # nz = 4 rows of 10 m, two 20 m slabs; uniform ion rows u give u/10 A in
+    # every slab under either fluid rule.
+    header = ["step", "time_s", "z_lo_m", "z_hi_m", "nbins"] + (
+        ["fluid_face_overlap"] if overlap else []) + [
+        f"{c}_b{b}" for c in ("jz_fluid_A_m", "jz_kinetic_e_A_m", "jz_positron_A_m")
+        for b in range(2)]
+    (tmp_path / "rrea_video").mkdir()
+    with open(tmp_path / "rrea_video" / "current_profile.csv", "w", newline="",
+              encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(header)
+        for step, t_s in ((400, 1e-6), (800, 2e-6), (1200, 3e-6)):
+            writer.writerow([step, t_s, 0, 40, 2] + ([1] if overlap else [])
+                            + [-4e5, -2e5, -2e4, -6e4, 0, 0])
+    write_ion_rows(tmp_path, [1e-6, 3e-6], [[1e4] * 4, [3e4] * 4])
+    t_us, curves, slab = plane_current_strip_series(tmp_path, frames_end_s=3e-6)
+    fluid = np.array([4e5, 2e5]) / np.array(fluid_height)
+    ion = np.array([1.0, 2.0, 3.0])  # kA, interpolated to 2 us
+    assert slab == 20 and t_us == pytest.approx([1, 2, 3])
+    assert curves["ions"] == pytest.approx(ion)
+    assert curves["low-energy electrons"] == pytest.approx(fluid.max() / 1e3 - ion)
+    assert curves["total"] == pytest.approx([max(fluid + [1e3, 3e3]) / 1e3] * 3)
+    assert curves["tracked (runaway) electrons"] == pytest.approx([3.0] * 3)
+
+
+def test_bottom_strips_share_one_time_axis():
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from render_rrea_profiled_video import time_synced_strip_axes
+
+    fig = plt.figure()
+    axes = time_synced_strip_axes(fig, ["lightcurve", "optical", "current"], (0.0, 720.0))
+    # A curve far longer than the window (the cloud-scattered optical tail)
+    # is cut at its end and does not widen the axis.
+    axes["optical"].plot([0.0, 4500.0], [0.0, 1.0])
+    assert all(ax.get_xlim() == (0.0, 720.0) for ax in axes.values())
+    # Zooming one strip zooms them all: no strip can have its own time scale.
+    axes["current"].set_xlim(60.0, 70.0)
+    assert all(ax.get_xlim() == (60.0, 70.0) for ax in axes.values())
+    assert all(label.get_visible() for ax in axes.values()
+               for label in ax.get_xticklabels())
+    plt.close(fig)

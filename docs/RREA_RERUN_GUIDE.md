@@ -73,14 +73,26 @@ directory; every restart regenerates the schedule from that stored table
 alone, so continuations on any machine need neither PARMA, gfortran nor the
 probe.
 
+The current source table is V7. It stores the integrated 511 keV line
+separately from the continuum, with two coincident energy edges for its
+cumulative limits. V6 captures require a fresh start with this source;
+their tables and seed schedules are not migrated. V7 continuations retain
+their stored line and regenerate the schedule without a new physics query.
+
 The first requested duration fixes the PARMA sampling interval: extending a
 run preserves its bath, particle weights, initial splitting threshold and
 previous events, and appends independently permuted intervals at the same
 sampling rate. `--macro-count`
 is the budget per initial interval, not a lifetime cap. Partial intervals
 retain that resolution; their weighted counts approximate rate times duration
-to within the discrete event weights. Zero/subthreshold PARMA controls are
-allowed and have no Coleman-Dwyer multiplication reference.
+to within the discrete event weights. For a field-off bath control on the
+standard 10 km domain, select `--seed-source-model parma_continuous_column`
+and use `--e0-peak-kv-per-m 0 --parma-source-radius-m 10000`.
+Compare energy bands within altitude slices both to the integrated target bath
+and to their sampled initial populations; an initial fluctuation can mimic drift.
+At 20 µs, `r < 4 km` lies outside the light cone of the unfed wall. Domain totals
+can hide the interior excess through cancellation with edge losses. Coleman–Dwyer
+multiplication applies to the separate avalanche benchmark.
 
 ## Local capture
 
@@ -95,6 +107,10 @@ python scripts/run_rrea_profiled_video_capture.py \
   --output-dir runs_rrea/<case> \
   --e0-peak-kv-per-m <E0>
 ```
+
+`--charging-current-A <I>` adds a storm charging current (default 0, off). It
+can be changed or switched off at a restart; the architecture guide gives the
+model.
 
 ## Restart
 
@@ -224,9 +240,12 @@ by the run's density relative to the project's standard-air reference.
 
 Unqualified video/radio requests use these defaults: one six-panel MP4
 (electron, ion, photon, positron, absolute field, field fraction), with the
-population and optical strips, and the standard multiband radio figure.
+population, optical and current-moment strips, and the standard multiband
+radio figure. `--plane-current-strip` (render `RENDER_EXTRA_ARGS`) adds the
+largest current through a horizontal plane per carrier, on request only.
 The video optical strip uses cloud-transported irradiance for completed
-captures and source rates for previews; the radio figure includes cloud
+captures and source rates for previews, on the source-time axis all strips
+share; the radio figure includes cloud
 transport by default. Keep the renderer's fixed scales, full scheduled timeline and
 default encoding. Explicit requests can override these choices.
 

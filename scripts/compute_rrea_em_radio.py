@@ -251,39 +251,18 @@ def off_axis_fields(
     if observer_r_m <= r_side and z_lo <= observer_z_m <= z_hi:
         raise ValueError("observer must lie outside the closed Huygens surface")
 
-    off = _boundary_record_offsets(nr, nz)
-
-    # kind, offset, r, z, dl, sign, basis.  rho multiplies the scalar normal
-    # field, and rho_s = eps0 E_n cancels Jefimenko's 1/(4 pi eps0), so its
-    # kernel carries NO eps0; J uses raw Btheta (Htheta=Btheta/mu0, mu0
-    # cancels likewise); M uses tangential E.
-    elements: list[tuple[str, int, float, float, float, float, str]] = []
-    for i in range(nr + 1):
-        r = i * dr
-        w = dr * (0.5 if i in (0, nr) else 1.0)
-        if r > 0.0:
-            elements.extend((
-                ("J", off["top_bt"] + i, r, z_hi, w, -1.0, "er"),
-                ("J", off["bot_bt"] + i, r, z_lo, w, +1.0, "er"),
-                ("M", off["top_er"] + i, r, z_hi, w, -1.0, "ephi"),
-                ("M", off["bot_er"] + i, r, z_lo, w, +1.0, "ephi"),
-            ))
-    for i in range(nr):
-        r = (i + 0.5) * dr
-        elements.extend((
-            ("rho", off["top_ez"] + i, r, z_hi, dr, +1.0, "none"),
-            ("rho", off["bot_ez"] + i, r, z_lo, dr, -1.0, "none"),
-        ))
-    for j in range(nz):
-        z = z_lo + (j + 0.5) * dz
-        elements.append(("rho", off["side_er"] + j, r_side, z, dz, +1.0, "none"))
-    for j in range(nz + 1):
-        z = z_lo + j * dz
-        w = dz * (0.5 if j in (0, nz) else 1.0)
-        elements.extend((
-            ("M", off["side_ez"] + j, r_side, z, w, +1.0, "ephi"),
-            ("J", off["side_bt"] + j, r_side, z, w, +1.0, "ez"),
-        ))
+    # Face: kind, sign, basis.  rho multiplies the scalar normal field, and
+    # rho_s = eps0 E_n cancels Jefimenko's 1/(4 pi eps0), so its kernel
+    # carries NO eps0; J uses raw Btheta (Htheta=Btheta/mu0, mu0 cancels
+    # likewise); M uses tangential E.
+    source_of = {
+        "top_bt": ("J", -1.0, "er"), "bot_bt": ("J", +1.0, "er"),
+        "top_er": ("M", -1.0, "ephi"), "bot_er": ("M", +1.0, "ephi"),
+        "top_ez": ("rho", +1.0, "none"), "bot_ez": ("rho", -1.0, "none"),
+        "side_er": ("rho", +1.0, "none"),
+        "side_ez": ("M", +1.0, "ephi"), "side_bt": ("J", +1.0, "ez"),
+    }
+    rings = _surface_rings(nr, nz, dr, dz, z_lo)
 
     phi = 2.0 * np.pi * np.arange(azimuth_samples) / azimuth_samples
     cos_phi = np.cos(phi)
@@ -300,7 +279,8 @@ def off_axis_fields(
     e_derivative: list[np.ndarray] = []
     b_value: list[np.ndarray] = []
     b_derivative: list[np.ndarray] = []
-    for kind, offset, r, z, dl, sign, basis_name in elements:
+    for face, offset, r, z, dl in rings:
+        kind, sign, basis_name = source_of[face]
         source = np.column_stack((r * cos_phi, r * sin_phi, np.full_like(phi, z)))
         displacement = observer - source
         distance = np.linalg.norm(displacement, axis=1)
@@ -357,7 +337,7 @@ def off_axis_fields(
         "dt_source_s": dt,
         "dt_observer_s": dt * time_stride,
         "azimuth_samples": float(azimuth_samples),
-        "surface_element_count": float(len(elements)),
+        "surface_element_count": float(len(rings)),
         "quadrature_node_count": float(offsets_a.size),
         "surface_to_observer_delay_min_s": float(np.min(delays_a)),
         "surface_to_observer_delay_max_s": float(np.max(delays_a)),
@@ -381,6 +361,34 @@ def _boundary_record_offsets(nr: int, nz: int) -> dict[str, int]:
         offsets[name] = cursor
         cursor += size
     return offsets
+
+
+def _surface_rings(nr: int, nz: int, dr: float, dz: float, z_lo: float):
+    """Rings of the closed Huygens surface as (face, offset, r, z, dl).
+
+    One owner for the surface quadrature of both observers.  Node-centred
+    samples take trapezoid weights (endpoints half), midpoint samples the
+    full interval; the i = 0 ring has zero area and is skipped.
+    """
+    off = _boundary_record_offsets(nr, nz)
+    z_hi, r_side = z_lo + nz * dz, nr * dr
+    rings = []
+    for i in range(1, nr + 1):
+        w = dr * (0.5 if i == nr else 1.0)
+        for face, z in (("top_bt", z_hi), ("bot_bt", z_lo),
+                        ("top_er", z_hi), ("bot_er", z_lo)):
+            rings.append((face, off[face] + i, i * dr, z, w))
+    for i in range(nr):
+        for face, z in (("top_ez", z_hi), ("bot_ez", z_lo)):
+            rings.append((face, off[face] + i, (i + 0.5) * dr, z, dr))
+    for j in range(nz):
+        rings.append(
+            ("side_er", off["side_er"] + j, r_side, z_lo + (j + 0.5) * dz, dz))
+    for j in range(nz + 1):
+        w = dz * (0.5 if j in (0, nz) else 1.0)
+        for face in ("side_ez", "side_bt"):
+            rings.append((face, off[face] + j, r_side, z_lo + j * dz, w))
+    return rings
 
 
 def on_axis_longitudinal_fields(
@@ -425,34 +433,8 @@ def on_axis_longitudinal_fields(
     (t, ez_total, ez_undifferentiated, ez_retarded_derivative), meta with
     the surface-to-observer delay range.
     """
-    z_hi = z_lo + nz * dz
-    r_side = nr * dr
     z_obs = observer_z_m
-
-    off = _boundary_record_offsets(nr, nz)
-
-    # Per-ring source list: (face, offset, r_s, z_s, dl).
-    rings = []
-    for i in range(nr + 1):
-        r_s = i * dr
-        w = dr * (0.5 if i in (0, nr) else 1.0)
-        if r_s > 0.0:
-            rings.append(("top_bt", off["top_bt"] + i, r_s, z_hi, w))
-            rings.append(("bot_bt", off["bot_bt"] + i, r_s, z_lo, w))
-            rings.append(("top_er", off["top_er"] + i, r_s, z_hi, w))
-            rings.append(("bot_er", off["bot_er"] + i, r_s, z_lo, w))
-    for i in range(nr):
-        r_s = (i + 0.5) * dr
-        rings.append(("top_ez", off["top_ez"] + i, r_s, z_hi, dr))
-        rings.append(("bot_ez", off["bot_ez"] + i, r_s, z_lo, dr))
-    for j in range(nz):
-        rings.append(
-            ("side_er", off["side_er"] + j, r_side, z_lo + (j + 0.5) * dz, dz)
-        )
-    for j in range(nz + 1):
-        w = dz * (0.5 if j in (0, nz) else 1.0)
-        rings.append(("side_ez", off["side_ez"] + j, r_side, z_lo + j * dz, w))
-        rings.append(("side_bt", off["side_bt"] + j, r_side, z_lo + j * dz, w))
+    rings = _surface_rings(nr, nz, dr, dz, z_lo)
 
     ring_distances = [
         math.hypot(r_s, z_obs - z_s) for _, _, r_s, z_s, _ in rings

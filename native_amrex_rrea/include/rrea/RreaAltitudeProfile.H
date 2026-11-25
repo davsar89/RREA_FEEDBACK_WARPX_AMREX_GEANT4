@@ -5,6 +5,7 @@
 #include <AMReX_Vector.H>
 #include "rrea/RreaKineticSupport.H"
 
+#include <cmath>
 #include <string>
 
 // Altitude profiles (ambient field, neutral density) read from the CSVs in
@@ -13,18 +14,18 @@
 
 namespace rrea {
 
-// Immutable numeric profile; storage is owned by the host loader, not a kernel.
+// Immutable numeric profile; the loader owns the storage.
 struct RreaAltitudeProfileView {
     KineticSpan<amrex::Real const> altitudes;
     KineticSpan<amrex::Real const> values;
-    [[nodiscard]] RREA_HOST_DEVICE amrex::Real Interpolate(amrex::Real altitude_m) const {
+    [[nodiscard]] amrex::Real Interpolate(amrex::Real altitude_m) const {
         if (altitudes.empty() || altitudes.size()!=values.size()
             || !std::isfinite(altitude_m)
             || altitude_m<altitudes.front() || altitude_m>altitudes.back()) {
             KineticFail("RREA altitude outside loaded profile range");
         }
     // In range, so upper_bound is past the first node; altitudes strictly increase.
-    auto const upper = rrea::kinetic::upper_bound(altitudes.begin(), altitudes.end(), altitude_m);
+    auto const upper = std::upper_bound(altitudes.begin(), altitudes.end(), altitude_m);
     if (upper == altitudes.end()) {
         return values.back();
     }
@@ -57,8 +58,8 @@ public:
     [[nodiscard]] amrex::Real MaxAltitudeM() const noexcept;
 
 private:
-    GpuVector<amrex::Real> m_altitude_m;
-    GpuVector<amrex::Real> m_value;
+    std::vector<amrex::Real> m_altitude_m;
+    std::vector<amrex::Real> m_value;
     amrex::Real m_max_abs_value = amrex::Real(0.0);
 };
 

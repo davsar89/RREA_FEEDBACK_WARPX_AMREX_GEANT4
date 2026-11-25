@@ -740,9 +740,8 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
         : 0.0;
 
     double local_max_outflow_rate = 0.0;
-    double local_max_speed = 0.0;
-    amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpMax> outflow_op;
-    amrex::ReduceData<double, double> outflow_data(outflow_op);
+    amrex::ReduceOps<amrex::ReduceOpMax> outflow_op;
+    amrex::ReduceData<double> outflow_data(outflow_op);
     using OutflowTuple = typename decltype(outflow_data)::Type;
     for (amrex::MFIter mfi(*m_n_pos, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const bx = mfi.tilebox();
@@ -753,7 +752,6 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
         auto const flux_z = face_number_flux[1]->const_array(mfi);
         outflow_op.eval(bx, outflow_data, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> OutflowTuple {
             double local_max_outflow_rate = 0.0;
-            double local_max_speed = 0.0;
             auto const cell = metric.Cell(i);
             double const volume = cell.volume;
             for (int species = 0; species < 3; ++species) {
@@ -770,35 +768,15 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
                     local_max_outflow_rate = std::max(
                         local_max_outflow_rate,
                         outgoing / (density * std::max(volume, 1.0e-300)));
-                    // A face flux is velocity times the upwind donor density.
-                    // Only outgoing faces use this cell as that donor; dividing
-                    // an incoming flux by the recipient density can report an
-                    // arbitrarily large non-physical speed at a sharp front.
-                    auto note_outgoing_speed = [&](double outward_flux) {
-                        local_max_speed = std::max(
-                            local_max_speed,
-                            std::max(outward_flux, 0.0) / density);
-                    };
-                    note_outgoing_speed(-static_cast<double>(
-                        flux_r(i, j, k, species)));
-                    note_outgoing_speed(static_cast<double>(
-                        flux_r(i + 1, j, k, species)));
-                    note_outgoing_speed(-static_cast<double>(
-                        flux_z(i, j, k, species)));
-                    note_outgoing_speed(static_cast<double>(
-                        flux_z(i, j + 1, k, species)));
                 }
             }
-
-            return OutflowTuple{local_max_outflow_rate, local_max_speed};
+            return OutflowTuple{local_max_outflow_rate};
         });
     }
-    auto const outflow_values = outflow_data.value();
-    local_max_outflow_rate = std::max(local_max_outflow_rate, amrex::get<0>(outflow_values));
-    local_max_speed = std::max(local_max_speed, amrex::get<1>(outflow_values));
-    double maxima[2] = {local_max_outflow_rate, local_max_speed};
-    amrex::ParallelDescriptor::ReduceRealMax(maxima, 2);
-    double const max_outgoing_cfl = dt * maxima[0];
+    local_max_outflow_rate = std::max(
+        local_max_outflow_rate, amrex::get<0>(outflow_data.value()));
+    amrex::ParallelDescriptor::ReduceRealMax(local_max_outflow_rate);
+    double const max_outgoing_cfl = dt * local_max_outflow_rate;
     // Every density participating in transport is either zero or at least
     // carrier_transport_vacuum_density_m3, so only ordinary floating-point
     // roundoff remains in this independently reassociated face sum.
@@ -811,11 +789,6 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
                 << max_outgoing_cfl << " > " << config.ion_drift_cfl;
         throw std::runtime_error(message.str());
     }
-    m_last_carrier_drift.max_drift_speed_m_per_s = maxima[1];
-    m_last_carrier_drift.cfl_dt_s = maxima[0] > 0.0
-        ? config.ion_drift_cfl / maxima[0]
-        : 1.0e300;
-    m_last_carrier_drift.substeps = 1;
     m_last_carrier_drift.max_outgoing_cfl = max_outgoing_cfl;
 
     for (amrex::MFIter mfi(*m_n_pos, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
