@@ -39,7 +39,7 @@ def test_creation_density_uses_annular_volume_and_physical_weights(tmp_path):
 def test_creation_intervals_follow_burst_and_partition_unique_weights(tmp_path):
     path = tmp_path / "history.bin.gz"
     with path.open("wb") as out:
-        for time_us,total in zip([1,10,11,12,100],[1,2,6,10,12]):
+        for time_us,total in zip([1,10,11,12,100],[1,2,6,10,12],strict=True):
             weights = np.array([[[total-1.,0.]],[[1.,0.]]],dtype="<f8")
             record = struct.pack("<8s2i7dQ",b"RREACR2\0",2,1,
                                  0.,2.,0.,2.,1e6,time_us*1e-6,6000.,0)
@@ -221,13 +221,14 @@ def test_azimuth_check_refines_both_fields(tmp_path):
             "--observer-altitude-km", "0.3", "--azimuth-samples", str(azimuths),
             "--convergence-check", "--out", str(output)], check=True, capture_output=True)
         metadata = json.loads(output.with_name(output.stem + "_metadata.json").read_text())
-        first_time = np.loadtxt(output, delimiter=",", skiprows=1, max_rows=1)[0]
-        assert first_time == pytest.approx((1000 - NR * DR) / C - DT / 2, abs=1e-20)
+        table = np.genfromtxt(output, delimiter=",", names=True)
+        assert np.isfinite(table["by_T"]).all() and np.any(table["by_T"])
+        assert table["time_s"][0] == pytest.approx((1000 - NR * DR) / C - DT / 2, abs=1e-20)
         assert metadata["record_mesh"] == [NR, NZ, DR, DZ]  # the figure's resolved band
         errors[azimuths] = [metadata[f"azimuth_convergence_relative_{field}_error"]
                             for field in ("e", "b")]
     # Each error compares N with 2N azimuths: refining N must shrink both.
-    assert all(0.0 < fine < coarse for coarse, fine in zip(errors[8], errors[18])), errors
+    assert all(0.0 < fine < coarse for coarse, fine in zip(errors[8], errors[18], strict=True)), errors
 
 
 def test_static_ring_charge_matches_coulomb(tmp_path):
@@ -569,3 +570,54 @@ def test_bottom_strips_share_one_time_axis():
     assert all(label.get_visible() for ax in axes.values()
                for label in ax.get_xticklabels())
     plt.close(fig)
+
+
+def test_optical_load_reduced_recovers_first_interval(tmp_path):
+    from compute_rrea_optical_emissions import load_reduced, native_pair_source_series
+
+    path = tmp_path / "rrea_reduced.csv"
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow([
+            "step", "time_s", "ion_pair_source_weight_cumulative",
+            "ion_pair_source_z_weighted_m_cumulative", "N_kinetic_e_ge_1MeV_real",
+            "transport_energy_loss_eV", "photon_continuous_soft_brems_energy_eV",
+        ])
+        writer.writerow([50, 1.0e-7, 5.0, 500.0, 1.0, 170.0, 0.0])
+        writer.writerow([100, 2.0e-7, 15.0, 2500.0, 2.0, 510.0, 0.0])
+    reduced = load_reduced(path)
+    assert reduced["time_s"][0] == 0.0
+    rate, mean_z = native_pair_source_series(
+        reduced["time_s"], reduced["ion_pair_source_weight_cumulative"],
+        reduced["ion_pair_source_z_weighted_m_cumulative"], 0.0)
+    assert np.trapezoid(rate, reduced["time_s"]) == pytest.approx(15.0, rel=1e-12)
+    assert mean_z[0] == pytest.approx(100.0, rel=1e-12)
+    # A CSV restarted after a schema archive carries history it cannot resolve.
+    header, _, second = path.read_text().splitlines()
+    path.write_text(f"{header}\n{second}\n150,3e-07,20.0,3500.0,3.0,680.0,0.0\n")
+    with pytest.raises(SystemExit, match="starts at step 100"):
+        load_reduced(path)
+
+
+def test_free_space_arrival_irradiance_conserves_fluence_and_jacobian():
+    from compute_rrea_optical_emissions import C, E_PHOTON_337_J, free_space_arrival_irradiance
+
+    t = np.linspace(0.0, 2.0e-5, 201)
+    rate = np.full_like(t, 1.0e20)
+    for beta in (-0.4, 0.0, 0.5):
+        dist = 1.0e4 + beta * C * t
+        t_arr, irr = free_space_arrival_irradiance(t, rate, dist, E_PHOTON_337_J, bin_s=1.0e-7)
+        expected_fluence = np.trapezoid(
+            rate * E_PHOTON_337_J * 1e6 / (4.0 * math.pi * dist * dist), t)
+        assert np.sum(irr) * 1.0e-7 == pytest.approx(expected_fluence, rel=1e-12)
+        mid = len(irr) // 2
+        t_src_mid = (t_arr[mid] - 1.0e4 / C) / (1.0 + beta)
+        d_mid = 1.0e4 + beta * C * t_src_mid
+        expected_mid = (1.0e20 * E_PHOTON_337_J * 1e6 / (4.0 * math.pi * d_mid**2)) / abs(1.0 + beta)
+        assert irr[mid] == pytest.approx(expected_mid, rel=1e-3)
+    # Superluminal centroid jump stays strictly monotone, non-negative, and fluence-exact.
+    jump_dist = np.where(t < 1.0e-5, 1.2e4, 0.8e4)
+    t_arr, irr = free_space_arrival_irradiance(t, rate, jump_dist, E_PHOTON_337_J, bin_s=1.0e-7)
+    assert np.all(np.diff(t_arr) > 0.0) and np.all(irr >= 0.0)
+    expected = np.trapezoid(rate * E_PHOTON_337_J * 1e6 / (4.0 * math.pi * jump_dist**2), t)
+    assert np.sum(irr) * 1.0e-7 == pytest.approx(expected, rel=1e-12)

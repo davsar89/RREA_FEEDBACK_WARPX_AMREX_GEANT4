@@ -133,16 +133,6 @@ void validate_taper(
 
 }  // namespace
 
-amrex::Real RreaFieldInitializer::EvaluateBackgroundEz(
-    amrex::Real r_m,
-    amrex::Real z_m,
-    FieldInitializerConfig const& config)
-{
-    return static_cast<amrex::Real>(
-        taper_f(static_cast<double>(r_m), config)
-        * ez_from_z(static_cast<double>(z_m), config));
-}
-
 void RreaFieldInitializer::InitializePhi(
     amrex::MultiFab& phi,
     amrex::Geometry const& geom,

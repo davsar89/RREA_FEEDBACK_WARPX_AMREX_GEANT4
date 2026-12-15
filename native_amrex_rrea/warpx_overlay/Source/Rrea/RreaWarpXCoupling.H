@@ -183,10 +183,9 @@ public:
     std::string const& PhotonSpeciesName() const noexcept { return m_photon_species_name; }
     std::string const& PositronSpeciesName() const noexcept { return m_positron_species_name; }
     std::uint64_t RngSeed() const noexcept { return m_rng_seed; }
-    // OpenMP thread count for the transport particle
-    // loops only (0 = follow the global OpenMP setting).  Lets transport run
-    // multithreaded while OMP_NUM_THREADS=1 keeps every AMReX kernel serial
-    // and deterministic; per-chunk replay fixes the side-effect order.
+    // OpenMP thread count for scoped RREA host loops (transport, fluid,
+    // Maxwell; 0 = transport follows global OpenMP, fluid/Maxwell stay serial).
+    // Lets RREA run multithreaded while OMP_NUM_THREADS=1 keeps WarpX serial.
     int TransportOmpThreads() const noexcept { return m_transport_omp_threads; }
     // Density ratios derived from the absolute profile density; each names the
     // density it is relative to.
@@ -236,7 +235,7 @@ private:
     bool InteractionTablesRequired() const;
     void LoadInteractionTables();
     void LoadPendingCheckpointIfAny();
-    void EnsurePreviousPositionComponents(WarpX& warpx);
+    void EnsureRreaParticleAttributes(WarpX& warpx);
     void EnforcePopulationCeiling(
         WarpX& warpx,
         std::string const& species_name,
@@ -257,7 +256,6 @@ private:
     void RunActualContinuityFixtureStep(WarpX& warpx, int step);
     void VerifyActualContinuityFixtureAfterAdvance(WarpX& warpx, int step);
     void DepositParticleChargeToRreaGrid(WarpX& warpx);
-    void CopyAdaptersToWarpXFields();
     void WriteMeshFields(std::string const& dir) const;
     void WriteRankState(std::string const& dir) const;
     void ReadRankState(std::string const& dir);
@@ -300,8 +298,7 @@ private:
     bool m_parameters_read = false;
     bool m_initialized = false;
     bool m_enabled = false;
-    bool m_previous_position_components_ready = false;
-    bool m_restored_from_checkpoint = false;
+    bool m_particle_attributes_ready = false;
     bool m_positions_captured_for_step = false;
     bool m_transport_completed_for_step = false;
     int m_positions_captured_step = -1;
@@ -386,6 +383,7 @@ private:
     // ion density.
     amrex::Real m_ion_pair_source_weight = amrex::Real(0.0);
     amrex::Real m_ion_pair_source_z_weighted_m = amrex::Real(0.0);
+    std::array<amrex::Real, 2> m_ion_pair_source_carry{};  // their Kahan carries
     std::uint64_t m_rng_seed = 0;
     std::uint64_t m_population_controller_rng_salt = 0;
     std::string m_rng_scheme;
@@ -458,11 +456,9 @@ private:
     // Single level throughout (amr.max_level = 0 is a startup contract), so
     // every field below is level 0.  WarpX's rho_fp is nodal while the RREA
     // solver, the event sources and the fluid are cell-centred, so the
-    // cell-centred adapters are unconditional: the engine deposits, solves and
-    // gathers on them and CopyAdaptersToWarpXFields interpolates back.
+    // cell-centred adapters are unconditional: the engine deposits and solves
+    // on them, while WarpX particles run with do_not_push=1 and do_not_gather=1.
     rrea::RreaAmrexLevelBinding m_level;
-    amrex::MultiFab* m_native_er = nullptr;
-    amrex::MultiFab* m_native_ez = nullptr;
     std::unique_ptr<amrex::MultiFab> m_rho_adapter;
     std::unique_ptr<amrex::MultiFab> m_er_adapter;
     std::unique_ptr<amrex::MultiFab> m_ez_adapter;

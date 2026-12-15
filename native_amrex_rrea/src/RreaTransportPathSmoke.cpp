@@ -324,6 +324,10 @@ int main()
             close(annular.in_domain_length_m, 0.25, 1.0e-14,
                 "annular inner-boundary distance");
         }
+        for (auto const [end_x, end_y] : {std::pair{1.1, 0.0}, std::pair{1.0, 0.1}})  // out, tangent
+            if (rrea::ClipRzTransportPathCartesian(1.0, 0.0, 0.0, end_x, end_y, 0.0,
+                    0.0, 1.0, -1.0, 1.0).in_domain_length_m != 0.0)
+                throw std::runtime_error("a chord leaving from the outer wall stayed inside");
         {
             // Clip fractions alone cannot distinguish an endpoint exactly on
             // an excluded half-open upper face from an interior endpoint.

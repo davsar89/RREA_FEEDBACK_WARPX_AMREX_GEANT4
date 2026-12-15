@@ -104,21 +104,6 @@ inline amrex::Real fraction_at_density_path_m(
     return fraction <= end ? fraction : end;
 }
 
-// L_chi of one of `subcycles` uniform slices of the in-domain span (chi is
-// constant on it, so every slice has the same path).  A channel's worst
-// per-substep optical depth is this times its frozen sigma_stp.
-inline amrex::Real max_uniform_subcycle_density_path_m(
-    MaterialPathInterval const& interval,
-    RreaTransportPathSegment const& path,
-    std::uint64_t subcycles)
-{
-    if (subcycles == 0U) {
-        rrea::KineticFail("RREA material subcycle integration received zero subcycles");
-    }
-    return density_path_m(interval, path, interval.begin_fraction, interval.end_fraction)
-        / static_cast<amrex::Real>(subcycles);
-}
-
 // A process rate frozen at one energy, in inverse metres (or eV/m for a
 // stopping power) per unit density ratio.  Constructing one is where a table
 // is read; multiplying it by a density path is all the transport loops do

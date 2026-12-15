@@ -68,9 +68,9 @@ inline void ReadMaxwellState(
     }
     in.read(reinterpret_cast<char*>(&continuity_signed_e),
             sizeof(continuity_signed_e));
-    if (!in) {
+    if (!in || in.peek() != std::char_traits<char>::eof()) {
         throw std::runtime_error(
-            "Maxwell TM state in " + dir + " is truncated");
+            "Maxwell TM state in " + dir + " is truncated or oversized");
     }
 }
 
@@ -105,7 +105,7 @@ inline void AppendMaxwellBoundaryRecord(
     int const j_top = f.nz - margin;
     int const ns_r = i_side;
     int const ns_z = j_top - j_bot;
-    if (ns_r < 2 || ns_z < 2) {
+    if (margin < 1 || ns_r < 2 || ns_z < 2) {
         throw std::runtime_error(
             "EM Huygens surface does not fit inside this mesh");
     }

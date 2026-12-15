@@ -36,17 +36,22 @@ particles.species_names = rrea_electrons rrea_photons rrea_positrons
 rrea_electrons.species_type = electron
 rrea_electrons.initialize_self_fields = 0
 rrea_electrons.do_not_deposit = 0
+rrea_electrons.do_not_gather = 1
+rrea_electrons.do_not_push = 1
 rrea_electrons.do_resampling = 0
 rrea_electrons.injection_style = none
 
 rrea_photons.species_type = photon
 rrea_photons.initialize_self_fields = 0
+rrea_photons.do_not_push = 1
 rrea_photons.do_resampling = 0
 rrea_photons.injection_style = none
 
 rrea_positrons.species_type = positron
 rrea_positrons.initialize_self_fields = 0
 rrea_positrons.do_not_deposit = 0
+rrea_positrons.do_not_gather = 1
+rrea_positrons.do_not_push = 1
 rrea_positrons.do_resampling = 0
 rrea_positrons.injection_style = none
 

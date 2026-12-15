@@ -122,8 +122,6 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
         amrex::ParticleReal* z = nullptr;
         amrex::ParticleReal* theta = nullptr;
         amrex::ParticleReal* weight = nullptr;
-        amrex::ParticleReal* previous_r = nullptr;
-        amrex::ParticleReal* previous_z = nullptr;
     };
     auto collect = [](WarpXParticleContainer& species) {
         std::vector<ChargedSlot> slots;
@@ -135,8 +133,6 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
             auto* const z = attribs[PIdx::z].dataPtr();
             auto* const theta = attribs[PIdx::theta].dataPtr();
             auto* const weight = attribs[PIdx::w].dataPtr();
-            auto* const previous_r = pti.GetAttribs("rrea_prev_r").dataPtr();
-            auto* const previous_z = pti.GetAttribs("rrea_prev_z").dataPtr();
             long const np = pti.numParticles();
             for (long ip = 0; ip < np; ++ip) {
                 auto particle_id = tile.id(static_cast<int>(ip));
@@ -146,8 +142,7 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
                 auto& raw_idcpu = tile_data.idcpu(static_cast<int>(ip));
                 slots.push_back(ChargedSlot{
                     static_cast<std::uint64_t>(raw_idcpu), &raw_idcpu,
-                    &r[ip], &z[ip], &theta[ip], &weight[ip],
-                    &previous_r[ip], &previous_z[ip]});
+                    &r[ip], &z[ip], &theta[ip], &weight[ip]});
             }
         }
         std::sort(
@@ -263,7 +258,7 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
         for (auto const& slot : electron_slots) {
             std::size_t const i = ordinal(electron_ids, slot.stable_id);
             AccumulateChargedSegment(
-                *slot.previous_r, *slot.previous_z,
+                *slot.r, *slot.z,
                 electron_end[i].first, electron_end[i].second,
                 -static_cast<amrex::Real>(*slot.weight), 0U);
             commit_position(slot, electron_end[i].first, electron_end[i].second);
@@ -271,7 +266,7 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
         for (auto const& slot : positron_slots) {
             std::size_t const i = ordinal(positron_ids, slot.stable_id);
             AccumulateChargedSegment(
-                *slot.previous_r, *slot.previous_z,
+                *slot.r, *slot.z,
                 positron_end[i].first, positron_end[i].second,
                 static_cast<amrex::Real>(*slot.weight), 0U);
             commit_position(slot, positron_end[i].first, positron_end[i].second);
@@ -294,9 +289,6 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
     // planned together now.  Their energy enters the photon ledger as a source at
     // the original weights, so the ledger gate fails unless thinning keeps it.
     if (m_actual_continuity_fixture_steps_completed == 1) {
-        for (auto const* slots : {&electron_slots, &positron_slots}) {
-            for (auto const& slot : *slots) commit_position(slot, *slot.previous_r, *slot.previous_z);
-        }
         commit(RreaSecondarySpecies::Positron, pair_positrons(4));
         std::array<std::vector<RreaSecondaryParticle>, 2> photons;  // live, staged
         for (int i = 0; i < 13; ++i) {
@@ -328,7 +320,7 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
         std::size_t const i = ordinal(electron_ids, slot.stable_id);
         if (i < 2) {
             AccumulateChargedSegment(
-                *slot.previous_r, *slot.previous_z,
+                *slot.r, *slot.z,
                 survivor_end[i].first, survivor_end[i].second,
                 -static_cast<amrex::Real>(*slot.weight), 0U);
             commit_position(slot, survivor_end[i].first, survivor_end[i].second);
@@ -337,14 +329,14 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
             amrex::Real const weight = *slot.weight;
             AccumulateLowEnergyElectron(point.first, point.second, weight);
             AccumulateChargedSegment(
-                *slot.previous_r, *slot.previous_z,
+                *slot.r, *slot.z,
                 point.first, point.second, -weight,
                 kRreaSegmentChannelDemoted);
             invalidate(slot);
         } else {
             amrex::Real const weight = *slot.weight;
             AccumulateChargedEscape(
-                *slot.previous_r, *slot.previous_z,
+                *slot.r, *slot.z,
                 support_position(0.45, 0.90).first,
                 static_cast<amrex::Real>(phi[1] - 0.20 * dx[1]),
                 support_position(0.45, 0.90).first,
@@ -365,13 +357,13 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
             auto const point = support_position(0.42, 0.36);
             AccumulatePositiveIonSourceOnly(point.first, point.second, weight);
             AccumulateChargedSegment(
-                *slot.previous_r, *slot.previous_z,
+                *slot.r, *slot.z,
                 point.first, point.second, weight,
                 kRreaSegmentChannelAnnihilated);
         } else {
             auto const z_at_exit = support_position(0.55, 0.64).second;
             AccumulateChargedEscape(
-                *slot.previous_r, *slot.previous_z,
+                *slot.r, *slot.z,
                 static_cast<amrex::Real>(phi[0] - 0.20 * dx[0]), z_at_exit,
                 static_cast<amrex::Real>(phi[0]), z_at_exit,
                 weight, kRreaSegmentChannelEscaped, rrea::kEscapeFaceRHi);

@@ -190,7 +190,7 @@ def test_cloudscat_boundary_preserves_timeline_geometry_and_normalization(
     monkeypatch,
 ) -> None:
     c = 299792458.0
-    emission_t = np.array([0.0, 10.0e-6])
+    emission_t = np.array([0.0, 118.4e-3])  # beyond the standalone 4 ms tail
     altitude_m = np.array([10_000.0, 12_000.0])
     observer_m = 20_000.0
     expected_arrival = emission_t + (observer_m - altitude_m) / c
@@ -221,5 +221,5 @@ def test_cloudscat_boundary_preserves_timeline_geometry_and_normalization(
     )
 
     np.testing.assert_array_equal(returned_t, expected_arrival)
-    # Trapezoidal emitted photons = (1e12 + 2e12) * 10 us / 2.
-    np.testing.assert_allclose(flux, np.array([3.0, 4.0]) * 1.5e7)
+    # Trapezoidal emitted photons = (1e12 + 2e12) * 118.4 ms / 2.
+    np.testing.assert_allclose(flux, np.array([3.0, 4.0]) * 1.776e11)

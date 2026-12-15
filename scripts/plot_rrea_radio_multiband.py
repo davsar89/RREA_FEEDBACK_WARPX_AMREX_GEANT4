@@ -21,29 +21,27 @@ Usage:
 
 from __future__ import annotations
 
+import argparse
 import math
 import textwrap
 from pathlib import Path
 
 import numpy as np
 
-from rrea_cloud_scattering import OBSERVER_ALTITUDE_M_MSL
 from extract_rrea_band_series import band_label, load_band_series
-from compute_rrea_em_radio import (
-    load_observer_series, resolved_max_hz)
+from compute_rrea_em_radio import OBSERVERS, load_observer_series
 from compute_rrea_optical_emissions import (
     E_PHOTON_337_J,
     E_PHOTON_777_J,
     capture_altitude_z0_m,
+    free_space_arrival_irradiance,
     observer_geometry,
     optical_series,
     scattered_irradiance,
 )
 from compute_rrea_radio_waveform import (
-    add_cloud_arguments,
-    figure_argument_parser,
-    C_LIGHT,
-    amplitude_spectrum,
+    C_LIGHT, PROFILE_SPECIES,
+    radio_spectrum,
     boxcar,
     boxcar_corner_hz,
     boxcar_kernel_taps,
@@ -55,7 +53,9 @@ from compute_rrea_radio_waveform import (
     rc_highpass,
     record_truncation,
     source_context,
+    receiver_window,
     spectral_energy_density,
+    vertical_horizontal,
 )
 
 BANDS = [
@@ -73,10 +73,6 @@ EFCM_CHANNELS = (
     ("slow", EFCM_TAU_SLOW_S, EFCM_FNY_SLOW_HZ),
     ("fast", EFCM_TAU_FAST_S, EFCM_FNY_FAST_HZ),
 )
-# The dM/dz side-car's per-species bin columns, in the order the field model
-# sums them.  Named once so the per-species decomposition below cannot drift
-# from what finite_source_fields actually adds up.
-PROFILE_SPECIES = ("jz_fluid_A_m", "jz_kinetic_e_A_m", "jz_positron_A_m")
 LIP_SAMPLE_HZ = 50.0      # LIP rotating-vane field mills, samples per second
 HUYGENS_NOTE = "Huygens/Love surface integral"
 # Derive every panel offset and the subplot count from this row order.
@@ -130,20 +126,6 @@ def mask_unsupported(
     return out
 
 
-def last_supported_index(
-    t_s: np.ndarray, interval: tuple[float, float] | None
-) -> int:
-    """Index of the last sample inside the supported observer window.
-
-    A headline read off ``[-1]`` lands on the most extrapolated sample in the
-    record, which is exactly where the model is least defensible.
-    """
-    if interval is None:
-        return len(t_s) - 1
-    inside = np.flatnonzero(t_s <= interval[1])
-    return int(inside[-1]) if inside.size else len(t_s) - 1
-
-
 def lip_vertical_field(
     m_moment: np.ndarray,
     dt: float,
@@ -156,30 +138,7 @@ def lip_vertical_field(
     of a downward-TGF charge transfer gives a negative step.
     """
     terms = dipole_field_terms(m_moment, dt, distance_m, zenith_rad)
-    e_r, e_theta = terms["e_r"], terms["e_theta"]
-    return e_r * math.cos(zenith_rad) - e_theta * math.sin(zenith_rad)
-
-
-def efcm_plate_field(
-    m_moment: np.ndarray,
-    dt: float,
-    distance_m: float,
-    zenith_rad: float,
-) -> np.ndarray:
-    """Field along the EFCM plate normal: horizontal, along heading.
-
-    The EFCM "is a flat-plate antenna which is pointed straight ahead"
-    (Kochkin et al. 2021, JGR 126, e2020JD033467), so it reads the
-    horizontal in-plane component -- sin(theta)cos(theta)(3N + S), with an
-    EXACT null for a vertical dipole at nadir (azimuthal symmetry, not a
-    point-dipole artifact) and another at theta = 90 deg, maximal at 45.
-    Sign: the source sits AHEAD of the aircraft, so the plate normal points
-    toward the source azimuth = MINUS the away-from-axis direction;
-    positive output = field pointing forward along heading.
-    """
-    terms = dipole_field_terms(m_moment, dt, distance_m, zenith_rad)
-    e_r, e_theta = terms["e_r"], terms["e_theta"]
-    return -(e_r * math.sin(zenith_rad) + e_theta * math.cos(zenith_rad))
+    return vertical_horizontal(terms["e_r"], terms["e_theta"], zenith_rad)[0]
 
 
 def draw_scattered_overlay(
@@ -187,7 +146,7 @@ def draw_scattered_overlay(
     scattered: dict,
     window_us: tuple[float, float],
     geometric_delay_us: float,
-) -> float:
+) -> tuple[float, float]:
     """Draw the CloudScat curves on the shared source-time axis.
 
     CloudScat output is ABSOLUTE observer-arrival time on its own grid
@@ -195,8 +154,8 @@ def draw_scattered_overlay(
     timeline's length).  Only the constant geometric delay d/c is removed
     here, so the curves land on this figure's shared source-time axis while
     the in-cloud excess delay -- the physical scattering lag -- stays
-    visible.  Returns the fraction of the 337 nm fluence inside the shared
-    window_us and the source time by which 90% of it has arrived, so this
+    visible.  Returns the fraction of the recorded 337 nm fluence inside the shared
+    window_us and the source time by which 90% of that fluence has arrived, so this
     panel alone can run past the shared axis instead of clipping the tail.
     """
     t_us = scattered["t_s"] * 1e6 - geometric_delay_us
@@ -217,9 +176,9 @@ def draw_scattered_overlay(
     # decade of fluence would squeeze the peak into a sliver.
     t90_us = float(t_us[np.searchsorted(cumulative, 0.90 * total)])
     if fraction < 0.9:
-        print(f"WARN: only {fraction * 100.0:.0f}% of the cloud-scattered "
+        print(f"WARN: only {fraction * 100.0:.0f}% of the recorded cloud-scattered "
               "337 nm fluence arrives inside the shared source-time window; "
-              f"the irradiance panel runs to {t90_us:.0f} us (90% arrival)")
+              f"the irradiance panel runs to {t90_us:.0f} us (90% of recorded fluence)")
     return fraction, max(t90_us, window_us[1])
 
 
@@ -269,7 +228,7 @@ def draw_band_panel(
     # so the outermost nonzero cell sits wherever a macroparticle happened to
     # reach, and a band stays empty while it is in the far tail.  Reading the
     # turn-on as a physical arrival would be wrong -- 1 MeV photons cross the
-    # domain ballistically in tens of ns -- so shade it and say so.
+    # 10 km domain ballistically in 33 us -- so shade it and say so.
     note = ""
     filled = np.flatnonzero(n_band > 0.0)
     if filled.size and filled[0] > 0:
@@ -305,7 +264,7 @@ def draw_lip_panel(
     e_z: np.ndarray,
     e_z_static: np.ndarray,
     note: str,
-    reference: np.ndarray | None = None,
+    reference: np.ndarray,
     static_label: str = "static term",
 ) -> None:
     """The LIP field-mill panel: vertical field at nadir, raw and static.
@@ -317,57 +276,101 @@ def draw_lip_panel(
     last tenth of the record, since conduction can outlast the burst.  The
     raw curve is the summed incident field the mill cannot resolve.  Sign is
     the physics convention (+z up): a negative moment steps the field down.
-    `reference`, when given, is the point-dipole E_z overlaid so the
-    finite-source geometry correction is visible.
+    `reference` is the point-dipole E_z overlaid so the finite-source
+    geometry correction is visible.
     """
     ax.plot(t_us, e_z, lw=1.0, color="#17becf", label="E$_z$ (raw)")
     ax.plot(t_us, e_z_static, lw=0.8, ls="--", color="#1f77b4",
             label=static_label)
-    if reference is not None:
-        ax.plot(t_us, reference, lw=0.8, ls="--", color="0.55",
-                label="point dipole")
+    ax.plot(t_us, np.where(np.isfinite(e_z), reference, np.nan), lw=0.8, ls="--", color="0.55",
+            label="point dipole")
     # Read the level at the last finite supported sample; the masked tail is NaN.
-    finite = np.flatnonzero(np.isfinite(e_z_static))
-    end, tail = (finite[-1], finite[-1 - finite.size // 10]) if finite.size else (0, 0)
-    level = float(e_z_static[end])
-    ax.axhline(level, ls=":", lw=1.0, color="#d62728")
+    finite = np.flatnonzero(np.isfinite(e_z))
+    if not finite.size:
+        ax.set_title("Nadir, no jointly supported samples", loc="left")
+        return
+    end, tail = finite[-1], finite[-1 - finite.size // 10]
+    level = float(e_z[end])
+    ax.hlines(level, t_us[finite[0]], t_us[end], ls=":", lw=1.0, color="#d62728")
     ax.set_ylabel("E$_z$ (V/m)")
     ax.legend(loc="upper left", fontsize=8, ncols=3)
-    ax.set_title(
-        f"LIP field mills, vertical E$_z$ at nadir: raw peak "
+    title = (
+        f"LIP at nadir, vertical E$_z$, window-limited peak "
         f"{np.nanmax(np.abs(e_z)):.2g} V/m; record-end level {level:.2g} V/m, "
-        f"{level - float(e_z_static[tail]):+.2g} V/m over the last "
-        f"{t_us[end] - t_us[tail]:.0f} us (a {LIP_SAMPLE_HZ:.0f} S/s mill reads "
-        f"the settled level){note}",
-        loc="left",
-    )
+        f"{level - float(e_z[tail]):+.2g} V/m over the last "
+        f"{t_us[end] - t_us[tail]:.0f} us ({LIP_SAMPLE_HZ:.0f} S/s, settling uncertain){note}")
+    print(title)
+    ax.set_title(title, loc="left")
 
+
+def draw_ground_spectrum(ax, spec_f, spec_a, spec_phi, has_b, ground_r_m, f_ground,
+                         ground_note, warnings):
+    """Preserve the sign of the radial cross spectrum on a logarithmic scale."""
+    valid = (spec_f > 0) & (spec_f <= min(4e6, f_ground or spec_f[-1]))
+    if f_ground is None:
+        warnings.add("grid limit unknown")
+    if valid.sum() < 2 or not spec_a[valid].any():
+        reason = "Too few resolved frequencies" if valid.sum() < 2 else "No AC signal in the window"
+        ax.set_title("Window-limited ground spectrum", loc="left")
+        ax.text(.5, .5, reason, ha="center", va="center", transform=ax.transAxes)
+        ax.set_axis_off()
+        return
+    ax.loglog(spec_f[valid], spec_a[valid], lw=0.9, color="#444444",
+              label="|E(f)| (left)")
+    ax.set_ylabel("|E(f)| (V/m/Hz)")
+    twin = ax.twinx()
+    kind = "radial AC fluence (E × B)" if has_b else "plane-wave AC estimate (E only)"
+    twin.loglog(spec_f[valid], np.ma.masked_less_equal(spec_phi[valid], 0), lw=1.1,
+                ls="--", color="#8c564b", label="positive Φ (right)")
+    negative = valid & (spec_phi < 0)
+    if negative.any():
+        twin.loglog(spec_f[negative], -spec_phi[negative], "x", ms=3,
+                    color="#80247a", label="negative Φ (magnitude)")
+    # Dwyer & Cummer Figs 4-5: their model curves span 1e-19..1e-15 J/Hz/m^2
+    # at 500 km, which is what makes Phi the model discriminator. Phi ~ 1/R^2,
+    # so scale their decades to this receiver range to make the band readable
+    # against our curve.
+    dc_scale = (500e3 / ground_r_m) ** 2
+    twin.axhspan(1e-19 * dc_scale, 1e-15 * dc_scale, color="#8c564b", alpha=0.10)
+    twin.set_ylabel("$\\Phi$(f) (J/Hz/m$^2$)", color="#8c564b")
+    twin.tick_params(colors="#8c564b")
+    for _label, f_lo, f_hi, color in BANDS:
+        ax.axvspan(f_lo, f_hi, color=color, alpha=0.12)
+    ax.set_xlim(spec_f[valid][0], spec_f[valid][-1])
+    ax.set_xlabel("frequency (Hz)")
+    handles = ax.get_legend_handles_labels()
+    twin_handles = twin.get_legend_handles_labels()
+    ax.legend(handles[0] + twin_handles[0], handles[1] + twin_handles[1],
+              loc="lower left", fontsize=8)
+    ax.set_title(
+        f"Window-limited ground E_theta and {kind}, {ground_note}. "
+        "Shading shows D&C model range scaled by inverse distance squared."
+        + ("\n" + ", ".join(sorted(warnings)) if warnings else ""), loc="left")
+    ax.grid(alpha=0.25, which="both")
 
 def main() -> None:
-    parser = figure_argument_parser(__doc__, smooth_us_default=0.5)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("capture_dir", type=Path)
+    parser.add_argument("--output", type=Path, required=True, help="output PNG")
+    parser.add_argument("--smooth-us", type=float, default=0.5)
     parser.add_argument("--min-frame-macros", type=int, default=10)
     parser.add_argument("--title", default=None)
-    parser.add_argument("--layout", choices=("tall", "print"), default="print",
-                        help="'print' (default) uses two columns; 'tall' uses one")
-    parser.add_argument("--distance-km", type=float, default=100.0,
-                        help="HORIZONTAL distance along the ground to the "
-                             "LF/VLF receiver (slant range and zenith angle "
-                             "are derived from the source altitude)")
-    parser.add_argument("--observer-altitude-km-msl", type=float,
-                        default=OBSERVER_ALTITUDE_M_MSL / 1e3,
-                        help="observer MSL altitude for the EFCM and optical "
-                             "panels (default %(default)g km: the ER-2 "
-                             "aircraft)")
-    parser.add_argument("--efcm-offset-km", type=float, default=5.0,
-                        help="HORIZONTAL distance the source sits AHEAD of "
-                             "the aircraft along heading (default "
-                             "%(default)g km, the illustrative geometry). "
-                             "The EFCM plate normal points along heading "
-                             "(Kochkin et al. 2021), so the instrument has "
-                             "an EXACT null for a vertical dipole at nadir "
-                             "-- 0 shows that null, not a prediction")
-    add_cloud_arguments(parser)
+    parser.add_argument(
+        "--no-cloud-scattering", dest="cloud_scattering", action="store_false",
+        help="skip the cloudscat transport and show only the free-space curves")
+    parser.add_argument(
+        "--cloud-top-km", type=float, default=16.0,
+        help="cloud top MSL for the transport (default 16; cloudscat ships "
+             "12, which can leave a high-altitude source outside the cloud)")
+    parser.add_argument(
+        "--cloud-photons", type=int, default=200_000,
+        help="Monte Carlo photons per band (default 2e5; results are cached per case)")
     args = parser.parse_args()
+    # The standard observers the reduction ran at; the EFCM plate faces along
+    # heading with the source ahead (Kochkin et al. 2021).
+    ground_offset_m = OBSERVERS["ground"][1]
+    aircraft_alt_m, efcm_offset_m = OBSERVERS["aircraft"]
+    nadir_alt_m = OBSERVERS["nadir"][0]
 
     series = current_moment_series(args.capture_dir, args.min_frame_macros)
     t_s, dt = series["t_s"], series["dt_s"]
@@ -377,7 +380,7 @@ def main() -> None:
     scattered = (
         scattered_irradiance(
             optical,
-            observer_alt_m=args.observer_altitude_km_msl * 1e3,
+            observer_alt_m=nadir_alt_m,
             n_photons=args.cloud_photons,
             cloud_top_m=args.cloud_top_km * 1e3)
         if args.cloud_scattering else None)
@@ -387,40 +390,21 @@ def main() -> None:
     # (aircraft at nadir -- LIP reads the vertical field there and FEGS is
     # nadir-viewing), and the ground receiver's slant path.
     src_alt_m, efcm_r_m, efcm_zenith, efcm_label = observer_geometry(
-        optical["alt_m"], optical["r337"],
-        args.observer_altitude_km_msl * 1e3, args.efcm_offset_km * 1e3,
-    )
+        optical["alt_m"], optical["r337"], aircraft_alt_m, efcm_offset_m)
     _, lip_r_m, lip_zenith, lip_label = observer_geometry(
-        optical["alt_m"], optical["r337"],
-        args.observer_altitude_km_msl * 1e3, 0.0,
-    )
+        optical["alt_m"], optical["r337"], *OBSERVERS["nadir"])
     _, ground_r_m, ground_zenith, _ = observer_geometry(
-        optical["alt_m"], optical["r337"], 0.0, args.distance_km * 1e3,
-    )
+        optical["alt_m"], optical["r337"], *OBSERVERS["ground"])
     efcm_label = f"ER-2 {efcm_label}"
     lip_label = f"ER-2 {lip_label}"
     # Waveforms and spectra come from the Huygens/Love surface integral: the
     # exact retarded field of the finite source, with no compact-source
     # assumption. The point dipole stays as the dashed reference on bands
-    # below the radial corner, and carries the panels outright for a capture
-    # whose host-side reduction has not been run; every title names which.
-    aircraft_alt_m = args.observer_altitude_km_msl * 1e3
-    observers = {
-        tag: load_observer_series(args.capture_dir, tag, reference_m,
-                                  offset_m=offset_m, altitude_msl_m=alt_m)
-        for tag, reference_m, offset_m, alt_m in (
-            ("ground", ground_r_m, args.distance_km * 1e3, 0.0),
-            ("aircraft", efcm_r_m, args.efcm_offset_km * 1e3, aircraft_alt_m),
-            ("nadir", lip_r_m, 0.0, aircraft_alt_m))
-    }
-    # Above this the fields are numerical (grid dispersion, azimuthal
-    # quadrature): it caps every "usable to" label and the spectrum axis. The
-    # reduction records the surface mesh, so a pulled capture needs no record.
-    reduced = observers["ground"] or observers["aircraft"]
-    f_resolved = math.inf if reduced is None else resolved_max_hz(
-        reduced["metadata"]["record_mesh"],
-        reduced["metadata"]["dt_source_s"],
-        int(reduced["metadata"]["azimuth_samples"]))
+    # below the radial corner, and carries the ground panels outright for a
+    # capture whose host-side reduction has not been run; titles name which.
+    observers = {tag: load_observer_series(args.capture_dir, tag, reference_m)
+                 for tag, reference_m in (("ground", ground_r_m),
+                                          ("aircraft", efcm_r_m), ("nadir", lip_r_m))}
     e_dipole = dipole_field_terms(
         m_smooth, dt, ground_r_m, ground_zenith, 1.0
     )["e_theta"]
@@ -433,21 +417,14 @@ def main() -> None:
         dt_ground = ground_obs["dt_s"]
         e_raw = ground_theta_field(ground_obs, ground_zenith)
         ground_note = "Huygens/Love surface integral"
-    spec_f, spec_a = amplitude_spectrum(e_raw, dt_ground)
-    _, spec_phi = spectral_energy_density(e_raw, dt_ground)
-    truncation = record_truncation(e_raw)
-    spectrum_warning = ""
-    if truncation > 0.05:
-        spectrum_warning = (
-            f"RECORD ENDS MID-TRANSIENT (|end - start|/peak = {truncation:.2f}): "
-            "these spectra carry a step artifact, not the pulse's spectrum\n")
-        print("WARNING: " + spectrum_warning.strip())
-
+    by = ground_obs.get("by_T") if ground_obs is not None else None
+    spec_f, spec_a, spec_phi = radio_spectrum(e_raw, dt_ground, by)
+    truncation = max(record_truncation(e_raw), record_truncation(by) if by is not None else 0)
+    f_ground = (ground_obs["resolved_hz"] if ground_obs is not None else
+                min(0.5 / dt, boxcar_corner_hz(dt, boxcar_kernel_taps(
+                    dt, args.smooth_us * 1e-6, len(t_s)))))
     ground = source_context(series, ground_r_m, ground_zenith)
-    aircraft = source_context(series, efcm_r_m, efcm_zenith)
     print(ground["summary"])
-    print(f"  at the aircraft ({efcm_label}): point-dipole error "
-          f"(L/R)^2 = {aircraft['dipole_error']:.3g}")
 
     import matplotlib
 
@@ -457,29 +434,22 @@ def main() -> None:
     # Panel titles carry the validity block, so they are long: at 9 pt they
     # overrun a half-width panel and collide with the next column.  One knob,
     # not eight literals -- the titles inherit it.
-    plt.rcParams["axes.titlesize"] = 5.4 if args.layout == "print" else 9.0
-    if args.layout == "print":
-        rows = max(PANEL_EFCM_FIRST, PANEL_COUNT - PANEL_EFCM_FIRST)
-        fig, grid = plt.subplots(rows, 2, figsize=(16.0, 1.7 * rows),
-                                 constrained_layout=True)
-        axes = list(grid[:PANEL_EFCM_FIRST, 0]) + list(grid[:, 1])
-        for spare in grid[PANEL_EFCM_FIRST:, 0]:
-            spare.set_axis_off()
-        # The odd panel count leaves one cell empty; the footnote goes THERE
-        # rather than under the figure, where two columns leave it no room and
-        # it lands on the bottom panel's axis labels.
-        caption_ax = grid[PANEL_EFCM_FIRST, 0]
-    else:
-        caption_ax = None
-        fig, axes = plt.subplots(
-            PANEL_COUNT, 1, figsize=(11.5, 2.6 * PANEL_COUNT),
-            constrained_layout=True,
-        )
+    plt.rcParams["axes.titlesize"] = 5.4
+    rows = max(PANEL_EFCM_FIRST, PANEL_COUNT - PANEL_EFCM_FIRST)
+    fig, grid = plt.subplots(rows, 2, figsize=(16.0, 1.7 * rows),
+                             constrained_layout=True)
+    axes = list(grid[:PANEL_EFCM_FIRST, 0]) + list(grid[:, 1])
+    for spare in grid[PANEL_EFCM_FIRST:, 0]:
+        spare.set_axis_off()
+    # The odd panel count leaves one cell empty; the footnote goes THERE
+    # rather than under the figure, where two columns leave it no room and
+    # it lands on the bottom panel's axis labels.
+    caption_ax = grid[PANEL_EFCM_FIRST, 0]
     fig.suptitle(
         (args.title or run_label(args.capture_dir))
-        + f"\nEFCM source {args.efcm_offset_km:.0f} km ahead; LIP + optical "
+        + f"\nEFCM source {efcm_offset_m / 1e3:.0f} km ahead; LIP + optical "
         f"at the {lip_label}; LF/VLF at ground, "
-        f"{args.distance_km:.0f} km horizontal; source time throughout",
+        f"{ground_offset_m / 1e3:.0f} km horizontal; source time throughout",
         fontsize=11,
     )
 
@@ -487,8 +457,7 @@ def main() -> None:
     photon_band = load_band_series(args.capture_dir, "photon")
     t_opt_us = optical["t_s"] * 1e6
     shared_time_xlim_us = shared_source_time_limits_us(
-        t_us,
-        t_opt_us,
+        t_us, t_opt_us, *(obs["t_source_s"] * 1e6 for obs in observers.values() if obs),
         None if electron_band is None else electron_band["time_s"] * 1e6,
         None if photon_band is None else photon_band["time_s"] * 1e6,
     )
@@ -527,15 +496,18 @@ def main() -> None:
 
     ax = axes[PANEL_OPTICAL_IRRADIANCE]
     # Nadir, NOT the EFCM's ahead-of-source geometry: FEGS looks straight
-    # down; coupling this to --efcm-offset-km would make an unrelated
-    # instrument geometry change the optical panel.
-    dist_m, dist_label = lip_r_m, lip_label
-    irr_337 = E_PHOTON_337_J / (4.0 * math.pi * dist_m**2) * 1e3  # mW/m^2 per ph/s
-    irr_777 = E_PHOTON_777_J / (4.0 * math.pi * dist_m**2) * 1e3
-    ax.plot(t_opt_us, optical["r337"] * irr_337,
-            color="#1f77b4", label="337.1 nm")
-    ax.fill_between(t_opt_us, np.clip(optical["r777_lo"] * irr_777, 1e-9, None),
-                    np.clip(optical["r777_hi"] * irr_777, 1e-9, None),
+    # down. Each sample keeps its own centroid distance; the arrival axis
+    # loses the same lip_r_m/c as the scattered overlay.
+    dist_label = lip_label
+    nadir_d_m = nadir_alt_m - optical["alt_m"]
+    (t_arr_s, irr_337), (_, irr_777_lo), (_, irr_777_hi) = (
+        free_space_arrival_irradiance(optical["t_s"], optical[key], nadir_d_m, energy)
+        for key, energy in (("r337", E_PHOTON_337_J), ("r777_lo", E_PHOTON_777_J),
+                            ("r777_hi", E_PHOTON_777_J)))
+    t_arr_us = (t_arr_s - lip_r_m / C_LIGHT) * 1e6
+    ax.plot(t_arr_us, irr_337 * 1e-3, color="#1f77b4", label="337.1 nm")  # uW -> mW
+    ax.fill_between(t_arr_us, np.clip(irr_777_lo * 1e-3, 1e-9, None),
+                    np.clip(irr_777_hi * 1e-3, 1e-9, None),
                     color="#d62728", alpha=0.25, label="777.4 nm")
     if scattered is not None:
         # The transport observer is the same nadir aircraft geometry, so the
@@ -553,81 +525,61 @@ def main() -> None:
         f"optical irradiance at {dist_label}: free space (light) vs cloudscat "
         f"transport (dark); arrival minus d/c = "
         f"{lip_r_m / C_LIGHT * 1e6:.0f} us, scattering lag kept; "
-        f"{captured_fraction * 100.0:.0f}% of scattered fluence within "
+        f"{captured_fraction * 100.0:.0f}% of recorded scattered fluence within "
         f"{shared_time_xlim_us[1]:.0f} us; axis runs to {irradiance_end_us:.0f} us "
-        "(90% arrived) -- this panel's time axis is longer than the others",
+        "(90% of recorded fluence) -- this panel's time axis is longer than the others",
         loc="left",
     )
 
-    # Aircraft fields.  When the z-resolved dM/dz side-car exists, sum the
-    # finite source bin by bin -- removing the (L_z/R)^2 point-dipole
-    # geometry error that is of order unity at the aircraft standoff -- and
-    # bound its source approximation against the reduced-CSV Maxwell moment.
-    # This is not a charge-conservation identity: kinetic bins sample survivor
-    # velocities, whereas Maxwell uses step-averaged net chords. Captures
-    # without the side-car fall back to the point dipole
-    # with its error quoted.
-    profile_path = args.capture_dir / "rrea_video" / "current_profile.csv"
+    # Aircraft fields: sum the finite source in the z-resolved dM/dz side-car
+    # (always written by the engine) bin by bin -- removing the (L_z/R)^2
+    # point-dipole geometry error that is of order unity at the aircraft
+    # standoff -- and bound its source approximation against the reduced-CSV
+    # Maxwell moment. This is not a charge-conservation identity: kinetic bins
+    # sample survivor velocities, whereas Maxwell uses step-averaged net chords.
     z0_m = capture_altitude_z0_m(args.capture_dir, None)
-    if profile_path.is_file():
-        profile = load_current_profile(profile_path)
-        fs_kwargs = dict(
-            t_s=t_s, dt=dt, z0_alt_msl_m=z0_m,
-            observer_alt_msl_m=args.observer_altitude_km_msl * 1e3,
-            smooth_window_s=args.smooth_us * 1e-6,
-        )
-        fs_efcm = finite_source_fields(
-            profile, offset_m=args.efcm_offset_km * 1e3,
-            retard_ref_m=efcm_r_m, **fs_kwargs)
-        fs_lip = finite_source_fields(
-            profile, offset_m=0.0, retard_ref_m=lip_r_m, **fs_kwargs)
-        m_err = float(np.max(np.abs(fs_lip["m_check"] - series["m_moment"])))
-        m_ref = float(np.max(np.abs(series["m_moment"])))
-        # 1%, not tighter: the fluid bins are the same face current as M(t),
-        # but the kinetic bins sample particle velocities at the diagnostic
-        # instant while M(t) averages the net chord over the step, and the
-        # grids are interpolated -- a broken bin sum is not legitimate.
-        if m_ref > 0.0 and m_err > 0.01 * m_ref:
-            raise SystemExit(
-                "current_profile.csv approximation differs from the Maxwell "
-                f"moment (max error {m_err:.3g} vs peak {m_ref:.3g} A*m); "
-                "refusing the finite-source model")
-        # Each species' own plate field, through the SAME geometry: which
-        # current dominates a channel is then a measurement rather than an
-        # assertion, and it is band-resolved because a channel IS a band.
-        efcm_species = {}
-        for name in PROFILE_SPECIES:
-            solo = dict(profile)
-            for other in PROFILE_SPECIES:
-                if other != name:
-                    solo[other] = np.zeros_like(profile[other])
-            efcm_species[name.split("_")[1]] = -finite_source_fields(
-                solo, offset_m=args.efcm_offset_km * 1e3,
-                retard_ref_m=efcm_r_m, **fs_kwargs)["e_h"]
-        e_efcm = -fs_efcm["e_h"]  # plate normal along heading, source ahead
-        e_lip, e_lip_static = fs_lip["e_z"], fs_lip["e_z_static"]
-        lip_reference = lip_vertical_field(m_smooth, dt, lip_r_m, lip_zenith)
-        model_note = "z-resolved line dipole"
-        efcm_valid = fs_efcm["valid_interval_s"]
-        lip_valid = fs_lip["valid_interval_s"]
-        smooth_taps = fs_efcm["smooth_taps"]
-        smooth_corner_hz = fs_efcm["smooth_corner_hz"]
-    else:
-        e_efcm = efcm_plate_field(m_smooth, dt, efcm_r_m, efcm_zenith)
-        terms = dipole_field_terms(m_smooth, dt, lip_r_m, lip_zenith)
-        e_lip = lip_vertical_field(m_smooth, dt, lip_r_m, lip_zenith)
-        e_lip_static = (
-            terms["e_r_static"] * math.cos(lip_zenith)
-            - terms["e_theta_static"] * math.sin(lip_zenith)
-        )
-        lip_reference = None
-        model_note = "point dipole"
-        efcm_species = {}
-        # No per-bin retardation, so every sample is answerable from the
-        # record and there is nothing to mask.
-        efcm_valid = lip_valid = None
-        smooth_taps = boxcar_kernel_taps(dt, args.smooth_us * 1e-6, len(t_s))
-        smooth_corner_hz = boxcar_corner_hz(dt, smooth_taps)
+    profile = load_current_profile(args.capture_dir / "rrea_video" / "current_profile.csv")
+    fs_kwargs = dict(
+        t_s=t_s, dt=dt, z0_alt_msl_m=z0_m,
+        observer_alt_msl_m=aircraft_alt_m,
+        smooth_window_s=args.smooth_us * 1e-6,
+    )
+    fs_efcm = finite_source_fields(
+        profile, offset_m=efcm_offset_m,
+        retard_ref_m=efcm_r_m, **fs_kwargs)
+    fs_lip = finite_source_fields(
+        profile, offset_m=0.0, retard_ref_m=lip_r_m, **fs_kwargs)
+    m_err = float(np.max(np.abs(fs_lip["m_check"] - series["m_moment"])))
+    m_ref = float(np.max(np.abs(series["m_moment"])))
+    # 1%, not tighter: the fluid bins are the same face current as M(t),
+    # but the kinetic bins sample particle velocities at the diagnostic
+    # instant while M(t) averages the net chord over the step, and the
+    # grids are interpolated -- a broken bin sum is not legitimate.
+    if m_ref > 0.0 and m_err > 0.01 * m_ref:
+        raise SystemExit(
+            "current_profile.csv approximation differs from the Maxwell "
+            f"moment (max error {m_err:.3g} vs peak {m_ref:.3g} A*m); "
+            "refusing the finite-source model")
+    # Each species' own plate field, through the SAME geometry: which
+    # current dominates a channel is then a measurement rather than an
+    # assertion, and it is band-resolved because a channel IS a band.
+    efcm_species = {}
+    for name in PROFILE_SPECIES:
+        solo = dict(profile)
+        for other in PROFILE_SPECIES:
+            if other != name:
+                solo[other] = np.zeros_like(profile[other])
+        efcm_species[name.split("_")[1]] = -finite_source_fields(
+            solo, offset_m=efcm_offset_m,
+            retard_ref_m=efcm_r_m, **fs_kwargs)["e_h"]
+    e_efcm = -fs_efcm["e_h"]  # plate normal along heading, source ahead
+    e_lip, e_lip_static = fs_lip["e_z"], fs_lip["e_z_static"]
+    lip_reference = lip_vertical_field(m_smooth, dt, lip_r_m, lip_zenith)
+    model_note = "z-resolved line dipole"
+    efcm_valid = fs_efcm["valid_interval_s"]
+    lip_valid = fs_lip["valid_interval_s"]
+    smooth_taps = fs_efcm["smooth_taps"]
+    smooth_corner_hz = fs_efcm["smooth_corner_hz"]
 
     # The line-dipole model keeps ONE job here: the per-species decomposition.
     # The Huygens surface carries only the TOTAL field, so which current drives
@@ -636,8 +588,8 @@ def main() -> None:
     efcm_t_s, dt_efcm, lip_t_s = t_s, dt, t_s
     efcm_note = lip_note = model_note
     lip_static_label, lip_relaxation = "static term", None
-    if observers["aircraft"] is not None:
-        aircraft_obs = observers["aircraft"]
+    aircraft_obs = observers["aircraft"]
+    if aircraft_obs is not None:
         efcm_t_s, dt_efcm = aircraft_obs["t_source_s"], aircraft_obs["dt_s"]
         # Plate normal along heading, source ahead: the CSV column is the
         # horizontal field at plate azimuth 0, and the panel sign convention is
@@ -655,34 +607,16 @@ def main() -> None:
         lip_note = HUYGENS_NOTE
         lip_static_label = "1/R$^2$ kernel"
         lip_relaxation = nadir_obs["ez_retarded_derivative_kernel_v_per_m"]
-        if lip_reference is not None:
-            lip_reference = np.interp(lip_t_s, t_s, lip_reference)
+        lip_reference = np.interp(lip_t_s, t_s, lip_reference, left=np.nan, right=np.nan)
 
-    lip_last = last_supported_index(lip_t_s, lip_valid)
-    print(
-        f"aircraft field model: {efcm_note}; EFCM theta = "
-        f"{math.degrees(efcm_zenith):.1f} deg, plate factor sin*cos = "
-        f"{math.sin(efcm_zenith) * math.cos(efcm_zenith):.2f} (max 0.5 at "
-        f"45 deg); LIP nadir R = {lip_r_m / 1e3:.1f} km, record-end E_z = "
-        f"{float(e_lip_static[lip_last]):.3g} V/m at t = "
-        f"{lip_t_s[lip_last] * 1e6:.1f} us"
-        + ("" if lip_relaxation is None else
-           f" (retarded-derivative kernels are "
-           f"{abs(float(lip_relaxation[lip_last])) / max(abs(float(e_lip[lip_last])), 1e-300):.1%}"
-           " of E_z there, so the level is quasi-static only to that much)")
-        + "".join(
-            f"; {name} retardation-supported window "
-            f"{window[0] * 1e6:.1f}-{window[1] * 1e6:.1f} us"
-            for name, window in (("EFCM", efcm_valid), ("LIP", lip_valid))
-            if window is not None)
-    )
+    def shade(ax, times, support):
+        lo, hi = times[0], times[-1]
+        if support is not None:
+            lo, hi = max(lo, support[0]), min(hi, support[1])
+        for a, b in ((shared_time_xlim_us[0], lo * 1e6), (hi * 1e6, shared_time_xlim_us[1])):
+            if b > a:
+                ax.axvspan(a, b, color="0.85", zorder=-1)
 
-    # EFCM (ALOFT field-change meter): the ALONG-HEADING plate component at
-    # the aircraft through each channel's RC response and digitizer-Nyquist
-    # low-pass, then differentiated -- the instrument records the derivative
-    # of the field impulse. The t = 0 baseline (p = 0, rc_highpass y[0] = 0)
-    # deliberately drops the artificial seed-injection step (~1e-6 of peak M).
-    on_axis = args.efcm_offset_km == 0.0
     record_floor_hz = 1.0 / (efcm_t_s[-1] - efcm_t_s[0])
     for i_ax, (chan, tau, f_ny) in enumerate(EFCM_CHANNELS):
         ax = axes[PANEL_EFCM_FIRST + i_ax]
@@ -691,12 +625,34 @@ def main() -> None:
         # dY/dt is a derived view of it, NOT the incident dE/dt -- recovering
         # that needs dE/dt = dY/dt + Y/tau, and neither is a hardware voltage
         # because gain G = 1 here (uncalibrated, field-equivalent units).
+        # A Butterworth corner still transmits a high-frequency tail.
+        limits = [("digitizer Nyquist", f_ny),
+                  ("diagnostic cadence", 0.5 / dt_efcm)]
+        if aircraft_obs is None:
+            # The boxcar lives on M(t); the surface integral never saw it.
+            limits.append((f"{smooth_taps}-tap smoothing", smooth_corner_hz))
+        elif aircraft_obs["resolved_hz"] is not None:
+            limits.append(("grid / sampling", aircraft_obs["resolved_hz"]))
+        top_name, f_top = min(limits, key=lambda limit: limit[1])
         y_chan = butterworth_filter(
-            rc_highpass(e_efcm, tau, dt_efcm), dt_efcm, 0.0, f_ny)
+            rc_highpass(e_efcm, tau, dt_efcm), dt_efcm, 0.0, f_top)
         dydt_chan = np.gradient(y_chan, dt_efcm)
         y_plot = mask_unsupported(y_chan, efcm_t_s, efcm_valid)
         dydt_plot = mask_unsupported(dydt_chan, efcm_t_s, efcm_valid)
         color = "#8c564b" if chan == "slow" else "#e377c2"
+        shade(ax, efcm_t_s, efcm_valid)
+        if not np.isfinite(y_plot).any():
+            ax.set_title(f"EFCM {chan}, no jointly supported samples", loc="left")
+            continue
+        leakage = ""
+        if aircraft_obs is not None:
+            cap = aircraft_obs["resolved_hz"]
+            leakage = "grid limit unknown"
+            if cap is not None:
+                f, power = spectral_energy_density(dydt_chan, dt_efcm)
+                share_above = power[f > cap].sum() / power.sum() if power.sum() else 0.
+                leakage = f"{share_above:.2%} of AC dY/dt power above {cap/1e3:.0f} kHz"
+            leakage += " | "
         ax.plot(efcm_t_s * 1e6, y_plot, lw=0.9, color=color)
         ax.set_ylabel("Y$_\\parallel$ (V/m, G=1)")
         twin = ax.twinx()
@@ -704,86 +660,83 @@ def main() -> None:
         twin.set_ylabel("dY$_\\parallel$/dt (V/m/s)", fontsize=8, color="0.45")
         twin.tick_params(labelsize=7, colors="0.45")
         f_hp = 1.0 / (2.0 * math.pi * tau)
-        # Name the numerical limit that actually governs this nominal channel.
-        limits = [("digitizer Nyquist", f_ny),
-                  ("diagnostic cadence", 0.5 / dt_efcm)]
-        if efcm_note != HUYGENS_NOTE:
-            # The boxcar lives on M(t); the surface integral never saw it.
-            limits.append((f"{smooth_taps}-tap smoothing", smooth_corner_hz))
-        else:
-            limits.append(("grid resolution", f_resolved))
-        top_name, f_top = min(limits, key=lambda limit: limit[1])
-        if efcm_species:
-            # Inside the supported observer window only, and as an rms share: a
-            # peak-time share answers a different question, because the peak
-            # of a 150 us record is a low-frequency feature whichever channel
-            # carries it.  Shares need not sum to 100% -- the components
-            # partly cancel, which is itself worth seeing.
-            y_ref = butterworth_filter(
-                rc_highpass(e_efcm_dipole, tau, dt_dipole), dt_dipole, 0.0, f_ny)
-            inside = np.isfinite(mask_unsupported(y_ref, t_s, dipole_valid))
+        # Inside the supported observer window only, and as an rms share: a
+        # peak-time share answers a different question, because the peak
+        # of a 150 us record is a low-frequency feature whichever channel
+        # carries it.  Shares need not sum to 100% -- the components
+        # partly cancel, which is itself worth seeing.
+        y_ref = butterworth_filter(
+            rc_highpass(e_efcm_dipole, tau, dt_dipole), dt_dipole, 0.0, f_top)
+        inside = np.isfinite(mask_unsupported(y_ref, t_s, dipole_valid))
 
-            def share(signal: np.ndarray, total: np.ndarray) -> float:
-                ref = float(np.sqrt(np.mean(total[inside] ** 2)))
-                if ref <= 0.0:
-                    return float("nan")
-                return 100.0 * float(np.sqrt(np.mean(signal[inside] ** 2))) / ref
+        def share(signal, total, inside=inside):
+            ref = np.linalg.norm(total[inside])
+            return f"{np.linalg.norm(signal[inside])/ref:.0%}" if ref else "unavailable"
 
-            parts = []
-            for sp, e_sp in efcm_species.items():
-                y_sp = butterworth_filter(
-                    rc_highpass(e_sp, tau, dt_dipole), dt_dipole, 0.0, f_ny)
-                parts.append(
-                    f"{sp} {share(y_sp, y_ref):.0f}%/"
-                    f"{share(np.gradient(y_sp, dt_dipole), np.gradient(y_ref, dt_dipole)):.0f}%")
-            print(f"  EFCM {chan} channel, per-species rms share of "
-                  f"Y/(dY/dt), line-dipole model: " + ", ".join(parts))
+        parts = []
+        for sp, e_sp in efcm_species.items():
+            y_sp = butterworth_filter(
+                rc_highpass(e_sp, tau, dt_dipole), dt_dipole, 0.0, f_top)
+            parts.append(
+                f"{sp} {share(y_sp, y_ref)}/"
+                f"{share(np.gradient(y_sp, dt_dipole), np.gradient(y_ref, dt_dipole))}")
+        print(f"  EFCM {chan} channel, per-species rms share of "
+              f"Y/(dY/dt), line-dipole model: " + ", ".join(parts))
         tau_label = (f"{tau * 1e6:.4g} us" if tau < 1e-3
                      else f"{tau * 1e3:.4g} ms")
-        # Two lines, deliberately: one long line clipped mid-word at the
-        # canvas edge, silently dropping the model attribution.
         ax.set_title(
             f"EFCM {chan} channel: field-change response Y, plate along "
             f"heading (dY/dt dashed; G = 1, uncalibrated)\n"
             f"nominal RC tau {tau_label} ({f_hp:.3g} Hz) | record floor "
-            f"{record_floor_hz / 1e3:.1f} kHz | usable to "
-            f"{f_top / 1e3:.0f} kHz ({top_name}) | peak "
+            f"{record_floor_hz / 1e3:.1f} kHz | low-pass corner "
+            f"{f_top / 1e3:.0f} kHz ({top_name}) | {leakage}window-limited peak "
             f"{np.nanmax(np.abs(y_plot)):.2g} V/m, "
             f"{np.nanmax(np.abs(dydt_plot)):.2g} V/m/s | "
-            + ("plate component identically 0 at nadir (model null)"
-               if on_axis and efcm_note != HUYGENS_NOTE else
-               f"theta {math.degrees(efcm_zenith):.0f} deg, {efcm_note}"),
+            + f"theta {math.degrees(efcm_zenith):.0f} deg, {efcm_note}",
             fontsize=8, loc="left",
         )
+    shade(axes[PANEL_LIP], lip_t_s, lip_valid)
     draw_lip_panel(
         axes[PANEL_LIP], lip_t_s * 1e6,
         mask_unsupported(e_lip, lip_t_s, lip_valid),
         mask_unsupported(e_lip_static, lip_t_s, lip_valid),
-        note=f"; {lip_note}", reference=lip_reference,
+        note=f", {lip_note}" + ("" if lip_relaxation is None else
+             f", derivative contribution {lip_relaxation[-1]:+.2g} V/m at end"),
+        reference=lip_reference,
         static_label=lip_static_label,
     )
     corner_hz = ground.get("radial_corner_hz", math.inf)
+    warnings = set()
+    ground_s = t_ground_us * 1e-6
     for i_band, (label, f_lo, f_hi, color) in enumerate(BANDS):
-        e_band = butterworth_filter(e_raw, dt_ground, f_lo, f_hi)
         ax = axes[PANEL_RADIO_FIRST + i_band]
+        shade(ax, ground_s, None)
+        notes, extra = receiver_window(t_s, series["m_moment"], ground_s, f_lo, truncation)
+        warnings.update(notes)
+        if f_ground is None:
+            notes.append("grid limit unknown")
+        elif f_hi > f_ground:
+            notes.append(f"band exceeds {f_ground/1e3:.0f} kHz limit")
+        if extra > 0:
+            notes.append(f"estimated extra capture {extra*1e6:.0f} us")
+        e_band = butterworth_filter(e_raw, dt_ground, f_lo, f_hi)
+        peak = np.max(np.abs(e_band))
         ax.plot(t_ground_us, e_band, lw=0.9, color=color)
-        note = ""
         if ground_obs is not None and f_lo < corner_hz:
-            # Compact-source reference through the same band: a geometry and
-            # time-shift check, valid only below the radial corner.
             e_ref = butterworth_filter(e_dipole, dt, f_lo, f_hi)
-            ax.plot(t_us, e_ref, lw=0.7, ls="--", color="0.45",
-                    label=f"point dipole (|E|_peak = {np.max(np.abs(e_ref)):.2g} V/m)")
-            ax.legend(loc="upper right", fontsize=7)
-        elif ground_obs is not None:
-            note += f"  [no point dipole above the {corner_hz / 1e3:.0f} kHz radial corner]"
-        if (t_ground_us[-1] - t_ground_us[0]) * 1e-6 < 2.0 / f_lo:
-            note += "  [record < 2 periods of band floor]"
-        ax.set_title(
-            f"{label} free-space at ground geometry, slant R = {ground_r_m/1e3:.1f} km "
-            f"(|E|_peak = {np.max(np.abs(e_band)):.2g} V/m; {ground_note}){note}",
-            loc="left",
-        )
+            overlap = (t_s >= ground_s[0]) & (t_s <= ground_s[-1])
+            if overlap.any():
+                ax.plot(t_us[overlap], e_ref[overlap], lw=0.7, ls="--", color="0.45",
+                        label=f"dipole, shared window peak {np.max(np.abs(e_ref[overlap])):.2g} V/m")
+                ax.legend(loc="upper right", fontsize=7)
+        if t_ground_us[-1] < 0:
+            notes.append("only pre-trigger samples")
+        title = (f"{label} free space at ground, R = {ground_r_m/1e3:.1f} km, {ground_note}, "
+                 f"window-limited peak {peak:.4g} V/m through {t_ground_us[-1]:.1f} us")
+        if notes:
+            title += "\n" + ", ".join(notes)
+        print(title)
+        ax.set_title(title, loc="left")
         ax.set_ylabel("E (V/m)")
     for ax in axes[:-1]:
         ax.set_xlim(*shared_time_xlim_us)
@@ -792,113 +745,45 @@ def main() -> None:
         axes[PANEL_OPTICAL_IRRADIANCE].set_xlim(right=irradiance_end_us)
     axes[-2].set_xlabel("source time (us)")
 
-    ax = axes[PANEL_SPECTRA]
-    valid = spec_f > 0
-    ax.loglog(spec_f[valid], spec_a[valid], lw=0.9, color="#444444",
-              label="|E(f)| (left)")
-    ax.set_ylabel("|E(f)| (V/m/Hz)")
-    twin = ax.twinx()
-    twin.loglog(spec_f[valid], np.maximum(spec_phi[valid], 1e-30), lw=1.1,
-                ls="--", color="#8c564b",
-                label="$\\Phi$ = 2 c $\\epsilon_0$ |E(f)|$^2$ (right)")
-    # Dwyer & Cummer Figs 4-5: their model curves span 1e-19..1e-15 J/Hz/m^2
-    # at 500 km, which is what makes Phi the model discriminator. Phi ~ 1/R^2,
-    # so scale their decades to this receiver range to make the band readable
-    # against our curve.
-    dc_scale = (500e3 / ground_r_m) ** 2
-    twin.axhspan(1e-19 * dc_scale, 1e-15 * dc_scale, color="#8c564b", alpha=0.10)
-    twin.set_ylabel("$\\Phi$(f) (J/Hz/m$^2$)", color="#8c564b")
-    twin.tick_params(colors="#8c564b")
-    for _label, f_lo, f_hi, color in BANDS:
-        ax.axvspan(f_lo, f_hi, color=color, alpha=0.12)
-    ax.set_xlim(spec_f[valid][0], min(4e6, 0.5 / dt_ground, f_resolved))
-    ax.set_xlabel("frequency (Hz)")
-    handles = ax.get_legend_handles_labels()
-    twin_handles = twin.get_legend_handles_labels()
-    ax.legend(handles[0] + twin_handles[0], handles[1] + twin_handles[1],
-              loc="lower left", fontsize=8)
-    ax.set_title(
-        spectrum_warning
-        + "spectra of the ground E_theta: amplitude and plane-wave energy "
-        "estimate; shaded band = the D&C Figs 4/5 model decades (their eq. 32, "
-        "free space, as the curves are), scaled 1/R$^2$ to "
-        f"{ground_r_m/1e3:.0f} km; {ground_note}",
-        loc="left",
-    )
-    ax.grid(alpha=0.25, which="both")
+    draw_ground_spectrum(axes[PANEL_SPECTRA], spec_f, spec_a, spec_phi, by is not None,
+                         ground_r_m, f_ground, ground_note, warnings)
 
     # constrained_layout does not know about fig.text or, once a rect is set,
     # about the suptitle: reserve both strips explicitly.
     fig.get_layout_engine().set(rect=(0.0, 0.022, 1.0, 0.982))
     band_note = (
-        " Source lightcurves are the POPULATION above 12 km MSL (the whole "
-        "domain there), never a flux through a surface: the frame stream "
-        "stores densities with no direction. A shaded leading run is a "
-        "macroparticle OCCUPANCY floor, not an empty region -- the outermost "
-        "nonzero cell sits wherever a macroparticle reached, so the count reads "
-        "exactly zero until the population grows into the region, and is "
-        "shot-noise dominated just after. Each panel title carries its own "
-        "altitude range, radius and row count."
+        " Lightcurves show instantaneous populations above 12 km MSL over the full radius. "
+        "The frames lack direction for a flux measurement. Shading before the first "
+        "populated frame marks a sampling limit. A zero count can miss rare particles."
     )
     caption = (
-        "M(t) from exact recorded currents (kinetic e- incl. sub-MeV, "
-        f"positrons, fluid conduction: {ground['fluid_fraction']*100:.0f}% of "
-        "the peak). EFCM is a flat plate pointed along heading (Kochkin et "
-        "al. 2021, doi:10.1029/2020JD033467): it reads the along-heading "
-        "horizontal component (+ = forward, source ahead), with an EXACT "
-        "null for a vertical dipole at nadir -- the vertical-at-nadir "
-        "prediction is the LIP panel, and its nominal RC constants carry "
-        "Kochkin's caveat that the bandwidth is not understood beyond "
-        f"fast/slow. Aircraft field model: {efcm_note}"
-        + (", the exact retarded field of the finite source: no compact-source "
-           "geometry error remains on the aircraft panels"
-           if efcm_note == HUYGENS_NOTE else
-           ", which removes the (L_z/R)^2 point-dipole geometry error; the "
-           "radial collapse to the axis "
-           f"((2*rms_r/R)^2 = "
-           f"{(2.0 * series['source_geometry']['peak_rms_r_m'] / lip_r_m) ** 2:.2g}"
-           ") remains"
-           if model_note == "z-resolved line dipole" else
-           f": (L/R)^2 = {aircraft['dipole_error']:.2g} (span; (2*rms_z/R)^2 "
-           f"= {aircraft['dipole_error_rms']:.2g}) at the aircraft vs "
-           f"{ground['dipole_error']:.2g} at the ground receiver -- near 1 "
-           "means an order-unity geometry error on the aircraft panels")
-        + ". The line-source cross-check resolves z but collapses radial "
-        "extent. Retardation is NOT applied to the current-moment panels: add R/c = "
-        f"{efcm_r_m/C_LIGHT*1e6:.0f} us (aircraft) or "
-        f"{ground_r_m/C_LIGHT*1e6:.0f} us (ground); the finite-source model "
-        "applies the per-bin DIFFERENTIAL delay only. Amplitudes scale with "
-        f"this run's seed normalization: implied N_re = {ground['n_re']:.2e} "
-        f"= {ground['n_re_ratio']:.2g}x an average TGF. EFCM constants: ALOFT "
-        "instrument page; method: Dwyer & Cummer, JGR 2013, "
-        "doi:10.1002/jgra.50188."
-        if series["source_geometry"] is not None else
-        "M(t) from recorded currents; source geometry unavailable, so the "
-        "point-dipole limit is not quantified here."
+        f"Maxwell current moment, fluid share at peak {ground['fluid_fraction']:.1%}. "
+        f"{ground['normalization']}. Dwyer & Cummer (2013), eq. 36. "
+        "Grey regions on receiver traces fall outside the supported time window. "
+        "Extra duration estimates use recorded current activity and receiver decay. "
+        "Future pulses remain unknown. Time is arrival minus geometric delay "
+        f"({efcm_r_m/C_LIGHT*1e6:.1f} us aircraft, {ground_r_m/C_LIGHT*1e6:.1f} us ground). "
+        "The EFCM plate faces along heading, positive forward (Kochkin et al. 2021). "
+        "Responses use nominal settings. Nadir measures longitudinal field change. "
+        "Free-space reconstruction covers enclosed sources and omits ground and ionosphere. "
+        "The dipole reference collapses the radial extent."
     )
-    if args.layout == "print":
-        # A half-width panel cannot hold the longest validity lines on one
-        # line.  Re-wrap here, once, rather than at the eight title sites --
-        # and per existing line, so the deliberate breaks survive.
-        for ax in axes:
-            title = ax.get_title(loc="left")
-            if title:
-                ax.set_title("\n".join(textwrap.fill(line, 140)
-                                       for line in title.split("\n")),
-                             loc="left")
-    if caption_ax is not None:
-        # wrap=True wraps to the FIGURE width, which in two columns runs the
-        # text under the other column and squeezes the panels; wrap to the
-        # cell explicitly instead.
-        caption_ax.text(0.0, 1.0,
-                        textwrap.fill(caption + band_note, 155),
-                        transform=caption_ax.transAxes, fontsize=5.5,
-                        va="top", ha="left", linespacing=1.35)
-    else:
-        fig.text(
-            0.005, 0.001, caption + band_note,
-            fontsize=6.5, va="bottom", wrap=True,
-        )
+    # A half-width panel cannot hold the longest validity lines on one
+    # line.  Re-wrap here, once, rather than at the eight title sites --
+    # and per existing line, so the deliberate breaks survive.
+    for ax in axes:
+        title = ax.get_title(loc="left")
+        if title:
+            ax.set_title("\n".join(textwrap.fill(line, 140)
+                                   for line in title.split("\n")),
+                         loc="left")
+    # wrap=True wraps to the FIGURE width, which in two columns runs the
+    # text under the other column and squeezes the panels; wrap to the
+    # cell explicitly instead.
+    caption_ax.text(0.0, 1.0,
+                    textwrap.fill(caption + band_note, 155),
+                    transform=caption_ax.transAxes, fontsize=5.5,
+                    va="top", ha="left", linespacing=1.35)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(args.output, dpi=180)
     print(f"wrote {args.output}")

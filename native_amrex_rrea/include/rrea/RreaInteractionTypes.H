@@ -194,7 +194,6 @@ struct RreaPairFinalState {
     amrex::Real positron_energy_eV = 0.0;
     amrex::Real recoil_electron_energy_eV = 0.0;
     amrex::Real local_deposit_energy_eV = 0.0;
-    amrex::Real energy_residual_eV = 0.0;
     amrex::Real electron_dir_x = 0.0;
     amrex::Real electron_dir_y = 0.0;
     amrex::Real electron_dir_z = 1.0;

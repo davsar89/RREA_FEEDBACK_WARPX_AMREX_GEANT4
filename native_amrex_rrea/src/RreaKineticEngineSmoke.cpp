@@ -21,12 +21,11 @@ struct TestId {
     operator long long()const{return *value;}
 };
 struct Particles {
-    std::array<GpuVector<double>,14> a;
+    std::array<GpuVector<double>,8> a;
     GpuVector<long long> ids;
     explicit Particles(std::size_t n):ids(n){for(auto& v:a)v.resize(n);}
     ChargedSoAView view(){return {a[0].data(),a[1].data(),a[2].data(),a[3].data(),
-        a[4].data(),a[5].data(),a[6].data(),a[7].data(),a[8].data(),a[9].data(),
-        a[10].data(),a[11].data(),a[12].data(),a[13].data()};}
+        a[4].data(),a[5].data(),a[6].data(),a[7].data()};}
 };
 struct AdvanceLive {
     ChargedSoAView soa;long long* ids;int species;
@@ -64,7 +63,7 @@ void Append(std::vector<double>& out,RreaSecondaryParticle const& p) {
         static_cast<double>(p.electron_counted)});
 }
 std::vector<double> Record(TransportSideEffects const& fx) {
-    std::vector<double> record{static_cast<double>(fx.invalidated),static_cast<double>(fx.repositioned)};
+    std::vector<double> record;
     for(auto const& g:fx.groups) {
         record.push_back(static_cast<double>(g.process));
         for(auto const& p:g.particles)Append(record,p);
@@ -83,19 +82,13 @@ void Fill(Particles& p,KineticStep const& k,int species) {
         double const dx=0.2,dy=0.3,dz=sign*std::sqrt(0.87);
         double const r=300.0,theta=0.35,z=(i%11==0)?sign*799.9:0.0;
         p.ids[i]=static_cast<long long>(10000+species*10000+i);
-        p.a[0][i]=p.a[7][i]=r;p.a[1][i]=p.a[8][i]=z;
-        p.a[6][i]=p.a[9][i]=theta;p.a[2][i]=1.0+0.125*(i%5);
+        p.a[0][i]=r;p.a[1][i]=z;
+        p.a[6][i]=theta;p.a[2][i]=1.0+0.125*(i%5);
         double const gamma=1+e/rrea::me_c2_eV;
         double const magnitude=species==2?e:rrea::c_m_per_s*std::sqrt(gamma*gamma-1);
-        p.a[3][i]=p.a[10][i]=magnitude*dx;
-        p.a[4][i]=p.a[11][i]=magnitude*dy;
-        p.a[5][i]=p.a[12][i]=magnitude*dz;
-        if(species==2) {
-            double const x=r*std::cos(theta)+rrea::c_m_per_s*k.dt_s*dx;
-            double const y=r*std::sin(theta)+rrea::c_m_per_s*k.dt_s*dy;
-            p.a[0][i]=std::hypot(x,y);p.a[6][i]=std::atan2(y,x);
-            p.a[1][i]=z+rrea::c_m_per_s*k.dt_s*dz;
-        }
+        p.a[3][i]=magnitude*dx;
+        p.a[4][i]=magnitude*dy;
+        p.a[5][i]=magnitude*dz;
     }
 }
 void CheckLives(KineticStep const& k) {
@@ -108,10 +101,10 @@ void CheckLives(KineticStep const& k) {
         for(int i=0;i<n;++i) {
             TransportSideEffects fx(k.coupling.low_cutoff);cpu(k,i,fx);
             CheckLog(k,fx);expected.push_back(Record(fx));
-            if(species==0 && original.a[10][i]*original.a[10][i]
-                +original.a[11][i]*original.a[11][i]+original.a[12][i]*original.a[12][i]
+            if(species==0 && original.a[3][i]*original.a[3][i]
+                +original.a[4][i]*original.a[4][i]+original.a[5][i]*original.a[5][i]
                 > std::pow(rrea::RreaElectronProperVelocityFromKineticEv(1e6),2))
-                require(reference.a[13][i]==1,"energetic live electron lost first-passage flag");
+                require(reference.a[7][i]==1,"energetic live electron lost first-passage flag");
         }
         // A second execution in reverse order verifies that the order the
         // transport threads take the histories in does not feed back into the
@@ -179,8 +172,8 @@ LiveAndNewborn RunBoth(KineticStep const& k,RreaSecondarySpecies species,double 
     double const gamma=1+kinetic_eV/rrea::me_c2_eV;
     double const u=rrea::c_m_per_s*std::sqrt(gamma*gamma-1)/std::sqrt(dx*dx+dy*dy+dz*dz);
     Particles live(1);
-    live.ids[0]=7;live.a[2][0]=1.0;live.a[7][0]=r;live.a[8][0]=z;live.a[9][0]=theta;
-    live.a[10][0]=u*dx;live.a[11][0]=u*dy;live.a[12][0]=u*dz;
+    live.ids[0]=7;live.a[2][0]=1.0;live.a[0][0]=r;live.a[1][0]=z;live.a[6][0]=theta;
+    live.a[3][0]=u*dx;live.a[4][0]=u*dy;live.a[5][0]=u*dz;
     LiveAndNewborn out{TransportSideEffects(k.coupling.low_cutoff),
                        TransportSideEffects(k.coupling.low_cutoff)};
     k.Charged(out.live,live.view(),0,TestId{live.ids.data()},0,
@@ -210,8 +203,8 @@ double MeanCosAfterOneStep(KineticStep k,int n,double kinetic_eV,double collisio
     double sum=0;int alive=0;
     substeps=0;
     for(int i=0;i<n;++i) {
-        p.ids[i]=500000+i;p.a[2][i]=1.0;p.a[0][i]=p.a[7][i]=250;
-        p.a[5][i]=p.a[12][i]=u;
+        p.ids[i]=500000+i;p.a[2][i]=1.0;p.a[0][i]=250;
+        p.a[5][i]=u;
         TransportSideEffects fx(k.coupling.low_cutoff);
         k.Charged(fx,p.view(),i,TestId{p.ids.data()+i},0,false);
         substeps=std::max<std::uint64_t>(substeps,fx.tally.max_transport_subcycles);
@@ -295,21 +288,82 @@ void CheckHistoryPins(KineticStep k) {
                 && c[2].at_least_one_mev,
                 "C&D plane crossing must carry the physical energy on the kicked chord");
     }
-    // A stop by the leading half-kick comes before the chord is flown: the
-    // field has done no work, so all of K thermalizes.  10.2 keV against
-    // 10 kV/m (cutoff 10 keV, half-kick -4.9 keV) demotes, or annihilates
-    // at rest, with 10.2 keV.
+    // Opposing 10 kV/m removes 200 eV in 2 cm. The rest thermalizes
+    // there, including for a newborn with the same transport budget.
     for(auto species:{RreaSecondarySpecies::Electron,RreaSecondarySpecies::Positron}) {
         bool const pos=species==RreaSecondarySpecies::Positron;
         auto const kick=RunBoth(k,species,250,0,0,1.02e4,0,0,pos?1:-1);
         for(auto const* fx:{&kick.live,&kick.newborn}) {
-            bool thermalized=false;
-            for(auto const& g:fx->groups)
-                thermalized|=g.process==(pos?RreaSecondaryProcess::PositronAnnihilation
-                                            :RreaSecondaryProcess::LowEnergyDemotion)
-                    && std::abs(g.conservation.parent_energy_before_eV-1.02e4)<1;
-            require(thermalized,"a leading-kick stop must thermalize the pre-kick energy");
+            double z_stop=NAN;
+            for(auto const& g:fx->groups) {
+                if(g.process!=(pos?RreaSecondaryProcess::PositronAnnihilation
+                                  :RreaSecondaryProcess::LowEnergyDemotion)) continue;
+                require_close(g.conservation.parent_energy_before_eV,1e4,"stop energy");
+                z_stop=g.material_sources.front().z_m;
+            }
+            require_close_rel(std::abs(z_stop),0.02,1e-3,"field-limited range");
         }
+    }
+    // A drag stop inside a chord books the physical energy, not the split one:
+    // in the uniform field all that is deposited is K0 + 1e4 eV/m (z_stop - z0).
+    k.coupling.density.scalar_ratio=0.02;
+    auto const drag=RunBoth(k,RreaSecondarySpecies::Electron,250,0,0,2e4,0,0,1);
+    for(auto const* fx:{&drag.live,&drag.newborn}) {
+        double z_stop=NAN;
+        for(auto const& g:fx->groups)for(auto const& op:g.ledger_entries)
+            if(op.kind==RreaLedgerOpKind::AccumulateLowEnergyElectron)z_stop=op.a[1];
+        require_close_rel(fx->tally.transport_energy_loss_eV+fx->tally.photon_continuous_soft_brems_energy_eV,
+                          2e4+1e4*z_stop,1e-9,"an interior drag stop deposits K0 plus the work to the stop");
+    }
+    // A subcutoff photon (30 keV < 60 keV) thermalizes in place and closes the
+    // photon energy ledger via photon_local_deposit_energy_eV.
+    {
+        double const E = 3.0e4, w = 2.5;
+        Particles live(1);
+        live.ids[0]=9; live.a[0][0]=250; live.a[1][0]=0; live.a[2][0]=w;
+        live.a[3][0]=0; live.a[4][0]=0; live.a[5][0]=E; live.a[6][0]=0;
+        TransportSideEffects fx_live(k.coupling.low_cutoff), fx_new(k.coupling.low_cutoff);
+        k.Photon(fx_live, live.view(), 0, TestId{live.ids.data()}, 0);
+        RreaSecondaryParticle p;
+        p.species=p.root_species=RreaSecondarySpecies::Photon;
+        p.x_m=250; p.dir_z=1; p.weight=w; p.kinetic_or_photon_energy_eV=E;
+        p.birth_elapsed_step_fraction=0; p.root_rng_particle_id=9; p.transient_lineage=1;
+        k.AdvanceNewborn(p, fx_new);
+        for (auto const* fx : {&fx_live, &fx_new}) {
+            CheckLog(k, *fx);
+            require_close_rel(fx->tally.photon_local_deposit_energy_eV, w * E, 1e-12,
+                              "subcutoff photon local deposit ledger");
+            require_close_rel(fx->tally.transport_ionization_weight * k.tables.WAirEvPerIonPair(),
+                              w * E, 1e-12, "subcutoff photon neutral pairs w E / W_air");
+        }
+    }
+}
+
+// A near-tip brems draw used to spend the rest of the leading half-kick
+// before reaching the event, creating 4591 eV despite group-level closure.
+void CheckBremsWork(KineticStep k, MaxwellTMRZ ambient) {
+    k.coupling.field.ambient=std::as_const(ambient).view();
+    k.coupling.low_cutoff=1e3;
+    k.coupling.density.scalar_ratio=0.25;
+    for(double field:{0.,125000.}) for(double dt:{2.5e-9,6.25e-10}) {
+        std::fill(ambient.ez.begin(),ambient.ez.end(),-field);
+        k.dt_s=dt;
+        Particles p(1);
+        p.ids[0]=16967543;
+        p.a[0][0]=250; p.a[2][0]=1;
+        p.a[5][0]=RreaElectronProperVelocityFromKineticEv(1e6);
+        TransportSideEffects fx(k.coupling.low_cutoff);
+        k.Charged(fx,p.view(),0,TestId{p.ids.data()},0,false);
+        CheckLog(k,fx);
+        auto const& t=fx.tally;
+        require(t.electron_brems_photon_count==1 && !t.hard_moller_event_count,
+                "expected a single brems event");
+        double z_stop=NAN;
+        for(auto const& g:fx.groups) for(auto const& op:g.ledger_entries)
+            if(op.kind==RreaLedgerOpKind::AccumulateLowEnergyElectron) z_stop=op.a[1];
+        require_close_rel(t.total_brems_photon_energy_eV + t.transport_energy_loss_eV
+                          + t.photon_continuous_soft_brems_energy_eV,
+                          1e6+field*z_stop,1e-10,"brems energy exceeds work to stop");
     }
 }
 }
@@ -332,7 +386,7 @@ int main(int argc,char** argv) {
         k.coupling.field.ambient=std::as_const(ambient).view();
         k.coupling.field.prob_lo_z=-800;k.coupling.field.hi[0]=7;k.coupling.field.hi[1]=15;
         rrea::GpuVector<double> planes{-1,0,1};k.coupling.planes={planes.data(),planes.size()};k.coupling.planes_enabled=true;
-        CheckLives(k);CheckNewborns(k);CheckHistoryPins(k);
+        CheckLives(k);CheckNewborns(k);CheckHistoryPins(k);CheckBremsWork(k,ambient);
         require(total_groups>0 && total_payloads>0 && total_ops>0,"transport test produced no transactions");
         std::cout<<"kinetic histories: 540 live + 120 newborn; groups="<<total_groups
                  <<" payloads="<<total_payloads<<" operations="<<total_ops

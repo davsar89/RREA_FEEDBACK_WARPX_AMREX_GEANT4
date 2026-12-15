@@ -113,7 +113,7 @@ def timestep_summary(results: list[dict]) -> list[dict]:
     ladders: dict[tuple, dict[float, dict]] = {}
     for result in results:
         configuration = result["configuration"]
-        key = tuple(item for item in configuration.items() if item[0] != "dt_s")
+        key = tuple(sorted((k, v) for k, v in configuration.items() if k != "dt_s"))
         ladders.setdefault(key, {})[configuration["dt_s"]] = result
     summaries = []
     for key, by_dt in ladders.items():

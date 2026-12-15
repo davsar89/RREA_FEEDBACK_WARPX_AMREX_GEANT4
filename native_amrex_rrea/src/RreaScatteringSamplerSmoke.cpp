@@ -1069,6 +1069,25 @@ int main(int argc, char** argv)
         }
     }
 
+    // Between banks (7.071 MeV: 5 and 10 MeV records) a triplet still closes momentum,
+    // sum p = k z; rescaled kinetic fractions alone left up to 82 keV/c.
+    double worst_p = 0.0;
+    for (int i = 0; i < 4000; ++i) {
+        auto const st = tables.View().SamplePairFinalState(
+            7.071e6, rrea::RreaPhotonChannel::PairTriplet, (i + 0.5) / 4000, (i % 2) ? 0.1 : 0.9, 0.3);
+        double p[3] = {0.0, 0.0, -7.071e6};
+        auto add = [&](double t, double x, double y, double z) {
+            double const pm = std::sqrt(t * (t + 2 * rrea::me_c2_eV));
+            p[0] += pm * x; p[1] += pm * y; p[2] += pm * z;
+        };
+        add(st.electron_energy_eV, st.electron_dir_x, st.electron_dir_y, st.electron_dir_z);
+        add(st.positron_energy_eV, st.positron_dir_x, st.positron_dir_y, st.positron_dir_z);
+        add(st.recoil_electron_energy_eV, st.recoil_dir_x, st.recoil_dir_y, st.recoil_dir_z);
+        worst_p = std::max(worst_p, std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]));
+    }
+    check(worst_p <= 1.0, "triplet_momentum_closure_between_banks",
+          "max |sum p - k z| = " + fmt(worst_p) + " eV/c at 7.071 MeV");
+
     // ---- single elastic collision: screened Rutherford x Mott, nuclear size --
     // Integral of the law over x >= from, per unit of the path variable
     // n = s / lambda_el: the collision count beyond `from`, or with

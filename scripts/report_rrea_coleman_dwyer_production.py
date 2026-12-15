@@ -33,11 +33,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from rrea_profiled_atmosphere import (  # noqa: E402
     AboveThresholdRegion,
+    Profile,
     coleman_dwyer_profile_reference,
     estimate_integrated_avalanche_lengths,
     load_density_ratio_profile,
     load_field_profile,
-    load_threshold_profile,
+    threshold_from_density,
     local_profile,
     profiled_abs_field_v_per_m,
 )
@@ -47,6 +48,8 @@ from rrea_cd_physics import (  # noqa: E402
     CD_ALL_PHYSICS_10US_SCOPE,
     CD_ALL_PHYSICS_10US_STOP_TIME_S,
     cd_all_physics_cohort_name,
+    cd_transport_cutoffs,
+    cd_model_settings,
 )
 from rrea_cd_report_analysis import cohort_multiplication, timestep_summary  # noqa: E402
 
@@ -251,13 +254,33 @@ def _final_spatial_moments(cap: Path) -> dict[str, float] | None:
     return result if all(math.isfinite(value) for value in result.values()) else None
 
 
-def profiles_for_case(case: dict) -> dict:
-    """The profiles the run recorded; a default would change the reference."""
-    metadata = case["summary"]["profiles"]
-    return {label: loader(local_profile(Path(metadata[f"{label}_profile_path"])))
-            for label, loader in (("field", load_field_profile),
-                                  ("density", load_density_ratio_profile),
-                                  ("threshold", load_threshold_profile))}
+def profiles_for_case(summary: dict, metadata: dict) -> dict:
+    """Use recorded knots. Older captures retain paths only."""
+    info = summary["profiles"]
+    field, density = (Path(info[f"{name}_profile_path"]) for name in ("field", "density"))
+    if "cd_profiles" in metadata:
+        f, d = metadata["cd_profiles"]
+        field = Profile(field, *f, "minus_Ez_V_per_m")
+        density = Profile(density, *d, "density_ratio")
+    else:
+        field = load_field_profile(local_profile(field))
+        density = load_density_ratio_profile(local_profile(density))
+    return {"field": field, "density": density, "threshold": threshold_from_density(density)}
+
+
+def cd_ensembles(cases: list[dict]) -> list[dict]:
+    """Assign one report-local index per numerical atmosphere for groups AND dt ladders."""
+    shapes, grouped = {}, {}
+    for case in cases:
+        profiles = case["profiles"]
+        field, density = profiles["field"], profiles["density"]
+        peak = field.max_abs
+        shape = (tuple(field.altitude_m), tuple(round(v / peak, 12) for v in field.values),
+                 tuple(density.altitude_m), tuple(density.values))
+        config = case["configuration"]
+        config["profile_index"] = shapes.setdefault(shape, len(shapes))
+        grouped.setdefault(tuple(sorted(config.items())), []).append(case)
+    return [summarize_group(group, group[0]["profiles"]) for group in grouped.values()]
 
 
 def parse_case(run_dir: Path) -> dict | None:
@@ -273,7 +296,8 @@ def parse_case(run_dir: Path) -> dict | None:
     if command_path is None or not summary_path.exists():
         print(f"[skip] run has not cleanly finished: {cap}", file=sys.stderr)
         return None
-    command = json.loads(command_path.read_text()).get("command", [])
+    attempt = json.loads(command_path.read_text())
+    command = attempt["command"]
     e0_text = _command_value(command, "rrea.profile_e0_peak_v_per_m")
     dt_text = _command_value(command, "warpx.const_dt")
     if e0_text is None or dt_text is None:
@@ -289,6 +313,17 @@ def parse_case(run_dir: Path) -> dict | None:
         raise SystemExit(
             f"{cap}: {CD_ALL_PHYSICS_10US_SCOPE} requires seed_source_model='coleman_dwyer_7p2mev'"
         )
+    if summary.get("cd_mixed_physics"):
+        print(f"[skip] mixed physics in retained C&D history: {cap}", file=sys.stderr)
+        return None
+    cutoffs = summary.get("cd_cutoffs")
+    if cutoffs is None:
+        table = Path(summary["interaction_table_config"])
+        if not table.is_file() and "rrea_transport_tables" in table.parts:
+            table = Path(__file__).resolve().parents[1].joinpath(
+                *table.parts[table.parts.index("rrea_transport_tables"):])
+        low = _command_value(command, "rrea.low_energy_cutoff_eV")
+        cutoffs = cd_transport_cutoffs(table, float(low) if low is not None else None)
     realization = summary.get("seed_realization_id")
     if not isinstance(realization, int) or realization < 0:
         raise SystemExit(f"{cap}: invalid seed_realization_id {realization!r}")
@@ -335,7 +370,9 @@ def parse_case(run_dir: Path) -> dict | None:
             realization, int(summary.get("macro_count"))
         ),
         "seed_count": summary.get("macro_count"),
-        "population_target_electron_macros": summary.get("population_target_electron_macros"),
+        **cutoffs,
+        "population_target_electron_macros": summary["population_target_electron_macros"],
+        **cd_model_settings(command),
         "injected_real_electrons": summary.get("injected_real_electrons"),
         "source_radius_m": summary.get("source_radius_m"),
         "seed_design": summary.get("cd_seed_design"),
@@ -347,7 +384,7 @@ def parse_case(run_dir: Path) -> dict | None:
     }
     return {
         "run_dir": cap,
-        "summary": summary,
+        "profiles": profiles_for_case(summary, attempt["metadata"]),
         "configuration": configuration,
         "realization_id": realization,
         "signed_multiplier": multiplier,
@@ -647,6 +684,7 @@ def summarize_group(cases: list[dict], profiles: dict) -> dict:
     }
     return {
         "configuration": configuration,
+        "profile_sources": {name: str(p.path) for name, p in profiles.items()},
         "output_case_ids_by_realization": {
             key: case["run_dir"].parent.name for key, case in by_id.items()
         },
@@ -712,10 +750,7 @@ def main() -> None:
     )
     if not cases:
         raise SystemExit("no cases")
-    grouped: dict[tuple, list[dict]] = {}
-    for case in cases:
-        grouped.setdefault(tuple(case["configuration"].items()), []).append(case)
-    results = [summarize_group(group, profiles_for_case(group[0])) for group in grouped.values()]
+    results = cd_ensembles(cases)
     payload = {
         "campaign_scope": CD_ALL_PHYSICS_10US_SCOPE,
         "observation_label": CD_ALL_PHYSICS_10US_LABEL,

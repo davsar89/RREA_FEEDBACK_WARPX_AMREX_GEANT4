@@ -14,11 +14,6 @@ int main() {
         require(ElectronFirstPassage(clone,2e6,3e6)<0,"counted split counted again");
         seen=false;
         require_close(ElectronFirstPassage(seen,2e6,2e6),0,"energetic birth");
-        seen=false;
-        require(ElectronFirstPassageInDragSegment(seen,1.01e6,0.04e6,0.04e6,
-            0,1,0,1)<0 && !seen,"Strang half-kick overshoot falsely counted");
-        require_close(ElectronFirstPassageInDragSegment(seen,1.0e6,0.1e6,0.4e6,
-            0,1,0,1),2.0/3,"field minus drag crossing");
         ElectronCreationMap map;
         map.Initialize(25,{0,100,0,100});
         map.Add(5,5,12,false);

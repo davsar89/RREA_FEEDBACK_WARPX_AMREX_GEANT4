@@ -210,7 +210,7 @@ GpuVector<double> face_multiplicity(
     for (amrex::MFIter mfi(faces); mfi.isValid(); ++mfi) {
         amrex::ParallelFor(mfi.validbox(),
             [=] AMREX_GPU_DEVICE(int i, int j, int) noexcept {
-                amrex::Gpu::Atomic::Add(out + static_cast<std::size_t>(i)
+                amrex::HostDevice::Atomic::Add(out + static_cast<std::size_t>(i)
                     + static_cast<std::size_t>(stride) * j, 1.0);
             });
     }
@@ -240,6 +240,7 @@ void face_to_full_vector(
     for (double weight : component_weights) { weights[ncomp++] = weight; }
     double const* const multiplicity = count.data();
     GpuFill(GpuModule::Fluid, value_out, value_size, 0.0);
+RREA_HOST_OMP_PARALLEL
     for (amrex::MFIter mfi(faces); mfi.isValid(); ++mfi) {
         auto const arr = faces.const_array(mfi);
         amrex::ParallelFor(mfi.validbox(),
@@ -250,13 +251,17 @@ void face_to_full_vector(
                 for (int c = 0; c < ncomp; ++c) {
                     value += weights[c] * static_cast<double>(arr(i, j, k, c));
                 }
-                // Face copies in different boxes can run on different streams.
-                amrex::Gpu::Atomic::Add(value_out + f, value);
+                // Interior faces belong to one box; only shared box edges need an atomic.
+                if (multiplicity[f] > 1.0) {
+                    amrex::HostDevice::Atomic::Add(value_out + f, value);
+                } else {
+                    value_out[f] = value;
+                }
             });
     }
     GpuSynchronize();
     GpuFor(GpuModule::Fluid, value_size, [=] RREA_HOST_DEVICE(std::size_t f) {
-        if (multiplicity[f] > 0.0) { value_out[f] /= multiplicity[f]; }
+        if (multiplicity[f] > 1.0) { value_out[f] /= multiplicity[f]; }
     });
 }
 
@@ -267,6 +272,7 @@ void full_vector_to_face(
     amrex::MultiFab& faces)
 {
     double const* const input = values.data();
+RREA_HOST_OMP_PARALLEL
     for (amrex::MFIter mfi(faces); mfi.isValid(); ++mfi) {
         auto const arr = faces.array(mfi);
         amrex::ParallelFor(mfi.validbox(),
@@ -447,6 +453,11 @@ void RreaAmrexAdvance::EvaluateClosureFields(
         ? std::max(m_last_diagnostics.closure_max_en_td, max_en_td)
         : max_en_td;
     m_last_diagnostics.closure_evaluated = true;
+    m_closure_valid = true;
+    m_closure_cached_mobility = build_mobility;
+    m_closure_cached_attachment = build_attachment;
+    m_closure_cached_table = config.electron_closure;
+    m_closure_cached_max_en_td = max_en_td;
 }
 
 void RreaAmrexAdvance::BindKineticCurrent(
@@ -495,6 +506,7 @@ void RreaAmrexAdvance::CommitMaxwellTotalField()
     full_vector_to_face(total_r, field.nr + 1, *m_face_efield[0]);
     full_vector_to_face(total_z, field.nr, *m_face_efield[1]);
 
+RREA_HOST_OMP_PARALLEL
     for (amrex::MFIter mfi(*level.efield_x); mfi.isValid(); ++mfi) {
         auto const ex = level.efield_x->array(mfi);
         auto const ez_cell = level.efield_z->array(mfi);
@@ -502,6 +514,7 @@ void RreaAmrexAdvance::CommitMaxwellTotalField()
     }
     level.efield_x->FillBoundary(level.geom.periodicity());
     level.efield_z->FillBoundary(level.geom.periodicity());
+    m_closure_valid = false;
 }
 
 RreaKineticFieldView RreaAmrexAdvance::KineticFieldView() const noexcept
@@ -565,9 +578,18 @@ void RreaAmrexAdvance::AdvanceOneStep(
     bool const mobility_table = table_mobility_selected(config.fluid);
     bool const attachment_table = table_attachment_selected(config.fluid);
     if (mobility_table || attachment_table) {
-        EvaluateClosureFields(
-            config, mobility_table, attachment_table,
-            "beginning of step (maxwell)");
+        if (m_closure_valid
+            && m_level.density_ratio != nullptr
+            && m_closure_cached_table == config.electron_closure
+            && (!mobility_table || m_closure_cached_mobility)
+            && (!attachment_table || m_closure_cached_attachment)) {
+            m_last_diagnostics.closure_evaluated = true;
+            m_last_diagnostics.closure_max_en_td = m_closure_cached_max_en_td;
+        } else {
+            EvaluateClosureFields(
+                config, mobility_table, attachment_table,
+                "beginning of step (maxwell)");
+        }
     }
 
     // Reactions, carrier transport and Maxwell share equal adaptive material
@@ -617,14 +639,21 @@ void RreaAmrexAdvance::AdvanceOneStep(
             << ", reaction=" << full_reaction << ")\n";
         m_maxwell_coupling_substeps = coupling_substeps;
     }
+    bool const do_diag = config.compute_diagnostics;
     double const coupling_dt_s = dt_s / static_cast<double>(coupling_substeps);
     m_jr_average.resize(m_maxwell.er.size());
     m_jz_average.resize(m_maxwell.ez.size());
-    m_jz_fluid_average.resize(m_maxwell.ez.size());
     GpuFill(GpuModule::Fluid, m_jr_average.data(), m_jr_average.size(), 0.0);
     GpuFill(GpuModule::Fluid, m_jz_average.data(), m_jz_average.size(), 0.0);
-    GpuFill(GpuModule::Fluid, m_jz_fluid_average.data(), m_jz_fluid_average.size(), 0.0);
-    double const energy_before = MaxwellFieldEnergy(m_maxwell, &m_ambient);
+    if (do_diag) {
+        m_jz_fluid_average.resize(m_maxwell.ez.size());
+        GpuFill(GpuModule::Fluid, m_jz_fluid_average.data(), m_jz_fluid_average.size(), 0.0);
+    } else {
+        m_jz_fluid_average.clear();
+    }
+    double const energy_before = do_diag
+        ? MaxwellFieldEnergy(m_maxwell, &m_ambient)
+        : 0.0;
     double const b_restagger_dt = 0.5 * (dt_s - coupling_dt_s);
     MaxwellAdvanceB(m_maxwell, b_restagger_dt);
     auto const advance_half_reaction = [&](bool clear_sources) {
@@ -647,9 +676,6 @@ void RreaAmrexAdvance::AdvanceOneStep(
     };
     for (int substep = 0; substep < coupling_substeps; ++substep) {
         advance_half_reaction(false);
-        fluid.ComputeConductivity(
-            config.fluid, level.density_ratio,
-            mobility_table ? m_mu_e_cell.get() : nullptr);
         fluid.PrepareExplicitCarrierTransport(
             level.geom, config.fluid, level.density_ratio);
         auto const face_transport = fluid.BuildExplicitFaceTransport(
@@ -687,19 +713,21 @@ void RreaAmrexAdvance::AdvanceOneStep(
             amrex::GetArrOfPtrs(m_face_number_flux), config.fluid,
             level.density_ratio);
 
-        AssembleTotalFaceCurrent();
+        AssembleTotalFaceCurrent(do_diag);
         auto* const jr_average = m_jr_average.data();
         auto* const jz_average = m_jz_average.data();
-        auto* const jz_fluid_average = m_jz_fluid_average.data();
+        auto* const jz_fluid_average = do_diag ? m_jz_fluid_average.data() : nullptr;
         auto const* const jr_total = m_jr_total.data();
         auto const* const jz_total = m_jz_total.data();
-        auto const* const jz_fluid = m_jz_fluid.data();
+        auto const* const jz_fluid = do_diag ? m_jz_fluid.data() : nullptr;
         GpuFor(GpuModule::Fluid, m_jr_total.size(), [=] RREA_HOST_DEVICE(std::size_t f) {
             jr_average[f] += jr_total[f] / coupling_substeps;
         });
         GpuFor(GpuModule::Fluid, m_jz_total.size(), [=] RREA_HOST_DEVICE(std::size_t f) {
             jz_average[f] += jz_total[f] / coupling_substeps;
-            jz_fluid_average[f] += jz_fluid[f] / coupling_substeps;
+            if (do_diag) {
+                jz_fluid_average[f] += jz_fluid[f] / coupling_substeps;
+            }
         });
         // Leapfrog B -> absorber -> E.  Joule work and the discrete boundary
         // term are bilinear in E, so their mean over E^m and E^{m+1} at the
@@ -707,19 +735,23 @@ void RreaAmrexAdvance::AdvanceOneStep(
         {
             BL_PROFILE("RreaAmrexAdvance::MaxwellAdvance");
             MaxwellAdvanceB(m_maxwell, coupling_dt_s, true);
-            double const poynting_before =
-                MaxwellBoundaryPoyntingPower(m_maxwell, &m_ambient);
-            double const joule_before = MaxwellJoulePower(
-                m_maxwell, &m_ambient, m_jr_total, m_jz_total,
-                &m_last_diagnostics.maxwell_jz_moment_a_m);
-            MaxwellAdvanceE(m_maxwell, coupling_dt_s, &m_jr_total, &m_jz_total);
-            m_last_diagnostics.maxwell_joule_work_j += 0.5 * coupling_dt_s
-                * (joule_before
-                   + MaxwellJoulePower(
-                       m_maxwell, &m_ambient, m_jr_total, m_jz_total));
-            m_last_diagnostics.maxwell_poynting_out_j += 0.5 * coupling_dt_s
-                * (poynting_before
-                   + MaxwellBoundaryPoyntingPower(m_maxwell, &m_ambient));
+            if (do_diag) {
+                double const poynting_before =
+                    MaxwellBoundaryPoyntingPower(m_maxwell, &m_ambient);
+                double const joule_before = MaxwellJoulePower(
+                    m_maxwell, &m_ambient, m_jr_total, m_jz_total,
+                    &m_last_diagnostics.maxwell_jz_moment_a_m);
+                MaxwellAdvanceE(m_maxwell, coupling_dt_s, &m_jr_total, &m_jz_total);
+                m_last_diagnostics.maxwell_joule_work_j += 0.5 * coupling_dt_s
+                    * (joule_before
+                       + MaxwellJoulePower(
+                           m_maxwell, &m_ambient, m_jr_total, m_jz_total));
+                m_last_diagnostics.maxwell_poynting_out_j += 0.5 * coupling_dt_s
+                    * (poynting_before
+                       + MaxwellBoundaryPoyntingPower(m_maxwell, &m_ambient));
+            } else {
+                MaxwellAdvanceE(m_maxwell, coupling_dt_s, &m_jr_total, &m_jz_total);
+            }
         }
         CommitMaxwellTotalField();
         // ONE closure evaluation per substep, on the field just committed:
@@ -750,26 +782,27 @@ void RreaAmrexAdvance::AdvanceOneStep(
     VerifyMaterialContinuity(config, dt_s, m_jr_average, m_jz_average);
     fluid.LowElectronSourceRate().setVal(0.0);
     fluid.PositiveIonSourceRate().setVal(0.0);
-    auto const* const btheta = m_maxwell.btheta.data();
-    m_last_diagnostics.maxwell_btheta_max_t = GpuMax(GpuModule::Fluid, m_maxwell.btheta.size(),
-        [=] RREA_HOST_DEVICE(std::size_t f) { return std::abs(btheta[f]); });
-    m_last_diagnostics.maxwell_scattered_energy_j =
-        MaxwellFieldEnergy(m_maxwell);
-    m_last_diagnostics.maxwell_energy_change_from_ambient_j =
-        MaxwellFieldEnergy(m_maxwell, &m_ambient);
-    m_last_diagnostics.maxwell_energy_balance_residual_j =
-        m_last_diagnostics.maxwell_energy_change_from_ambient_j - energy_before
-        + m_last_diagnostics.maxwell_joule_work_j
-        + m_last_diagnostics.maxwell_poynting_out_j;
-
-    RecordGaussMonitor();
+    if (do_diag) {
+        auto const* const btheta = m_maxwell.btheta.data();
+        m_last_diagnostics.maxwell_btheta_max_t = GpuMax(GpuModule::Fluid, m_maxwell.btheta.size(),
+            [=] RREA_HOST_DEVICE(std::size_t f) { return std::abs(btheta[f]); });
+        m_last_diagnostics.maxwell_scattered_energy_j =
+            MaxwellFieldEnergy(m_maxwell);
+        m_last_diagnostics.maxwell_energy_change_from_ambient_j =
+            MaxwellFieldEnergy(m_maxwell, &m_ambient);
+        m_last_diagnostics.maxwell_energy_balance_residual_j =
+            m_last_diagnostics.maxwell_energy_change_from_ambient_j - energy_before
+            + m_last_diagnostics.maxwell_joule_work_j
+            + m_last_diagnostics.maxwell_poynting_out_j;
+        RecordGaussMonitor();
+    }
     amrex::MultiFab::Copy(
         *m_maxwell_rho_previous, *m_rho_total, 0, 0, 1, 0);
     m_kinetic_jr_index = nullptr;
     m_kinetic_jz_index = nullptr;
 }
 
-void RreaAmrexAdvance::AssembleTotalFaceCurrent()
+void RreaAmrexAdvance::AssembleTotalFaceCurrent(bool include_fluid_jz)
 {
     // Fluid: qe * [Gamma+ - Gamma- - Gamma_e] from the committed species
     // number fluxes (components 0/1/2).  Kinetic: rank-local padded
@@ -778,11 +811,11 @@ void RreaAmrexAdvance::AssembleTotalFaceCurrent()
     // loss of transverse pad support are tested, not only documented.  Normal
     // current on the physical boundary face is retained; no guard current is
     // clamped inward.  Both arms are rank-local, so both directions of both
-    // arms, plus a copy of the fluid-only Jz for diagnostics, concatenate
-    // into ONE Allreduce per substep.
+    // arms (plus fluid-only Jz on diagnostic steps) concatenate into ONE
+    // Allreduce per substep.
     std::size_t const er_faces = m_maxwell.er.size();
     std::size_t const ez_faces = m_maxwell.ez.size();
-    m_current_buffer.resize(er_faces + 2 * ez_faces);
+    m_current_buffer.resize(er_faces + (include_fluid_jz ? 2 : 1) * ez_faces);
     face_to_full_vector(
         *m_face_number_flux[0], {qe, -qe, -qe}, m_maxwell.nr + 1,
         m_er_face_count, m_current_buffer.data(), er_faces);
@@ -790,7 +823,9 @@ void RreaAmrexAdvance::AssembleTotalFaceCurrent()
         *m_face_number_flux[1], {qe, -qe, -qe}, m_maxwell.nr,
         m_ez_face_count, m_current_buffer.data() + er_faces, ez_faces);
     auto* const buffer = m_current_buffer.data();
-    GpuCopy(GpuModule::Fluid, buffer + er_faces, buffer + er_faces + ez_faces, ez_faces);
+    if (include_fluid_jz) {
+        GpuCopy(GpuModule::Fluid, buffer + er_faces, buffer + er_faces + ez_faces, ez_faces);
+    }
     auto const* const kinetic_r = m_jr_kinetic.data();
     auto const* const kinetic_z = m_jz_kinetic.data();
     GpuAdd(GpuModule::Fluid, buffer, kinetic_r, buffer, er_faces);
@@ -804,10 +839,12 @@ void RreaAmrexAdvance::AssembleTotalFaceCurrent()
     }
     m_jr_total.resize(er_faces);
     m_jz_total.resize(ez_faces);
-    m_jz_fluid.resize(ez_faces);
     GpuCopy(GpuModule::Fluid, buffer, m_jr_total.data(), er_faces);
     GpuCopy(GpuModule::Fluid, buffer + er_faces, m_jz_total.data(), ez_faces);
-    GpuCopy(GpuModule::Fluid, buffer + er_faces + ez_faces, m_jz_fluid.data(), ez_faces);
+    if (include_fluid_jz) {
+        m_jz_fluid.resize(ez_faces);
+        GpuCopy(GpuModule::Fluid, buffer + er_faces + ez_faces, m_jz_fluid.data(), ez_faces);
+    }
 }
 
 void RreaAmrexAdvance::VerifyMaterialContinuity(
@@ -838,16 +875,25 @@ void RreaAmrexAdvance::VerifyMaterialContinuity(
             fluid.LowElectronSourceRate().const_array(mfi),
             fluid.PositiveIonSourceRate().const_array(mfi)};
     };
-    amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpMax, amrex::ReduceOpSum> op;
-    amrex::ReduceData<double, double, double> data(op);
-    for (amrex::MFIter mfi(rho_new); mfi.isValid(); ++mfi) {
-        auto const view = view_for(mfi);
-        op.eval(mfi.validbox(), data, ContinuityReduction{view});
+    double local_max_relative = 0.0;
+    double local_max_abs_e = 0.0;
+    double local_signed_e = 0.0;
+RREA_HOST_OMP_PARALLEL
+    {
+        amrex::ReduceOps<amrex::ReduceOpMax, amrex::ReduceOpMax, amrex::ReduceOpSum> op;
+        amrex::ReduceData<double, double, double> data(op);
+        for (amrex::MFIter mfi(rho_new); mfi.isValid(); ++mfi) {
+            auto const view = view_for(mfi);
+            op.eval(mfi.validbox(), data, ContinuityReduction{view});
+        }
+        auto const result = data.value();
+RREA_HOST_OMP_CRITICAL
+        {
+            local_max_relative = std::max(local_max_relative, amrex::get<0>(result));
+            local_max_abs_e = std::max(local_max_abs_e, amrex::get<1>(result));
+            local_signed_e += amrex::get<2>(result);
+        }
     }
-    auto const result = data.value();
-    double local_max_relative = amrex::get<0>(result);
-    double local_max_abs_e = amrex::get<1>(result);
-    double local_signed_e = amrex::get<2>(result);
     double const rank_local_max_relative = local_max_relative;
     double maxima[2] = {local_max_relative, local_max_abs_e};
     amrex::ParallelDescriptor::ReduceRealMax(maxima, 2);
@@ -945,6 +991,7 @@ void RreaAmrexAdvance::RecordGaussMonitor()
     amrex::ParallelDescriptor::ReduceRealMax(scale_max);
     m_last_diagnostics.maxwell_gauss_residual_normalized =
         !std::isfinite(residual_max) || !std::isfinite(scale_max)
+        || (residual_max > 0.0 && !(scale_max > 0.0))
             ? std::numeric_limits<double>::infinity()
             : (scale_max > 0.0 ? residual_max / scale_max : 0.0);
 }

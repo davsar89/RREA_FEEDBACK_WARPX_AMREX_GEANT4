@@ -302,38 +302,32 @@ void exercise_charged_field_half_kick()
     using rrea::warpx::RreaApplyChargedFieldHalfKick;
     using rrea::warpx::RreaPathFieldSubRange;
 
-    // Energy comes STRICTLY from the line-integral work, never from the
-    // vector impulse: a range carrying a transverse field but zero work must
-    // turn the direction and leave the energy untouched.
+    // Half impulses turn the trajectory while the continuous leg owns K.
     RreaPathFieldSubRange turn_only;
     turn_only.work_eV = 0.0;
     turn_only.avg_ey_v_per_m = 5.0e6;
     double energy = 3.0e6, dx = 0.0, dy = 0.0, dz = 1.0;
-    double const work = RreaApplyChargedFieldHalfKick(
+    RreaApplyChargedFieldHalfKick(
         turn_only, 1.0e-9, -1.0, energy, dx, dy, dz);
-    require(work == 0.0, "zero-work range does no work");
     rrea::smoke::require_close_rel(energy, 3.0e6, 1.0e-14,
         "the vector impulse must not change the energy");
     rrea::smoke::require_close_rel(dx * dx + dy * dy + dz * dz, 1.0, 1.0e-14,
         "direction stays a unit vector");
     require(dy != 0.0, "a transverse field must turn the direction");
 
-    // Half the range work lands on the energy, with the sign of the work.
-    RreaPathFieldSubRange gain;
-    gain.work_eV = 4.0e5;
-    double e2 = 1.0e6, ax = 0.0, ay = 0.0, az = 1.0;
-    rrea::smoke::require_close_rel(
-        RreaApplyChargedFieldHalfKick(gain, 1.0e-12, -1.0, e2, ax, ay, az),
-        2.0e5, 1.0e-14, "returns half the range work");
-    rrea::smoke::require_close_rel(e2, 1.2e6, 1.0e-14,
-        "half the work is added to the kinetic energy");
-
-    // Energy is floored at zero rather than going negative.
-    RreaPathFieldSubRange drain;
-    drain.work_eV = -1.0e7;
-    double e3 = 1.0e5, bx = 0.0, by = 0.0, bz = 1.0;
-    (void)RreaApplyChargedFieldHalfKick(drain, 1.0e-12, -1.0, e3, bx, by, bz);
-    require(e3 == 0.0, "kinetic energy is floored at zero, never negative");
+    // On the leg [0.25,0.75] the net loss is 16 eV. Both loss components
+    // scale to the halfway stop at K=2 eV, even with accelerating work.
+    using rrea::warpx::RreaPlanContinuousDragSegment;
+    auto const stop = RreaPlanContinuousDragSegment(0.25,0.75,10,2,4,18,2);
+    require(stop.reaches_cutoff && stop.effective_end_fraction == 0.5
+            && stop.end_energy_eV == 2 && stop.collision_loss_eV == 9
+            && stop.soft_radiative_loss_eV == 1, "incorrect work/drag cutoff");
+    auto const gain = RreaPlanContinuousDragSegment(0.25,0.75,10,2,15,8,1);
+    require(!gain.reaches_cutoff && gain.effective_end_fraction == 0.75
+            && gain.end_energy_eV == 16, "accelerating leg lost field work");
+    auto const rest = RreaPlanContinuousDragSegment(0.25,0.75,2,2,0,1,0);
+    require(rest.reaches_cutoff && rest.effective_end_fraction == 0.25
+            && rest.collision_loss_eV == 0, "cutoff parent advanced");
 
     // Charge sign reverses the impulse: a positron turns the other way.
     RreaPathFieldSubRange turn;
@@ -379,6 +373,7 @@ struct InterleaveRecorder {
     bool consume_parent_on_event = false;
 
     std::vector<double> frozen_energies;
+    double chord_work_eV = 0.0;
     double first_frozen_eV = 0.0;  // 0: freeze the entry energy
     std::vector<double> taus;
     struct Segment { double begin, end, frozen; };
@@ -392,10 +387,6 @@ struct InterleaveRecorder {
 
     void run()
     {
-        struct FakeLimit {
-            bool reaches_cutoff;
-            amrex::Real effective_end_fraction;
-        };
         rrea::warpx::RreaRunChargedEventInterleave(
             amrex::Real(0.0),
             amrex::Real(1.0),
@@ -425,14 +416,11 @@ struct InterleaveRecorder {
             },
             [&](amrex::Real begin, amrex::Real end, amrex::Real frozen_eV) {
                 segments.push_back({double(begin), double(end), double(frozen_eV)});
-                amrex::Real const loss =
-                    amrex::Real(0.5) * (end - begin) * frozen_eV;
-                kinetic_eV -= loss;
-                if (kinetic_eV < cutoff_eV) {
-                    return FakeLimit{
-                        true, amrex::Real(0.5) * (begin + end)};
-                }
-                return FakeLimit{false, end};
+                auto const leg = rrea::warpx::RreaPlanContinuousDragSegment(
+                    begin, end, kinetic_eV, cutoff_eV, (end-begin)*chord_work_eV,
+                    0.5*(end-begin)*frozen_eV, 0);
+                kinetic_eV = leg.end_energy_eV;
+                return leg;
             },
             [&](amrex::Real fraction) { stops.push_back(double(fraction)); },
             [&](amrex::Real) {},
@@ -494,17 +482,17 @@ void exercise_event_interleave()
             "tail segment is frozen at the survivor energy");
     }
 
-    // Post-event loss at the survivor energy: a 5e5 eV event at 0.25 leaves
-    // 3.75e5 eV; the second event's pre-segment (0.25 -> 0.5) must book
-    // 0.5 * 0.25 * 3.75e5 = 46875 eV from THAT energy, not the entry energy.
+    // Two events at 1/4 and 1/2 in an accelerating field. The first
+    // receives 10 keV of work, the second another 10 and the tail 20.
     {
         InterleaveRecorder rec;
         rec.kinetic_eV = 1.0e6;
+        rec.chord_work_eV = 4.0e4;
         rec.cutoff_eV = 1.0e3;
         rec.open_above_eV = 0.0;
         rec.draws = {
             {u_for_tau(0.25), 0.1},
-            {u_for_tau(0.09375), 0.1},
+            {u_for_tau(0.09625), 0.1},
             {u_for_tau(10.0), 0.1},
         };
         rec.event_losses_eV = {5.0e5, 1.0e4};
@@ -514,13 +502,12 @@ void exercise_event_interleave()
             "second pre-event segment starts at event one");
         rrea::smoke::require_close_rel(rec.segments[1].end, 0.5, 1.0e-11,
             "second event lands at its scripted depth");
-        rrea::smoke::require_close_rel(rec.segments[1].frozen, 3.75e5, 1.0e-12,
+        rrea::smoke::require_close_rel(rec.segments[1].frozen, 3.85e5, 1.0e-12,
             "post-event segment is frozen at the survivor energy");
-        double const booked =
-            0.5 * (rec.segments[1].end - rec.segments[1].begin)
-            * rec.segments[1].frozen;
-        rrea::smoke::require_close_rel(booked, 46875.0, 1.0e-11,
-            "second segment books the survivor-energy loss");
+        rrea::smoke::require_close_rel(rec.open_check_energies.at(1), 346875., 1.0e-11,
+            "second event saw work outside its leg");
+        rrea::smoke::require_close_rel(rec.kinetic_eV, 272656.25, 1.0e-11,
+            "two discrete losses plus drag must close against work over the whole chord");
     }
 
     // Revalidation: the channel opens only above 8e5 eV.  Drag to the sampled
@@ -577,7 +564,7 @@ void exercise_event_interleave()
         rec.event_losses_eV = {};
         rec.run();
         require(rec.stops.size() == 1, "cutoff must record exactly one stop");
-        rrea::smoke::require_close_rel(rec.stops[0], 0.5, 1.0e-15,
+        rrea::smoke::require_close_rel(rec.stops[0], 2.0/3, 1.0e-15,
             "the stop uses the limiter's effective fraction");
         require(rec.final_state_calls == 0, "no event below the hazard depth");
     }
@@ -614,10 +601,7 @@ struct SubstepTrace {
                 tags.push_back("events" + std::to_string(subcycle));
             },
             [&] { return stop_after_events; },
-            [&](std::uint64_t subcycle, amrex::Real, amrex::Real) {
-                tags.push_back("finish" + std::to_string(subcycle));
-                return false;
-            },
+            [&] { tags.push_back("finish" + std::to_string(completed)); },
             [&, refuse_advance_at](amrex::Real) {
                 std::uint64_t const subcycle = completed;
                 tags.push_back("advance" + std::to_string(subcycle));

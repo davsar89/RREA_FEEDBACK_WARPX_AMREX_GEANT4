@@ -134,7 +134,7 @@ ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM_DIR = ROOT / "rrea_parma_upstream"
 ADAPTER_SOURCE = ROOT / "scripts/parma_electron_query.f90"
 
-TABLE_FORMAT = "PARMA_SOURCE_TABLE_V7"
+TABLE_FORMAT = "PARMA_SOURCE_TABLE_V8"  # V7 lacks the depth; still loads
 # The query parameters a stored table echoes and a restart must repeat.
 _QUERY_ECHO = ("latitude_deg", "longitude_deg", "minimum_energy_eV", "maximum_energy_eV")
 # Seed-schedule species ids (the engine injects 1 -> rrea_electrons,
@@ -187,6 +187,7 @@ class ParmaSourceTable:
     density_ratio: list[float]  # rho/rho_ref of the transport tables [altitude]
     loss_cm3_s: dict[str, list[list[float]]]  # L_s(>E) at rho_ref [species][alt][energy]
     births_cm3_s: dict[str, list[list[float]]]  # B_s(>E) at rho_ref, same shape
+    atmospheric_depth_g_cm2: list[float] | None = None  # PARMA's query depth [altitude]
 
 
 def _log_grid(minimum: float, maximum: float, count: int) -> list[float]:
@@ -309,6 +310,14 @@ def engine_balance(
     return loss, births
 
 
+def _density_ratios(
+    altitude_km: list[float], density_profile: Path, transport_config: Path
+) -> list[float]:
+    profile = load_air_density_profile(density_profile)
+    ref = json.loads(Path(transport_config).read_text(encoding="utf-8"))["reference_density_kg_m3"]
+    return [profile.interpolate(1000.0 * a) / ref for a in altitude_km]
+
+
 def query_parma_table(
     *,
     latitude_deg: float,
@@ -329,11 +338,11 @@ def query_parma_table(
         minimum_energy_eV, maximum_energy_eV, refine
     )
     nz, ne, nea, nmu = len(altitude_km), len(energy_eV), len(angular_energy_eV), len(mu)
+    depth = atmospheric_depth_g_cm2([1000.0 * a for a in altitude_km], density_profile)
     lines = [
         f"{latitude_deg!r} {longitude_deg!r}",
         str(nz),
-        " ".join(repr(v) for v in atmospheric_depth_g_cm2(
-            [1000.0 * a for a in altitude_km], density_profile)),
+        " ".join(repr(v) for v in depth),
         str(ne),
         " ".join(repr(v / 1.0e6) for v in energy_eV),
         str(nea),
@@ -408,13 +417,10 @@ def query_parma_table(
         angular_energy_eV=angular_energy_eV,
         mu=mu,
         angular=angular,
-        density_ratio=[
-            load_air_density_profile(density_profile).interpolate(1000.0 * a)
-            / json.loads(transport_config.read_text())["reference_density_kg_m3"]
-            for a in altitude_km
-        ],
+        density_ratio=_density_ratios(altitude_km, density_profile, transport_config),
         loss_cm3_s={name: [loss[name] for loss, _ in balance] for name in SPECIES},
         births_cm3_s={name: [births[name] for _, births in balance] for name in SPECIES},
+        atmospheric_depth_g_cm2=depth,
     )
 
 
@@ -435,6 +441,7 @@ def write_parma_source_table(table: ParmaSourceTable, path: Path) -> None:
         *block("angular_energy_eV", table.angular_energy_eV),
         *block("mu", table.mu),
         *block("density_ratio", table.density_ratio),
+        *block("atmospheric_depth_g_cm2", table.atmospheric_depth_g_cm2 or []),
         *block("line_flux_cm2_s", table.line_flux_cm2_s),
         *(line for name in SPECIES
           for line in block(f"spec_{name}_cm2_s_mev", table.spec_cm2_s_mev[name])),
@@ -481,7 +488,8 @@ def load_parma_source_table(path: Path) -> ParmaSourceTable:
         count = int(scalar(name))
         return [float(v) for v in take(count)]
 
-    if take(1)[0] != TABLE_FORMAT:
+    table_format = take(1)[0]
+    if table_format not in (TABLE_FORMAT, "PARMA_SOURCE_TABLE_V7"):
         raise SystemExit(f"{path}: not a {TABLE_FORMAT} file")
     echo = {name: float(scalar(name)) for name in _QUERY_ECHO}
     solar_w_index = float(scalar("solar_w_index"))
@@ -491,6 +499,7 @@ def load_parma_source_table(path: Path) -> ParmaSourceTable:
     angular_energy_eV = block("angular_energy_eV")
     mu = block("mu")
     density_ratio = block("density_ratio")
+    depth = block("atmospheric_depth_g_cm2") if table_format == TABLE_FORMAT else []
     line_flux = block("line_flux_cm2_s")
     if len(energy_eV) < 2:
         raise SystemExit(f"{path}: PARMA energy grid needs at least two edges")
@@ -510,7 +519,7 @@ def load_parma_source_table(path: Path) -> ParmaSourceTable:
 
     def per_altitude(name: str, width: int) -> list[list[float]]:
         flat = block(name)
-        if len(flat) != nz * width or len(density_ratio) != nz:
+        if len(flat) != nz * width or len(density_ratio) != nz or len(depth) not in (0, nz):
             raise SystemExit(f"{path}: inconsistent PARMA table block sizes")
         return [flat[iz * width:(iz + 1) * width] for iz in range(nz)]
 
@@ -532,6 +541,7 @@ def load_parma_source_table(path: Path) -> ParmaSourceTable:
         density_ratio=density_ratio,
         loss_cm3_s={name: per_altitude(f"loss_{name}_cm3_s", ne) for name in SPECIES},
         births_cm3_s={name: per_altitude(f"births_{name}_cm3_s", ne) for name in SPECIES},
+        atmospheric_depth_g_cm2=depth or None,
     )
 
 
@@ -554,6 +564,20 @@ def ensure_parma_source_table(table_path: Path, **query) -> ParmaSourceTable:
                     f"with the resolved configuration {query[name]!r}; a PARMA run "
                     "cannot change source parameters across a restart"
                 )
+        if "density_profile" in query:  # rho at the nodes sets the engine rates; the
+            # column above them (T_top, rho above the domain) sets PARMA's depth X(z).
+            for name, expected in (
+                    ("density_ratio", _density_ratios(
+                        table.altitude_km, query["density_profile"], query["transport_config"])),
+                    ("atmospheric_depth_g_cm2", atmospheric_depth_g_cm2(
+                        [1000.0 * a for a in table.altitude_km], query["density_profile"]))):
+                if getattr(table, name) is not None and not all(  # V7 tables: no depth
+                        math.isclose(a, b, rel_tol=1.0e-12, abs_tol=0.0)
+                        for a, b in zip(getattr(table, name), expected)):
+                    raise SystemExit(
+                        f"{table_path}: stored {name} disagrees with the resolved "
+                        "density profile / reference density; a PARMA run cannot change "
+                        "atmosphere or reference density across a restart")
         return table
     table = query_parma_table(**query)
     write_parma_source_table(table, table_path)

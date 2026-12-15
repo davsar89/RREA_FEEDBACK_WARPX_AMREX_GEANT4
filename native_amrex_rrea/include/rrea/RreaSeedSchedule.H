@@ -94,7 +94,6 @@ constexpr int RreaSeedSpeciesPositron = 2;
 constexpr int RreaSeedSpeciesPhoton = 3;
 
 struct RreaSeedEvent {
-    std::string case_id;
     int macro_index = -1;
     int species_id = RreaSeedSpeciesElectron;
     amrex::Real time_s = 0.0;
@@ -119,12 +118,13 @@ public:
         amrex::Real axial_min_m,
         amrex::Real axial_max_m) const;
 
+    [[nodiscard]] bool MatchesInjection(std::size_t cursor, amrex::Real weight,
+                                        amrex::Real time_s) const;
     [[nodiscard]] bool Empty() const noexcept;
     [[nodiscard]] std::size_t Size() const noexcept;
     [[nodiscard]] RreaSeedEvent const& Event(std::size_t index) const;
 
 private:
-    std::string m_case_id;
     amrex::Vector<RreaSeedEvent> m_events;
 };
 

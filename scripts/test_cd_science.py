@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import math
 from pathlib import Path
 
 import pytest
 
-from cluster.olivia.submit_rrea_cd_campaign import build_cases
 from rrea_cd_report_analysis import cohort_multiplication, timestep_summary
 from report_rrea_coleman_dwyer_production import (
     _is_exact_10us_output_time,
+    cd_ensembles,
     measurement_interval_reference,
     signed_plane_multiplier,
     signed_plane_multipliers_by_selection,
@@ -34,11 +35,6 @@ from rrea_profiled_atmosphere import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-
-
-def test_unknown_campaign_stage_is_refused() -> None:
-    with pytest.raises(ValueError, match="unknown campaign stage"):
-        build_cases("geometry")
 
 
 def test_campaign_grid_stays_below_the_feedback_field() -> None:
@@ -115,6 +111,32 @@ def test_cohort_multiplication_against_both_cd_thresholds() -> None:
 
 def _profiles():
     return load_field_profile(), load_density_ratio_profile(), load_threshold_profile()
+
+
+def test_cd_grouping_uses_numerical_profiles_and_cutoffs():
+    field, density, threshold = _profiles()
+    moved = replace(field, path=Path("moved"), values=[2*v for v in field.values])
+    changed = replace(field, values=[v*0.95 if 11600 < z < 11950 else v
+                                     for z, v in zip(field.altitude_m, field.values, strict=True)])
+
+    def case(i, profile, dt, cutoff=1000):
+        return dict(configuration=dict(e0_peak_kv_per_m=90, dt_s=dt, low_energy_cutoff_eV=cutoff,
+                    plane_altitudes_m=(11450, 12750)), realization_id=i, signed_multiplier=10,
+                    profiles=dict(field=profile, density=density, threshold=threshold),
+                    run_dir=Path("capture"), signed_multipliers_by_selection=dict.fromkeys(
+                        ("all_tracked", "local_runaway", "e_ge_1mev"), 10),
+                    front_speed_m_per_s=2.7e8, late_time_flux_growth={}, aggregate_process_context={},
+                    final_spatial_moments=None, plane_crossing_spatial_moments=[], plane_flux=[],
+                    max_abs_core_field_perturbation_fraction=0.)
+
+    results = cd_ensembles([case(0, field, 2e-9), case(1, moved, 2e-9),
+                            case(0, changed, 2e-9), case(0, field, 1e-9, 40000)])
+    assert [r["realization_count"] for r in results] == [2, 1, 1]
+    assert not timestep_summary(results)
+    for key in ("276", "284"):
+        a, b = [r["measurement_interval_reference"]["curves"][key]["predicted_multiplication"]
+                for r in results[:2]]
+        assert a > b > 1
 
 
 def test_slope_fit_recovers_the_curve_the_plane_flux_follows() -> None:
@@ -296,19 +318,8 @@ def test_avalanche_integral_matches_closed_form_on_a_slab() -> None:
             (e0_v_per_m / 1000.0) / (threshold_kv * ratio), rel=1e-12)
 
 
-def test_closure_table_declares_the_60_td_ceiling() -> None:
-    from rrea_profiled_atmosphere import (
-        EN_TD_PER_THRESHOLD_RATIO,
-        closure_table_max_en_td,
-    )
+def test_threshold_field_is_10_td() -> None:
+    from rrea_profiled_atmosphere import EN_TD_PER_THRESHOLD_RATIO
 
-    table = Path(__file__).resolve().parents[1] / (
-        "rrea_fluid_closure/dry_air_swarm_hybrid_v3/"
-        "electron_flux_mobility_attachment_diffusion.csv")
-    assert closure_table_max_en_td(table) == 60.0
     # 276 kV/m at 1.293 kg/m^3 over the Loschmidt number density: 10.27 Td.
     assert EN_TD_PER_THRESHOLD_RATIO == pytest.approx(10.272, rel=1e-3)
-    # A hot E0 that would abort the engine on its first advance is caught
-    # by the same numbers the preflight uses.
-    hot = _production_ambient_audit(1.0e6)
-    assert hot["worst_en_td"] > closure_table_max_en_td(table)

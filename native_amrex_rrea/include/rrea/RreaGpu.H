@@ -34,9 +34,33 @@
 #  include <AMReX_GpuLaunch.H>
 #  include <AMReX_Reduce.H>
 #  include <AMReX_ParmParse.H>
+#else
+#  if defined(__has_include)
+#    if __has_include(<AMReX_Config.H>)
+#      include <AMReX_Config.H>
+#    endif
+#  endif
+#  if defined(_OPENMP)
+#    include <omp.h>
+#  endif
 #endif
 
 namespace rrea {
+
+// Scoped host OpenMP thread budget shared by CPU fluid, Maxwell, and transport
+// loops while keeping global OMP_NUM_THREADS=1 for non-thread-safe WarpX paths.
+inline int& HostOmpThreadsStorage() noexcept { static int n = 1; return n; }
+inline void SetHostOmpThreads(int n) noexcept { HostOmpThreadsStorage() = n > 1 ? n : 1; }
+inline int HostOmpThreads() noexcept { return HostOmpThreadsStorage(); }
+
+#if !defined(RREA_USE_CUDA) && defined(_OPENMP) && defined(AMREX_USE_OMP)
+#  define RREA_HOST_OMP_PARALLEL \
+      _Pragma("omp parallel num_threads(::rrea::HostOmpThreads()) if(::rrea::HostOmpThreads() > 1)")
+#  define RREA_HOST_OMP_CRITICAL _Pragma("omp critical")
+#else
+#  define RREA_HOST_OMP_PARALLEL
+#  define RREA_HOST_OMP_CRITICAL
+#endif
 
 // Which mesh modules actually execute on the device. Managed-memory migration
 // can make a device path a net loss, and the only way to learn which module
@@ -125,6 +149,10 @@ void GpuFor2D(GpuModule module, int ilo, int ihi, int jlo, int jhi, F const& f)
     }
 #endif
     F host_f = f;
+#if !defined(RREA_USE_CUDA) && defined(_OPENMP)
+    int const threads = HostOmpThreads();
+#pragma omp parallel for schedule(static) num_threads(threads) if(threads > 1 && (jhi - jlo) >= threads)
+#endif
     for (int j = jlo; j < jhi; ++j) {
         for (int i = ilo; i < ihi; ++i) { host_f(i, j); }
     }
@@ -169,6 +197,10 @@ void GpuFor(GpuModule module, std::size_t count, F const& f)
     }
 #endif
     F host_f = f;
+#if !defined(RREA_USE_CUDA) && defined(_OPENMP)
+    int const threads = HostOmpThreads();
+#pragma omp parallel for schedule(static) num_threads(threads) if(threads > 1 && count >= 4096)
+#endif
     for (std::size_t i = 0; i < count; ++i) { host_f(i); }
 }
 
@@ -191,12 +223,34 @@ double GpuMax(GpuModule module, std::size_t count, F const& f)
 #endif
     F host_f = f;
     double result = -std::numeric_limits<double>::max();
+    bool saw_nan = false;
+#if !defined(RREA_USE_CUDA) && defined(_OPENMP)
+    int const threads = HostOmpThreads();
+#pragma omp parallel num_threads(threads) if(threads > 1 && count >= 4096)
+    {
+        double local = -std::numeric_limits<double>::max();
+        bool local_nan = false;
+#pragma omp for schedule(static)
+        for (std::size_t i = 0; i < count; ++i) {
+            double const value = host_f(i);
+            if (std::isnan(value)) { local_nan = true; }
+            else if (value > local) { local = value; }
+        }
+#pragma omp critical
+        {
+            saw_nan = saw_nan || local_nan;
+            if (local > result) { result = local; }
+        }
+    }
+    return saw_nan ? std::numeric_limits<double>::infinity() : result;
+#else
     for (std::size_t i = 0; i < count; ++i) {
         double const value = host_f(i);
         if (std::isnan(value)) { return std::numeric_limits<double>::infinity(); }
         result = result > value ? result : value;
     }
     return result;
+#endif
 }
 
 // Named launchers also let private implementation methods avoid NVCC's

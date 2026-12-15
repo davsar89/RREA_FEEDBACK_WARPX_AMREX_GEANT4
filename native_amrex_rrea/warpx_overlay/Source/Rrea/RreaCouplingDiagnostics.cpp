@@ -138,11 +138,13 @@ amrex::Real detail::maximum_represented_charge_e(
     // One electron floors an empty domain: the gate needs a positive quantum
     // before any macro exists, and no smaller one is representable.
     amrex::Real maximum = amrex::Real(1.0);
-    for (auto const& stats : species_weight_statistics(names)) {
-        if (stats.macro_count > 0) {
-            maximum = amrex::max(maximum, stats.max_weight);
-        }
+    for (auto const& name : names) {
+        if (name.empty()) { continue; }
+        RreaForEachValidParticle(
+            WarpX::GetInstance().GetPartContainer().GetParticleContainerFromName(name),
+            [&](RreaLiveParticle const& p) { maximum = amrex::max(maximum, p.weight); });
     }
+    amrex::ParallelDescriptor::ReduceRealMax(maximum);
     return maximum;
 }
 

@@ -1,7 +1,6 @@
 #include "rrea/LowEnergyFluidState.H"
 
 #include "rrea/RreaConstants.H"
-#include "rrea/RreaFieldHandoff.H"
 #include "rrea/RreaInteractionTables.H"
 
 #include <AMReX_Array4.H>
@@ -175,6 +174,10 @@ void LowEnergyFluidState::PrepareExplicitCarrierTransport(
         throw std::runtime_error(
             "explicit carrier transport requires low-energy fluid fields with one grow cell");
     }
+    if (density_ratio != nullptr && density_ratio->nGrow() < 1) {
+        throw std::runtime_error(
+            "explicit carrier transport requires a density-ratio field with one grow cell");
+    }
     if (!m_transport_old_pos) {
         m_transport_old_pos = std::make_unique<amrex::MultiFab>(
             m_n_pos->boxArray(), m_n_pos->DistributionMap(), 1, 1);
@@ -182,8 +185,6 @@ void LowEnergyFluidState::PrepareExplicitCarrierTransport(
             m_n_neg->boxArray(), m_n_neg->DistributionMap(), 1, 1);
         m_transport_old_ele = std::make_unique<amrex::MultiFab>(
             m_ne_low->boxArray(), m_ne_low->DistributionMap(), 1, 1);
-        m_transport_den_g = std::make_unique<amrex::MultiFab>(
-            m_n_pos->boxArray(), m_n_pos->DistributionMap(), 1, 1);
     }
     amrex::MultiFab::Copy(*m_transport_old_pos, *m_n_pos, 0, 0, 1, 1);
     amrex::MultiFab::Copy(*m_transport_old_neg, *m_n_neg, 0, 0, 1, 1);
@@ -195,11 +196,7 @@ void LowEnergyFluidState::PrepareExplicitCarrierTransport(
     m_transport_old_pos->FillBoundary(geom.periodicity());
     m_transport_old_neg->FillBoundary(geom.periodicity());
     m_transport_old_ele->FillBoundary(geom.periodicity());
-    m_transport_den_g->setVal(config.transport_density_ratio);
-    if (density_ratio != nullptr) {
-        amrex::MultiFab::Copy(*m_transport_den_g, *density_ratio, 0, 0, 1, 0);
-    }
-    m_transport_den_g->FillBoundary(geom.periodicity());
+    m_transport_den = density_ratio;
     m_explicit_transport_prepared = true;
 }
 
@@ -256,21 +253,27 @@ LowEnergyFaceTransportDiagnostics LowEnergyFluidState::BuildExplicitFaceTranspor
         // semidefinite by construction.  Its largest eigenvalue,
         // (Drr + Dzz + hypot(Drr - Dzz, 2 Drz)) / 2, supplies a
         // density-independent explicit-diffusion stability bound.
-        amrex::ReduceOps<amrex::ReduceOpMax> op;
-        amrex::ReduceData<double> data(op);
-        using Tuple = typename decltype(data)::Type;
-        for (amrex::MFIter mfi(*electron_diffusion_tensor_cell);
-             mfi.isValid(); ++mfi) {
-            auto const tensor = electron_diffusion_tensor_cell->const_array(mfi);
-            op.eval(mfi.validbox(), data,
-                    [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Tuple {
-                double const drr = static_cast<double>(tensor(i, j, k, 0));
-                double const drz = static_cast<double>(tensor(i, j, k, 1));
-                double const dzz = static_cast<double>(tensor(i, j, k, 2));
-                return Tuple{0.5 * (drr + dzz + std::hypot(drr - dzz, 2.0 * drz))};
-            });
+        double tensor_max_eigenvalue = 0.0;
+RREA_HOST_OMP_PARALLEL
+        {
+            amrex::ReduceOps<amrex::ReduceOpMax> op;
+            amrex::ReduceData<double> data(op);
+            using Tuple = typename decltype(data)::Type;
+            for (amrex::MFIter mfi(*electron_diffusion_tensor_cell, amrex::TilingIfNotGPU());
+                 mfi.isValid(); ++mfi) {
+                auto const tensor = electron_diffusion_tensor_cell->const_array(mfi);
+                op.eval(mfi.tilebox(), data,
+                        [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept -> Tuple {
+                    double const drr = static_cast<double>(tensor(i, j, k, 0));
+                    double const drz = static_cast<double>(tensor(i, j, k, 1));
+                    double const dzz = static_cast<double>(tensor(i, j, k, 2));
+                    return Tuple{0.5 * (drr + dzz + std::hypot(drr - dzz, 2.0 * drz))};
+                });
+            }
+            double const thread_max = amrex::get<0>(data.value());
+RREA_HOST_OMP_CRITICAL
+            tensor_max_eigenvalue = std::max(tensor_max_eigenvalue, thread_max);
         }
-        double tensor_max_eigenvalue = amrex::get<0>(data.value());
         amrex::ParallelDescriptor::ReduceRealMax(tensor_max_eigenvalue);
         auto const cell_size = geom.CellSizeArray();
         double inverse_spacing_squared = 1.0 / (cell_size[0] * cell_size[0]);
@@ -317,6 +320,8 @@ LowEnergyFaceTransportDiagnostics LowEnergyFluidState::BuildExplicitFaceTranspor
             throw std::runtime_error("invalid explicit face-transport binding");
         }
         face_number_flux[dir]->setVal(0.0);
+RREA_HOST_OMP_PARALLEL
+        {
         amrex::ReduceOps<amrex::ReduceOpMax> op;
         amrex::ReduceData<double> data(op);
         using Tuple = typename decltype(data)::Type;
@@ -326,7 +331,10 @@ LowEnergyFaceTransportDiagnostics LowEnergyFluidState::BuildExplicitFaceTranspor
             auto const pos = m_transport_old_pos->const_array(mfi);
             auto const neg = m_transport_old_neg->const_array(mfi);
             auto const ele = m_transport_old_ele->const_array(mfi);
-            auto const density_ratio = m_transport_den_g->const_array(mfi);
+            bool const has_density_ratio = m_transport_den != nullptr;
+            auto const density_ratio = has_density_ratio
+                ? m_transport_den->const_array(mfi)
+                : amrex::Array4<amrex::Real const>{};
             auto const mu_e_cell = electron_mobility_from_field
                 ? electron_mobility_cell->const_array(mfi)
                 : amrex::Array4<amrex::Real const>{};
@@ -361,7 +369,7 @@ LowEnergyFaceTransportDiagnostics LowEnergyFluidState::BuildExplicitFaceTranspor
                     }
                     return mobility[static_cast<std::size_t>(species)].At(
                         checked_density_ratio(
-                            density_ratio, true, ii, jj, k,
+                            density_ratio, has_density_ratio, ii, jj, k,
                             scalar_transport_density));
                 };
 
@@ -548,7 +556,9 @@ LowEnergyFaceTransportDiagnostics LowEnergyFluidState::BuildExplicitFaceTranspor
             });
         }
         auto const values = data.value();
+RREA_HOST_OMP_CRITICAL
         local_max_face_conductivity = std::max(local_max_face_conductivity, amrex::get<0>(values));
+        }
         face_number_flux[dir]->OverrideSync(geom.periodicity());
     }
     amrex::ParallelDescriptor::ReduceRealMax(local_max_face_conductivity);
@@ -601,6 +611,8 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
     double const roundoff_factor = 512.0
         * std::numeric_limits<double>::epsilon();
     double const limiter_cfl = config.ion_drift_cfl * (1.0 - roundoff_factor);
+RREA_HOST_OMP_PARALLEL
+    {
     amrex::ReduceOps<
         amrex::ReduceOpMax, amrex::ReduceOpMin, amrex::ReduceOpSum,
         amrex::ReduceOpSum, amrex::ReduceOpSum, amrex::ReduceOpSum> limiter_op;
@@ -673,18 +685,23 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
         });
     }
     auto const limiter_values = limiter_data.value();
+RREA_HOST_OMP_CRITICAL
+    {
     local_unlimited_max_rate = std::max(local_unlimited_max_rate, amrex::get<0>(limiter_values));
     local_min_outflow_scale = std::min(local_min_outflow_scale, amrex::get<1>(limiter_values));
     local_outflow_before += amrex::get<2>(limiter_values);
     local_outflow_removed += amrex::get<3>(limiter_values);
     local_electron_number += amrex::get<4>(limiter_values);
     local_limited_electron_number += amrex::get<5>(limiter_values);
+    }
+    }
     outflow_scale.FillBoundary(geom.periodicity());
 
     auto const domain = geom.Domain();
     bool const periodic_z = geom.isPeriodic(1);
     for (int dir = 0; dir < AMREX_SPACEDIM; ++dir) {
         auto& flux_field = *face_number_flux[dir];
+RREA_HOST_OMP_PARALLEL
         for (amrex::MFIter mfi(flux_field, amrex::TilingIfNotGPU());
              mfi.isValid(); ++mfi) {
             auto const bx = mfi.tilebox();
@@ -740,6 +757,8 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
         : 0.0;
 
     double local_max_outflow_rate = 0.0;
+RREA_HOST_OMP_PARALLEL
+    {
     amrex::ReduceOps<amrex::ReduceOpMax> outflow_op;
     amrex::ReduceData<double> outflow_data(outflow_op);
     using OutflowTuple = typename decltype(outflow_data)::Type;
@@ -773,8 +792,10 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
             return OutflowTuple{local_max_outflow_rate};
         });
     }
-    local_max_outflow_rate = std::max(
-        local_max_outflow_rate, amrex::get<0>(outflow_data.value()));
+    double const thread_max = amrex::get<0>(outflow_data.value());
+RREA_HOST_OMP_CRITICAL
+    local_max_outflow_rate = std::max(local_max_outflow_rate, thread_max);
+    }
     amrex::ParallelDescriptor::ReduceRealMax(local_max_outflow_rate);
     double const max_outgoing_cfl = dt * local_max_outflow_rate;
     // Every density participating in transport is either zero or at least
@@ -791,6 +812,7 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
     }
     m_last_carrier_drift.max_outgoing_cfl = max_outgoing_cfl;
 
+RREA_HOST_OMP_PARALLEL
     for (amrex::MFIter mfi(*m_n_pos, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const bx = mfi.tilebox();
         auto const pos_old = m_transport_old_pos->const_array(mfi);
@@ -849,6 +871,8 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
 
     double local_min_density = 0.0;
     double local_nonfinite_density = 0.0;
+RREA_HOST_OMP_PARALLEL
+    {
     amrex::ReduceOps<amrex::ReduceOpMin, amrex::ReduceOpMax> density_op;
     amrex::ReduceData<double, double> density_data(density_op);
     using DensityTuple = typename decltype(density_data)::Type;
@@ -875,8 +899,12 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
         });
     }
     auto const density_values = density_data.value();
+RREA_HOST_OMP_CRITICAL
+    {
     local_min_density = std::min(local_min_density, amrex::get<0>(density_values));
     local_nonfinite_density = std::max(local_nonfinite_density, amrex::get<1>(density_values));
+    }
+    }
     amrex::ParallelDescriptor::ReduceRealMax(local_nonfinite_density);
     amrex::ParallelDescriptor::ReduceRealMin(local_min_density);
     if (local_nonfinite_density > 0.0) {
@@ -955,6 +983,8 @@ void BuildElectronClosureCellFields(
     // inside a no-sync region.
     amrex::MFItInfo closure_iter_info;
     closure_iter_info.SetTiling(amrex::TilingIfNotGPU()).SetDeviceSync(true);
+RREA_HOST_OMP_PARALLEL
+    {
     ClosureOps op;
     ClosureData data(op);
     bool have_local_cells = false;
@@ -1069,9 +1099,13 @@ void BuildElectronClosureCellFields(
     // completed; the host folds merge into the caller's diagnostics.
     auto const values = data.value();
     if (have_local_cells) {
+RREA_HOST_OMP_CRITICAL
+        {
         diagnostics.max_en_td = std::max(diagnostics.max_en_td, amrex::get<0>(values));
         diagnostics.above_range_cells += amrex::get<1>(values);
         diagnostics.invalid_cells += amrex::get<2>(values);
+        }
+    }
     }
     for (amrex::MultiFab* field : {mu_e_cell, nu_att_cell}) {
         if (field != nullptr) {

@@ -73,11 +73,15 @@ directory; every restart regenerates the schedule from that stored table
 alone, so continuations on any machine need neither PARMA, gfortran nor the
 probe.
 
-The current source table is V7. It stores the integrated 511 keV line
+The current source table is V8. It stores the integrated 511 keV line
 separately from the continuum, with two coincident energy edges for its
-cumulative limits. V6 captures require a fresh start with this source;
-their tables and seed schedules are not migrated. V7 continuations retain
-their stored line and regenerate the schedule without a new physics query.
+cumulative limits, and the atmospheric depth PARMA was queried at: a restart
+re-derives both the node density ratios and that depth from the run's density
+profile and refuses a change (a warmer profile top alone moves the depth).
+V6 captures require a fresh start with this source; their tables and seed
+schedules are not migrated. V7 tables lack the depth and continue with the
+density-ratio check only; V7 and V8 continuations regenerate the schedule
+from the stored table without a new physics query.
 
 The first requested duration fixes the PARMA sampling interval: extending a
 run preserves its bath, particle weights, initial splitting threshold and
@@ -117,12 +121,28 @@ model.
 Use the same driver with `--restart-checkpoint`. Machine, launcher and paths
 change freely. Implicit checkpoints live at `<output-dir>/chkNNNNNN`; `auto`
 searches only that namespace (or the explicit prefix's parent). Supply an
-explicit path for an older sibling checkpoint. Declare a **rank-count, engine or physics-model change** with
+explicit path for an older sibling checkpoint to roll back. Later checkpoints
+of that capture move to `*.discarded_by_<step>_<pid>` for recovery. Each fresh
+capture gets a unique `case_id` that follows its seed schedule across machines
+and field changes. Older IDs can coincide for separate runs with the same
+field and realization. Keep each legacy checkpoint with its original streams.
+Before trimming, the driver checks a separate legacy seed schedule when one
+accompanies the checkpoint. Without it, the engine can check the injection
+cursor, count and weight only at restore time, after the driver trims the capture.
+Declare a **rank-count, engine or physics-model change**, including an ambient
+field (profile, E0, density) that differs from `ambient_field_audit.json`, with
 `--restart-epoch-break --restart-epoch-reason <short_reason>`; pre- and
 post-epoch diagnostics are then not one homogeneous trajectory. The opt-in
 permits supported rank-count and reduced-schema deviations; incompatible state
 or mesh formats remain fatal. This is the sanctioned route for moving a
 checkpoint between OLIVIA and this laptop at a different rank count.
+
+An omitted `--low-energy-cutoff-eV` inherits the checkpoint value. Changing it
+requires an epoch break. A declared PARMA field change retains the initial
+source radius, atmosphere, sampling interval and pulse position. Supply the
+original source model and realization. Keep using the new field on subsequent
+continuations. C&D runs spanning different physical conditions are excluded
+from the ensemble report. A rank change alone keeps a run eligible.
 
 `command.json` preserves the **first** launch. Read the attempt named by
 `command_in_progress.json` for the active command, or by `command_exit.json`
@@ -176,12 +196,22 @@ engine does not invent values between diagnostic rows.
 
 ## Coleman-Dwyer campaign
 
-`cluster/olivia/submit_rrea_cd_campaign.py` plans the unit-weight campaign on
-CPU nodes. It keeps its fixed field grid, 10 us observation window, complete-realization statistics,
-all-physics interactions and separate seed cohorts. The planner selects cases;
-the driver derives and validates the C&D seeds, transport RNG seed and
-population ceilings. A stopped case resumes by resubmitting its plan record's
-`sbatch_command_shell` with `--restart-checkpoint auto` appended.
+Each realization at one field is one capture. Fields, the 10 us window and
+the seed cohorts live in `scripts/rrea_cd_physics.py`; the driver derives and
+validates the C&D seeds, transport RNG seed and population ceilings. On CPU
+nodes (OLIVIA currently has no GPU hours) one case is:
+
+```text
+python scripts/olivia.py script cluster/olivia/submit_profiled_video.sh RUN_TAG=cd_e90_r100 \
+  --warpx-exe <exe> --e0-peak-kv-per-m 90 --stop-time-s 1e-5 --video-capture-final-time-s 1e-5 \
+  --video-nr 64 --video-nz 128 --seed-source-model coleman_dwyer_7p2mev \
+  --seed-realization-id 100 --cd-plane-diagnostics --checkpoint-interval 2000
+```
+
+A stopped case continues with the same `RUN_TAG` and `--restart-checkpoint
+auto` appended. `submit_gpu.sh run` (below) takes the same driver flags on
+GH200 nodes. `scripts/report_rrea_coleman_dwyer_production.py` reduces the
+completed realizations.
 
 The observable is defined in the architecture guide (C&D check); a completed
 endpoint also reports the 8/9/10 us downstream-flux growth and measured
@@ -205,7 +235,11 @@ python scripts/olivia.py script cluster/olivia/submit_gpu.sh CPUS=48 QOS=devel W
   --population-target-electron-macros 100000 --overwrite-output
 ```
 
-The report keeps resampled and unit-weight ensembles in separate groups. A
+The report separates numerical field shapes, densities, transport cutoffs
+and population settings across ensembles and timestep ladders. The profile
+index is local to a report. New C&D attempts record the profile knots.
+For older captures, keep the original profiles and transport configuration
+available for the reference calculation. A
 resampled result stands on the 90 kV/m bridge: its M must match the
 unit-weight M within the quadrature sum of the two 95% CI half-widths
 (`JOURNAL.md` records it). Run nine resampled realizations, ids 0-2 and
@@ -256,15 +290,10 @@ capture=/path/to/capture
 products=/path/to/products
 mkdir -p "$products"
 python3 scripts/extract_rrea_band_series.py "$capture"
-while read -r altitude offset tag; do
-    python3 scripts/compute_rrea_em_radio.py "$capture" --time-stride 4 \
-        --observer-altitude-km "$altitude" --observer-offset-km "$offset" \
-        --out "$capture/rrea_video/rrea_em_observer_$tag.csv"
-done <<'OBSERVERS'
-0 100 ground
-20 5 aircraft
-20 0 nadir
-OBSERVERS
+for tag in ground aircraft nadir; do
+    python3 scripts/compute_rrea_em_radio.py "$capture" --observer "$tag" \
+        --time-stride 4 --convergence-check
+done
 python3 scripts/plot_rrea_radio_multiband.py "$capture" --output "$products/radio_multiband.png"
 python3 scripts/render_rrea_profiled_video.py "$capture" --output-dir "$products/video"
 ```

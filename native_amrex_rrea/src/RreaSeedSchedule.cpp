@@ -84,8 +84,8 @@ void RreaSeedSchedule::Load(std::string const& path, std::string const& case_id)
         }
         auto const row = split_csv_line(line);
         RreaSeedEvent event;
-        event.case_id = require_cell(row, columns, "case_id");
-        if (!case_id.empty() && event.case_id != case_id) {
+        auto const row_case = require_cell(row, columns, "case_id");
+        if (!case_id.empty() && row_case != case_id) {
             continue;
         }
         std::string const macro = optional_cell(row, columns, "macro_index");
@@ -125,7 +125,6 @@ void RreaSeedSchedule::Load(std::string const& path, std::string const& case_id)
         return lhs.macro_index < rhs.macro_index;
     });
 
-    m_case_id = case_id;
     m_events = std::move(events);
 }
 
@@ -191,6 +190,19 @@ void RreaSeedSchedule::ValidateProduction(
             fail("direction must be nonzero and finite");
         }
     }
+}
+
+// Events are sorted by time. The restored cursor must separate the flown
+// prefix [0,t) from future injections, including any newly appended interval.
+bool RreaSeedSchedule::MatchesInjection(
+    std::size_t cursor, amrex::Real weight, amrex::Real time_s) const
+{
+    if (cursor > Size() || !std::isfinite(time_s) || time_s < 0) return false;
+    if ((cursor && Event(cursor - 1).time_s >= time_s)
+        || (cursor < Size() && Event(cursor).time_s < time_s)) return false;
+    amrex::Real expected = 0;
+    for (std::size_t i = 0; i < cursor; ++i) expected += Event(i).weight_real_electrons;
+    return std::isfinite(expected) && std::abs(expected - weight) <= 1.e-12 * expected;
 }
 
 bool RreaSeedSchedule::Empty() const noexcept

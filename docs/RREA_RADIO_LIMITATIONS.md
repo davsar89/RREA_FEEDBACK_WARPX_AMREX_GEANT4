@@ -7,10 +7,12 @@ this note focuses on interpreting the radio and screening results.
 
 ## 1. Charge injection
 
-Injected seeds radiate as neutral pairs created in place, current turn-on
-included (model in the architecture guide): right for locally produced
-secondaries. `em_gauss_residual_rel` measures their counter-charge, not a field
-error (0.35-0.51 in zero-field controls, where nothing else is present).
+Scheduled charged seeds use the field of neutral pairs created in place,
+including current turn-on (see the architecture guide). This represents local
+production, but PARMA endcap arrivals use it too: their incoming current at
+and before entry is not modeled. The material-continuity check starts after
+injection. `em_gauss_residual_rel` measures the implied counter-charge; it does
+not bound the missing radio signal.
 
 ## 2. Sources outside the Huygens surface
 
@@ -21,10 +23,11 @@ integral omits them entirely: a synthetic dipole placed 1 km outside the
 surface contributes 0.25 V/m of its 210 V/m direct field at 100 km. The
 integral returns the enclosed sources only, so charge crossing the surface is
 seen to vanish there. Their particle-weight fraction is not a bound on their
-radio contribution; compare the escaped charge (`netchord_escaped_charge_e`)
-times its continuation length with the charge moment integral M dt.
-Surface-position comparisons are meaningful only within a source-free region
-enclosing the same physical sources.
+radio contribution. `netchord_escaped_charge_e` is the signed escape of the one
+reported step (1 in 50), so it flags escape but cannot integrate it.
+The enclosed-charge diagnostic of the observer metadata (architecture guide)
+lets opposing currents cancel. Compare surfaces only within a source-free
+region.
 
 ## 3. Assumed zero prehistory
 
@@ -39,12 +42,14 @@ missing history before interpreting the onset.
 
 ## 4. Production resolution and boundary reflections
 
-Analytic field tests support the implemented operator, not production accuracy.
-Two limits are known in closed form and cap every figure label and spectrum:
-Yee dispersion (accumulated phase error of 0.1 rad across the grid) and the
-azimuthal trapezoid of the surface integral (exact only while k r_side < N).
+The numerical frequency limit uses two estimates in addition to each
+observer's Nyquist frequency.
+They are the Yee dispersion budget (0.1 rad accumulated phase error
+across the grid) and the azimuthal quadrature scale k r_side ≈ N.
 `compute_rrea_em_radio.resolved_max_hz` returns the smaller, about 0.8-0.9 MHz
-for the production grids; content above it is numerical. Source timestep and
+for the production grids. Peaks can still include higher frequencies through
+the Butterworth roll-off. The aircraft panels quantify this contribution to
+derivative power. Source timestep and
 output cadence still need refinement checks in the relevant regime. The
 optional azimuth check reports E/B refinement differences; it does not
 establish convergence of the complete simulation or its band energies.
@@ -92,20 +97,21 @@ responses, so filtered waveforms carry a real receiver's delay.
 Aircraft plate projections and nominal filter responses are instrument scenarios,
 not a calibration. These are declared model choices.
 
-## 6. Electric-field energy is a conditional estimate
+## 6. Spectral fluence and finite records
 
-The plotted E-only energy estimate uses the plane-wave relation
-`S = c * epsilon_0 * E^2`; the general vacuum flux is
-`S = E cross B / mu_0`. Coulomb and induction fields need not satisfy the
-plane-wave relation. The exact-axis field in this axisymmetric model is
-longitudinal, with zero axial Poynting flux, not propagating radio. Correct FFT
-normalization does not remove these interpretation limits.
+The architecture guide (radio scope) defines the signed radial fluence and
+each receiver's supported window. The fluence is not an integral over all
+emission directions, and nadir has zero axial flux. Peaks and spectra describe
+only the supported window: a 100 µs capture can end around 65 µs on the ground
+panel. A late pulse, a persistent change of static field, or cancellation in
+the net moment can defeat the endpoint test. Check stability under extension.
 
 ## Scientific priority
 
-Quantify source convergence first (timestep, material targets, and the macro
-count through the peak of a pulse, where its noise is not yet measured):
-it sets the LF content, which the fluid conduction current dominates. Then
-assess exterior sources per run, startup sensitivity and boundary effects.
+Source convergence sets the LF content, which the fluid conduction current
+dominates. At E125 the timestep is benign; population, material targets and
+mesh spacing remain unresolved at about ±15% (journal, 2026-12-15). Resolve
+them, then assess exterior sources per run, startup sensitivity and boundary
+effects.
 Use governing constraints and independent physical checks; agreement with an
 older waveform or a successful cluster job is not a substitute.

@@ -120,7 +120,6 @@ inline PathFieldSubRange path_field_work_and_average(
     result.avg_ez_v_per_m = integral[3] / span;
     result.avg_bx_t = integral[4] / span;
     result.avg_by_t = integral[5] / span;
-    result.length_m = path.full_length_m * span;
     return result;
 }
 

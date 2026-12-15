@@ -121,17 +121,11 @@ inline std::uint64_t global_count_sum(std::uint64_t value)
 amrex::Real maximum_represented_charge_e(
     std::array<std::string, 3> const& names);
 
-// Fills the RREA runtime real attributes (previous position/momentum, then
-// zeros) for one AddNParticles batch and returns the real-component count that
-// call must pass.  Defined in RreaCouplingSources.cpp.
-int append_rrea_previous_position_attributes(
-    WarpXParticleContainer& species,
-    amrex::Vector<amrex::ParticleReal> const& x,
-    amrex::Vector<amrex::ParticleReal> const& y,
-    amrex::Vector<amrex::ParticleReal> const& z,
-    amrex::Vector<amrex::ParticleReal> const& ux,
-    amrex::Vector<amrex::ParticleReal> const& uy,
-    amrex::Vector<amrex::ParticleReal> const& uz,
+// Zero-pads any runtime real attributes for one AddNParticles batch and returns
+// the real-component count (weight + runtime reals) that call must pass.
+int pad_runtime_real_attributes(
+    WarpXParticleContainer const& species,
+    amrex::Long count,
     amrex::Vector<amrex::Vector<amrex::ParticleReal>>& attr_real);
 
 // Defined in RreaWarpXCoupling.cpp / RreaCouplingConfig.cpp respectively.

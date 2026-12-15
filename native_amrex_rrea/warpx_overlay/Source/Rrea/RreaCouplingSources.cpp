@@ -25,69 +25,32 @@ namespace rrea::warpx {
 
 namespace detail {
 
+// Kahan +=: a rank's lifetime pair total reaches ~1e24, where one background
+// deposit (~1e6 pairs) is below half an ulp and a plain += would drop it.
+static void kahan_add(amrex::Real& sum, amrex::Real& carry, amrex::Real x)
+{
+    amrex::Real const y = x - carry;
+    amrex::Real const t = sum + y;
+    carry = (t - sum) - y;
+    sum = t;
+}
 
-int append_rrea_previous_position_attributes(
-    WarpXParticleContainer& species,
-    amrex::Vector<amrex::ParticleReal> const& x,
-    amrex::Vector<amrex::ParticleReal> const& y,
-    amrex::Vector<amrex::ParticleReal> const& z,
-    amrex::Vector<amrex::ParticleReal> const& ux,
-    amrex::Vector<amrex::ParticleReal> const& uy,
-    amrex::Vector<amrex::ParticleReal> const& uz,
+int pad_runtime_real_attributes(
+    WarpXParticleContainer const& species,
+    amrex::Long count,
     amrex::Vector<amrex::Vector<amrex::ParticleReal>>& attr_real)
 {
-    if (!species.HasRealComp("rrea_prev_r")
-        || !species.HasRealComp("rrea_prev_z")
-        || !species.HasRealComp("rrea_prev_theta")
-        || !species.HasRealComp("rrea_prev_ux")
-        || !species.HasRealComp("rrea_prev_uy")
-        || !species.HasRealComp("rrea_prev_uz")) {
-        amrex::Abort(
-            "RREA particle creation requires previous position/momentum runtime components");
-    }
-    int const first = PIdx::nattribs;
-    if (species.GetRealCompIndex("rrea_prev_r") != first
-        || species.GetRealCompIndex("rrea_prev_z") != first + 1
-        || species.GetRealCompIndex("rrea_prev_theta") != first + 2
-        || species.GetRealCompIndex("rrea_prev_ux") != first + 3
-        || species.GetRealCompIndex("rrea_prev_uy") != first + 4
-        || species.GetRealCompIndex("rrea_prev_uz") != first + 5) {
-        amrex::Abort(
-            "RREA previous position/momentum runtime components must be the first six "
-            "runtime real attributes so AddNParticles can initialize them atomically");
-    }
-    if (x.size() != y.size() || x.size() != z.size() || x.size() != ux.size()
-        || x.size() != uy.size() || x.size() != uz.size()) {
-        amrex::Abort("RREA previous-state spawn arrays have inconsistent sizes");
-    }
-    amrex::Vector<amrex::ParticleReal> previous_r(x.size());
-    amrex::Vector<amrex::ParticleReal> previous_z(z);
-    amrex::Vector<amrex::ParticleReal> previous_theta(x.size());
-    for (amrex::Long i = 0; i < x.size(); ++i) {
-        previous_r[i] = std::hypot(x[i], y[i]);
-        previous_theta[i] = std::atan2(y[i], x[i]);
-    }
-    attr_real.push_back(std::move(previous_r));
-    attr_real.push_back(std::move(previous_z));
-    attr_real.push_back(std::move(previous_theta));
-    attr_real.push_back(ux);
-    attr_real.push_back(uy);
-    attr_real.push_back(uz);
-    // DefaultInitializeRuntimeAttributes fills only QED optical depths and
-    // ParmParse attributes. Zero-fill all remaining runtime components;
-    // callers overwrite any column that needs a nonzero value.
     int const total_runtime_real = species.NumRealComps() - PIdx::nattribs;
-    for (int extra = 6; extra < total_runtime_real; ++extra) {
+    for (int extra = 0; extra < total_runtime_real; ++extra) {
         attr_real.push_back(amrex::Vector<amrex::ParticleReal>(
-            x.size(), amrex::ParticleReal(0.0)));
+            count, amrex::ParticleReal(0.0)));
     }
-    // One built-in attribute (weight) plus every runtime attribute.
     return 1 + total_runtime_real;
 }
 
 }  // namespace detail
 
-using detail::append_rrea_previous_position_attributes;
+using detail::pad_runtime_real_attributes;
 
 void RreaWarpXCoupling::InjectScheduledSeeds(
     WarpX& warpx,
@@ -188,9 +151,8 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
             step);
         amrex::Vector<amrex::Vector<amrex::ParticleReal>> attr_real;
         attr_real.push_back(target.buffer.weights);
-        int const nattr_real = append_rrea_previous_position_attributes(
-            container, target.buffer.x, target.buffer.y, target.buffer.z,
-            target.buffer.ux, target.buffer.uy, target.buffer.uz, attr_real);
+        int const nattr_real = pad_runtime_real_attributes(
+            container, static_cast<amrex::Long>(count), attr_real);
         if (container.HasRealComp(rrea::electron_creation_attribute))
             attr_real[1 + container.GetRealCompIndex(rrea::electron_creation_attribute) - PIdx::nattribs]
                 = target.buffer.counted;
@@ -240,9 +202,8 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
 // ONE batch-commit primitive for every locally created macroparticle -- the
 // electron/positron/photon Create* entry points below are thin species
 // policies over it (species container, ceiling, momentum mapping, counters).
-// This is also the single home of the AddNParticles wiring (the runtime
-// attribute-layout aborts in append_rrea_previous_position_attributes are
-// its guard).  Momentum is rrea::RreaMomentumAlong; a non-positive E_gamma
+// This is also the single home of the AddNParticles wiring (runtime real
+// attributes are padded by pad_runtime_real_attributes).  Momentum is rrea::RreaMomentumAlong; a non-positive E_gamma
 // is skipped.  All ranks call collectively so
 // AddNParticles/Redistribute cannot diverge when only one rank sampled a
 // secondary.
@@ -336,8 +297,8 @@ void RreaWarpXCoupling::CommitLocalParticleBatch(
 
     amrex::Vector<amrex::Vector<amrex::ParticleReal>> attr_real;
     attr_real.push_back(weights);
-    int const nattr_real = append_rrea_previous_position_attributes(
-        species, x, y, z, px, py, pz, attr_real);
+    int const nattr_real = pad_runtime_real_attributes(
+        species, static_cast<amrex::Long>(x.size()), attr_real);
     if (counted.empty() && m_electron_creation_bin_m > 0 && species_name == m_seed_species_name)
         for (std::size_t j=0; j<x.size(); ++j)
             if (counted_values[j])
@@ -407,11 +368,17 @@ void RreaWarpXCoupling::AccumulateIonizationEvent(
     amrex::Real event_weight,
     amrex::Real secondary_energy_eV)
 {
-    AccumulatePositiveIonSourceOnly(r_m, z_m, event_weight);
+    if (event_weight <= amrex::Real(0.0)) {
+        return;
+    }
     // An above-cutoff secondary belongs to the kinetic path; adding it to
     // ne_low as well would double-count its charge and energy.
     if (secondary_energy_eV < m_low_energy_cutoff_eV) {
-        AccumulateLowEnergyElectron(r_m, z_m, event_weight);
+        m_events->AddIonizationPair(r_m, z_m, event_weight);
+        detail::kahan_add(m_ion_pair_source_weight, m_ion_pair_source_carry[0], event_weight);
+        detail::kahan_add(m_ion_pair_source_z_weighted_m, m_ion_pair_source_carry[1], event_weight * z_m);
+    } else {
+        AccumulatePositiveIonSourceOnly(r_m, z_m, event_weight);
     }
 }
 
@@ -422,8 +389,8 @@ void RreaWarpXCoupling::AccumulatePositiveIonSourceOnly(
         return;
     }
     m_events->AddPositiveIonSource(r_m, z_m, ion_weight);
-    m_ion_pair_source_weight += ion_weight;
-    m_ion_pair_source_z_weighted_m += ion_weight * z_m;
+    detail::kahan_add(m_ion_pair_source_weight, m_ion_pair_source_carry[0], ion_weight);
+    detail::kahan_add(m_ion_pair_source_z_weighted_m, m_ion_pair_source_carry[1], ion_weight * z_m);
 }
 
 void RreaWarpXCoupling::AccumulateLowEnergyElectron(

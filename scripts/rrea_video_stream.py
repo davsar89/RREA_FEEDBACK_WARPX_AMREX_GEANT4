@@ -39,11 +39,11 @@ def dedup_reduced_rows_by_step(
 ) -> list[dict[str, str]]:
     """Order restart-stitched diagnostic rows (rrea_reduced.csv, current_profile.csv).
 
-    A restarted capture can re-append diagnostic rows, so the same step can
-    appear more than once: keep the last occurrence per step,
-    order by step, and require at least two rows whose time_s values are
-    finite and strictly increasing.  Rows come back as read (string dicts);
-    column policy stays with the caller.
+    A restarted capture can re-append diagnostic rows: keep the last occurrence
+    per step, order by step, and require at least two rows with finite, strictly
+    increasing time_s, starting at the run's first interval (cumulative columns
+    need it; a schema change archives rows as <stem>_pre_<step>.csv and starts
+    mid-run).  Rows come back as read (string dicts); column policy stays with the caller.
     """
     if not rows:
         raise SystemExit(f"{source} has no data rows")
@@ -56,9 +56,12 @@ def dedup_reduced_rows_by_step(
         if not math.isfinite(step_value) or not step_value.is_integer():
             raise SystemExit(f"{source} has a non-integer or non-finite step value")
         by_step[int(step_value)] = row
-    ordered = [by_step[step] for step in sorted(by_step)]
+    steps = sorted(by_step)
+    ordered = [by_step[step] for step in steps]
     if len(ordered) < 2:
         raise SystemExit(f"{source} has fewer than 2 distinct diagnostic steps")
+    if steps[0] not in (0, steps[1] - steps[0]):
+        raise SystemExit(f"{source} starts at step {steps[0]}: earlier rows are archived or missing")
     try:
         times = [float((row.get("time_s") or "").strip()) for row in ordered]
     except ValueError as exc:

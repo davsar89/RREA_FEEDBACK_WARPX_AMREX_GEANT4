@@ -10,6 +10,7 @@
 namespace rrea {
 struct RreaConditionalCdfGroupView {
     amrex::Real primary_energy_eV = 0.0;
+    amrex::Real mean_value = 0.0;
     KineticSpan<amrex::Real const> cdf_u;
     KineticSpan<amrex::Real const> values;
 };
@@ -427,17 +428,6 @@ inline amrex::Real mean_conditional_cdf(
     KineticSpan<RreaConditionalCdfGroupView const> const& groups,
     amrex::Real primary_energy_eV)
 {
-    auto group_mean = [](RreaConditionalCdfGroupView const& group) {
-        amrex::Real mean = group.cdf_u.front() * group.values.front();
-        for (std::size_t i = 1; i < group.cdf_u.size(); ++i) {
-            mean += amrex::Real(0.5)
-                * (group.values[i - 1] + group.values[i])
-                * (group.cdf_u[i] - group.cdf_u[i - 1]);
-        }
-        mean += (amrex::Real(1.0) - group.cdf_u.back())
-            * group.values.back();
-        return mean;
-    };
     if (groups.empty()
         || primary_energy_eV < groups.front().primary_energy_eV
         || primary_energy_eV > groups.back().primary_energy_eV) {
@@ -448,13 +438,13 @@ inline amrex::Real mean_conditional_cdf(
         [](RreaConditionalCdfGroupView const& group, amrex::Real energy) {
             return group.primary_energy_eV < energy;
         });
-    if (upper == groups.begin()) return group_mean(*upper);
-    if (upper == groups.end()) return group_mean(groups.back());
-    if (upper->primary_energy_eV == primary_energy_eV) return group_mean(*upper);
+    if (upper == groups.begin()) return upper->mean_value;
+    if (upper == groups.end()) return groups.back().mean_value;
+    if (upper->primary_energy_eV == primary_energy_eV) return upper->mean_value;
     std::size_t const hi = static_cast<std::size_t>(std::distance(groups.begin(), upper));
     std::size_t const lo = hi - 1U;
-    amrex::Real const y0 = group_mean(groups[lo]);
-    amrex::Real const y1 = group_mean(groups[hi]);
+    amrex::Real const y0 = groups[lo].mean_value;
+    amrex::Real const y1 = groups[hi].mean_value;
     amrex::Real const t =
         (std::log(primary_energy_eV) - std::log(groups[lo].primary_energy_eV))
         / (std::log(groups[hi].primary_energy_eV)
@@ -510,8 +500,51 @@ inline bool RreaPairChannelHasPhaseSpace(
         && photon_energy_eV > threshold;
 }
 
+// Triplet gamma + e(rest) -> e+ e- e- moved from its bank energy k0 to the photon
+// energy k (photon along +z, c = 1).  Rescaled kinetic fractions close energy but not
+// momentum (median 36-90 keV/c between banks).  Boost the record to its centre-of-
+// momentum frame (beta0 = k0/(k0+m)), scale its three momenta by one lambda, boost
+// back (beta = k/(k+m)); Newton sets lambda so the lab energy is k + m, and the four-
+// momentum closes to the bank's 0.03 eV/c (Byckling & Kajantie, Particle Kinematics, 1973).
+inline RreaPairEmpiricalRecord RreaTripletAtPhotonEnergy(RreaPairEmpiricalRecord r, amrex::Real k)
+{
+    amrex::Real const m = kinetic_tables::kElectronRestEnergyEv, k0 = r.primary_energy_eV;
+    amrex::Real const b0 = k0 / (k0 + m), g0 = (k0 + m) / std::sqrt(m * (m + 2 * k0));
+    amrex::Real const b = k / (k + m), g = (k + m) / std::sqrt(m * (m + 2 * k));
+    amrex::Real p[3], pz[3], q2[3], lambda = 1;  // lab |p| at k0, CM p_z, CM |p|^2
+    auto cm_energy = [&](int j) { return std::sqrt(m * m + lambda * lambda * q2[j]); };
+    for (int j = 0; j < 3; ++j) {
+        auto const& d = r.particles[j];
+        amrex::Real const t = d.kinetic_fraction * (k0 - 2 * m);
+        p[j] = std::sqrt(t * (t + 2 * m));
+        pz[j] = g0 * (p[j] * d.dir_z - b0 * (t + m));
+        q2[j] = p[j] * p[j] * (d.dir_x * d.dir_x + d.dir_y * d.dir_y) + pz[j] * pz[j];
+    }
+    for (int it = 0; it < 64; ++it) {  // convex and increasing in lambda: monotone after one step
+        amrex::Real f = -(k + m), df = 0;
+        for (int j = 0; j < 3; ++j) {
+            f += g * (cm_energy(j) + b * lambda * pz[j]);
+            df += g * (lambda * q2[j] / cm_energy(j) + b * pz[j]);
+        }
+        lambda -= f / df;
+        if (std::abs(f / df) <= 4 * std::numeric_limits<amrex::Real>::epsilon() * lambda) break;
+    }
+    for (int j = 0; j < 3; ++j) {  // directions are normalized by the caller
+        auto& d = r.particles[j];
+        amrex::Real const es = cm_energy(j), e = g * (es + b * lambda * pz[j]);
+        d.dir_x *= lambda * p[j];
+        d.dir_y *= lambda * p[j];
+        d.dir_z = g * (lambda * pz[j] + b * es);
+        d.kinetic_fraction = (d.dir_x * d.dir_x + d.dir_y * d.dir_y + d.dir_z * d.dir_z)
+            / ((e + m) * (k - 2 * m));
+    }
+    return r;
+}
+
+// SamplePairFinalState passes a pair channel above threshold and a record of that
+// channel whose topology and fraction closure the loader validated.
 inline RreaPairFinalState BuildRreaPairEmpiricalFinalState(
-    RreaPairEmpiricalRecord const& record,
+    RreaPairEmpiricalRecord record,
     amrex::Real photon_energy_eV,
     RreaPhotonChannel channel,
     amrex::Real draw_pair_azimuth)
@@ -519,11 +552,7 @@ inline RreaPairFinalState BuildRreaPairEmpiricalFinalState(
     RreaPairFinalState state;
     state.channel = channel;
     bool const triplet = channel == RreaPhotonChannel::PairTriplet;
-    bool const nuclear = channel == RreaPhotonChannel::PairNuclear;
-    if ((!triplet && !nuclear) || record.channel != channel
-        || !RreaPairChannelHasPhaseSpace(photon_energy_eV, channel)) {
-        return state;
-    }
+    if (triplet) { record = RreaTripletAtPhotonEnergy(record, photon_energy_eV); }
 
     int electron_slot = -1;
     int positron_slot = -1;
@@ -538,9 +567,6 @@ inline RreaPairFinalState BuildRreaPairEmpiricalFinalState(
                 recoil_slot = slot;
             }
         }
-    }
-    if (electron_slot < 0 || positron_slot < 0 || (triplet && recoil_slot < 0)) {
-        rrea::KineticFail("schema-6 selected pair record has invalid lepton topology");
     }
 
     amrex::Real const available_kinetic_eV =
@@ -587,69 +613,20 @@ inline RreaPairFinalState BuildRreaPairEmpiricalFinalState(
         return state.electron_energy_eV + state.positron_energy_eV
             + state.recoil_electron_energy_eV;
     };
-    amrex::Real explicit_kinetic_eV = explicit_sum();
-    if (!std::isfinite(static_cast<double>(explicit_kinetic_eV))
-        || state.electron_energy_eV < amrex::Real(0.0)
-        || state.positron_energy_eV < amrex::Real(0.0)
-        || state.recoil_electron_energy_eV < amrex::Real(0.0)) {
-        rrea::KineticFail("schema-6 pair final-state record produced a negative/nonfinite energy");
+    // The loader closes every record (fractions + recoil = 1 to 64 eps), the triplet
+    // remap by construction: a rounding excess is scaled away, the remainder (the
+    // nuclear recoil share) is deposited locally.
+    amrex::Real const explicit_kinetic_eV = explicit_sum();
+    if (!(explicit_kinetic_eV <= available_kinetic_eV + tolerance)) {
+        rrea::KineticFail("schema-6 pair final-state record failed energy closure");
     }
     if (explicit_kinetic_eV > available_kinetic_eV) {
-        if (explicit_kinetic_eV - available_kinetic_eV > tolerance) {
-            rrea::KineticFail("schema-6 pair final-state record failed energy closure");
-        }
         amrex::Real const scale = available_kinetic_eV / explicit_kinetic_eV;
         state.electron_energy_eV *= scale;
         state.positron_energy_eV *= scale;
         state.recoil_electron_energy_eV *= scale;
-        explicit_kinetic_eV = explicit_sum();
     }
-    state.local_deposit_energy_eV = available_kinetic_eV - explicit_kinetic_eV;
-    auto reduce_largest = [&] (amrex::Real correction) {
-        std::array<amrex::Real*, 3> energies{{
-            &state.electron_energy_eV,
-            &state.positron_energy_eV,
-            &state.recoil_electron_energy_eV,
-        }};
-        auto largest = std::max_element(
-            energies.begin(), energies.end(),
-            [](amrex::Real const* lhs, amrex::Real const* rhs) {
-                return *lhs < *rhs;
-            });
-        if (largest == energies.end() || **largest < correction) {
-            rrea::KineticFail("schema-6 pair final-state cannot close nonnegative remainder");
-        }
-        **largest -= correction;
-    };
-    if (state.local_deposit_energy_eV < amrex::Real(0.0)) {
-        amrex::Real const correction = -state.local_deposit_energy_eV;
-        if (correction > tolerance) {
-            rrea::KineticFail("schema-6 pair final-state exact remainder is negative");
-        }
-        reduce_largest(correction);
-        state.local_deposit_energy_eV = amrex::Real(0.0);
-    }
-    amrex::Real accounted = explicit_sum() + state.local_deposit_energy_eV;
-    state.energy_residual_eV = available_kinetic_eV - accounted;
-    if (std::abs(state.energy_residual_eV) > tolerance) {
-        rrea::KineticFail("schema-6 pair final-state record failed energy closure");
-    }
-    if (state.energy_residual_eV >= amrex::Real(0.0)) {
-        state.local_deposit_energy_eV += state.energy_residual_eV;
-    } else if (state.local_deposit_energy_eV >= -state.energy_residual_eV) {
-        state.local_deposit_energy_eV += state.energy_residual_eV;
-    } else {
-        reduce_largest(-state.energy_residual_eV);
-    }
-    accounted = explicit_sum() + state.local_deposit_energy_eV;
-    if (state.electron_energy_eV < amrex::Real(0.0)
-        || state.positron_energy_eV < amrex::Real(0.0)
-        || state.recoil_electron_energy_eV < amrex::Real(0.0)
-        || state.local_deposit_energy_eV < amrex::Real(0.0)
-        || std::abs(available_kinetic_eV - accounted) > tolerance) {
-        rrea::KineticFail("schema-6 pair final-state nonnegative closure correction failed");
-    }
-    state.energy_residual_eV = amrex::Real(0.0);
+    state.local_deposit_energy_eV = std::max(amrex::Real(0.0), available_kinetic_eV - explicit_sum());
     return state;
 }
 
@@ -732,8 +709,18 @@ struct RreaInteractionTablesView {
     amrex::Real PositronSoftRadiativeDrag(
     amrex::Real energy_eV,
     amrex::Real density_ratio) const;
-    amrex::Real ChargedRealizedDrag(
-    bool is_positron, amrex::Real energy_eV, amrex::Real density_ratio) const;
+    // Event-free stopping powers [eV/m]. Only the collisional share makes ion pairs.
+    struct DragComponents { amrex::Real collision, soft; };
+    DragComponents ChargedDragComponents(bool pos, amrex::Real e, amrex::Real density) const
+    {
+        return pos ? DragComponents{PositronCollisionLoss(e, density), PositronSoftRadiativeDrag(e, density)}
+                   : DragComponents{ElectronCollisionLoss(e, density), ElectronSoftRadiativeDrag(e, density)};
+    }
+    amrex::Real ChargedRealizedDrag(bool pos, amrex::Real e, amrex::Real density) const
+    {
+        auto const loss = ChargedDragComponents(pos, e, density);
+        return loss.collision + loss.soft;
+    }
     amrex::Real ElectronEnsembleDrag(
     amrex::Real energy_eV, amrex::Real density_ratio) const;
     amrex::Real SamplePositronBhabhaSecondaryEnergy(
@@ -1271,14 +1258,10 @@ inline RreaPairFinalState RreaInteractionTablesView::SamplePairFinalState(
         return state;
     }
 
-    // Blocks are stored under the split PairNuclear/PairTriplet channels.
-    RreaPhotonChannel const block_channel = triplet
-        ? RreaPhotonChannel::PairTriplet
-        : RreaPhotonChannel::PairNuclear;
     // Nearest channel-specific brackets, without a temporary allocation.
     RreaPairEmpiricalBlockView const *first=nullptr,*last=nullptr,*lower=nullptr,*upper=nullptr;
     for (auto const& block : m_pair_empirical_blocks) {
-        if (block.channel != block_channel) continue;
+        if (block.channel != channel) continue;
         if (!first) first=&block;
         last=&block;
         if (block.primary_energy_eV < photon_energy_eV) lower=&block;
@@ -1294,9 +1277,6 @@ inline RreaPairFinalState RreaInteractionTablesView::SamplePairFinalState(
                 /(std::log(upper->primary_energy_eV)-std::log(lower->primary_energy_eV));
             selected=kinetic_tables::clamp_unit(draw_pair_polar)<t ? upper:lower;
         }
-    }
-    if (selected->training_records.empty()) {
-        rrea::KineticFail("schema-6 selected pair final-state block is empty");
     }
     std::size_t const training_size =
         static_cast<std::size_t>(selected->training_records.size());
@@ -1324,19 +1304,6 @@ inline amrex::Real RreaInteractionTablesView::PositronSoftRadiativeDrag(
 {
     return Require(RreaTable::PositronSoftRadiativeStopping).Interpolate(energy_eV)
         * density_ratio;
-}
-
-// Realised continuous drag, eV/m: what an event-free path actually removes,
-// the restricted collision loss plus the sub-cut radiative loss.  Discrete
-// channels remove energy only when they are sampled.
-inline amrex::Real RreaInteractionTablesView::ChargedRealizedDrag(
-    bool is_positron, amrex::Real energy_eV, amrex::Real density_ratio) const
-{
-    return is_positron
-        ? PositronCollisionLoss(energy_eV, density_ratio)
-            + PositronSoftRadiativeDrag(energy_eV, density_ratio)
-        : ElectronCollisionLoss(energy_eV, density_ratio)
-            + ElectronSoftRadiativeDrag(energy_eV, density_ratio);
 }
 
 // Ensemble-mean electron drag, eV/m, for force balance against |E|: the

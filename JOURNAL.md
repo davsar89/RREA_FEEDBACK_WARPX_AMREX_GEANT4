@@ -8,6 +8,397 @@ Commit hashes quoted in entries up to and including 2026-11-10 belong to a
 history that was squashed to ten dated commits on that day; they no longer
 resolve and serve only as labels.
 
+## 2026-12-15: Bloat cleanup after a read-only audit
+
+Retired: the CPU C&D planner (`submit_rrea_cd_campaign.py`; a case is now one
+`submit_profiled_video.sh` capture, rerun guide) and the standalone optical
+figure (the multiband figure is the one optical product). Removed: the
+driver's closure E/N preflight (the engine aborts on any out-of-range cell
+with the realized E/N), the deck's unused diag0/diag1 plotfiles and their empty
+step-0 `diags/` dumps, duplicate radio validators, unused functions, flags and
+JSON keys, and the R11--R13 notes the guide restated from this journal.
+The radio observer geometry has one owner (`OBSERVERS`), the dipole projection
+one helper. The multiband nadir irradiance now uses the fluence-conserving
+arrival projection: same fluence, a sharper early pulse where the emission
+centroid rises at about 0.86 c.
+
+## 2026-12-15: E125 convergence campaign stopped, partial result
+
+The ten 32-core captures of 2026-12-13 used 14,509 CPU-hours without an approved
+budget, so the four still running were cancelled at 52 h with their analysis
+and comparison jobs: dt at 176.4 µs, n800 at 146.1, n1600 at 80.6 and axial at
+193.0 µs. Every run passed its current-moment peak (53–71 µs); n1600 had fallen
+to 0.61 of it. Changes are relative to the mean of base, salt1 and salt2, whose
+sample SDs are 6.2% (peak |M| = 5.10e8 A m), 6.5% (peak N≥1MeV) and 1.5% (∫|M|).
+
+| Refinement | Peak \|M\| | Peak N≥1MeV | ∫\|M\|dt, 0–80.6 µs | Ground VLF fluence |
+|---|---:|---:|---:|---:|
+| dt 1.25 ns | +7.3% | +10.8% | +0.8% | not reduced |
+| 800k / 1.6M macros | +7.2% / +2.6% | +14.5% / +2.3% | +7.0% / +5.4% | not reduced |
+| material 0.04 / 0.02 | −11.5% / −15.7% | −12.8% / −18.0% | −0.1% / −6.0% | −9.9% / −24.0% |
+| dr 2.5 m | +13.6% | +12.9% | +4.7% | +18.0% |
+| dz 3.47 m | −10.1% | −12.0% | −5.2% | not reduced |
+
+Only the timestep looks benign on every metric. Population, material targets and
+mesh each move the pulse by 5–16% (VLF fluence up to 24%, 165 µs window), but
+with three draws the 95% prediction interval for one run is ±5 SD, which no shift
+exceeds, so their ranking is open. Ordered signals: material lowers the peak
+monotonically; both larger populations raise the early moment (n800 peaks at
+53 µs, control 67 ± 4). Across the draws the LF peak varies by 22% and 16.5 µs,
+the VLF fluence by 3.2%, aircraft derivative peaks by <0.4%; 512 azimuths ≤4e-5.
+Raw captures were deleted; the ten source series are in OLIVIA `runs/radio_e125_584f356_aqnI7Ij8`.
+
+## 2026-12-13 — R13 radio reconstruction and E125 pulse campaign
+
+The surface reducer now saves By, measures enclosed charge and evaluates
+fixed fractional delays once. At time knots it takes the right slope (left at
+the final sample). A 0.5 µs RMS Gaussian dipole through the native Maxwell
+solver, recorder and reducer on a small domain gave peak-normalized waveform
+errors of 0.072% ground and 0.095% aircraft in Eθ at production spacings,
+0.019% and 0.029% at half spacings and timestep. On-axis Ez gave 4.28% and
+1.78%. This tests prescribed currents.
+
+OLIVIA 3336534, 12 threads, archived E125 720 µs record, 256 azimuths and
+stride 4. Four alternating pairs against 584f356 on 128 samples starting
+200 µs into each observer record. Median seconds/sample including staging
+fell from 0.009012 to 0.007849 at ground and 0.008234 to 0.007437 at the
+aircraft. With the shifted pass, 0.01786 to 0.01561 and 0.01678 to 0.01486.
+The 37.4 GB scan took 23.8 s, geometry about 1 s per pass and initial Numba
+startup 2.65/0.68 s. Combined peak RSS 7.35 GiB. In the full ground series
+the knot convention changed Eθ by at most 4.85e-6 of peak and the LF and VLF
+traces by less than 1.6e-7 of their respective peaks.
+
+OLIVIA 3336612 compared the first 200 µs at 10 ns to 20/40 ns after a
+321-tap, 5 MHz Kaiser FIR (beta 10) on the 2.5 ns surface samples. Maximum
+40 ns changes were 0.0044% in ground peaks, 0.0013% in band fluences,
+0.048% in aircraft peaks, 0.225% in derivatives and 20 ns in timing.
+Ground + aircraft took 203/118/61 s plus 41 s of shared filtering for the
+coarser cases. Keep 10 ns pending other discharges. Discarded 3336535, whose
+temporary benchmark imported the wrong kernel. The production reducer ran
+independently. At 100 µs the archived pulse gave 4.08 V/m VLF versus 14.67
+at 720 µs, both 31.03 V/m LF. The 720 µs signed VLF/LF fluences were
+14.87/21.68 µJ/m², with a 33 mC peak change of effective enclosed charge.
+
+OLIVIA build 3336533 (584f356), 29/29 smokes locally and remotely. Ten
+matched PARMA+pulse captures to 200 µs (odd jobs 3336651–3336669) vary
+controller salt, timestep, material targets, population or one mesh spacing.
+Even jobs reduce them and 3336671 compares windows. Job 3338681 exercised
+the reduction on a 10 µs control where only pre-trigger ground samples were
+available. The run scripts and compact outputs live in
+`runs/radio_e125_584f356_aqnI7Ij8` on OLIVIA. The 200 µs window targets
+the main pulse and cannot establish the full 3 kHz tail.
+
+E90 controls 3336673/4, 100k resampled, signed ≥1 MeV plane multiplication
+at 10 µs. The engineering cohort (0–2) gave 13.73 [13.58, 13.88] and the
+confirmatory subset (100–105) 13.65 [13.53, 13.77] (95% Student t on log M).
+References at 276 and 284 kV/m were 12.485 and 8.281. These are early
+multiplication checks. Full-pulse convergence remains open.
+
+## 2026-12-13 — Charged work at events, restart integrity and C&D grouping
+
+The physical energy along each frozen leg now follows K(u) = K0 + u(W − D).
+The analytic cutoff replaces the bisection and the corrections to split energy.
+For a 1 MeV electron moving up in Ez = −125 kV/m, density ratio 0.25, dt 2.5 ns,
+seed 918273, step 42, particle 16967543, the old brems photon plus losses exceeded
+K0 + work by 4590.70 eV. The new photon carries 1001221.98 eV and losses account
+for 1189.87 eV with 2411.86 eV of work. Maximum relative residual over 36 selected
+histories (two keys, 1 and 5 MeV, both field signs and zero, three dt) was 1.9e−16.
+
+Local CPU diagnostics on a 32 × 128 mesh, 10 µs, realization IDs 0–2, unit weights,
+128 seeds at E90 and 24 at E105. M is geometric mean signed ≥1 MeV plane multiplication.
+The other columns are arithmetic means per injected seed. Deposition uses W_air times
+the recorded pair source. C&D references between the measured planes at 276 / 284 kV/m
+are 12.254 / 8.259 and 315.59 / 188.72, respectively.
+
+| Field | Engine | dt (ns) | M | Deposition (MeV) | Photons created |
+|---|---|---:|---:|---:|---:|
+| E90 | 0fd52c1 | 2.5 | 13.281 | 823.0 | 53.23 |
+| E90 | revised | 2.5 | 13.229 | 817.4 | 52.32 |
+| E90 | revised | 1.25 | 12.061 | 763.3 | 49.36 |
+| E90 | revised | 0.625 | 12.089 | 770.3 | 49.61 |
+| E105 | 0fd52c1 | 2.5 | 389.61 | 19598 | 1275 |
+| E105 | revised | 2.5 | 325.03 | 16607 | 1085 |
+| E105 | revised | 1.25 | 347.64 | 17461 | 1134 |
+| E105 | revised | 0.625 | 373.32 | 17871 | 1170 |
+
+Paired revised / prior M at 2.5 ns (95% Student-t intervals on log ratios) was
+0.996 [0.979, 1.013] at E90 and 0.834 [0.450, 1.548] at E105. In the latter,
+one pair rose and two fell. All six histories gave 54.3–55.5 MeV deposited and
+3.51–3.61 photons created per net downstream crossing. The 1.25 / 0.625 ns M
+ratios were 0.998 [0.758, 1.313] and 0.931 [0.421, 2.059]. These diagnostics
+cannot establish production convergence. Sampled material continuity stayed
+within 1.31e−15 relative on the revised engine.
+
+Two E90 field shapes on a separate 32 × 64 mesh now give separate reference
+pairs (12.003 / 8.200 and 9.849 / 6.729). Fresh captures have distinct case IDs.
+Verified refusal of foreign checkpoints and undeclared cutoff changes before
+trimming, legacy continuation, mixed-epoch rollback, relocation and 1→2→1 MPI
+restarts. Both PARMA scenarios retained their seed prefixes across E105→E110.
+Two legacy runs with the same case name but 80 and 100 injected seeds exposed
+a late abort after trimming. Comparing the accompanying schedules rejected the
+swap before either run changed, and the relocated original resumed correctly.
+Full local WarpX RZ build, 29 native checks and 146 Python tests passed.
+Relative to 0fd52c1, production source fell by 169 lines and tests grew by 81.
+
+## 2026-12-12: Triplet final states close four-momentum between bank energies
+
+Why: a Geant4 triplet record (gamma + e -> e+ e- e-) replayed at a photon energy k off
+its bank energy k0 kept its directions and kinetic fractions, which closes energy but
+not momentum: median 36-90 keV/c between banks, up to 82 keV/c at 7.071 MeV, against
+0.01-0.03 eV/c on the banks themselves (Astra #6). `RreaTripletAtPhotonEnergy` boosts
+the record to its centre-of-momentum frame, scales the three momenta by one factor
+(Newton on the lab energy k + m) and boosts back: 0.022 eV/c at most at 7.071 MeV,
+energy to 1e-8 eV. Between the 5 and 10 MeV banks the slowest lepton is above 100 keV
+in 0.596 of triplets instead of 0.616 (0.848 -> 0.779 from the 5 MeV bank, 0.384 ->
+0.413 from the 10 MeV one). Nuclear conversion is unchanged (the nucleus takes the
+recoil). Paid for by deleting checks the loader or sampler already owns (channel,
+phase space, lepton topology, empty block) and the ulp-level closure repair: a rounding
+excess is scaled away and the remainder deposited. Production -21 lines, test +19.
+ctest 29/29 (the new check fails at 81.9 keV/c without the remap); fixtures and a
+200-seed C&D capture (3 nuclear pairs, no triplets) are unchanged.
+
+## 2026-12-12: General Astra review of 789dbe7: verified fixes, net -19 code lines
+
+GPT-6.3 Astra (xhigh) reviewed the whole tree; every claim was rechecked in the source.
+Production code -30 lines, tests +11.
+- *Fixed*: a history ending mid-chord (drag stop, in-flight annihilation) booked its
+  Strang-split energy, off by (1/2 - f) W (e.g. 107 eV on a 2 keV positron); it now
+  books `PhysicalEnergyOnKickedChord` at f. The new smoke case (20 keV electron, 10 kV/m)
+  missed K0 + work-to-stop by 0.94 eV before the fix; a 200-seed C&D capture moved by
+  +2e-7 in transport loss and -4.4e-5 in positron loss, counts unchanged. Lifetime
+  ion-pair totals are Kahan-summed (a plain sum near 1e24 drops each 1e6-pair deposit);
+  the carry is not checkpointed, so a restart differs by one ulp. A restart refuses an
+  ambient field (profile, E0, density) other than the stored `ambient_field_audit.json`,
+  which now holds the axial field and threshold samples (its extrema alone missed a
+  10 % edit at 6.0-6.5 km); `--restart-epoch-break` declares the change. A rollback
+  renames later `chkNNNNNN` to `*.discarded_by_<step>_<pid>`, so `auto` and rotation
+  no longer pick a discarded trajectory. A restart drops completion markers and derived
+  products (also the band series and `ion_current_rows.npz`) only after every check
+  passes, and requires `rrea_reduced.csv`; the per-frame step comparison moved into the
+  trim plan (net -27 lines). The renderer finds the five v4 grids by name (a misspelt name
+  drew the positron grid as |E|); the EFCM low-pass runs at the resolved band, not 5 MHz
+  (on 125 ns samples the FFT filter leaked a 14.4 % impulse precursor). Dead `length_m`
+  and a one-pass k loop removed; four wrong sentences corrected.
+- *Declined*: excluding photons from the continuity floor (a mid-step pair conversion
+  moves charge at photon weight, `RreaAmrexAdvance.H`); optical boxcar vs altitude
+  (< 7e-6 of the fluorescence), duplicate C&D plane indices (corrupt files only), pulse
+  paraboloid (window 0 by default), LIP record-end level. Open: triplet momentum after
+  bank interpolation (43.8 keV/c at 7.07 MeV, about 6 mrad).
+- *Checks*: incremental production RZ build, ctest 29/29, pytest 140/140; fixtures equal
+  to the baseline but for one-ulp pair totals. On 2 ranks a restart from `chk000200`
+  with later checkpoints present renamed them and reproduced frames, moments and plane
+  flux byte for byte; a changed E0 or profile was refused with no file modified and
+  accepted under an epoch break; a stream mismatch was refused with no file modified.
+
+## 2026-12-12: PARMA source table V8 stores and checks the atmospheric depth
+
+Why: the restart cache check compared node density ratios only, but PARMA is
+queried at the depth X(z) of the column above each node, which also depends on rho
+between nodes, rho above the domain and T_top (Astra R12 #8). V8 tables store that
+depth and a restart re-derives it from the profile (rel 1e-12). A 10 K warmer
+profile top moves X by 2.80 g/cm^2 everywhere (2.5 % at the 16 km domain top) and
+leaves every node ratio unchanged; it is now refused. V7 tables still load and keep
+the ratio-only check. A fresh PARMA query (14 s) wrote V8 and its restart reloaded
+it identically; pytest 140/140. Code +10 lines, test +13.
+
+## 2026-12-12: R12 follow-up: verified Astra findings, net -11 code lines
+
+Why: every claim of the GPT-6.3 Astra review of R12 was rechecked in the source; the
+fixes keep the code line count non-increasing (17 files, +104/-115, tests +11).
+- *Fixed*: the optical (and radio) readers accepted a reduced CSV restarted after a
+  schema archive, inventing a mid-run (0,0) origin; `dedup_reduced_rows_by_step` now
+  requires the run's first interval. Legacy `RREACR1` creation maps (history offset
+  unknown, restore truncated the history) are rejected. An out-of-bounds write in
+  `ElectronCreationMap::Add`, uint64 overflow in substep counts (one `capped_substeps`
+  replaces two helpers), the radial clip missing exits from the outer wall (f = 0,
+  tangency), a Replicated NaN passing the rank-state fold, and trailing bytes in the
+  Maxwell state are fixed. Completion and radio outputs are invalidated before the
+  restart trim, by exact name (a user's `rrea_em_off_axis_notes.txt` survives).
+  `pull-capture` removes local sidecars absent remotely. One within-support comparator.
+- *Declined or deferred* (no plausible production failure, or adds lines): node
+  interpolation of interval rates (a 62.5 ns resolution effect under the 1 us boxcar),
+  identical cross-rank corruption of counters/cursors, foreign-checkpoint dt, MPI count
+  narrowing, unchecked stream close, `out_times`/NaN-time/irradiance input guards, C&D
+  row-version checks, standalone-API layout checks (the PARMA depth check followed in V8).
+- *Checks*: incremental production RZ build, `ctest -R '^rrea_'` 29/29, pytest 140/140,
+  the four WarpX fixture CSVs bit-identical to R12. A 200-seed C&D capture restarted
+  from `chk000200` on 2 ranks reproduced the uninterrupted run bit-for-bit (reduced CSV,
+  video stream); on 1 rank (epoch break) it kept the frame prefix byte-identical, held
+  continuity at 9e-17 and differed statistically (pairs -1.7 %), as a layout change does.
+
+## 2026-12-12: Round R12 — Review fixes, transport/fluid cleanup, and radio O8+O9
+
+Why: resolve the verified correctness, fail-closed restart, and physics-observable
+defects identified by the independent GPT-6.3 Astra (`xhigh`) and Claude Opus 5.5
+(`max`) reviews of `ef95254`, while landing the remaining profile-gated CPU and
+radio optimizations without bloating the codebase (**$-7$ production LOC** across
+33 files: $+444/-451$; $+130$ total LOC including 6 expanded test suites).
+
+**Phases 1--3 (`2d52788`): fail-closed correctness, observables, and cleanup.**
+- *Checkpoint & restart integrity*: removed the `saved_nprocs == nprocs` bypass
+  so replicated rank-state consistency (`RreaFoldRankStateRow`) runs
+  unconditionally; validated seed/video cursors against loaded schedules,
+  required finite positive `ambient_charge_scale` on v3, aborted on late
+  `ReadCheckpoint`, and checked `flush()`/`close()` on all four checkpoint
+  writers. Driver restart checks now verify stored C&D plane `altitude_m` and
+  `plane_index`, enforce matching `--dt-s`, run `trim_restart_capture` before
+  rewriting audit/schedule artifacts, and invalidate stale `rrea_em_observer_*`
+  and `rrea_em_{on,off}_axis*` outputs on relaunch. PARMA cache validation now
+  verifies stored `density_ratio` against the requested profile.
+- *Physics & fail-closed guards*: booked subcutoff photon energy into
+  `photon_local_deposit_energy_eV`; subtracted the engine's exact scaled
+  cell-centered ambient $E_z$ on C&D planes (deleting `EvaluateBackgroundEz`);
+  prepended the implicit $(t=0,\mathrm{cum}=0)$ origin in optical
+  `load_reduced()` to recover the first interval without rate inflation, and
+  replaced instantaneous optical arrival mapping with vectorized
+  fluence-conserving interval-overlap `free_space_arrival_irradiance`; rejected
+  negative attachment/detachment frequencies, `margin < 1` on Maxwell records,
+  late-start `rrea_em_boundary.bin`, null `density_ratio` closure cache hits,
+  and cleared `m_jz_fluid_average` on non-diagnostic steps; returned $+\infty$
+  Gauss residual when scale is zero; gated `RREA_HOST_OMP_*` on
+  `!RREA_USE_CUDA && _OPENMP && AMREX_USE_OMP` with `<AMReX_Config.H>` included.
+- *Dead-code deletions*: removed `selected_material_subcycles`,
+  `max_uniform_subcycle_density_path_m`, `m_restored_from_checkpoint`,
+  redundant substep `ComputeConductivity`, redundant crossing vector copies,
+  and obsolete `invalidated`/`repositioned` log flags.
+
+**Phase 4 (`2d52788`): profile-gated simulation & radio optimizations.**
+- *Simulation (R12a)*: added `ClipRzTransportPathCartesian` with an interior
+  convexity fast path across all three hot transport callers (O1); added a
+  single-cell fast path and reusable cuts buffer to `RreaSegmentDepositionRZ.H`
+  (O2); deleted `RreaEventAccumulator::m_scratch`, `FoldScratchIntoFields`,
+  `m_local_fab_routes`, and two unused post-normalize `FillBoundary` calls in
+  favor of direct cached `Array4` deposits + $O(1)$ `m_cell_route` (O3, with
+  `GpuSynchronize()` moved after `setVal(0)` in `Reset()`); made
+  `m_density_ratio_field` 1-grow-cell filled once and deleted
+  `m_transport_den_g` plus its 3$\times$/step copy/`FillBoundary` calls (O6);
+  replaced `maximum_represented_charge_e` with a single-pass `ReduceRealMax`
+  (CR1); moved owned thinning slices by value and skipped sorting when already
+  sorted (O7).
+- *Same-node paired OLIVIA E130 $4\times8$ replay (`3326838`, `c1-2`, 32 EPYC 9745
+  cores, `0f26b8b` vs `2d52788`, 400 steps from `chk001000`)*:
+  - Steps 1006--1280 ($n=275$): `0.9923` $\to$ **`0.9137 s/step`** (**$1.086\times$**, $-7.93\%$).
+  - Steps 1006--1400 ($n=395$): `0.9887` $\to$ **`0.9151 s/step`** (**$1.080\times$**, $-7.45\%$; total `398.5` $\to$ `369.1 s`, RSS `6.09` $\to$ `6.00 GiB`, $\sim3.3$ billing hr/$\mu$s on `c1-2`).
+  - TinyProfiler max-rank reductions: `ElectronTransport` `103.10` $\to$ `92.87 s` ($-10.23$ s), `PositronTransport` `65.98` $\to$ `59.81 s` ($-6.17$ s), `PhotonTransport` `16.18` $\to$ `11.40 s` ($-4.78$ s, $-29.5\%$), `ValidateTransaction` barrier wait `152.20` $\to$ `137.70 s` ($-14.50$ s), `FillBoundary_{finish,nowait}` `21.54` $\to$ `15.18 s` ($-6.36$ s), `ApplyExplicitCarrierTransport` `6.24` $\to$ `4.99 s` ($-1.26$ s), `ComputeConductivity` `0.92` $\to$ `0.28 s` ($-69\%$), `EventSync` `1.76` $\to$ `1.24 s` ($-30\%$).
+  - Step-1400 parity vs `0f26b8b`: exact `photon_macro_count` ($2{,}136{,}411$) and `positron_macro_count` ($201{,}583$), max physical observable relative diff $3.25\times10^{-11}$ (`N_kinetic_e_real` $2.93\times10^{-12}$, `maxwell_jz_moment_A_m` $1.71\times10^{-13}$), charge continuity $2.81\times10^{-16}$.
+- *Coleman--Dwyer external anchor (`3326835`, `2d52788`, $4\times8$, `c1-2`)*:
+  full-resolution 10 $\mu$s thinned E90 finished in **22.9 min** (vs 25.9 min on
+  R11 `3319224`, 5.6 GiB RSS, continuity $7.14\times10^{-17}$, energy residual
+  $-1.66\times10^{-17}$ J, max plane perturbation $1.92\times10^{-11}$):
+  $M(\ge 1\text{ MeV}) = 13.6830$, $M/M_{276} = 1.0960$, $M/M_{284} = 1.6523$
+  (matching R11 `13.6830` to all 4 decimals, and stored unit-weight
+  $13.677\pm0.111$ and thinned $13.721\pm0.058$ anchors).
+- *Radio reduction (R12b--c, `compute_rrea_em_radio.py`, O8+O9)*:
+  preallocated slab staging arrays in-place (eliminating 7 concat lists + 2
+  `column_stack` copies, O9), added $O(N)$ reverse-cumulative-min dedup, and
+  reused the coarse $N$-node pass in `--convergence-check` via a half-shifted
+  $N$-node pass $Q_{2N} = \tfrac12(Q_N + Q_N^{\mathrm{shift}})$ (O8). Same-node
+  paired OLIVIA benchmark (`3326898`, `c1-2`, 12 threads, 6 alternating pairs,
+  two 128-sample active windows on the $1992\times1424$ E125 record, stride 4,
+  256 azimuth nodes):
+  - Single-pass (O9): ground `0.019932` $\to$ **`0.015237 s/sample`** (**$1.307\times$**, 95% CI `[1.205, 1.419]`, max rel diff $3.1\times10^{-15}$); aircraft `0.018437` $\to$ **`0.014513 s/sample`** (**$1.271\times$**, 95% CI `[1.214, 1.332]`, max rel diff $3.7\times10^{-16}$).
+  - `--convergence-check` (O8+O9): ground `0.049556` $\to$ **`0.031647 s/sample`** (**$1.566\times$**, 95% CI `[1.510, 1.624]`, fine-pass rel diff $E \le 6.7\times10^{-13}$, $B \le 6.2\times10^{-14}$); aircraft `0.043485` $\to$ **`0.028870 s/sample`** (**$1.507\times$**, 95% CI `[1.400, 1.622]`, fine-pass rel diff $E \le 1.2\times10^{-13}$, $B \le 1.5\times10^{-13}$).
+
+**Checks.** Clean local WarpX RZ Release build (0 new warnings) + `ctest -R '^rrea_'`
+29/29 (including new subcutoff photon ledger and negative reaction-rate pins;
+the `OMP_NUM_THREADS=1` + `rrea.transport_omp_threads=4` CTest only checks the
+continuity fixture's pass token, the fixture bypasses kinetic transport, and its
+bit-for-bit CSV parity with the serial run was a one-off manual comparison),
+live 2-rank checkpoint restore & corruption-abort checks, OLIVIA LTO build
+`3326809` 29/29, Python `pytest` 140/140. Temporary OLIVIA `scratch_perf_r12_*`
+directories deleted after recording results.
+
+## 2026-12-10--11: Round R11 — CPU performance, layout retune, and radio folding
+
+Why: cut OLIVIA CPU cost per microsecond and offline radio reduction time
+without bloating the codebase or touching the pinned WarpX/AMReX forks.
+All production edits stayed net negative in source lines (**$-64$ LOC** across
+production C++/Python; $+3$ LOC total including a 67-line radio parity test).
+
+**Stage 0+1 (R11a, `ce03ba1`, net $-120$ LOC).**
+Added fine-grained `ABLASTR_PROFILE` scopes to transport, secondary commit, and
+population control. Eliminated WarpX's discarded particle push and field gather
+by enforcing `do_not_push=1` (all species) and `do_not_gather=1` (charged
+species), deleting `RreaFieldHandoff.H`, `CopyAdaptersToWarpXFields`,
+`m_native_er`/`m_native_ez`, and all six `rrea_prev_*` runtime particle
+attributes (checkpoint handoff version bumped to
+`rrea_owned_push_order1_event_deposition_v3`, failing closed on legacy v2).
+Gated per-substep Maxwell energy/Poynting/Gauss/fluid-$J_z$-allreduce work to
+diagnostic steps (49/50 steps skip the third `ez_faces` allreduce block and
+energy scans; `VerifyMaterialContinuity` stays unconditional). Cached
+step-start closure fields across steps, omitted the unused production
+segment-$\rho$ allocation (~23 MB/rank), short-circuited `state_policy_at`
+above `hard_threshold_eV`, and precomputed conditional-CDF trapezoid means in
+`BuildKineticStorage()`.
+- OLIVIA E130 PARMA+pulse ($2000\times1440$, 64-cell boxes, $\Delta t=2.5$ ns,
+  $8\times4$, 32 CPUs): steps 1006--1280 dropped from `2.2629` (`b8a8016`,
+  job `3316219`, 10.4 GiB) to `2.0596 s/step` (`ce03ba1`, job `3316214`,
+  9.9 GiB; **$1.099\times$**, step-1250 bulk parity $2.5\times10^{-12}$,
+  continuity $1.2\times10^{-15}$).
+- Stage 0 profiling showed 55% of electrons, 73% of photons, and 90% of
+  positrons sat in a single $64\times64$ box (`box 384`), capping $8\times4$ at
+  29% CPU utilization while unthreaded fluid/Maxwell loops blocked rank-count
+  reduction.
+
+**Stage 2+3 (R11b--c, `0f26b8b`).**
+Replaced linear `m_local_fab_routes` scans in `RreaEventAccumulator` with an
+$O(1)$ 2D `m_cell_route` table (preserving exact grown-box precedence) plus
+`AddIonizationPair`. Flattened `(tile, chunk)` across all tiles in
+`TransportSpecies` (bitwise identical). Parallelized read-only
+`ValidateTransaction` loops. Enabled scoped host OpenMP (`defined(_OPENMP)`
+under `!RREA_USE_CUDA`) driven by `rrea.transport_omp_threads` across CPU
+`GpuFor2D`/`GpuFor`/`GpuMax` and disjoint-tile fluid/Maxwell `MFIter` loops
+(using `HostDevice::Atomic::Add` only on shared box-boundary faces in
+`face_to_full_vector`; verified bitwise-identical CSV between 1 and 8 threads).
+Dropped the redundant commit-level `Redistribute` in `RreaSecondaryCommit`.
+
+OLIVIA 400-step mature replay from the common `chk001000` checkpoint (457k e-,
+1.27M $\gamma$, 181k e+, 32 EPYC 9745 cores):
+
+| Engine / layout | Steps 1006--1280 | Steps 1006--1400 | vs `b8a8016` $8\times4$ | Peak RSS | Billing hr/$\mu$s |
+|---|---:|---:|---:|---:|---:|
+| `b8a8016` $8\times4$ (`3316219`) | 2.2629 s/step | 2.2466* s/step | $1.00\times$ | 10.4 GiB | ~8.0 |
+| `ce03ba1` $8\times4$ (`3316214`) | 2.0596 s/step | 1.9588 s/step | $1.10\times$ | 9.9 GiB | ~7.0 |
+| `0f26b8b` $8\times4$ (`3316748`) | 1.4912 s/step | 1.4495 s/step | $1.52\times$ | 10.1 GiB | ~5.2 |
+| `0f26b8b` $4\times8$ (`3319039`) | **1.1027 s/step** | **1.0749 s/step** | **$2.05\times$** | **6.8 GiB** | **~3.9** |
+| `0f26b8b` $2\times16$ (`3316746`) | 1.3366 s/step | 1.3516 s/step | $1.69\times$ | 5.2 GiB | ~4.8 |
+| `0f26b8b` $1\times32$ (`3316745`) | 3.0026 s/step | 3.0138 s/step | $0.75\times$ | 4.6 GiB | ~10.8 |
+
+*`b8a8016` hit its 45 min walltime at step 1297 ($n=292$). All `0f26b8b` layouts
+kept charge continuity $\le 2.26\times10^{-16}$ and step-1400 observables within
+$<0.9\%$ realization scatter. At $1\times32$, AMReX's `OMP_NUM_THREADS=1`
+`Redistribute` (279 s) and `FillBoundary`/`setVal`/`Copy` (217 s) plus serial
+`ReplayInto` (226 s) serialize on one rank; $4\times8$ sits at the unimodal
+optimum (8 threads inside one Zen 5 L3 CCX, 4 ranks splitting serial work).
+Updated `config/rrea_defaults.json` `olivia_layout` from $8\times4$ to
+$4\times8$.
+
+**Coleman--Dwyer external anchor (`3319224`, `0f26b8b`, $4\times8$).**
+Full-resolution E90 ($2000\times1440$, $\Delta t=2.5$ ns, 10 $\mu$s, 100k seeds,
+thinned target 100k, 25.9 min, 4.3 GiB RSS, continuity $8.57\times10^{-17}$,
+energy residual $-2.52\times10^{-17}$ J):
+$M(\ge 1\text{ MeV}) = 13.6830$, $M/M_{276} = 1.0960$, $M/M_{284} = 1.6523$
+(against stored unit-weight $13.677\pm0.111$ and thinned $13.721\pm0.058$).
+
+**Stage 4 radio reduction (R11d, `compute_rrea_em_radio.py`).**
+Folded $\pm\phi$ reflection symmetry onto $[0,\pi]$ ($N/2+1$ nodes with weights
+`[1,2,...,2,1]`) and trimmed odd zero TM components $(E_y,B_x,B_z)$ to the
+three surviving components $(E_x,E_z,B_y)$. Paired OLIVIA benchmark (`3316675`,
+12 threads, six alternating pairs on 256-sample mid+end windows of the
+$1992\times1424$ E125 record, including slab staging):
+- Ground (100 km, 0 km MSL): `0.017376` $\to$ `0.013020 s/sample` (**$1.334\times$**,
+  95% CI `[1.282, 1.389]`, max TM relative diff $1.1\times10^{-12}$, odd null
+  $1.5\times10^{-16}$).
+- Aircraft (5 km, 20 km MSL): `0.016158` $\to$ `0.012207 s/sample` (**$1.323\times$**,
+  95% CI `[1.276, 1.373]`, max TM relative diff $2.5\times10^{-13}$, odd null
+  $6.2\times10^{-18}$).
+- Peak RSS fell from 11.6 to 6.5 GiB ($-44\%$); in-memory kernel speedup
+  $1.89\times$.
+
+**Checks.** Local clean WarpX RZ build + `ctest -R '^rrea_'` 28/28, OLIVIA LTO
+build `3316658` 28/28, Python `pytest` 124/124 (plus optical suite untouched).
+Temporary OLIVIA `scratch_perf_*` directories removed after recording results.
+
 ## 2026-11-25: Multi-pulse search with storm charging (OLIVIA, C20)
 
 Why: find an FGF-like multi-pulse regime cheaply. Exe b8a8016, C20 (504 x
@@ -85,7 +476,7 @@ as long as the charging does. At a real 1 A a cycle takes at least 34--37 s
 spacing, not FGF spacing (ms). Over such an interval the glow decays to the
 background (the control fell four decades in 300 us), so each pulse would
 restart from cosmic-ray seeding as a separate discharge; the shallow troughs
-here come from the compressed current. Figures:
+here come from the compressed current. Figures (local products, untracked):
 `e110_videos/multipulse_N1MeV.png` (log) and `multipulse_N1MeV_linear.png`.
 
 **Operational.** A restart may not stop before the copied video schedule, so
@@ -1738,9 +2129,8 @@ C++ implementation or dependency was added; R9 records the comparison.
 Findings and retained physics are in the architecture guide's optical and
 Coleman-Dwyer sections. In OLIVIA's `warpx_rrea_smoke`, the raw charged
 references and study bundles are in `molecular_20261027/`, and captures in
-`runs/scratch_molecular_unit_*`. Local MCAIR diagnostic scripts/results are in
-`.codex_tmp/molecular/`; their source revision was not recorded, so those
-comparisons remain exploratory. No native correction was adopted from them.
+`runs/scratch_molecular_unit_*`. The local MCAIR diagnostics (unrecorded source
+revision, exploratory) were deleted on 2026-12-15. No native correction was adopted from them.
 
 ## 2026-09-28: Bloat, staleness and second-owner cleanup
 

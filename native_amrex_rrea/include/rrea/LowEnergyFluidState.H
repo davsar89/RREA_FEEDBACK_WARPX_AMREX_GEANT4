@@ -1,12 +1,12 @@
 #ifndef RREA_LOW_ENERGY_FLUID_STATE_H
 #define RREA_LOW_ENERGY_FLUID_STATE_H
 
-#include "rrea/RreaGpu.H"
-
 #include <AMReX_Array.H>
 #include <AMReX_Array4.H>
 #include <AMReX_Geometry.H>
 #include <AMReX_MultiFab.H>
+
+#include "rrea/RreaGpu.H"
 
 #include <algorithm>
 #include <cmath>
@@ -306,7 +306,7 @@ private:
     std::unique_ptr<amrex::MultiFab> m_transport_old_pos;
     std::unique_ptr<amrex::MultiFab> m_transport_old_neg;
     std::unique_ptr<amrex::MultiFab> m_transport_old_ele;
-    std::unique_ptr<amrex::MultiFab> m_transport_den_g;
+    amrex::MultiFab const* m_transport_den = nullptr;
     // Per-donor-cell/species positivity limiter of one transport update,
     // reallocated only when the layout changes.
     std::unique_ptr<amrex::MultiFab> m_outflow_scale;

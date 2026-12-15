@@ -221,7 +221,7 @@ void run_smoke()
     auto domain = make_domain(24, 128, 12.0, 128.0);
     amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
     amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
-    amrex::MultiFab density_ratio(domain.ba, domain.dm, 1, 0);
+    amrex::MultiFab density_ratio(domain.ba, domain.dm, 1, 1);
     er.setVal(0.0);
     ez.setVal(1000.0);
     density_ratio.setVal(0.25);
@@ -663,7 +663,7 @@ void run_smoke()
     auto domain_zero = make_domain(8, 16, 4.0, 16.0);
     rrea::LowEnergyFluidState zero(domain_zero.ba, domain_zero.dm, 1);
     amrex::MultiFab zerofield(domain_zero.ba, domain_zero.dm, 1, 0);
-    amrex::MultiFab zerodensity(domain_zero.ba, domain_zero.dm, 1, 0);
+    amrex::MultiFab zerodensity(domain_zero.ba, domain_zero.dm, 1, 1);
     zerofield.setVal(0.0);
     zerodensity.setVal(0.25);
     fill_gaussian(zero.PositiveIonDensity(), domain_zero.geom, 8.0, 2.0);
@@ -1098,6 +1098,13 @@ void run_table_attachment_smoke()
                     dt, const_config, &density, &nu_field);
             },
             "constant attachment accepted a bound frequency field");
+        const_config.attachment_frequency_s = -1.0;
+        require_throws([&]() { fluid.UpdateFromIonizationSource(dt, const_config); },
+            "negative attachment frequency did not throw");
+        const_config.attachment_frequency_s = 0.0;
+        const_config.detachment_frequency_s = -1.0;
+        require_throws([&]() { fluid.MaxReactionFrequency(const_config); },
+            "negative detachment frequency did not throw");
     }
 }
 

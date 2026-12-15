@@ -65,7 +65,7 @@ photon/positron feedback and field coupling remain enabled.
 The repository keeps one schema-6 profiled-atmosphere production path. Its run
 geometry, schedule, population policy and CPU-node layout are owned by
 `config/rrea_defaults.json`; superseded implementations are not kept.
-`submit_profiled_video.sh` and the Coleman-Dwyer planner target Olivia (project
+`submit_profiled_video.sh` targets Olivia (project
 nn9526k) CPU nodes; `submit_gpu.sh` targets its GH200 nodes, whose retained
 layout is the explicit command in `docs/OLIVIA_GPU.md`.
 
@@ -96,7 +96,7 @@ rrea_parma_upstream/   vendored PARMA cosmic-ray model code and data (JAEA)
 upstream/             exact WarpX/AMReX/Geant4 gitlinks to the davsar89 forks
 cases/rrea/            canonical production input
 EFIELD_profile/        altitude-dependent field and density profiles
-cluster/olivia/        Olivia Slurm launchers and C&D campaign planner
+cluster/olivia/        Olivia Slurm launchers
 scripts/               production runner, analysis, validation, and rendering
 tools/                 optional offline Geant4 charged-reference extractor
 docs/                  live architecture, rerun, and HPC guides

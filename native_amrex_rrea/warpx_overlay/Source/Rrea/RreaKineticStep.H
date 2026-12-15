@@ -17,12 +17,14 @@
 
 namespace rrea::warpx {
 
-// Substeps needed to keep `amount` at or below `per_substep` in each one, never
-// fewer than one.
-inline std::uint64_t substep_driver_count(amrex::Real amount, amrex::Real per_substep)
+// Substeps keeping `amount` at or below `per_substep` in each one: at least one,
+// at most `cap`, compared before the cast so a huge request cannot overflow.
+inline std::uint64_t capped_substeps(amrex::Real amount, amrex::Real per_substep,
+                                     std::uint64_t cap, bool* exceeded = nullptr)
 {
-    return static_cast<std::uint64_t>(
-        std::max(amrex::Real(1.0), std::ceil(amount / per_substep)));
+    amrex::Real const want = std::max(amrex::Real(1.0), std::ceil(amount / per_substep));
+    if (exceeded != nullptr) { *exceeded = want > static_cast<amrex::Real>(cap); }
+    return want > static_cast<amrex::Real>(cap) ? cap : static_cast<std::uint64_t>(want);
 }
 
 // Cartesian point plus cylindrical radius at a full-path fraction of one chord.
@@ -36,62 +38,6 @@ inline void point_and_radius_at_fraction(
 {
     path.PointAtFullPathFraction(path_fraction, event_x, event_y, event_z);
     event_r = std::hypot(event_x, event_y);
-}
-
-inline std::uint64_t selected_subcycles(
-    amrex::Real max_tau,
-    RreaParticleInteractionConfig const& config,
-    bool& cap_violation)
-{
-    amrex::Real const target = config.max_optical_depth_per_substep;
-    std::uint64_t const requested = static_cast<std::uint64_t>(
-        std::max(amrex::Real(1.0), std::ceil(max_tau / target)));
-    std::uint64_t const cap = config.max_subcycles;
-    cap_violation = requested > cap;
-    return std::min(requested, cap);
-}
-
-// Substeps small enough that no uniform slice of the chord carries more than
-// the configured competing optical depth.  total_stp_per_m is the summed
-// frozen inverse length of every channel in the competition, so the worst
-// slice is that times the slice's density path -- one geometric measurement
-// per candidate count, independent of how many channels compete.
-inline std::uint64_t selected_material_subcycles(
-    amrex::Real max_total_tau,
-    MaterialPathInterval const& material,
-    RreaTransportPathSegment const& path,
-    RreaParticleInteractionConfig const& config,
-    bool& cap_violation,
-    amrex::Real total_stp_per_m)
-{
-    std::uint64_t subcycles = selected_subcycles(
-        max_total_tau, config, cap_violation);
-    amrex::Real const target = config.max_optical_depth_per_substep;
-    std::uint64_t const cap = config.max_subcycles;
-    for (;;) {
-        amrex::Real const maximum = total_stp_per_m
-            * max_uniform_subcycle_density_path_m(material, path, subcycles);
-        amrex::Real const tolerance = amrex::Real(64.0)
-            * std::numeric_limits<amrex::Real>::epsilon()
-            * std::max(amrex::Real(1.0), target);
-        if (maximum <= target + tolerance) {
-            return subcycles;
-        }
-        if (subcycles >= cap) {
-            cap_violation = true;
-            return subcycles;
-        }
-        rrea::RreaKineticWide const estimate = std::ceil(
-            static_cast<rrea::RreaKineticWide>(subcycles)
-            * static_cast<rrea::RreaKineticWide>(maximum / target));
-        std::uint64_t next = subcycles + 1U;
-        if (estimate >= static_cast<rrea::RreaKineticWide>(cap)) {
-            next = cap;
-        } else if (estimate > static_cast<rrea::RreaKineticWide>(next)) {
-            next = static_cast<std::uint64_t>(estimate);
-        }
-        subcycles = std::min(next, cap);
-    }
 }
 
 // Elastic COLLISION rate at STP, 1/lambda_el(E), in inverse metres.  The
@@ -109,9 +55,7 @@ inline amrex::Real elastic_inverse_length_stp(
 }
 
 // Coleman & Dwyer plane-crossing observable of one electron drag segment:
-// every nonperiodic crossing of a C&D plane is deferred with the physical
-// energy at the crossing (the segment's frozen realised drag integrated to it,
-// capped at the segment's actual loss, on rrea::PhysicalEnergyOnKickedChord)
+// interpolate the leg's physical endpoints (linear work and frozen drag)
 // and whether |E| there exceeds the local ensemble drag
 // (RreaLocalRunawayFieldMagnitudeGate).
 template<class Effects>
@@ -120,14 +64,11 @@ inline void defer_cd_electron_plane_crossings(
     KineticEnvironment const& coupling,
     rrea::RreaInteractionTablesView const& tables,
     RreaTransportPathSegment const& path,
-    MaterialPathInterval const& material,
     amrex::Real begin_fraction,
     amrex::Real end_fraction,
     amrex::Real particle_weight,
-    amrex::Real kinetic_energy_before_segment_eV,
-    amrex::Real stopping_energy_eV,
-    amrex::Real segment_drag_loss_eV,
-    amrex::Real chord_work_eV)
+    amrex::Real begin_energy_eV,
+    amrex::Real end_energy_eV)
 {
     if (!coupling.CdPlaneDiagnosticsEnabled() || !(end_fraction > begin_fraction)) {
         return;
@@ -138,9 +79,6 @@ inline void defer_cd_electron_plane_crossings(
     amrex::Real end_z = amrex::Real(0.0);
     path.PointAtFullPathFraction(begin_fraction, x_m, y_m, begin_z);
     path.PointAtFullPathFraction(end_fraction, x_m, y_m, end_z);
-    amrex::Real const fixed_energy_stp_eV_per_m =
-        tables.ChargedRealizedDrag(false, stopping_energy_eV, amrex::Real(1.0));
-
     bool const valid = RreaForEachNonperiodicPlaneCrossing(
         begin_z,
         end_z,
@@ -154,17 +92,8 @@ inline void defer_cd_electron_plane_crossings(
             amrex::Real z_m = amrex::Real(0.0);
             path.PointAtFullPathFraction(crossing_fraction, x_m, y_m, z_m);
             amrex::Real const radial_position_m = std::hypot(x_m, y_m);
-            amrex::Real const raw_loss_to_crossing_eV =
-                fixed_energy_stp_eV_per_m
-                * density_path_m(
-                    material, path, begin_fraction, crossing_fraction);
-            amrex::Real const kinetic_energy_at_crossing_eV = std::max(
-                amrex::Real(0.0),
-                static_cast<amrex::Real>(rrea::PhysicalEnergyOnKickedChord(
-                    kinetic_energy_before_segment_eV
-                        - std::min(segment_drag_loss_eV, raw_loss_to_crossing_eV),
-                    chord_work_eV, crossing_fraction,
-                    path.in_domain_begin_fraction, path.in_domain_end_fraction)));
+            amrex::Real const kinetic_energy_at_crossing_eV =
+                std::lerp(begin_energy_eV, end_energy_eV, segment_fraction);
 
             bool local_runaway = false;
             if (kinetic_energy_at_crossing_eV >= coupling.LowEnergyCutoffEv()) {
@@ -284,8 +213,8 @@ void apply_gs_elastic_scatter(
 // apply_gs_elastic_scatter, RreaApplyChargedFieldHalfKick, the final-state
 // headers, spawn_positron_annihilation, deposit_local_energy_as_ion_pairs.
 
-// One tile's SoA pointers for the live adapters (photons leave the
-// previous-momentum pointers null).
+// One tile's SoA pointers for the live adapters (WarpX runs with do_not_push=1
+// so r/z/theta/u hold the exact start-of-step state directly).
 struct ChargedSoAView {
     amrex::ParticleReal* r;
     amrex::ParticleReal* z;
@@ -294,12 +223,6 @@ struct ChargedSoAView {
     amrex::ParticleReal* uy;
     amrex::ParticleReal* uz;
     amrex::ParticleReal* theta;
-    amrex::ParticleReal* previous_r;
-    amrex::ParticleReal* previous_z;
-    amrex::ParticleReal* previous_theta;
-    amrex::ParticleReal* previous_ux;
-    amrex::ParticleReal* previous_uy;
-    amrex::ParticleReal* previous_uz;
     amrex::ParticleReal* electron_counted = nullptr;
 };
 
@@ -576,6 +499,9 @@ struct KineticStep {
             if (pos) {
                 return RreaElectronStatePolicyDecision{K < cutoff_eV, false};
             }
+            if (K > hard_threshold_eV) {
+                return RreaElectronStatePolicyDecision{false, false};
+            }
             RreaFieldSample const field = coupling.GatherFieldRZ(std::hypot(x, y), z);
             return RreaEvaluateElectronStatePolicy(
                 K, cutoff_eV, hard_threshold_eV,
@@ -636,9 +562,8 @@ struct KineticStep {
             ? state_policy_at(h.x_m, h.y_m, h.z_m).Demote()
             : K < cutoff_eV;
         if (stop_at_entry) {
-            amrex::Real const theta = std::atan2(h.y_m, h.x_m);
-            path = ClipRzTransportPath(
-                start_r, theta, start_z, start_r, theta, start_z,
+            path = ClipRzTransportPathCartesian(
+                h.x_m, h.y_m, start_z, h.x_m, h.y_m, start_z,
                 geom.ProbLo(0), geom.ProbHi(0), geom.ProbLo(1), geom.ProbHi(1));
             mark_stopped_at(amrex::Real(0.0));
         } else {
@@ -664,31 +589,30 @@ struct KineticStep {
                     tables, pos, hard_threshold_eV, photon_cutoff_eV, K);
                 amrex::Real const total_stp = stp[0] + stp[1] + stp[2];
                 bool violation = false;
-                substeps = selected_material_subcycles(
-                    total_stp * density_path, di, dp, m_config, violation, total_stp);
+                std::uint64_t const cap = m_config.max_subcycles;
                 // GS and impulse drivers clamp silently at the cap: benign
                 // refinement, not an optical-depth violation.
-                substeps = std::min(
-                    std::max({substeps,
-                        substep_driver_count(
-                            std::min(
-                                elastic_inverse_length_stp(tables, pos, K) * density_path,
-                                m_config.transport_gs_total_collision_cap),
+                substeps = std::max({
+                    capped_substeps(total_stp * density_path,
+                        m_config.max_optical_depth_per_substep, cap, &violation),
+                    capped_substeps(
+                        std::min(
+                            elastic_inverse_length_stp(tables, pos, K) * density_path,
+                            m_config.transport_gs_total_collision_cap),
+                        std::max(
+                            m_config.transport_max_gs_collisions_per_substep,
+                            amrex::Real(1.0)), cap),
+                    capped_substeps(
+                        std::abs(path_field_work_and_average(
+                            coupling, dp, charge_sign,
+                            amrex::Real(0.0), amrex::Real(1.0)).work_eV) / span
+                            + tables.ChargedRealizedDrag(pos, K, amrex::Real(1.0))
+                                * density_path,
+                        std::max(
+                            m_config.transport_max_field_impulse_fraction * K,
                             std::max(
-                                m_config.transport_max_gs_collisions_per_substep,
-                                amrex::Real(1.0))),
-                        substep_driver_count(
-                            std::abs(path_field_work_and_average(
-                                coupling, dp, charge_sign,
-                                amrex::Real(0.0), amrex::Real(1.0)).work_eV) / span
-                                + tables.ChargedRealizedDrag(pos, K, amrex::Real(1.0))
-                                    * density_path,
-                            std::max(
-                                m_config.transport_max_field_impulse_fraction * K,
-                                std::max(
-                                    m_config.transport_field_impulse_floor_eV,
-                                    amrex::Real(1.0))))}),
-                    m_config.max_subcycles);
+                                m_config.transport_field_impulse_floor_eV,
+                                amrex::Real(1.0))), cap)});
                 fx.tally.RecordTransportSubcycles(substeps);
                 if (violation) {
                     rrea::KineticFail("RREA strict transport guard: optical-depth "
@@ -730,44 +654,22 @@ struct KineticStep {
                 return rng_key(packed.value, channel);
             };
 
-            // One event-free continuous leg: the realised drag at the frozen
-            // energy, its collision share as W_air ion pairs, the hard-Moller
-            // mean rate for the ledger partition (electrons; Bhabha stays
-            // per-event), the C&D plane crossings, and the leg's elastic
-            // scattering at the SAME frozen energy -- the leg's midpoint
-            // estimate.  Scattering at the post-drag energy instead raised
-            // the scattering power by the half-leg drag (about +4% at
-            // 100 keV with 32 collisions per substep), a bias set by the GS
-            // collision cap and blind to a dt scan.
-            amrex::Real positron_loss_eV = amrex::Real(0.0);
+            // Drag and GS use the same frozen energy. Each leg gets its own
+            // share of the clipped chord's work, even after a discrete event.
+            amrex::Real positron_loss_eV = 0;
             PathFieldSubRange field{};
-            auto apply_drag = [&](amrex::Real b, amrex::Real e, amrex::Real frozen_eV)
-                -> RreaContinuousSegmentLimit {
+            auto advance_leg = [&](amrex::Real b, amrex::Real e, amrex::Real frozen_eV) {
                 amrex::Real const K_before = K;
+                amrex::Real const length = density_path_m(material, path, b, e);
+                auto const drag = tables.ChargedDragComponents(pos, frozen_eV, 1);
                 auto const plan = RreaPlanContinuousDragSegment(
-                    b, e, K, frozen_eV, cutoff_eV,
-                    [&](amrex::Real pb, amrex::Real pe) {
-                        return density_path_m(material, path, pb, pe);
-                    },
-                    [&] {
-                        amrex::Real const stp_density = amrex::Real(1.0);
-                        return RreaFrozenStoppingPowers{
-                            RreaFrozenStpRate(pos
-                                ? tables.PositronCollisionLoss(frozen_eV, stp_density)
-                                : tables.ElectronCollisionLoss(frozen_eV, stp_density)),
-                            RreaFrozenStpRate(
-                                tables.ChargedRealizedDrag(pos, frozen_eV, stp_density))};
-                    });
-                if (!plan.limit_valid) {
-                    rrea::KineticFail("RREA charged continuous stopping could not "
-                                      "locate a finite monotone cutoff point");
-                }
-                if (!plan.applied) {
-                    return RreaContinuousSegmentLimit{b, false, true};
-                }
+                    b, e, K, cutoff_eV,
+                    field.work_eV * ((e - b) / (material.end_fraction - material.begin_fraction)),
+                    length * drag.collision, length * drag.soft);
+                K = plan.end_energy_eV;
                 fx.tally.RecordContinuousSoftBrems(w, plan.soft_radiative_loss_eV);
                 if (pos) {
-                    positron_loss_eV += plan.drag_loss_eV;
+                    positron_loss_eV += plan.collision_loss_eV + plan.soft_radiative_loss_eV;
                 }
                 amrex::Real const w_air_eV = tables.WAirEvPerIonPair();
                 RreaPartitionContinuousIonPairs(
@@ -785,10 +687,7 @@ struct KineticStep {
                     });
                 if (!pos) {
                     if (coupling.electron_creation_enabled && !h.electron_counted) {
-                        double const f = rrea::ElectronFirstPassageInDragSegment(
-                            h.electron_counted, K_before, plan.drag_loss_eV, field.work_eV,
-                            b, plan.effective_end_fraction,
-                            path.in_domain_begin_fraction, path.in_domain_end_fraction);
+                        double const f = rrea::ElectronFirstPassage(h.electron_counted, K_before, K);
                         if (f >= 0) {
                             amrex::Real x, y, z;
                             path.PointAtFullPathFraction(
@@ -799,21 +698,15 @@ struct KineticStep {
                         }
                     }
                     defer_cd_electron_plane_crossings(
-                        fx, coupling, tables, path, material,
-                        b, plan.effective_end_fraction, w, K_before, frozen_eV,
-                        plan.drag_loss_eV, field.work_eV);
+                        fx, coupling, tables, path, b, plan.effective_end_fraction, w, K_before, K);
                 }
-                K = plan.reaches_cutoff
-                    ? cutoff_eV
-                    : std::max(amrex::Real(0.0), K - plan.drag_loss_eV);
                 if (!plan.reaches_cutoff) {
                     apply_gs_elastic_scatter(
                         material, path, b, plan.effective_end_fraction, tables, pos,
                         gs_channels, gs_key, frozen_eV, h.dir_x, h.dir_y, h.dir_z);
                     ++gs_leg;
                 }
-                return RreaContinuousSegmentLimit{
-                    plan.effective_end_fraction, plan.reaches_cutoff, true};
+                return plan;
             };
             // Discrete hazards of one substep: the SAME gated rate bundle and
             // final states for a live parent and a newborn.  The depth and
@@ -875,8 +768,7 @@ struct KineticStep {
                         return fraction_at_density_path_m(
                             material, path, ib, ie, depth / total_stp);
                     },
-                    apply_drag,
-                    mark_stopped_at,
+                    advance_leg, mark_stopped_at,
                     [&](amrex::Real f) {
                         point_and_radius_at_fraction(path, f, ex, ey, ez, er);
                         event_elapsed = elapsed_at(f);
@@ -907,7 +799,7 @@ struct KineticStep {
                                 K, h.dir_x, h.dir_y, h.dir_z);
                         } else {
                             // In-flight annihilation consumes the positron at
-                            // the sampled point.
+                            // the sampled point, with its physical energy there.
                             fx.BeginGroup(RreaSecondaryProcess::PositronAnnihilation, true);
                             spawn_positron_annihilation(
                                 fx, ex, ey, ez, er, ez, h.dir_x, h.dir_y, h.dir_z,
@@ -926,9 +818,9 @@ struct KineticStep {
             amrex::Real const sub_dt_s = budget_s / static_cast<amrex::Real>(substeps);
             amrex::Real chord_dt_s = amrex::Real(0.0);
             auto half_kick = [&] {
-                static_cast<void>(RreaApplyChargedFieldHalfKick(
+                RreaApplyChargedFieldHalfKick(
                     field, amrex::Real(0.5) * chord_dt_s, charge_sign,
-                    K, h.dir_x, h.dir_y, h.dir_z));
+                    K, h.dir_x, h.dir_y, h.dir_z);
             };
             RreaRunChargedSubstepInterleave(
                 substeps, K, cutoff_eV, completed, exited,
@@ -964,27 +856,12 @@ struct KineticStep {
                         tables.ChargedRealizedDrag(pos, K, amrex::Real(1.0))
                             * density_path_m(material, path, begin, end),
                         cutoff_eV);
-                    amrex::Real const K_begin = K;
                     half_kick();
-                    if (K < cutoff_eV) {
-                        // Stopped before the chord is flown: the field did no
-                        // work, so the whole pre-kick energy thermalizes.
-                        K = K_begin;
-                        mark_stopped_at(begin);
-                        return false;
-                    }
                     return true;
                 },
                 run_events,
                 [&] { return stopped || consumed; },
-                [&](std::uint64_t, amrex::Real, amrex::Real end) {
-                    half_kick();
-                    if (K < cutoff_eV) {
-                        mark_stopped_at(end);
-                        return true;
-                    }
-                    return false;
-                },
+                half_kick,
                 // Commit: the next chord starts from here.  A refused endpoint
                 // lies outside the half-open domain and becomes an escape.
                 [&](amrex::Real end) {
@@ -1092,6 +969,7 @@ struct KineticStep {
                 fx, std::hypot(h.x_m, h.y_m), h.z_m,
                 std::max(w, amrex::Real(0.0)), E);
             if (w > amrex::Real(0.0)) {
+                fx.tally.photon_local_deposit_energy_eV += w * E;
                 fx.SetInteractionConservationClosure(w, E, amrex::Real(0.0));
             } else {
                 fx.SetExplicitZeroConservationClosure();
@@ -1104,9 +982,8 @@ struct KineticStep {
             amrex::Real const end_x = x + length_m * h.dir_x;
             amrex::Real const end_y = y + length_m * h.dir_y;
             amrex::Real const end_z = z + length_m * h.dir_z;
-            return ClipRzTransportPath(
-                std::hypot(x, y), std::atan2(y, x), z,
-                std::hypot(end_x, end_y), std::atan2(end_y, end_x), end_z,
+            return ClipRzTransportPathCartesian(
+                x, y, z, end_x, end_y, end_z,
                 geom.ProbLo(0), geom.ProbHi(0), geom.ProbLo(1), geom.ProbHi(1));
         };
         RreaTransportPathSegment path = chord_from(
@@ -1213,13 +1090,10 @@ struct KineticStep {
         }
     }
 
-    // Live e-/e+ adapter.  RREA owns the whole trajectory, so WarpX's kick
-    // and push are discarded: the history restarts from the captured
-    // pre-push point and momentum.  A survivor hands WarpX the point it
-    // actually reached -- z exactly as the plane-crossing scan ended, since
-    // step n+1 re-captures prev_z from it and the signed-flux rule only
-    // composes for segments chained end to end; theta with r, or the
-    // Cartesian identity rotates against the direction.
+    // Live e-/e+ adapter.  WarpX runs with do_not_push=1 so the container holds
+    // the start-of-step state directly; RREA advances the full trajectory and
+    // writes a survivor's endpoint back (z matches the plane-crossing scan end,
+    // and theta updates with r so the Cartesian identity stays consistent).
     template<class Effects, class Id>
     void Charged(
         Effects& fx, ChargedSoAView const& soa, long ip, Id particle_id,
@@ -1241,20 +1115,19 @@ struct KineticStep {
             fx.SetExplicitZeroConservationClosure();
             fx.EndGroup();
             particle_id.make_invalid();
-            fx.invalidated = true;
             return;
         }
-        if (soa.previous_r[ip] > geom.ProbHi(0) + amrex::Real(1.0e-9) * geom.ProbHi(0)) {
+        if (soa.r[ip] > geom.ProbHi(0) + amrex::Real(1.0e-9) * geom.ProbHi(0)) {
             rrea::KineticFail("RREA charged particle survived outside the domain");
         }
-        amrex::Real const r = soa.previous_r[ip];
-        amrex::Real const theta = soa.previous_theta[ip];
+        amrex::Real const r = soa.r[ip];
+        amrex::Real const theta = soa.theta[ip];
         h.x_m = r * std::cos(theta);
         h.y_m = r * std::sin(theta);
-        h.z_m = soa.previous_z[ip];
-        h.dir_x = soa.previous_ux[ip];
-        h.dir_y = soa.previous_uy[ip];
-        h.dir_z = soa.previous_uz[ip];
+        h.z_m = soa.z[ip];
+        h.dir_x = soa.ux[ip];
+        h.dir_y = soa.uy[ip];
+        h.dir_z = soa.uz[ip];
         h.energy_eV = RreaKineticEnergyEvFromProperVelocity(h.dir_x, h.dir_y, h.dir_z);
         h.electron_counted = soa.electron_counted && soa.electron_counted[ip] != 0;
         HistoryEnd const end = AdvanceChargedHistory(fx, h);
@@ -1269,18 +1142,14 @@ struct KineticStep {
             soa.r[ip] = static_cast<amrex::ParticleReal>(std::hypot(h.x_m, h.y_m));
             soa.theta[ip] = static_cast<amrex::ParticleReal>(std::atan2(h.y_m, h.x_m));
             soa.z[ip] = static_cast<amrex::ParticleReal>(h.z_m);
-            fx.repositioned = true;
         } else {
             particle_id.make_invalid();
-            fx.invalidated = true;
         }
     }
 
-    // Live photon adapter.  The history's chord starts at the captured
-    // pre-push point along the photon's (push-invariant) direction, the same
-    // straight line WarpX pushed at c.  A survivor is handed back the end the
-    // history's escape policy judged; only a Compton scatter moves it off
-    // WarpX's line, possibly across a tile, hence the Redistribute flag.
+    // Live photon adapter.  WarpX runs with do_not_push=1 so the container
+    // holds the start-of-step state directly; RREA advances the photon chord
+    // and writes the surviving endpoint back.
     template<class Effects, class Id>
     void Photon(
         Effects& fx, ChargedSoAView const& soa, long ip, Id particle_id,
@@ -1294,9 +1163,9 @@ struct KineticStep {
         h.rng_particle_id = rrea::kinetic::stable_particle_key(
             static_cast<amrex::Long>(particle_id), particle_cpu);
         fx.SetParentContext(h.rng_particle_id, h.species);
-        amrex::Real const r = soa.previous_r[ip];
-        amrex::Real const theta = soa.previous_theta[ip];
-        h.z_m = soa.previous_z[ip];
+        amrex::Real const r = soa.r[ip];
+        amrex::Real const theta = soa.theta[ip];
+        h.z_m = soa.z[ip];
         if (r > geom.ProbHi(0) + amrex::Real(1.0e-9) * geom.ProbHi(0)
             || h.z_m < geom.ProbLo(1) - amrex::Real(1.0e-9)
             || h.z_m > geom.ProbHi(1) + amrex::Real(1.0e-9) * geom.ProbHi(1)) {
@@ -1318,11 +1187,9 @@ struct KineticStep {
                 soa.ux[ip] = static_cast<amrex::ParticleReal>(h.energy_eV * h.dir_x);
                 soa.uy[ip] = static_cast<amrex::ParticleReal>(h.energy_eV * h.dir_y);
                 soa.uz[ip] = static_cast<amrex::ParticleReal>(h.energy_eV * h.dir_z);
-                fx.repositioned = true;
             }
         } else {
             particle_id.make_invalid();
-            fx.invalidated = true;
         }
     }
 

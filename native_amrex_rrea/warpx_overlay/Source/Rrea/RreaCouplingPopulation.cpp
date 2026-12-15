@@ -32,7 +32,7 @@
 
 namespace rrea::warpx {
 
-using detail::append_rrea_previous_position_attributes;
+using detail::pad_runtime_real_attributes;
 
 namespace {
 
@@ -294,12 +294,7 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
         std::sort(owned.begin(), owned.end(), [](auto const& lhs, auto const& rhs) {
             if (lhs.support_r != rhs.support_r) return lhs.support_r < rhs.support_r;
             if (lhs.support_z != rhs.support_z) return lhs.support_z < rhs.support_z;
-            if (lhs.phase != rhs.phase) return lhs.phase < rhs.phase;
-            if (lhs.candidate != rhs.candidate) return lhs.candidate < rhs.candidate;
-            if (lhs.stable_id_high != rhs.stable_id_high) {
-                return lhs.stable_id_high < rhs.stable_id_high;
-            }
-            return lhs.stable_id < rhs.stable_id;
+            return RreaWithinSupportLess(lhs, rhs);
         });
         struct OwnerGroup {
             std::size_t begin = 0;
@@ -409,14 +404,15 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
             std::vector<rrea::RreaGlobalCicParticle> input(
                 owned.begin()+static_cast<std::ptrdiff_t>(group.begin),
                 owned.begin()+static_cast<std::ptrdiff_t>(group.end));
+            std::size_t const group_size = input.size();
             auto const plan=rrea::RreaPlanGlobalCicThinning<amrex::ParticleReal>(
-                input,input.size()-request,stream_key,population_rng);
+                std::move(input),group_size-request,stream_key,population_rng);
             // A tie zeroes two weights in one move, so a conservative plan may
             // remove more than the request and than the rank-based capacity.
             if (plan.status!=rrea::RreaGlobalCicPlanStatus::Ready
                 || plan.capacity!=group.summary.capacity
                 || plan.removed<request
-                || plan.updates.size()!=input.size()) {
+                || plan.updates.size()!=group_size) {
                 amrex::Abort("adaptive_resample_v1 owner rejected a support plan");
             }
             owner_removed+=static_cast<amrex::Long>(plan.removed);
@@ -618,8 +614,8 @@ void RreaWarpXCoupling::AdaptiveResampleOneSpecies(
             }
             amrex::Vector<amrex::Vector<amrex::ParticleReal>> attr_real;
             attr_real.push_back(cw);
-            int const nattr_real = append_rrea_previous_position_attributes(
-                species, cx, cy, cz, cpx, cpy, cpz, attr_real);
+            int const nattr_real = pad_runtime_real_attributes(
+                species, static_cast<amrex::Long>(cx.size()), attr_real);
             if (species.HasRealComp(rrea::electron_creation_attribute))
                 attr_real[1 + species.GetRealCompIndex(rrea::electron_creation_attribute) - PIdx::nattribs]
                     = std::move(counted);

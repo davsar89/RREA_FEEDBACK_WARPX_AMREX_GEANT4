@@ -241,30 +241,18 @@ def display_extent_and_xlabel(
     return [-extent[1], extent[1], extent[2], extent[3]], "mirrored horizontal coordinate (m)"
 
 
-def frame_array_indices(capture_meta: dict[str, Any], frames: np.ndarray) -> dict[str, int | None]:
-    arrays = require_video_metadata(capture_meta)
-    if frames.ndim != 4 or frames.shape[1] != len(arrays):
-        raise SystemExit(
-            "frame tensor does not match the five-array contract: "
-            f"shape={frames.shape}"
-        )
-    names = {str(name): index for index, name in enumerate(arrays)}
-    electron_index = names.get("n_energetic_e_ge_threshold_m3", 0)
-    field_index = names.get("abs_E_kVpm", frames.shape[1] - 1)
+def frame_array_indices(capture_meta: dict[str, Any], frames: np.ndarray) -> dict[str, int]:
+    """Index of each physical grid, by name: a position never stands in for a name.
 
-    def optional(name: str) -> int | None:
-        index = names.get(name)
-        return None if index is None else int(index)
-
-    # Photon and positron grids use the same energy threshold as electrons;
-    # they are not total-population grids.
-    return {
-        "electron": int(electron_index),
-        "positive_ion": optional("n_positive_ion_m3"),
-        "photon": optional("n_photon_ge_threshold_m3"),
-        "positron": optional("n_positron_ge_threshold_m3"),
-        "field": int(field_index),
-    }
+    Photon and positron grids use the electrons' energy threshold; they are
+    not total-population grids."""
+    arrays = list(require_video_metadata(capture_meta))
+    wanted = {"electron": "n_energetic_e_ge_threshold_m3", "positive_ion": "n_positive_ion_m3",
+              "photon": "n_photon_ge_threshold_m3", "positron": "n_positron_ge_threshold_m3",
+              "field": "abs_E_kVpm"}
+    if frames.ndim != 4 or frames.shape[1] != len(arrays) or sorted(arrays) != sorted(wanted.values()):
+        raise SystemExit(f"frames {frames.shape} with arrays {arrays} break the five-array contract")
+    return {key: arrays.index(name) for key, name in wanted.items()}
 
 
 class DensityPanel(NamedTuple):
@@ -314,11 +302,7 @@ def iter_cropped_arrays(
 ) -> Iterable[tuple[np.ndarray, dict[str, np.ndarray], np.ndarray]]:
     electron_index = int(indices["electron"])
     field_index = int(indices["field"])
-    density_indices = {
-        kind: int(indices[panel.source])
-        for kind, panel in DENSITY_PANELS.items()
-        if indices.get(panel.source) is not None
-    }
+    density_indices = {kind: indices[panel.source] for kind, panel in DENSITY_PANELS.items()}
     for frame_index in range(frames.shape[0]):
         electron = np.asarray(frames[frame_index, electron_index, :, r_slice], dtype=float)
         field = np.asarray(frames[frame_index, field_index, :, r_slice], dtype=float)
@@ -896,7 +880,6 @@ def render_plan_to_mp4(
     kinds = [kind for row in panels_grid for kind in row]
     electron_index = int(indices["electron"])
     field_index = int(indices["field"])
-    # render() has already refused a requested density map the capture lacks.
     density_indices = {
         kind: int(indices[panel.source])
         for kind, panel in DENSITY_PANELS.items() if kind in kinds
@@ -1291,12 +1274,6 @@ def render(
         symmetric_radius_display=symmetric_radius_display,
     )
     indices = frame_array_indices(capture_meta, frames)
-    # A requested density map the capture lacks is an error, not a blank panel.
-    for kind in density_panels:
-        if indices.get(DENSITY_PANELS[kind].source) is None:
-            raise SystemExit(
-                f"--density-panels asked for {kind} but this capture has no "
-                f"{DENSITY_PANELS[kind].source} array")
     (
         electron_limits,
         density_limits,

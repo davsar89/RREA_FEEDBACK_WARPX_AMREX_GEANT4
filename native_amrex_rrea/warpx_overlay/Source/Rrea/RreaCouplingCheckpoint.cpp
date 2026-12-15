@@ -22,6 +22,7 @@
 #include <AMReX_VisMF.H>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <fstream>
 #include <iomanip>
@@ -49,7 +50,7 @@ int constexpr checkpoint_em_pic_integrator_version = 3;
 int constexpr checkpoint_rank_state_version = 11;
 
 char constexpr checkpoint_field_handoff_version[] =
-    "synchronized_order1_event_deposition_v2";
+    "rrea_owned_push_order1_event_deposition_v3";
 
 int json_int_value(std::string const& text, std::string const& key)
 {
@@ -65,6 +66,7 @@ void write_binary_file(std::string const& path, std::string const& contents)
     }
     output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
     output.flush();
+    output.close();
     if (!output) {
         amrex::Abort("RREA checkpoint failed writing required file: " + path);
     }
@@ -229,7 +231,7 @@ void RreaWarpXCoupling::RestoreRankState(
         }
         return integers[i++];
     };
-    m_next_seed_event = static_cast<std::size_t>(next_i());
+    m_next_seed_event = next_i();
     m_injected_macro_count = next_i();
     m_native_seed_particle_count = next_i();
     m_kinetic_secondary_electron_count = next_i();
@@ -243,7 +245,12 @@ void RreaWarpXCoupling::RestoreRankState(
 #undef RREA_RESTORE_LEDGER_COUNT
     m_ledger.max_transport_subcycles = next_i();
     m_video_frame_write_count = next_i();
-    m_next_video_frame = static_cast<std::size_t>(next_i());
+    std::uint64_t const next_video = next_i();
+    if (m_video_diag_enable
+        && next_video > static_cast<std::uint64_t>(m_video_frames.size())) {
+        amrex::Abort("RREA checkpoint video-frame cursor exceeds loaded schedule");
+    }
+    m_next_video_frame = static_cast<std::size_t>(next_video);
     m_resample_killed_count = next_i();
     m_resample_split_count = next_i();
     m_resample_thin_rounds = next_i();
@@ -289,6 +296,11 @@ void RreaWarpXCoupling::RestoreRankState(
         return reals[r++];
     };
     m_injected_physical_weight = next_r();
+    if (m_next_seed_event != m_injected_macro_count
+        || !m_seed_schedule.MatchesInjection(m_next_seed_event, m_injected_physical_weight,
+                                             WarpX::GetInstance().gett_new(0))) {
+        amrex::Abort("RREA checkpoint injection history disagrees with the seed schedule");
+    }
     m_kinetic_secondary_weight = next_r();
     m_photon_created_weight = next_r();
     m_positron_created_weight = next_r();
@@ -395,6 +407,8 @@ void RreaWarpXCoupling::WriteRankState(std::string const& dir) const
         output.write(
             reinterpret_cast<char const*>(all_r.data()),
             static_cast<std::streamsize>(layout.real_bytes));
+        output.flush();
+        output.close();
         if (!output) {
             amrex::Abort("failed writing RREA rank_state.bin");
         }
@@ -506,38 +520,29 @@ void RreaWarpXCoupling::ReadRankState(std::string const& dir)
     amrex::ParallelDescriptor::Bcast(
         all_r.data(), static_cast<int>(layout.real_count), root);
     std::size_t const rank = static_cast<std::size_t>(amrex::ParallelDescriptor::MyProc());
-    std::vector<std::uint64_t> local_i;
-    std::vector<amrex::Real> local_r;
-    if (saved_nprocs == static_cast<std::uint64_t>(nprocs)) {
-        local_i.assign(
-            all_i.begin() + static_cast<std::ptrdiff_t>(rank * ni),
-            all_i.begin() + static_cast<std::ptrdiff_t>((rank + 1) * ni));
-        local_r.assign(
-            all_r.begin() + static_cast<std::ptrdiff_t>(rank * nr),
-            all_r.begin() + static_cast<std::ptrdiff_t>((rank + 1) * nr));
-    } else {
-        auto const int_rules = RankIntegerFoldRules();
-        auto const real_rules = RankRealFoldRules();
-        local_i.resize(static_cast<std::size_t>(ni));
-        local_r.resize(static_cast<std::size_t>(nr));
-        auto const int_status = RreaFoldRankStateRow(
-            all_i.data(), saved_nprocs, static_cast<std::uint64_t>(nprocs),
-            static_cast<std::uint64_t>(rank), static_cast<std::size_t>(ni),
-            int_rules.data(), int_rules.size(), local_i.data());
-        if (!int_status.ok) {
-            amrex::Abort(
-                std::string("RREA rank-state fold failed (integer index ")
-                + std::to_string(int_status.field) + "): " + int_status.error);
-        }
-        auto const real_status = RreaFoldRankStateRow(
-            all_r.data(), saved_nprocs, static_cast<std::uint64_t>(nprocs),
-            static_cast<std::uint64_t>(rank), static_cast<std::size_t>(nr),
-            real_rules.data(), real_rules.size(), local_r.data());
-        if (!real_status.ok) {
-            amrex::Abort(
-                std::string("RREA rank-state fold failed (real index ")
-                + std::to_string(real_status.field) + "): " + real_status.error);
-        }
+    auto const int_rules = RankIntegerFoldRules();
+    auto const real_rules = RankRealFoldRules();
+    std::vector<std::uint64_t> local_i(static_cast<std::size_t>(ni));
+    std::vector<amrex::Real> local_r(static_cast<std::size_t>(nr));
+    auto const int_status = RreaFoldRankStateRow(
+        all_i.data(), saved_nprocs, static_cast<std::uint64_t>(nprocs),
+        static_cast<std::uint64_t>(rank), static_cast<std::size_t>(ni),
+        int_rules.data(), int_rules.size(), local_i.data());
+    if (!int_status.ok) {
+        amrex::Abort(
+            std::string("RREA rank-state fold failed (integer index ")
+            + std::to_string(int_status.field) + "): " + int_status.error);
+    }
+    auto const real_status = RreaFoldRankStateRow(
+        all_r.data(), saved_nprocs, static_cast<std::uint64_t>(nprocs),
+        static_cast<std::uint64_t>(rank), static_cast<std::size_t>(nr),
+        real_rules.data(), real_rules.size(), local_r.data());
+    if (!real_status.ok) {
+        amrex::Abort(
+            std::string("RREA rank-state fold failed (real index ")
+            + std::to_string(real_status.field) + "): " + real_status.error);
+    }
+    if (saved_nprocs != static_cast<std::uint64_t>(nprocs)) {
         amrex::Print() << "RREA RESTART EPOCH: rank_state.bin folded from "
                        << saved_nprocs << " to " << nprocs << " ranks\n";
     }
@@ -668,6 +673,11 @@ void RreaWarpXCoupling::WriteMetadata(std::string const& dir) const
     }
     output << "\n";
     output << "}\n";
+    output.flush();
+    output.close();
+    if (!output) {
+        amrex::Abort("failed writing RREA metadata.json");
+    }
 }
 
 void RreaWarpXCoupling::ReadMetadata(std::string const& root)
@@ -699,9 +709,13 @@ void RreaWarpXCoupling::ReadMetadata(std::string const& root)
         amrex::Abort(
             "RREA checkpoint-v2 state/integrator/layout contract is incompatible");
     }
-    // Accumulated storm charge; checkpoints that predate charging read as 1.
-    m_advance->SetAmbientScale(rrea::json_text::number_or(
-        text, "ambient_charge_scale", 1.0, "RREA checkpoint metadata"));
+    double const ambient_scale = rrea::json_text::number_or(
+        text, "ambient_charge_scale",
+        std::numeric_limits<double>::quiet_NaN(), "RREA checkpoint metadata");
+    if (!std::isfinite(ambient_scale) || !(ambient_scale > 0.0)) {
+        amrex::Abort("RREA checkpoint-v2 metadata requires positive finite ambient_charge_scale");
+    }
+    m_advance->SetAmbientScale(ambient_scale);
 }
 
 void RreaWarpXCoupling::WriteCheckpoint(std::string const& dir)
@@ -761,7 +775,8 @@ void RreaWarpXCoupling::ReadCheckpoint(std::string const& dir)
     }
     m_pending_checkpoint_dir = dir;
     if (m_initialized) {
-        LoadPendingCheckpointIfAny();
+        amrex::Abort(
+            "RREA ReadCheckpoint called after initialization is unsupported");
     }
 }
 

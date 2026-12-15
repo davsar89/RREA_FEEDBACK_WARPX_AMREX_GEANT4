@@ -28,6 +28,9 @@ if(DEFINED SEED_SCHEDULE)
     list(APPEND command
         "rrea.seed_schedule_path=${SEED_SCHEDULE}")
 endif()
+if(DEFINED EXTRA_ARGS)
+    list(APPEND command ${EXTRA_ARGS})
+endif()
 
 execute_process(
     COMMAND ${command}

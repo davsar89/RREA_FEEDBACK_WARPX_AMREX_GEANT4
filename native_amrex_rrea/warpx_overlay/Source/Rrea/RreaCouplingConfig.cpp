@@ -158,8 +158,8 @@ void validate_managed_species_lifecycle(
         || particles.doContinuousInjection()
         || particles.do_splitting
         || query_bool(pp, "do_resampling", false)
-        || do_not_push
-        || (charged && (do_not_deposit || do_not_gather
+        || !do_not_push
+        || (charged && (do_not_deposit || !do_not_gather
                         || particles.do_not_deposit != 0))
         || native_process) {
         std::ostringstream message;
@@ -168,10 +168,10 @@ void validate_managed_species_lifecycle(
             << "' has an uncertified native WarpX lifecycle/process setting. "
                "Required: injection_style=none, "
                "do_continuous_injection=0, "
-               "do_splitting=0, do_resampling=0, do_not_push=0, no native "
+               "do_splitting=0, do_resampling=0, do_not_push=1, no native "
                "self-field/field-ionization/QED/radiation-reaction process";
         if (charged) {
-            message << ", and do_not_deposit=do_not_gather=0";
+            message << ", do_not_deposit=0, and do_not_gather=1";
         }
         amrex::Abort(message.str());
     }
@@ -597,11 +597,14 @@ void RreaWarpXCoupling::ReadParameters()
         }
     }
     pp.query("ion_drift_cfl", m_advance_config.fluid.ion_drift_cfl);
-    // OpenMP thread count for the transport particle loops only (0 = follow the
-    // global OpenMP setting); per-chunk replay fixes the side-effect order.
+    // Scoped host OpenMP thread count shared by CPU transport, fluid, and
+    // Maxwell loops while global OMP_NUM_THREADS stays at 1.
     pp.query("transport_omp_threads", m_transport_omp_threads);
     if (m_transport_omp_threads < 0) {
         amrex::Abort("rrea.transport_omp_threads must be >= 0");
+    }
+    if (m_transport_omp_threads > 0) {
+        rrea::SetHostOmpThreads(m_transport_omp_threads);
     }
     pp.query("initial_field_mode", m_initial_field_mode);
     m_initial_field_mode = lower_copy(m_initial_field_mode);
@@ -807,11 +810,10 @@ void RreaWarpXCoupling::InitFromWarpX(WarpX& warpx)
     m_initialized = true;
     bool const restoring = !m_pending_checkpoint_dir.empty();
     LoadPendingCheckpointIfAny();
-    m_restored_from_checkpoint = restoring;
     // Fresh runs commit ambient + zero scattered field; restarts commit
     // ambient + the scattered state LoadPendingCheckpointIfAny restored.
     m_advance->InitializeBackgroundState(m_advance_config.field_initializer);
-    EnsurePreviousPositionComponents(warpx);
+    EnsureRreaParticleAttributes(warpx);
     if (!restoring) {
         m_initial_photon_alive_energy_eV = photon_species_energy(m_photon_species_name);
     }

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import csv
+import json
 import math
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -28,9 +30,11 @@ from rrea_run_support import (
 from run_rrea_profiled_video_capture import (
     build_cd_plane_z_m,
     build_frame_schedule,
+    check_legacy_seed_history,
     plan_cd_plane_flux_trim,
     require_compatible_schedule,
     resolve_restart_checkpoint,
+    restart_metadata,
     resolve_max_step,
     write_capture_schedule,
 )
@@ -56,6 +60,44 @@ def test_restart_auto_resolves_newest_complete_checkpoint(tmp_path: Path) -> Non
     _checkpoint(tmp_path, 30, complete=False)
     assert resolve_restart_checkpoint(tmp_path, "auto") == newest
     assert resolve_restart_checkpoint(tmp_path, str(newest)) == newest
+
+
+def test_restart_ownership_and_cutoff_before_trim(tmp_path: Path) -> None:
+    a, b, foreign = (_checkpoint(tmp_path, step) for step in (10, 20, 30))
+    for chk in (a, b, foreign):
+        (chk / "rrea_checkpoint/metadata.json").write_text(json.dumps({
+            "case_id": "other" if chk == foreign else "ours", "low_energy_cutoff_eV": 40000,
+            "video_frame_write_count": 1, "cd_plane_write_count": 0}))
+    assert resolve_restart_checkpoint(tmp_path, "auto", "ours") == b
+    with pytest.raises(SystemExit, match="does not belong"):
+        resolve_restart_checkpoint(tmp_path, str(foreign), "ours")
+    args = SimpleNamespace(low_energy_cutoff_eV=None, restart_epoch_break=False)
+    restart_metadata(b, args)
+    assert args.low_energy_cutoff_eV == 40000
+    args.low_energy_cutoff_eV = 1000
+    with pytest.raises(SystemExit, match="epoch-break"):
+        restart_metadata(b, args)
+    args.restart_epoch_break = True
+    restart_metadata(b, args)
+    assert args.low_energy_cutoff_eV == 1000
+    rotate_checkpoints(tmp_path / "chk", 1, min_age_s=0, case_id="ours")
+    assert not a.exists() and b.exists() and foreign.exists()
+
+
+@pytest.mark.parametrize("layout", ["", "capture"])
+def test_legacy_same_case_different_injection(tmp_path, layout):
+    chk = _checkpoint(tmp_path / "source", 4)
+    schedule = tmp_path / "seeds.csv"
+    other = chk.parent / layout / schedule.name
+    other.parent.mkdir(exist_ok=True)
+    case_id = "profiled_video_E0_105kVpm_cd_r001"
+    prefix = f"case_id,time_s,weight_real_electrons\n{case_id},0,"
+    schedule.write_text(prefix + "100\n")
+    other.write_text(prefix + "80\n")
+    with pytest.raises(SystemExit, match="checkpoint seed schedule"):
+        check_legacy_seed_history(chk, schedule, schedule, case_id)
+    other.write_text(prefix + "100.000000000001\n")
+    check_legacy_seed_history(chk, schedule, schedule, case_id)
 
 
 def test_checkpoint_rotation_keeps_newest_complete_only(tmp_path: Path) -> None:
@@ -171,10 +213,15 @@ def test_restart_trim_keeps_the_checkpointed_blocks(tmp_path: Path) -> None:
                 writer.writerow(_plane_row(write, step, plane, altitude))
         writer.writerow(_plane_row(2, 30, 0, altitudes[0]))
     _, kept, dropped = plan_cd_plane_flux_trim(
-        path, checkpoint_write_count=2, plane_count=len(altitudes))
+        path, checkpoint_write_count=2, plane_count=len(altitudes),
+        plane_altitudes_m=altitudes)
     assert len(kept) == 4 and dropped == 1
     with pytest.raises(SystemExit):
         plan_cd_plane_flux_trim(path, checkpoint_write_count=3, plane_count=len(altitudes))
+    with pytest.raises(SystemExit, match="altitudes disagree"):
+        plan_cd_plane_flux_trim(
+            path, checkpoint_write_count=2, plane_count=len(altitudes),
+            plane_altitudes_m=[10_000.0, 10_100.0])
 
 
 def test_frame_schedule_extension_is_append_only() -> None:

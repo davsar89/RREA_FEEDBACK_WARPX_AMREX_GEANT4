@@ -32,6 +32,20 @@ std::unique_ptr<amrex::MultiFab> make_scalar_field(
     return std::make_unique<amrex::MultiFab>(ba, dm, 1, n_grow);
 }
 
+void validate_reaction_rates(LowEnergyFluidConfig const& config)
+{
+    for (double rate : {
+             config.attachment_frequency_s,
+             config.detachment_frequency_s,
+             config.electron_ion_recombination_coefficient_m3_per_s,
+             config.ion_ion_recombination_coefficient_m3_per_s}) {
+        if (!std::isfinite(rate) || rate < 0.0) {
+            throw std::runtime_error(
+                "fluid reaction rates must be finite and non-negative");
+        }
+    }
+}
+
 // Exact nonnegative update for one binary pair-loss channel
 //   da/dt = db/dt = -alpha*a*b.
 // The difference a-b is invariant.  Returning the shared decrement lets the
@@ -115,29 +129,23 @@ void LowEnergyFluidState::UpdateFromIonizationSource(
             "attachment-frequency cell field (and no other model may bind one)");
     }
 
-    double const attachment_frequency = std::max(config.attachment_frequency_s, 0.0);
+    validate_reaction_rates(config);
+    double const attachment_frequency = config.attachment_frequency_s;
     double const attachment_decay = std::exp(-attachment_frequency * dt);
     double const source_attachment_factor = (attachment_frequency > 0.0)
         ? -std::expm1(-attachment_frequency * dt) / attachment_frequency
         : dt;
-    for (double coefficient : {
-             config.electron_ion_recombination_coefficient_m3_per_s,
-             config.ion_ion_recombination_coefficient_m3_per_s}) {
-        if (!std::isfinite(coefficient) || coefficient < 0.0) {
-            throw std::runtime_error(
-                "fluid recombination coefficients must be finite and non-negative");
-        }
-    }
     double const electron_ion_recombination =
         config.electron_ion_recombination_coefficient_m3_per_s;
     double const ion_ion_recombination =
         config.ion_ion_recombination_coefficient_m3_per_s;
-    double const detachment = std::max(config.detachment_frequency_s, 0.0);
+    double const detachment = config.detachment_frequency_s;
     double const detachment_fraction =
         detachment > 0.0 ? -std::expm1(-detachment * dt) : 0.0;
 
     amrex::Array4<amrex::Real const> attach_factors_default{};
 
+RREA_HOST_OMP_PARALLEL
     for (amrex::MFIter mfi(*m_ne_low, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const bx = mfi.tilebox();
         auto const ne = m_ne_low->array(mfi);
@@ -249,6 +257,7 @@ void LowEnergyFluidState::UpdateFromIonizationSource(
     // recombination path changes charge.  Normalize cell-by-cell by the
     // participating charge magnitudes so a neutral, high-density plasma does
     // not use a near-zero net-charge denominator.
+RREA_HOST_OMP_PARALLEL
     for (amrex::MFIter mfi(*m_ne_low, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const bx = mfi.tilebox();
         auto const ne = m_ne_low->const_array(mfi);
@@ -300,11 +309,13 @@ double LowEnergyFluidState::MaxReactionFrequency(
         throw std::runtime_error(
             "reaction stiffness requires the selected attachment binding");
     }
-    double const nu_constant = std::max(config.attachment_frequency_s, 0.0);
-    double const detachment = std::max(config.detachment_frequency_s, 0.0);
+    validate_reaction_rates(config);
+    double const nu_constant = config.attachment_frequency_s;
+    double const detachment = config.detachment_frequency_s;
     double const alpha_ei = config.electron_ion_recombination_coefficient_m3_per_s;
     double const alpha_ii = config.ion_ion_recombination_coefficient_m3_per_s;
     amrex::Array4<amrex::Real const> nu_default{};
+RREA_HOST_OMP_PARALLEL
     for (amrex::MFIter mfi(*m_ne_low, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const bx = mfi.tilebox();
         auto const ne = (use_prepared_densities ? m_transport_old_ele : m_ne_low)->const_array(mfi);
@@ -366,6 +377,7 @@ void LowEnergyFluidState::ComputeConductivity(
         0.0,
         config.ion_mobility_density_ratio_floor);
     double const scalar_density_ratio = config.transport_density_ratio;
+RREA_HOST_OMP_PARALLEL
     for (amrex::MFIter mfi(*m_sigma, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const bx = mfi.tilebox();
         auto const ne = m_ne_low->const_array(mfi);
@@ -402,6 +414,7 @@ void LowEnergyFluidState::ComputeConductivity(
 void LowEnergyFluidState::ComputeFluidChargeDensity()
 {
     BL_PROFILE("LowEnergyFluidState::ComputeFluidChargeDensity");
+RREA_HOST_OMP_PARALLEL
     for (amrex::MFIter mfi(*m_rho_fluid, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
         auto const bx = mfi.tilebox();
         auto const ne = m_ne_low->const_array(mfi);

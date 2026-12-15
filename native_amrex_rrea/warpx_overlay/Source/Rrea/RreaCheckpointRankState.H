@@ -115,10 +115,10 @@ inline RreaRankStateFoldStatus RreaFoldRankStateRow(
                     value += term;
                 }
             }
-            if constexpr (!std::is_integral_v<T>) {
-                ok = ok && std::isfinite(static_cast<double>(value));
-            }
             break;
+        }
+        if constexpr (!std::is_integral_v<T>) {  // Replicated values too
+            ok = ok && std::isfinite(static_cast<double>(value));
         }
         if (!ok) {
             status.error = "rank-state fold left the representable range";

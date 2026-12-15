@@ -50,9 +50,9 @@ geometry.prob_hi = 10000 10000
 # NOTE: the field-boundary, electrostatic and pusher keys below are HOOK
 # PLUMBING, not the physics: BeforeFieldSolve returns true so WarpX's
 # Poisson solver never runs (the RREA Maxwell TM solve owns the field), and
-# the WarpX push is discarded -- the engine re-integrates from the captured
-# pre-push state.  particle_shape DOES matter (the hook's own charge
-# deposition uses it).
+# managed species set do_not_push=1 and do_not_gather=1 so WarpX skips field
+# gather and particle pushing (RREA owns transport directly).  particle_shape
+# DOES matter (the hook's own charge deposition uses it).
 boundary.field_lo = none pec
 boundary.field_hi = pec pec
 boundary.particle_lo = none absorbing
@@ -69,39 +69,21 @@ particles.species_names = rrea_electrons rrea_photons rrea_positrons
 rrea_electrons.species_type = electron
 rrea_electrons.initialize_self_fields = 0
 rrea_electrons.do_not_deposit = 0
+rrea_electrons.do_not_gather = 1
+rrea_electrons.do_not_push = 1
 rrea_electrons.do_resampling = 0
 rrea_electrons.injection_style = none
 
 rrea_photons.species_type = photon
 rrea_photons.injection_style = none
 rrea_photons.initialize_self_fields = 0
+rrea_photons.do_not_push = 1
 rrea_photons.do_resampling = 0
 
 rrea_positrons.species_type = positron
 rrea_positrons.injection_style = none
 rrea_positrons.initialize_self_fields = 0
 rrea_positrons.do_not_deposit = 0
+rrea_positrons.do_not_gather = 1
+rrea_positrons.do_not_push = 1
 rrea_positrons.do_resampling = 0
-
-diagnostics.diags_names = diag0 diag1
-
-diag0.diag_type = Full
-diag0.format = plotfile
-diag0.file_prefix = diags/diag0
-diag0.fields_to_plot = Er Et Ez rho phi jr jt jz
-diag0.intervals = 0:0
-diag0.dump_last_timestep = 0
-diag0.write_species = 1
-diag0.species = rrea_electrons rrea_photons rrea_positrons
-
-diag1.diag_type = Full
-diag1.format = plotfile
-diag1.file_prefix = diags/diag1
-diag1.fields_to_plot = Er Et Ez rho phi jr jt jz
-diag1.intervals = 167
-diag1.dump_last_timestep = 1
-diag1.write_species = 1
-diag1.species = rrea_electrons rrea_photons rrea_positrons
-diag1.rrea_electrons.variables = x y z ux uy uz w
-diag1.rrea_photons.variables = x y z ux uy uz w
-diag1.rrea_positrons.variables = x y z ux uy uz w

@@ -6,7 +6,6 @@
 #include "RreaCouplingDetail.H"
 
 #include "rrea/RreaFieldGatherScalar.H"
-#include "rrea/RreaFieldInitializer.H"
 
 #include <AMReX_MFIter.H>
 #include <AMReX_ParallelDescriptor.H>
@@ -59,6 +58,7 @@ void RreaWarpXCoupling::MaybeWriteCdPlaneFlux(
             axial_lo, axial_hi);
     }
 
+    auto const ambient = m_advance->KineticFieldView().ambient;
     std::vector<amrex::Real> core_total_sum(plane_count, amrex::Real(0.0));
     std::vector<amrex::Real> core_ambient_sum(plane_count, amrex::Real(0.0));
     std::vector<amrex::Real> core_area(plane_count, amrex::Real(0.0));
@@ -67,10 +67,6 @@ void RreaWarpXCoupling::MaybeWriteCdPlaneFlux(
         auto const arr = ez.const_array(mfi);
         int const i_begin = std::max(radial_lo, box.smallEnd(0));
         int const i_end = std::min(radial_hi, box.bigEnd(0));
-        // Array4 retains a k index in an RZ/2-D build, but IntVect/Box does
-        // not have a third spatial component.  The sole logical plane is k=0.
-        int constexpr k_begin = 0;
-        int constexpr k_end = 0;
         for (std::size_t p = 0; p < plane_count; ++p) {
             auto const sample_row = [&](int j, amrex::Real coefficient) {
                 if (!(coefficient > amrex::Real(0.0))
@@ -85,20 +81,14 @@ void RreaWarpXCoupling::MaybeWriteCdPlaneFlux(
                     if (!(annulus_area > amrex::Real(0.0))) {
                         continue;
                     }
-                    amrex::Real const r_center =
-                        plo[0]
-                        + (static_cast<amrex::Real>(i - radial_lo)
-                              + amrex::Real(0.5))
-                            * dx[0];
-                    amrex::Real const ambient_ez =
-                        RreaFieldInitializer::EvaluateBackgroundEz(
-                            r_center, planes[p], m_advance_config.field_initializer);
-                    for (int k = k_begin; k <= k_end; ++k) {
-                        amrex::Real const weight = coefficient * annulus_area;
-                        core_total_sum[p] += weight * arr(i, j, k);
-                        core_ambient_sum[p] += weight * ambient_ez;
-                        core_area[p] += weight;
-                    }
+                    amrex::Real const ambient_ez = amrex::Real(0.5)
+                        * static_cast<amrex::Real>(
+                            ambient.ez[ambient.EzIndex(i - radial_lo, j - axial_lo)]
+                            + ambient.ez[ambient.EzIndex(i - radial_lo, j - axial_lo + 1)]);
+                    amrex::Real const weight = coefficient * annulus_area;
+                    core_total_sum[p] += weight * arr(i, j, 0);  // RZ: the sole plane k = 0
+                    core_ambient_sum[p] += weight * ambient_ez;
+                    core_area[p] += weight;
                 }
             };
             auto const& location = interpolation[p];

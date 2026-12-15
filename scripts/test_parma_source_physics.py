@@ -28,6 +28,7 @@ from rrea_parma_source import (
     SPECIES_SEED_ID,
     SPEED_OF_LIGHT_CM_PER_S,
     _build_grids,
+    _density_ratios,
     annihilation_line_flux,
     _production_cumulative,
     _invert_piecewise_linear_density,
@@ -502,6 +503,49 @@ def test_extensions_keep_the_original_bath_weights_and_events(tmp_path):
     assert first_energies != second_energies
 
 
+@pytest.mark.parametrize("model", ["parma_continuous_column", "parma_plus_1mev_pulse"])
+def test_field_epoch_keeps_the_original_injection(tmp_path, monkeypatch, model):
+    import sys
+    import run_rrea_profiled_video_capture as driver
+
+    output = tmp_path / "capture"
+    table = synthetic_table()
+    monkeypatch.setattr(driver, "ensure_parma_source_table", lambda *a, **kw: table)
+    monkeypatch.setitem(driver.PARMA_CONTINUOUS_SOURCE_DEFAULTS, "macro_count", 32)
+
+    def launch(command, directory, threads, *, provenance, **kwargs):
+        if not (directory / "command.json").exists():
+            (directory / "command.json").write_text(json.dumps(dict(command=command, metadata=provenance)))
+
+    monkeypatch.setattr(driver, "run_command", launch)
+    monkeypatch.setattr(driver, "validate_completed_video_capture", lambda *a: 1)
+    monkeypatch.setattr(driver, "require_restart_video_config_match", lambda *a: None)
+    monkeypatch.setattr(driver, "trim_restart_capture", lambda *a, **kw: {})
+    argv = ["run", "--run-root", str(tmp_path), "--output-dir", str(output),
+            "--warpx-exe", sys.executable, "--seed-source-model", model, "--macro-count", "32"]
+    monkeypatch.setattr(sys, "argv", argv + ["--e0-peak-kv-per-m", "105", "--stop-time-s", "1e-5"])
+    original = driver.run_capture(driver.parse_args())
+    schedule = output / "profiled_video_seed_schedule.csv"
+    initial = read_schedule(schedule)
+    chk = output / "chk004000/rrea_checkpoint"
+    chk.mkdir(parents=True)
+    (chk / "COMPLETE").touch()
+    (chk / "metadata.json").write_text(json.dumps({
+        "case_id": original["case_id"], "low_energy_cutoff_eV": 1000,
+        "video_frame_write_count": 11, "cd_plane_write_count": 0}))
+    (output / "parma_source_table.txt").touch()
+    monkeypatch.setattr(sys, "argv", argv + ["--e0-peak-kv-per-m", "110", "--stop-time-s", "2e-5",
+                        "--restart-checkpoint", "auto"])
+    with pytest.raises(SystemExit, match="ambient field"):
+        driver.run_capture(driver.parse_args())
+    sys.argv.extend(["--restart-epoch-break", "--restart-epoch-reason", "new_field"])
+    resumed = driver.run_capture(driver.parse_args())
+    extended = read_schedule(schedule)
+    assert resumed["case_id"] == original["case_id"]
+    assert extended[:len(initial)] == initial and len(extended) > len(initial)
+    assert all(float(r["time_s"]) >= 1e-5 for r in extended[len(initial):])
+
+
 def test_pulse_addition_preserves_parma_and_extends_only_the_stream(tmp_path):
     pulse_count, pulse_weight = 13, 1e12
     table = synthetic_table()
@@ -603,6 +647,23 @@ def test_stored_table_reloads_and_echo_fails_closed(tmp_path):
     assert ensure_parma_source_table(stored, **query) == table
     with pytest.raises(SystemExit, match="latitude_deg"):
         ensure_parma_source_table(stored, **{**query, "latitude_deg": 60.0})
+    cfg = tmp_path / "transport.json"
+    cfg.write_text(json.dumps({"reference_density_kg_m3": 1.225}), encoding="utf-8")
+    atmosphere = {**query, "density_profile": DEFAULT_DENSITY_PROFILE, "transport_config": cfg}
+    with pytest.raises(SystemExit, match="density_ratio"):
+        ensure_parma_source_table(stored, **atmosphere)
+    # A warmer profile top leaves every node density but moves PARMA's depth X(z).
+    alt_m = [1000.0 * a for a in table.altitude_km]
+    write_parma_source_table(replace(
+        table, density_ratio=_density_ratios(table.altitude_km, DEFAULT_DENSITY_PROFILE, cfg),
+        atmospheric_depth_g_cm2=atmospheric_depth_g_cm2(alt_m, DEFAULT_DENSITY_PROFILE)), stored)
+    assert ensure_parma_source_table(stored, **atmosphere) == load_parma_source_table(stored)
+    rows = [line.split(",") for line in DEFAULT_DENSITY_PROFILE.read_text().splitlines()]
+    k = rows[0].index("temperature_K")
+    rows[-1][k] = str(float(rows[-1][k]) + 10.0)
+    (warmer := tmp_path / "warmer_top.csv").write_text("\n".join(map(",".join, rows)) + "\n")
+    with pytest.raises(SystemExit, match="atmospheric_depth"):
+        ensure_parma_source_table(stored, **{**atmosphere, "density_profile": warmer})
 
 
 def test_recorded_profile_is_used_or_refused(tmp_path):

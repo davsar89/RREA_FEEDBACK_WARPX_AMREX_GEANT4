@@ -522,6 +522,14 @@ inline bool RreaRoundAndVerifyCicWeights(
     return true;
 }
 
+// Within-support order (phase, candidate, stable id): the owner's sort and the plan share it.
+inline constexpr auto RreaWithinSupportLess = [](auto const& lhs, auto const& rhs) {
+    if (lhs.phase != rhs.phase) return lhs.phase < rhs.phase;
+    if (lhs.candidate != rhs.candidate) return lhs.candidate < rhs.candidate;
+    if (lhs.stable_id_high != rhs.stable_id_high) return lhs.stable_id_high < rhs.stable_id_high;
+    return lhs.stable_id < rhs.stable_id;
+};
+
 // One support's thinning plan.  Every input particle shares one four-cell
 // support: the owner rank groups survivors and staged candidates by support
 // (RreaCouplingPopulation) and routes the updates back by source_rank, which
@@ -533,13 +541,13 @@ inline bool RreaRoundAndVerifyCicWeights(
 // StoredReal rounding and the four deposited moments have been rechecked.
 template <typename StoredReal,typename UniformDraw>
 RreaGlobalCicPlan RreaPlanGlobalCicThinning(
-    std::vector<RreaGlobalCicParticle> const& input,
+    std::vector<RreaGlobalCicParticle> particles,
     std::size_t target_count,
     std::uint64_t stream_key,
     UniformDraw&& draw) noexcept
 {
     RreaGlobalCicPlan plan;
-    for (auto const& particle : input) {
+    for (auto const& particle : particles) {
         if (!std::isfinite(particle.fraction_r)
             || !std::isfinite(particle.fraction_z)
             || particle.fraction_r < 0.0 || particle.fraction_r > 1.0
@@ -549,17 +557,9 @@ RreaGlobalCicPlan RreaPlanGlobalCicThinning(
             return plan;
         }
     }
-    auto particles = input;
-    std::sort(
-        particles.begin(), particles.end(),
-        [](auto const& lhs, auto const& rhs) {
-            if (lhs.phase != rhs.phase) return lhs.phase < rhs.phase;
-            if (lhs.candidate != rhs.candidate) return lhs.candidate < rhs.candidate;
-            if (lhs.stable_id_high != rhs.stable_id_high) {
-                return lhs.stable_id_high < rhs.stable_id_high;
-            }
-            return lhs.stable_id < rhs.stable_id;
-        });
+    if (!std::is_sorted(particles.begin(), particles.end(), RreaWithinSupportLess)) {
+        std::sort(particles.begin(), particles.end(), RreaWithinSupportLess);
+    }
     std::vector<RreaCicResampleParticle> before;
     before.reserve(particles.size());
     for (auto const& particle : particles) {

@@ -1,6 +1,8 @@
 #include "RreaTransportStep.H"
 #include "RreaSecondaryValidation.H"
 
+#include <ablastr/profiler/ProfilerWrapper.H>
+
 #if defined(AMREX_USE_OMP) || defined(RREA_USE_HOST_OMP)
 #include <omp.h>
 #endif
@@ -10,6 +12,12 @@ namespace rrea::warpx {
 void TransportStep::DrainAndCommitSecondaries()
 {
         auto const kinetic=Kinetic();
+#if defined(AMREX_USE_OMP) || defined(RREA_USE_HOST_OMP)
+        int const transport_num_threads =
+            (coupling.TransportOmpThreads() > 0)
+                ? coupling.TransportOmpThreads()
+                : omp_get_max_threads();
+#endif
         auto transient_energy_is_certified = [&](RreaSecondaryParticle const& p) {
             return kinetic.TransientEnergyIsCertified(p);
         };
@@ -21,14 +29,17 @@ void TransportStep::DrainAndCommitSecondaries()
         auto validate_complete_transaction = [&]() {
           // [0] position, [1] payload, [2] missing/non-finite conservation
           // contract, [3] finite charge/energy residual violation.
-          std::array<amrex::Long, 4> global_transaction_validation_errors{
-              0, 0, 0, 0};
-          for (auto const& group : pending_side_effects.groups) {
-              auto const errors = ValidateKineticGroup(kinetic, group);
-              for (std::size_t j = 0; j < errors.size(); ++j) {
-                  global_transaction_validation_errors[j] += errors[j];
-              }
+          amrex::Long e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+          long const n_groups = static_cast<long>(pending_side_effects.groups.size());
+#if defined(AMREX_USE_OMP) || defined(RREA_USE_HOST_OMP)
+#pragma omp parallel for schedule(static) reduction(+:e0,e1,e2,e3) num_threads(transport_num_threads) if(transport_num_threads > 1 && n_groups > 64)
+#endif
+          for (long gi = 0; gi < n_groups; ++gi) {
+              auto const errors = ValidateKineticGroup(
+                  kinetic, pending_side_effects.groups[static_cast<std::size_t>(gi)]);
+              e0 += errors[0]; e1 += errors[1]; e2 += errors[2]; e3 += errors[3];
           }
+          std::array<amrex::Long, 4> global_transaction_validation_errors{e0, e1, e2, e3};
 
           amrex::ParallelDescriptor::ReduceLongSum(
             global_transaction_validation_errors.data(),
@@ -119,18 +130,14 @@ void TransportStep::DrainAndCommitSecondaries()
         };
         std::vector<RreaSecondaryParticle> final_survivors;
         final_survivors.reserve(initial_transient_count);
+        {
+        ABLASTR_PROFILE("RreaSecondaryCommit::NewbornFifo");
         struct NewbornResult {
             TransportSideEffects effects;
             bool survives = true;
         };
         constexpr std::size_t newborn_batch_size=1024;
         std::vector<NewbornResult> results;
-#if defined(AMREX_USE_OMP) || defined(RREA_USE_HOST_OMP)
-        int const transport_num_threads =
-            (coupling.TransportOmpThreads() > 0)
-                ? coupling.TransportOmpThreads()
-                : omp_get_max_threads();
-#endif
         for (std::size_t cursor = 0; cursor < transient_work.size();) {
             std::size_t const count = std::min(
                 newborn_batch_size, transient_work.size() - cursor);
@@ -174,14 +181,27 @@ void TransportStep::DrainAndCommitSecondaries()
             }
             cursor += count;
         }
+        }
+        RreaPlaneFluxAccumulator::PreparedUpdate prepared_plane_crossings;
+        bool const has_plane_crossings =
+            !pending_side_effects.cd_electron_plane_crossings.empty();
+        {
+        ABLASTR_PROFILE("RreaSecondaryCommit::ValidateTransaction");
         validate_complete_transaction();
 
         // Immutable group payloads retain birth-state products for the
         // conservation ledgers.  Validate the separate final-insertion list
         // at its transported endpoint before preflight mutates any container.
-        amrex::Long final_survivor_errors = std::count_if(
-            final_survivors.begin(), final_survivors.end(),
-            [&](auto const& p) { return !KineticFinalSurvivorValid(kinetic, p); });
+        amrex::Long final_survivor_errors = 0;
+        long const n_survivors = static_cast<long>(final_survivors.size());
+#if defined(AMREX_USE_OMP) || defined(RREA_USE_HOST_OMP)
+#pragma omp parallel for schedule(static) reduction(+:final_survivor_errors) num_threads(transport_num_threads) if(transport_num_threads > 1 && n_survivors > 64)
+#endif
+        for (long si = 0; si < n_survivors; ++si) {
+            if (!KineticFinalSurvivorValid(kinetic, final_survivors[static_cast<std::size_t>(si)])) {
+                ++final_survivor_errors;
+            }
+        }
         amrex::ParallelDescriptor::ReduceLongSum(final_survivor_errors);
         if (final_survivor_errors != 0) {
             amrex::Abort(
@@ -205,15 +225,10 @@ void TransportStep::DrainAndCommitSecondaries()
                 amrex::Abort("RREA secondary transaction removes one parent more than once");
             }
         }
-        RreaPlaneFluxAccumulator::PreparedUpdate prepared_plane_crossings;
-        bool const has_plane_crossings =
-            !pending_side_effects.cd_electron_plane_crossings.empty();
         int plane_crossing_preview_error =
             has_plane_crossings
                 && !coupling.PrepareCdElectronPlaneCrossings(
-                    std::vector<DeferredCdElectronPlaneCrossing>(
-                        pending_side_effects.cd_electron_plane_crossings.begin(),
-                        pending_side_effects.cd_electron_plane_crossings.end()),
+                    pending_side_effects.cd_electron_plane_crossings,
                     prepared_plane_crossings)
             ? 1
             : 0;
@@ -223,41 +238,24 @@ void TransportStep::DrainAndCommitSecondaries()
                 "RREA C&D plane crossing batch is invalid or would overflow; "
                 "the complete interaction transaction is rejected before commit");
         }
-        coupling.PreflightAndApplySecondaryPopulationControl(
-            warpx, final_survivors, "RreaParticleInteraction::Apply", step);
+        }
+        {
+            ABLASTR_PROFILE("RreaSecondaryCommit::SecondaryPopControl");
+            coupling.PreflightAndApplySecondaryPopulationControl(
+                warpx, final_survivors, "RreaParticleInteraction::Apply", step);
+        }
         for (auto const& survivor : final_survivors) {
             append_surviving_particle(survivor);
         }
-        // Parent IDs were only marked invalid while the transaction was being
-        // assembled.  Physically remove/redistribute them only after the
-        // collective overflow decision, before committing any correlated
-        // secondary payloads or material/ledger sources.
-        // Whether anything moved is a rank-local fact, but Redistribute is
-        // collective: a rank that skips it never meets the ranks that entered it.
-        // Reduce all three species in one call, before any of them branches, so a
-        // species can never be reduced from inside another species' branch.
+        // Parent IDs were marked invalid while the transaction was assembled.
+        // AddNParticles + HandleParticlesAtBoundaries drop invalid particles
+        // and redistribute across ranks, and ApplyAdaptivePopulationControl
+        // skips invalid IDs via RreaForEachValidParticle.
         constexpr std::array<RreaSecondarySpecies, 3> species_order{
             RreaSecondarySpecies::Electron, RreaSecondarySpecies::Photon,
             RreaSecondarySpecies::Positron};
-        std::array<WarpXParticleContainer*, 3> const containers{
-            &warpx.GetPartContainer().GetParticleContainerFromName(coupling.ElectronSpeciesName()),
-            &warpx.GetPartContainer().GetParticleContainerFromName(coupling.PhotonSpeciesName()),
-            &warpx.GetPartContainer().GetParticleContainerFromName(coupling.PositronSpeciesName())};
-        bool const invalidated[3] = {
-            invalidated_particles, invalidated_photons, invalidated_positrons};
-        int repositioned_any[3] = {
-            repositioned_electrons ? 1 : 0,
-            repositioned_photons ? 1 : 0,
-            repositioned_positrons ? 1 : 0};
-        amrex::ParallelDescriptor::ReduceIntMax(repositioned_any, 3);
-        // Redistribute also drops invalid particles.
-        for (std::size_t s = 0; s < 3; ++s) {
-            if (repositioned_any[s] != 0) {
-                containers[s]->Redistribute();
-            } else if (invalidated[s]) {
-                containers[s]->deleteInvalidParticles();
-            }
-        }
+        {
+        ABLASTR_PROFILE("RreaSecondaryCommit::AddSecondaries");
         for (std::size_t s = 0; s < 3; ++s) {
             auto const& c = spawned[s];
             coupling.CreateLocalSecondaries(
@@ -265,10 +263,14 @@ void TransportStep::DrainAndCommitSecondaries()
                 c.weight, c.energy, step,
                 /*population_ceiling_preflighted=*/true, c.counted);
         }
+        }
+        {
+        ABLASTR_PROFILE("RreaSecondaryCommit::ReplayInto");
         pending_side_effects.ReplayInto(coupling);
         if (has_plane_crossings) {
             coupling.CommitPreparedCdElectronPlaneCrossings(
                 std::move(prepared_plane_crossings));
+        }
         }
         return;
 }

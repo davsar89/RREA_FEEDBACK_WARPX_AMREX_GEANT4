@@ -139,9 +139,8 @@ suite, including the real WarpX transport/continuity fixtures;
 real device kernels there. On the same physical problem, inspect
 charge/current closure, the field-energy ledger, carrier positivity, causal
 propagation, population/energy spectra, avalanche statistics, secondary birth
-timing, and mesh/timestep convergence, with several seeds. GPU reduction
-order can change roundoff; require physical/numerical consistency rather than
-byte identity. Exercise checkpoint/restart in both directions before relying
+timing, and mesh/timestep convergence, with several seeds (see "Validation
+and performance" for why trajectories differ). Exercise checkpoint/restart in both directions before relying
 on continuation between a CPU and a CUDA build.
 
 ## Source map

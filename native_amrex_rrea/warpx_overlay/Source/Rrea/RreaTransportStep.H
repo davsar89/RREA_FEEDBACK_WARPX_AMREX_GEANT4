@@ -58,38 +58,6 @@
 
 namespace rrea::warpx {
 
-struct PreviousRzComponentIndices {
-    int r = -1;
-    int z = -1;
-    int theta = -1;
-    int ux = -1;
-    int uy = -1;
-    int uz = -1;
-};
-
-inline PreviousRzComponentIndices require_previous_rz_components(
-    WarpXParticleContainer& particles,
-    std::string const& species_name)
-{
-    for (char const* component : {
-             "rrea_prev_r", "rrea_prev_z", "rrea_prev_theta",
-             "rrea_prev_ux", "rrea_prev_uy", "rrea_prev_uz"}) {
-        if (!particles.HasRealComp(component)) {
-            amrex::Abort(
-                "RREA pre-boundary transport requires runtime component '"
-                + std::string(component) + "' on species '" + species_name
-                + "'; CaptureRreaPositionsBeforePush must run before WarpX::OneStep");
-        }
-    }
-    return PreviousRzComponentIndices{
-        particles.GetRealCompIndex("rrea_prev_r"),
-        particles.GetRealCompIndex("rrea_prev_z"),
-        particles.GetRealCompIndex("rrea_prev_theta"),
-        particles.GetRealCompIndex("rrea_prev_ux"),
-        particles.GetRealCompIndex("rrea_prev_uy"),
-        particles.GetRealCompIndex("rrea_prev_uz")};
-}
-
 class ScopedMultipleMFIters {
 public:
     ScopedMultipleMFIters()
@@ -124,22 +92,13 @@ struct TransportStep {
         // non-particle portion of any correlated interaction group first.
         TransportSideEffects pending_side_effects{};
 
-        bool invalidated_particles = false;
-        bool invalidated_photons = false;
-        bool repositioned_photons = false;
-        bool invalidated_positrons = false;
-        // Set when a history writes a survivor position back.
-        bool repositioned_electrons = false;
-        bool repositioned_positrons = false;
-
     [[nodiscard]] KineticStep Kinetic() const {
         return {tables.View(),coupling.KineticView(),m_config,step,time_s,dt_s,
             {{geom.ProbLo(0),geom.ProbLo(1)},{geom.ProbHi(0),geom.ProbHi(1)}}};
     }
     // One tile loop for every species (RreaSpeciesTransport.cpp).
     template <class History>
-    void TransportSpecies(std::string const& species, bool& invalidated,
-                          bool& repositioned, History history);
+    void TransportSpecies(std::string const& species, History history);
     void ApplyElectronTransport();
     void ApplyPhotonTransport();
     void ApplyPositronTransport();

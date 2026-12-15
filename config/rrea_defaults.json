@@ -18,8 +18,8 @@
     "macro_count": 100000
   },
   "olivia_layout": {
-    "mpi_ranks": 8,
-    "cpus_per_rank": 4
+    "mpi_ranks": 4,
+    "cpus_per_rank": 8
   },
   "capture_defaults": {
     "dt_s": 2.5E-09,

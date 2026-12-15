@@ -31,26 +31,6 @@ inline double ElectronFirstPassage(
         : (electron_creation_threshold_eV - begin_eV) / (end_eV - begin_eV);
 }
 
-// Physical energy at a point of a Strang-split chord: undo the leading
-// half-kick and distribute its full work W along the chord,
-// K_phys(f) = K_split(f) + (f-1/2)*W, f the fraction of the chord flown.
-inline double PhysicalEnergyOnKickedChord(
-    double split_eV, double work_eV, double at, double chord_begin, double chord_end) noexcept
-{
-    return split_eV + ((at-chord_begin)*(1/(chord_end-chord_begin))-0.5)*work_eV;
-}
-
-// First passage on the physical energy, so an intermediate half-kick overshoot
-// is not counted when drag keeps the physical K below 1 MeV.
-inline double ElectronFirstPassageInDragSegment(
-    bool& counted, double split_begin_eV, double drag_eV, double work_eV,
-    double begin, double end, double chord_begin, double chord_end) noexcept
-{
-    return ElectronFirstPassage(counted,
-        PhysicalEnergyOnKickedChord(split_begin_eV, work_eV, begin, chord_begin, chord_end),
-        PhysicalEnergyOnKickedChord(split_begin_eV-drag_eV, work_eV, end, chord_begin, chord_end));
-}
-
 // Cumulative weighted events, not occupancy: n_created = sum(w_first)/dV,
 // dV = pi*(r_hi^2-r_lo^2)*dz. Keep weights here; the plot owns normalization.
 // Channel 0: first passage inside the domain (including energetic births).
@@ -81,8 +61,9 @@ struct ElectronCreationMap {
         if (!(r >= extent[0] && r < extent[1] && z >= extent[2] && z < extent[3]
               && std::isfinite(weight) && weight >= 0))
             throw std::runtime_error("invalid energetic electron creation event");
-        auto const ir = static_cast<std::size_t>((r-extent[0])/(extent[1]-extent[0])*shape[0]);
-        auto const iz = static_cast<std::size_t>((z-extent[2])/(extent[3]-extent[2])*shape[1]);
+        // Rounding can map a point just inside the upper edge to index n.
+        auto const ir = std::min(static_cast<std::size_t>((r-extent[0])/(extent[1]-extent[0])*shape[0]), std::size_t(shape[0]-1));
+        auto const iz = std::min(static_cast<std::size_t>((z-extent[2])/(extent[3]-extent[2])*shape[1]), std::size_t(shape[1]-1));
         auto const i = (static_cast<std::size_t>(injected)*shape[1]+iz)*shape[0]+ir;
         weights[i] += weight;
     }
@@ -114,6 +95,8 @@ struct ElectronCreationMap {
         } else {
             std::ofstream file(path, std::ios::binary);
             file.write(bytes.data(),bytes.size());
+            file.flush();
+            file.close();
             if (!file) throw std::runtime_error("cannot write electron creation map: " + path);
         }
     }
@@ -128,10 +111,9 @@ struct ElectronCreationMap {
         in.read(reinterpret_cast<char*>(stored_shape.data()),sizeof(stored_shape));
         in.read(reinterpret_cast<char*>(stored_extent.data()),sizeof(stored_extent));
         in.read(reinterpret_cast<char*>(info.data()),sizeof(info));
-        bool const v2 = std::string(magic.data(),8) == std::string("RREACR2\0",8);
-        history_bytes = 0;
-        if (v2) in.read(reinterpret_cast<char*>(&history_bytes),sizeof(history_bytes));
-        if (!in || (!v2 && std::string(magic.data(),8) != std::string("RREACR1\0",8))
+        // RREACR1 lacked the history offset; restoring it would truncate the history.
+        in.read(reinterpret_cast<char*>(&history_bytes),sizeof(history_bytes));
+        if (!in || std::string(magic.data(),8) != std::string("RREACR2\0",8)
             || stored_shape != shape || info[0] != electron_creation_threshold_eV)
             throw std::runtime_error("missing/incompatible electron creation history; a fresh run is required");
         for (int i=0; i<4; ++i)

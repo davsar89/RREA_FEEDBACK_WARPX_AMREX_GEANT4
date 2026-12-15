@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 
 
 CD_INITIAL_SEED_COUNT = 100_000
@@ -11,12 +13,11 @@ CD_ESCALATED_SEED_COUNT = 200_000
 CD_INITIAL_SEED_DESIGN = "coleman_dwyer_100k_unit_weight"
 CD_ESCALATED_SEED_DESIGN = "coleman_dwyer_200k_unit_weight"
 
-# Keep the single all-physics early-time field grid and realization cohorts
-# here so the planner and report cannot silently drift.
+# The single all-physics early-time field grid and realization cohorts, read
+# by the driver and the report.
 CD_ALL_PHYSICS_10US_SCOPE = "early-time-all-physics-cd-comparison-10us"
 CD_ALL_PHYSICS_10US_LABEL = "EARLY_TIME_ALL_PHYSICS_CD_COMPARISON_10US"
 CD_ALL_PHYSICS_10US_STOP_TIME_S = 10.0e-6
-CD_OLIVIA_MPI_RANKS, CD_OLIVIA_CPUS_PER_RANK, CD_GLOBAL_OMP_THREADS = 16, 2, 1
 CD_ALL_PHYSICS_10US_E0_KV_PER_M = (
     82.5,
     85.0,
@@ -32,9 +33,6 @@ CD_ALL_PHYSICS_10US_E0_KV_PER_M = (
     117.5,
     119.0,
 )
-CD_ALL_PHYSICS_10US_DT_ANCHOR_E0_KV_PER_M = (90.0, 105.0, 119.0)
-# The single field a recorded single-node resource limit may leave uncovered.
-CD_RESOURCE_LIMITED_E0_KV_PER_M = 119.0
 CD_COHORT_ENGINEERING = "engineering"
 CD_COHORT_CONFIRMATORY_100K = "confirmatory_100k"
 CD_COHORT_CONFIRMATORY_200K = "confirmatory_200k"
@@ -44,8 +42,6 @@ CD_COHORT_DIAGNOSTIC = "diagnostic_reduced"
 CD_ALL_PHYSICS_ENGINEERING_IDS = tuple(range(3))
 CD_ALL_PHYSICS_CONFIRM_100K_IDS = tuple(range(100, 110))
 CD_ALL_PHYSICS_CONFIRM_200K_IDS = tuple(range(200, 210))
-CD_ALL_PHYSICS_10US_VIDEO_NR = 64
-CD_ALL_PHYSICS_10US_VIDEO_NZ = 128
 
 
 def cd_all_physics_cohort_name(realization_id: int, seed_count: int) -> str:
@@ -140,3 +136,26 @@ def cd_population_ceilings(seed_count: int, multiplication_276: float) -> dict[s
         "photon": round_up_million(2.0 * electron),
         "positron": round_up_million(0.5 * electron),
     }
+
+
+def cd_transport_cutoffs(config: Path, low_eV: float | None) -> dict[str, float]:
+    """Effective energies for interpreting C&D measurements, in checkpoint units."""
+    table = json.loads(config.read_text())
+    return {
+        "low_energy_cutoff_eV": table["charged_energy_range_eV"][0] if low_eV is None else low_eV,
+        "photon_cutoff_eV": table["brems_absolute_cutoff_eV"],
+        "hard_moller_secondary_threshold_eV": table["hard_moller_secondary_threshold_eV"],
+    }
+
+
+def cd_model_settings(command: list[str]) -> dict:
+    """Physical and resampling controls that must stay fixed within a dt ladder."""
+    settings = {}
+    for token in command:
+        if token.startswith(("rrea.population_target_", "rrea.population_control_",
+                             "rrea.population_split_", "rrea.charging_current_",
+                             "rrea.material_", "rrea.ion_", "rrea.positive_ion_",
+                             "rrea.negative_ion_", "rrea.electron_ion_", "rrea.fluid_detachment_")):
+            key, value = token.removeprefix("rrea.").split("=", 1)
+            settings[key] = value if key == "ion_mobility_model" else float(value)
+    return settings

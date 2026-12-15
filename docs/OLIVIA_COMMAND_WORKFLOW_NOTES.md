@@ -15,7 +15,7 @@ python scripts/olivia.py sync
 Use one Slurm node and the module stack used for the build. The submitter loads
 the MPI/thread layout from `config/rrea_defaults.json` (`olivia_layout`); the
 capture keeps global AMReX OpenMP at one thread and scopes threading to the
-RREA transport loops (`--transport-omp-threads`). `NTASKS=` and
+RREA transport, fluid, and Maxwell loops (`--transport-omp-threads`). `NTASKS=` and
 `CPUS_PER_TASK=` override the layout. Re-measure scaling on a representative
 current capture before changing it; results from another source, population,
 mesh, or node generation are not transferable.
@@ -33,7 +33,7 @@ against that commit's transport bundle.
 
 ## Capture
 
-Submit through `cluster/olivia/submit_profiled_video.sh` or the C&D planner:
+Submit through `cluster/olivia/submit_profiled_video.sh`:
 `KEY=VALUE` arguments set the submitter (`RUN_TAG`, `WALLTIME`, `MEMORY`,
 `QOS`, `NTASKS`, `CPUS_PER_TASK`) and every other argument goes verbatim to
 the driver, whose `--help` and `RREA_RERUN_GUIDE.md` describe its flags. Captures

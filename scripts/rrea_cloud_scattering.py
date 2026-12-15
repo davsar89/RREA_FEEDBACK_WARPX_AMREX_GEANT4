@@ -329,10 +329,9 @@ def self_test() -> int:
 
     With no droplets and no Rayleigh scattering the only contribution is the
     direct term, whose next-event estimator is 1/(4 pi s^2 N) per photon.  The
-    time-integrated observed fluence must then equal sum(Q)/(4 pi d^2) -- the
-    same number the geometric panel of compute_rrea_optical_emissions.py
-    computes -- which pins units, normalisation, geometry and the sum(Q)
-    scaling at once.  The direct pulse must also land at d/c.
+    time-integrated observed fluence must then equal sum(Q)/(4 pi d^2), the
+    free-space fluence of free_space_arrival_irradiance, which pins units,
+    normalisation, geometry and the sum(Q) scaling at once.  The direct pulse must also land at d/c.
     """
     failures = []
     src_alt, obs_alt = 10000.0, 20000.0

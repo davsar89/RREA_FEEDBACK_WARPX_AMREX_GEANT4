@@ -301,16 +301,6 @@ def profiled_overrides(
         *([f"rrea.rng_seed={rng_seed}"] if rng_seed is not None else []),
         f"rrea.diag_interval={args.diag_interval}",
         f"rrea.output_dir={run_dir}",
-        "diag0.fields_to_plot=none",
-        "diag0.write_species=0",
-        "diag0.dump_last_timestep=0",
-        "diag0.intervals=1000000000",
-        f"diag0.file_prefix={run_dir}/diags/diag0",
-        "diag1.fields_to_plot=none",
-        "diag1.write_species=0",
-        "diag1.dump_last_timestep=0",
-        "diag1.intervals=1000000000",
-        f"diag1.file_prefix={run_dir}/diags/diag1",
         f"geometry.prob_hi={DOMAIN_RADIUS_M:.17g} {DOMAIN_HEIGHT_M:.17g}",
         f"amr.n_cell={args.n_cell_r} {args.n_cell_z}",
         f"max_step={max_step}",
@@ -532,8 +522,19 @@ CHECKPOINT_ROTATE_POLL_S = 60.0
 CHECKPOINT_ROTATE_MIN_AGE_S = 60.0
 
 
+def checkpoint_belongs_to(path: Path, case_id: str | None) -> bool:
+    """Select only this capture's checkpoints for rollback and rotation."""
+    if case_id is None:
+        return True
+    try:
+        return json.loads((path / "rrea_checkpoint/metadata.json").read_text())["case_id"] == case_id
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
 def rotate_checkpoints(
-    prefix: Path, keep: int, min_age_s: float = CHECKPOINT_ROTATE_MIN_AGE_S
+    prefix: Path, keep: int, min_age_s: float = CHECKPOINT_ROTATE_MIN_AGE_S,
+    *, case_id: str | None = None,
 ) -> int:
     """Keep the newest `keep` COMPLETE, quiet checkpoints; return removals.
 
@@ -551,7 +552,8 @@ def rotate_checkpoints(
     def quiet(path: Path) -> bool:
         """True when nothing inside has been touched since `cutoff`."""
         try:
-            return all(e.stat().st_mtime <= cutoff for e in path.rglob("*"))
+            return checkpoint_belongs_to(path, case_id) and all(
+                e.stat().st_mtime <= cutoff for e in path.rglob("*"))
         except OSError:
             return False  # vanished or churning: leave it alone
 
@@ -587,7 +589,6 @@ def run_command(
     cpus_per_rank: int,
     *,
     provenance: dict[str, Any] | None = None,
-    completion_artifacts_to_invalidate: Iterable[str] = (),
     checkpoint_rotation: tuple[Path, int] | None = None,
 ) -> None:
     env = os.environ.copy()
@@ -599,14 +600,8 @@ def run_command(
         metadata=provenance,
         launch_environment=env,
     )
-    # A killed continuation must never inherit a previous successful exit or
-    # finalization marker.  Invalidate completion state only after the new
-    # attempt record exists, and identify the active attempt before
-    # launching the external process.
-    for relative_name in ("command_exit.json", *completion_artifacts_to_invalidate):
-        artifact = run_dir / relative_name
-        if artifact.exists():
-            artifact.unlink()
+    # The caller invalidated completion state before mutating any stream;
+    # identify the active attempt before launching the external process.
     in_progress_path = run_dir / "command_in_progress.json"
     attempt_reference = attempt_path.relative_to(run_dir).as_posix()
     in_progress_path.write_text(
@@ -623,6 +618,7 @@ def run_command(
     )
     # The engine writes checkpoints itself while this subprocess runs, so the
     # rotation has to poll alongside it rather than run before or after.
+    case_id = (provenance or {}).get("case_id")
     rotate_stop = threading.Event()
     rotate_thread: threading.Thread | None = None
     if checkpoint_rotation is not None:
@@ -631,7 +627,7 @@ def run_command(
         def _rotate_loop() -> None:
             while not rotate_stop.wait(CHECKPOINT_ROTATE_POLL_S):
                 try:
-                    rotate_checkpoints(rotate_prefix, rotate_keep)
+                    rotate_checkpoints(rotate_prefix, rotate_keep, case_id=case_id)
                 except OSError:
                     pass  # a half-written checkpoint is retried next tick
 
@@ -657,7 +653,7 @@ def run_command(
         if rotate_thread is not None:
             rotate_thread.join(timeout=30.0)
         if checkpoint_rotation is not None:
-            rotate_checkpoints(*checkpoint_rotation)
+            rotate_checkpoints(*checkpoint_rotation, case_id=case_id)
     exit_payload = {
         "format": "rrea_command_exit_v1",
         "attempt_record": attempt_reference,

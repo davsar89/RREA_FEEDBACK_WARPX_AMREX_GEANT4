@@ -1,7 +1,7 @@
 #ifndef RREA_EVENT_ACCUMULATOR_H
 #define RREA_EVENT_ACCUMULATOR_H
 
-#include <AMReX_BaseFab.H>
+#include <AMReX_Array4.H>
 #include <AMReX_Box.H>
 #include <AMReX_BoxArray.H>
 #include <AMReX_DistributionMapping.H>
@@ -51,9 +51,12 @@ public:
     {
         AddToField(1, r_m, z_m, weight);
     }
+    void AddIonizationPair(double r_m, double z_m, double weight)
+    {
+        AddToField(-1, r_m, z_m, weight);
+    }
 
-    // Folds the step's deposits into the fields, routes off-box deposits to
-    // their owners, divides by the RZ cell volume and dt, and fills ghosts.
+    // Routes off-box deposits to their owners and divides by cell volume * dt.
     void NormalizeAndSync(double dt_s);
 
     amrex::MultiFab const& LowElectronSourceRate() const { return m_fields[0]; }
@@ -74,12 +77,6 @@ public:
     }
 
 private:
-    struct LocalFabRoute {
-        int global_index;
-        amrex::Box valid_box;
-        amrex::Box grown_box;
-    };
-
     // Deposits landing beyond every local grown box are deferred and routed
     // exactly to the owning cell during NormalizeAndSync; entries are sorted
     // into one deterministic global order first so the per-cell summation
@@ -93,23 +90,20 @@ private:
 
     void AddToField(int field_id, double r_m, double z_m, double value);
     void AddToRecipientCell(int field_id, int i, int j, double value);
-    void FoldScratchIntoFields();
     void FlushDeferredOffboxDeposits();
 
     amrex::Geometry m_geom;
-    // Indexed by field id: low-energy electron, positive ion, direct negative
-    // ion.  All share one immutable BoxArray and DistributionMap.
+    // Indexed by field id: low-energy electron (0), positive ion (1).
+    // Both share one immutable BoxArray and DistributionMap.
     std::array<amrex::MultiFab, 2> m_fields;
-    // Preserve MFIter's local routing order without reconstructing it for
-    // every shape-function recipient.
-    std::vector<LocalFabRoute> m_local_fab_routes;
-    std::array<std::size_t, 2> m_last_valid_route{0, 0};
-    // Deposit scratch, one FAB per local grown box with one component per
-    // event field.  Every recipient cell is written here with a plain indexed
-    // add instead of a per-recipient MultiFab index lookup and atomic; the
-    // whole scratch is folded into the fields once, at NormalizeAndSync, in
-    // the order the deposits arrived, so per-cell sums are unchanged.
-    std::vector<amrex::BaseFab<amrex::Real>> m_scratch;
+    // Cached host/managed views per local box for direct O(1) deposits.
+    std::vector<std::array<amrex::Array4<amrex::Real>, 2>> m_box_arrays;
+    int m_domain_ilo = 0;
+    int m_domain_jlo = 0;
+    int m_domain_nr = 0;
+    // Per-domain-cell route index: >= 0 valid local box, <= -2 ghost box
+    // encoded as -(box + 2), -1 deferred off-box.
+    std::vector<std::int32_t> m_cell_route;
     std::vector<DeferredOffboxDeposit> m_deferred_offbox;
     std::uint64_t m_offrank_ghost_deposit_count = 0;
     std::uint64_t m_offrank_clamp_count = 0;

@@ -7,7 +7,6 @@ import bisect
 import csv
 import json
 import math
-import re
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -279,8 +278,14 @@ def load_threshold_profile(
     ``RREA_Eth_abs_kV_per_m`` column, which is about 11.9 percent higher (8.8
     percent from its density reference, the rest from its 284 kV/m basis).
     """
+    return threshold_from_density(load_density_ratio_profile(path), threshold_stp_kv_per_m)
+
+
+def threshold_from_density(
+    density: Profile, threshold_stp_kv_per_m: float = RREA_THRESHOLD_STP_KV_PER_M,
+) -> Profile:
     return _rescaled(
-        load_density_ratio_profile(path),
+        density,
         threshold_stp_kv_per_m * 1000.0,
         f"{threshold_stp_kv_per_m:g} kV/m * mass_density_g_cm3 / "
         f"{RREA_THRESHOLD_REFERENCE_DENSITY_KG_M3:g} kg m^-3",
@@ -330,27 +335,6 @@ RHO_LOSCHMIDT_KG_M3 = N_LOSCHMIDT_M3 * 28.96546e-3 / 6.02214076e23
 EN_TD_PER_THRESHOLD_RATIO = (
     RREA_THRESHOLD_STP_KV_PER_M * 1.0e3 * 1.0e21 / N_LOSCHMIDT_M3
 )
-
-
-def closure_table_max_en_td(table_path: Path) -> float:
-    """The certified E/N ceiling of an en_table closure CSV, from its header.
-
-    The bundle declares `valid_en_td=LO..HI` in a comment line (above HI the
-    engine aborts by declared policy rather than extrapolate).  A table
-    without the declaration fails closed here: the preflight cannot certify
-    a range nobody stated.
-    """
-    pattern = re.compile(r"valid_en_td\s*=\s*([0-9.]+)\s*\.\.\s*([0-9.]+)")
-    with table_path.open(encoding="utf-8") as handle:
-        for line in handle:
-            if not line.startswith("#"):
-                break
-            match = pattern.search(line)
-            if match:
-                return float(match.group(2))
-    raise ValueError(
-        f"{table_path} declares no `valid_en_td=LO..HI` header; cannot "
-        "preflight the closure range")
 
 
 def audit_ambient_field(
@@ -483,6 +467,7 @@ def audit_ambient_field(
         "passed": n_pockets == 0,
         "parameters": params,
         "column_potential_span_v": max(phi) - min(phi),
+        "axial_e_and_threshold_v_per_m": [e_axial, threshold_z],  # the field a restart must keep
         "max_fringe_er_v_per_m": max_fringe_er,
         "max_fringe_over_e0": (max_fringe_er / e0_peak_v_per_m if e0_peak_v_per_m else 0.0),
         "max_fringe_location": max_fringe_loc,

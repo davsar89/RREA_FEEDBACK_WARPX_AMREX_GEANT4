@@ -95,6 +95,25 @@ if(RREA_AMREX_BUILD_TESTS)
             ENVIRONMENT "OMP_NUM_THREADS=2"
             TIMEOUT 120
     )
+    add_test(
+        NAME rrea_warpx_actual_continuity_host_omp4
+        COMMAND ${CMAKE_COMMAND}
+            "-DWARPX_EXE=$<TARGET_FILE:app_rz>"
+            "-DRREA_CUDA=${RREA_TEST_CUDA}"
+            "-DINPUT=${RREA_PROJECT_ROOT}/cases/rrea/amrex_smoke/actual_continuity/inputs"
+            "-DOUTPUT_DIR=${RREA_WARPX_TEST_DIR}/actual_continuity_host_omp4"
+            "-DWORKING_DIR=${RREA_PROJECT_ROOT}"
+            "-DEXTRA_ARGS=rrea.transport_omp_threads=4"
+            "-DPASS_REGEX=RREA_ACTUAL_CONTINUITY_FIXTURE_PASS"
+            -P "${RREA_AMREX_OVERLAY}/cmake/RunWarpXSmoke.cmake"
+    )
+    set_tests_properties(
+        rrea_warpx_actual_continuity_host_omp4
+        PROPERTIES
+            WORKING_DIRECTORY "${RREA_PROJECT_ROOT}"
+            ENVIRONMENT "OMP_NUM_THREADS=1"
+            TIMEOUT 120
+    )
     if(WarpX_MPI AND MPIEXEC_EXECUTABLE)
         add_test(
             NAME rrea_warpx_actual_continuity_mpi4

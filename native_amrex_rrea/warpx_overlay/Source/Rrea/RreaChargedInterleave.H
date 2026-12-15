@@ -32,20 +32,15 @@ struct RreaPathFieldSubRange {
     amrex::Real avg_ez_v_per_m = 0.0;
     amrex::Real avg_bx_t = 0.0;
     amrex::Real avg_by_t = 0.0;  // B is azimuthal (TM mode): no z component
-    amrex::Real length_m = 0.0;
 };
 
-// One half-step field impulse of every charged history.  Energy
-// comes STRICTLY from the line-integral work: the vector impulse only rotates
-// the direction -- physically turning a backward-scattered lepton around --
-// after which the magnitude is renormalized to the running kinetic energy, so
-// direction and energy can never disagree.  Returns the half-step work in eV for the callers that keep
-// a field-work ledger.
-[[nodiscard]] inline amrex::Real RreaApplyChargedFieldHalfKick(
+// The vector half impulses turn the direction. RreaPlanContinuousDragSegment
+// accounts for q E . dx only over the distance actually flown.
+inline void RreaApplyChargedFieldHalfKick(
     RreaPathFieldSubRange const& field_range,
     amrex::Real half_dt_s,
     amrex::Real charge_sign,
-    amrex::Real& kinetic_energy_eV,
+    amrex::Real kinetic_energy_eV,
     amrex::Real& dir_x,
     amrex::Real& dir_y,
     amrex::Real& dir_z)
@@ -75,10 +70,6 @@ struct RreaPathFieldSubRange {
         dir_y = uy / norm;
         dir_z = uz / norm;
     }
-    amrex::Real const half_work_eV = amrex::Real(0.5) * field_range.work_eV;
-    kinetic_energy_eV =
-        std::max(amrex::Real(0.0), kinetic_energy_eV + half_work_eV);
-    return half_work_eV;
 }
 
 // Energy at which a substep's first hazard pass freezes drag and rates: the
@@ -134,90 +125,30 @@ inline void RreaPartitionContinuousIonPairs(
     }
 }
 
-// Continuous drag over one event-free chord segment -- the one owner for
-// every charged history. Governing law:
-//
-//     dE = L_realised|_E * Int_segment chi(l) dl,
-//     L_realised = L_col,restricted + L_soft,rad
-//
-// (RreaInteractionTablesView::ChargedRealizedDrag), capped so the tracked
-// energy never crosses the charged cutoff: the limiter shortens the segment
-// at the crossing and the plan promotes the loss to exactly E - E_cut
-// (terminal handoff owns the residual).  Ion pairs are the collision share
-// dE_col / W_air, prorated by RreaPartitionContinuousIonPairs; the rest of
-// dE is soft radiation.  Rates are exactly linear in the density ratio, so
-// the caller hands over STP stopping powers frozen at stopping_energy_eV (eV
-// per metre per unit density ratio) and density_path(b, e) supplies
-// Int chi dl: this module reads no table, and one lookup per refreeze
-// replaces one per material interval per integral.  frozen_stopping() is
-// nullary and called ONLY after the guard passes, so a sub-cutoff stopping
-// energy never reaches a table.  Tracked hard-transfer and hard-brems losses
-// stay DISCRETE (sampled events).  Callers own the ledger records, the ion-pair emit sink, and the energy update, all
-// from the returned plan; on !limit_valid the caller must fail closed.
-struct RreaFrozenStoppingPowers {
-    amrex::Real collision_eV_per_m = amrex::Real(0.0);
-    amrex::Real realized_eV_per_m = amrex::Real(0.0);
-};
-
+// With the chord-average field work and midpoint density, both W = q E . dx
+// and D = (S_collision + S_soft) integral chi dl are linear on a frozen leg.
+// K(u) = K0 + u (W - D). Stop at the first cutoff crossing, scaling the two
+// material losses by the same fraction. An event sees only work already done.
 struct RreaContinuousDragSegmentPlan {
-    amrex::Real effective_end_fraction = amrex::Real(0.0);
-    bool applied = false;      // guard passed and a segment was planned
-    bool limit_valid = true;   // false: no finite monotone cutoff point
-    bool reaches_cutoff = false;
-    amrex::Real drag_loss_eV = amrex::Real(0.0);
-    amrex::Real collision_loss_eV = amrex::Real(0.0);
-    amrex::Real soft_radiative_loss_eV = amrex::Real(0.0);
-    amrex::Real raw_collision_loss_eV = amrex::Real(0.0);
+    amrex::Real effective_end_fraction, end_energy_eV;
+    amrex::Real collision_loss_eV, soft_radiative_loss_eV;
+    bool reaches_cutoff;
 };
 
-template <typename DensityPath, typename FrozenStopping>
-[[nodiscard]] inline RreaContinuousDragSegmentPlan
-RreaPlanContinuousDragSegment(
-    amrex::Real begin_fraction,
-    amrex::Real end_fraction,
-    amrex::Real kinetic_energy_eV,
-    amrex::Real stopping_energy_eV,
-    amrex::Real low_energy_cutoff_eV,
-    DensityPath&& density_path,
-    FrozenStopping&& frozen_stopping)
+[[nodiscard]] inline RreaContinuousDragSegmentPlan RreaPlanContinuousDragSegment(
+    amrex::Real begin, amrex::Real end, amrex::Real kinetic_eV, amrex::Real cutoff_eV,
+    amrex::Real work_eV, amrex::Real collision_eV, amrex::Real soft_eV)
 {
-    RreaContinuousDragSegmentPlan plan;
-    plan.effective_end_fraction = begin_fraction;
-    if (!(end_fraction > begin_fraction)
-        || !(kinetic_energy_eV > amrex::Real(0.0))
-        || stopping_energy_eV < low_energy_cutoff_eV) {
-        return plan;
+    amrex::Real const net_loss = collision_eV + soft_eV - work_eV;
+    amrex::Real const available = kinetic_eV - cutoff_eV;
+    if (!(end >= begin && available >= 0 && collision_eV >= 0 && soft_eV >= 0)
+        || !std::isfinite(net_loss) || !std::isfinite(available)) {
+        rrea::KineticFail("invalid charged transport segment");
     }
-    RreaFrozenStoppingPowers const stp = frozen_stopping();
-    amrex::Real const collision_stp_eV_per_m = stp.collision_eV_per_m;
-    amrex::Real const total_stp_eV_per_m = stp.realized_eV_per_m;
-    auto const limit = RreaLimitContinuousSegmentAtCutoff(
-        begin_fraction, end_fraction, kinetic_energy_eV,
-        low_energy_cutoff_eV,
-        [&](amrex::Real requested_end_fraction) {
-            return total_stp_eV_per_m
-                * density_path(begin_fraction, requested_end_fraction);
-        });
-    if (!limit.valid) {
-        plan.limit_valid = false;
-        return plan;
-    }
-    plan.applied = true;
-    plan.reaches_cutoff = limit.reaches_cutoff;
-    plan.effective_end_fraction = limit.effective_end_fraction;
-    amrex::Real const path_m =
-        density_path(begin_fraction, plan.effective_end_fraction);
-    plan.raw_collision_loss_eV = collision_stp_eV_per_m * path_m;
-    amrex::Real const available_eV = std::max(
-        amrex::Real(0.0), kinetic_energy_eV - low_energy_cutoff_eV);
-    plan.drag_loss_eV = limit.reaches_cutoff
-        ? available_eV
-        : std::min(total_stp_eV_per_m * path_m, available_eV);
-    plan.collision_loss_eV = std::min(
-        plan.raw_collision_loss_eV, plan.drag_loss_eV);
-    plan.soft_radiative_loss_eV = std::max(
-        amrex::Real(0.0), plan.drag_loss_eV - plan.collision_loss_eV);
-    return plan;
+    bool const stop = net_loss >= available;
+    amrex::Real const u = stop ? (available > 0 ? available / net_loss : 0) : 1;
+    return {std::lerp(begin, end, u), stop ? cutoff_eV : kinetic_eV - net_loss,
+            u * collision_eV, u * soft_eV, stop};
 }
 
 inline void RreaNormalizeDirection(
@@ -576,12 +507,12 @@ inline void RreaRunChargedEventInterleave(
 // Policies:
 //   build_substep(subcycle, begin&, end&) -> bool
 //       chord rebuild, material interval, field sub-range and leading
-//       half-kick, and the post-kick cutoff stop; false ends the loop (the
+//       directional half impulse; false ends the loop (the
 //       policy sets exited_domain itself for a zero-length exiting chord);
 //   run_events(subcycle, begin, end)      the event interleave;
 //   stopped_mid_chord() -> bool           species stop/consumed flags;
-//   finish_substep(subcycle, begin, end) -> bool
-//       trailing half-kick; true ends the loop;
+//   finish_substep()
+//       trailing directional half impulse;
 //   advance_position(end) -> bool         commit; false = refused endpoint;
 //   path_exits_domain() -> bool           the committed chord left the domain.
 template <
@@ -617,9 +548,7 @@ inline void RreaRunChargedSubstepInterleave(
         if (stopped_mid_chord()) {
             break;
         }
-        if (finish_substep(subcycle, subcycle_begin, subcycle_end)) {
-            break;
-        }
+        finish_substep();
         if (!advance_position(subcycle_end)) {
             exited_domain = true;
             break;

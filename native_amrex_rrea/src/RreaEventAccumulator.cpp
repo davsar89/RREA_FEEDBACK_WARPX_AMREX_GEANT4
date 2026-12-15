@@ -15,21 +15,6 @@
 
 namespace rrea {
 
-namespace {
-
-// One scratch component per event field.
-constexpr int kEventFieldCount = 2;
-
-struct FoldEventComponent {
-    amrex::Array4<amrex::Real const> source;
-    amrex::Array4<amrex::Real> target;
-    int field_id;
-    RREA_HOST_DEVICE void operator()(int i, int j, int k) const noexcept
-    { target(i,j,k) += source(i,j,k,field_id); }
-};
-
-}  // namespace
-
 RreaEventAccumulator::RreaEventAccumulator(
     amrex::Geometry const& geom,
     amrex::BoxArray const& box_array,
@@ -42,44 +27,51 @@ RreaEventAccumulator::RreaEventAccumulator(
         field.define(box_array, distribution_map, 1, n_grow);
     }
     auto const& reference = m_fields[0];
-    m_local_fab_routes.reserve(static_cast<std::size_t>(reference.local_size()));
-    m_scratch.reserve(static_cast<std::size_t>(reference.local_size()));
+    std::vector<std::pair<amrex::Box, amrex::Box>> boxes;
+    boxes.reserve(static_cast<std::size_t>(reference.local_size()));
+    m_box_arrays.reserve(static_cast<std::size_t>(reference.local_size()));
     for (amrex::MFIter mfi(reference); mfi.isValid(); ++mfi) {
         amrex::Box const valid_box = mfi.validbox();
-        amrex::Box const grown_box = amrex::grow(valid_box, n_grow);
-        m_local_fab_routes.push_back(LocalFabRoute{mfi.index(), valid_box, grown_box});
-        m_scratch.emplace_back(grown_box, kEventFieldCount);
+        boxes.emplace_back(valid_box, amrex::grow(valid_box, n_grow));
+        m_box_arrays.push_back({m_fields[0].array(mfi), m_fields[1].array(mfi)});
+    }
+    amrex::Box const domain = m_geom.Domain();
+    m_domain_ilo = domain.smallEnd(0);
+    m_domain_jlo = domain.smallEnd(1);
+    m_domain_nr = domain.length(0);
+    m_cell_route.assign(
+        static_cast<std::size_t>(m_domain_nr) * static_cast<std::size_t>(domain.length(1)),
+        std::int32_t{-1});
+    auto mark = [&](amrex::Box const& bx, std::int32_t tag) {
+        amrex::Box const clipped = bx & domain;
+        if (clipped.isEmpty()) { return; }
+        for (int j = clipped.smallEnd(1); j <= clipped.bigEnd(1); ++j) {
+            std::size_t const row = static_cast<std::size_t>(j - m_domain_jlo)
+                * static_cast<std::size_t>(m_domain_nr);
+            for (int i = clipped.smallEnd(0); i <= clipped.bigEnd(0); ++i) {
+                m_cell_route[row + static_cast<std::size_t>(i - m_domain_ilo)] = tag;
+            }
+        }
+    };
+    // Reverse pass preserves exact first-in-BoxArray grown-box precedence;
+    // valid boxes are disjoint and overwrite grown entries afterwards.
+    for (std::size_t b = boxes.size(); b-- > 0;) {
+        mark(boxes[b].second, -static_cast<std::int32_t>(b) - 2);
+    }
+    for (std::size_t b = 0; b < boxes.size(); ++b) {
+        mark(boxes[b].first, static_cast<std::int32_t>(b));
     }
     Reset();
 }
 
 void RreaEventAccumulator::Reset()
 {
-    GpuSynchronize();
     for (auto& field : m_fields) {
         field.setVal(0.0);
     }
-    for (auto& fab : m_scratch) {
-        fab.setVal<amrex::RunOn::Host>(amrex::Real(0.0));
-    }
-    m_deferred_offbox.clear();
-}
-
-void RreaEventAccumulator::FoldScratchIntoFields()
-{
-    for (int field_id = 0; field_id < kEventFieldCount; ++field_id) {
-        amrex::MultiFab& field = m_fields[field_id];
-        for (std::size_t box = 0; box < m_local_fab_routes.size(); ++box) {
-            auto const source = m_scratch[box].const_array();
-            auto const target = field.array(m_local_fab_routes[box].global_index);
-            amrex::ParallelFor(m_local_fab_routes[box].grown_box,
-                FoldEventComponent{source, target, field_id});
-        }
-    }
+    // Wait for async GPU zeroing before host deposits write managed memory.
     GpuSynchronize();
-    for (auto& fab : m_scratch) {
-        fab.setVal<amrex::RunOn::Host>(amrex::Real(0.0));
-    }
+    m_deferred_offbox.clear();
 }
 
 void RreaEventAccumulator::FlushDeferredOffboxDeposits()
@@ -147,15 +139,13 @@ void RreaEventAccumulator::FlushDeferredOffboxDeposits()
             return a.value < b.value;
         });
     for (auto const& entry : entries) {
-        amrex::MultiFab& field = m_fields[entry.field_id];
-        amrex::IntVect const cell(AMREX_D_DECL(entry.i, entry.j, 0));
-        for (auto const& route : m_local_fab_routes) {
-            if (!route.valid_box.contains(cell)) {
-                continue;
-            }
-            auto const arr = field.array(route.global_index);
-            arr(cell[0], cell[1], 0) += entry.value;
-            break;
+        std::int32_t const route = m_cell_route[
+            static_cast<std::size_t>(entry.i - m_domain_ilo)
+            + static_cast<std::size_t>(m_domain_nr)
+                * static_cast<std::size_t>(entry.j - m_domain_jlo)];
+        if (route >= 0) {
+            m_box_arrays[static_cast<std::size_t>(route)][entry.field_id](
+                entry.i, entry.j, 0) += entry.value;
         }
     }
 }
@@ -165,10 +155,7 @@ void RreaEventAccumulator::NormalizeAndSync(double dt_s)
     if (dt_s <= 0.0) {
         throw std::runtime_error("RreaEventAccumulator requires positive dt");
     }
-    // Deposits live in the scratch until here; fold them into the fields,
-    // then route beyond-ghost deposits to their exact owning cells.  The
-    // flush is collective and must run on every rank.
-    FoldScratchIntoFields();
+    // Route beyond-ghost deposits to their exact owning cells (collective).
     FlushDeferredOffboxDeposits();
     auto const& geom = m_geom;
     auto const dx = geom.CellSizeArray();
@@ -189,7 +176,6 @@ void RreaEventAccumulator::NormalizeAndSync(double dt_s)
                     arr(i, j, k) = (denom > 0.0) ? arr(i, j, k) / denom : 0.0;
                 });
         }
-        mf.FillBoundary(geom.periodicity());
     }
 }
 
@@ -275,52 +261,41 @@ void RreaEventAccumulator::AddToRecipientCell(
     if (!std::isfinite(value) || value == 0.0) {
         return;
     }
-    amrex::IntVect const cell(AMREX_D_DECL(i, j, 0));
-    auto const& routes = m_local_fab_routes;
-    auto& scratch = m_scratch;
-    auto& [last, previous] = m_last_valid_route;
-    // Valid boxes are disjoint; grown-box precedence must keep its original order.
-    if (last < routes.size() && routes[last].valid_box.contains(cell)) {
-        scratch[last].array()(cell[0], cell[1], 0, field_id) += value;
-        return;
-    }
-
-    if (previous < routes.size() && routes[previous].valid_box.contains(cell)) {
-        std::swap(last, previous);
-        scratch[last].array()(cell[0], cell[1], 0, field_id) += value;
-        return;
-    }
-
-    for (std::size_t box = 0; box < routes.size(); ++box) {
-        if (!routes[box].valid_box.contains(cell)) {
-            continue;
+    std::int32_t const route = m_cell_route[
+        static_cast<std::size_t>(i - m_domain_ilo)
+        + static_cast<std::size_t>(m_domain_nr)
+            * static_cast<std::size_t>(j - m_domain_jlo)];
+    auto add_to_box = [&](std::size_t box) {
+        auto const& arrs = m_box_arrays[box];
+        if (field_id < 0) {
+            arrs[0](i, j, 0) += value;
+            arrs[1](i, j, 0) += value;
+        } else {
+            arrs[field_id](i, j, 0) += value;
         }
-        previous = last;
-        last = box;
-        scratch[box].array()(cell[0], cell[1], 0, field_id) += value;
+    };
+    if (route >= 0) {
+        add_to_box(static_cast<std::size_t>(route));
         return;
     }
-
-    // Backtracked interaction points can land on another rank.  Deposit each
-    // order-1 recipient into a reachable grow cell so SumBoundary routes it to
-    // the owner; otherwise defer the exact recipient index collectively.
-    for (std::size_t box = 0; box < routes.size(); ++box) {
-        if (!routes[box].grown_box.contains(cell)) {
-            continue;
-        }
-        scratch[box].array()(cell[0], cell[1], 0, field_id) += value;
-        ++m_offrank_ghost_deposit_count;
+    if (route <= -2) {
+        add_to_box(static_cast<std::size_t>(-(route + 2)));
+        m_offrank_ghost_deposit_count += (field_id < 0) ? 2U : 1U;
         return;
     }
-
     // Beyond even the grown boxes (a deck whose c*dt exceeds n_grow cells): NEVER clamp the deposit
     // into a wrong local cell -- that moves charge/energy and makes results
     // decomposition-dependent.
     // Defer instead; FlushDeferredOffboxDeposits routes it exactly to the
     // owning cell during NormalizeAndSync via one deterministic global order.
-    m_deferred_offbox.push_back(DeferredOffboxDeposit{
-        field_id, cell[0], cell[1], value});
-    ++m_offrank_clamp_count;
+    if (field_id < 0) {
+        m_deferred_offbox.push_back(DeferredOffboxDeposit{1, i, j, value});
+        m_deferred_offbox.push_back(DeferredOffboxDeposit{0, i, j, value});
+        m_offrank_clamp_count += 2U;
+    } else {
+        m_deferred_offbox.push_back(DeferredOffboxDeposit{field_id, i, j, value});
+        ++m_offrank_clamp_count;
+    }
 }
 
 }  // namespace rrea

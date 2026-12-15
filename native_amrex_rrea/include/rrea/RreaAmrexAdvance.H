@@ -62,6 +62,10 @@ struct RreaAmrexAdvanceConfig {
     // absolute binary64 accumulation residual.
     double maximum_represented_charge_e =
         std::numeric_limits<double>::quiet_NaN();
+    // Compute diagnostic-only Maxwell energy, Poynting, Joule, Btheta max,
+    // Gauss monitor, and fluid-only Jz profile.  Fail-closed continuity is
+    // always enforced regardless of this flag.
+    bool compute_diagnostics = true;
 };
 
 struct RreaAmrexAdvanceDiagnostics {
@@ -210,6 +214,10 @@ public:
     // substep average Maxwell received (replicated on every rank).
     [[nodiscard]] std::vector<double> FluidCurrentMomentProfile(int nbins) const
     {
+        if (m_jz_fluid_average.size() != m_maxwell.ez.size()) {
+            throw std::runtime_error(
+                "FluidCurrentMomentProfile requires compute_diagnostics=true on the last step");
+        }
         return MaxwellJzMomentProfile(m_maxwell, m_jz_fluid_average, nbins);
     }
 
@@ -232,7 +240,7 @@ private:
     // 0/1/2) plus the kinetic net-chord deposit converted from index space --
     // the ONE current that enters Ampere's law, the continuity gate, and the
     // Joule ledger, assembled in ONE Allreduce of a concatenated buffer.
-    void AssembleTotalFaceCurrent();
+    void AssembleTotalFaceCurrent(bool include_fluid_jz);
     // Fail-closed MATERIAL continuity before the outer step is committed:
     // rho^{n+1} - rho^n + dt div J = 0 per cell in the physical RZ metric,
     // relative to the net state, face-current and gross source operands, with
@@ -268,6 +276,11 @@ private:
     // current cell-centered field.  The identical face flux derived from this
     // tensor advances electron density and supplies Maxwell current.
     std::unique_ptr<amrex::MultiFab> m_diffusion_tensor_e_cell;
+    bool m_closure_valid = false;
+    bool m_closure_cached_mobility = false;
+    bool m_closure_cached_attachment = false;
+    LowEnergyElectronClosure const* m_closure_cached_table = nullptr;
+    double m_closure_cached_max_en_td = 0.0;
     bool m_background_field_initialized = false;
     RreaAmrexAdvanceDiagnostics m_last_diagnostics;
 

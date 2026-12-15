@@ -268,9 +268,6 @@ def cmd_pull_capture(args: argparse.Namespace) -> None:
                 f"capture/ subdirectory); check the name with --list")
         present = [name for name in CAPTURE_OPTIONAL_FILES
                    if f"{remote_dir}/{name}" in found]
-        for name in CAPTURE_OPTIONAL_FILES:
-            if name not in present:
-                print(f"{capture}: no {name} (not fetched)")
         result = ssh(
             ["tar", "czf", "-", "-C", remote_dir,
              *CAPTURE_ANALYSIS_FILES, *present],
@@ -281,6 +278,10 @@ def cmd_pull_capture(args: argparse.Namespace) -> None:
                 f"{result.stderr.decode('utf-8', 'replace')[-1500:]}")
         dest = args.dest / capture
         dest.mkdir(parents=True, exist_ok=True)
+        for name in CAPTURE_OPTIONAL_FILES:  # a local copy would be stale
+            if name not in present:
+                print(f"{capture}: no {name} (not fetched)")
+                (dest / name).unlink(missing_ok=True)
         archive = dest / "_fetch.tar.gz"
         archive.write_bytes(result.stdout)
         with tarfile.open(archive) as tar:

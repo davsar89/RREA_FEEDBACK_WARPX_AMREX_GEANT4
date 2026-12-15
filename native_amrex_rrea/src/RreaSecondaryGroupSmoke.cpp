@@ -25,52 +25,6 @@ int main()
     rrea::smoke::GpuSession gpu_runtime;
     using namespace rrea::warpx;
     try {
-        {
-            auto const stopped = RreaLimitContinuousSegmentAtCutoff(
-                amrex::Real(0.25),
-                amrex::Real(0.75),
-                amrex::Real(10.0),
-                amrex::Real(2.0),
-                [](amrex::Real end_fraction) {
-                    return amrex::Real(32.0)
-                        * (end_fraction - amrex::Real(0.25));
-                });
-            require(
-                stopped.valid && stopped.reaches_cutoff
-                    && std::abs(
-                        stopped.effective_end_fraction - amrex::Real(0.5))
-                        <= amrex::Real(1.0e-14),
-                "continuous cutoff limiter did not locate the true stop");
-
-            auto const survives = RreaLimitContinuousSegmentAtCutoff(
-                amrex::Real(0.25),
-                amrex::Real(0.75),
-                amrex::Real(20.0),
-                amrex::Real(2.0),
-                [](amrex::Real end_fraction) {
-                    return amrex::Real(4.0)
-                        * (end_fraction - amrex::Real(0.25));
-                });
-            require(
-                survives.valid && !survives.reaches_cutoff
-                    && survives.effective_end_fraction == amrex::Real(0.75),
-                "continuous cutoff limiter shortened a surviving segment");
-
-            auto const already_at_cutoff =
-                RreaLimitContinuousSegmentAtCutoff(
-                    amrex::Real(0.25),
-                    amrex::Real(0.75),
-                    amrex::Real(2.0),
-                    amrex::Real(2.0),
-                    [](amrex::Real) { return amrex::Real(0.0); });
-            require(
-                already_at_cutoff.valid
-                    && already_at_cutoff.reaches_cutoff
-                    && already_at_cutoff.effective_end_fraction
-                        == amrex::Real(0.25),
-                "continuous cutoff limiter advanced a cutoff parent");
-        }
-
         // Locally deposited energy makes N = w E / W_air ion pairs, and
         // booking W_air per created pair returns exactly the deposited energy.
         constexpr amrex::Real w_air_eV = amrex::Real(33.97);

@@ -53,22 +53,27 @@ struct SegmentGridRZ {
     std::vector<double> rho;
     std::vector<double> jr;
     std::vector<double> jz;
+    std::vector<double> cuts;
 
-    void resize()
+    void resize(bool allocate_rho = true)
     {
-        rho.assign(static_cast<std::size_t>(nr) * nz, 0.0);
+        if (allocate_rho) {
+            rho.assign(static_cast<std::size_t>(nr) * nz, 0.0);
+        } else {
+            rho.clear();
+        }
         jr.assign(static_cast<std::size_t>(nr + 1) * nz, 0.0);
         jz.assign(static_cast<std::size_t>(nr) * (nz + 1), 0.0);
     }
-    double r_center(int i) const { return r_lo + (i + 0.5) * dr; }
     double r_face(int i) const { return r_lo + i * dr; }
 };
 
-// Cell-centered CIC deposit of charge q_w at (r, z); support folded at the
-// axis (even reflection) and clamped at the outer/z edges.  Callers keep the
-// point interior; an escaping segment goes through DepositEscapingSegmentRZ.
+// Cell-centered CIC deposit of q_w at (r, z), folded at the axis (even m = 0).
+// The outer/z clamp is a guard that breaks continuity: callers pad the grid by
+// >= 1 cell (the net-chord grid does); escaping segments use DepositEscapingSegmentRZ.
 inline void DepositChargeCIC(SegmentGridRZ& g, double q_w, double r, double z)
 {
+    if (g.rho.empty()) { return; }
     auto const cr = cic_axis(r, g.r_lo, g.dr);
     auto const cz = cic_axis(z, g.z_lo, g.dz);
     double const wr[2] = {1.0 - cr.frac, cr.frac};
@@ -159,13 +164,20 @@ inline void DepositSegmentRZ(
     double r0, double z0, double r1, double z1)
 {
     double const q_w_over_dt = q_w / dt;
-    double xr0 = (r0 - g.r_lo) / g.dr - 0.5;
-    double xz0 = (z0 - g.z_lo) / g.dz - 0.5;
+    double const xr0 = (r0 - g.r_lo) / g.dr - 0.5;
+    double const xz0 = (z0 - g.z_lo) / g.dz - 0.5;
     double const xr1 = (r1 - g.r_lo) / g.dr - 0.5;
     double const xz1 = (z1 - g.z_lo) / g.dz - 0.5;
+    if (std::floor(xr0) == std::floor(xr1) && std::floor(xz0) == std::floor(xz1)) {
+        detail::deposit_piece(g, q_w_over_dt, xr0, xz0, xr1, xz1);
+        return;
+    }
     // Collect crossing fractions of CIC cell boundaries (integers in the
     // index frame) along the segment, both directions, then walk pieces.
-    std::vector<double> cuts = {0.0, 1.0};
+    auto& cuts = g.cuts;
+    cuts.clear();
+    cuts.push_back(0.0);
+    cuts.push_back(1.0);
     auto add_cuts = [&cuts](double a, double b) {
         if (a == b) { return; }
         double const lo = std::min(a, b);
@@ -375,8 +387,10 @@ inline EscapingSegmentDepositResult DepositEscapingSegmentRZ(
         }
         // Scratch representation of charge leaving the physical domain.  The
         // destination is a pad cell, never a physical Maxwell cell.
-        g.rho[move.cell_from] -= move.charge;
-        g.rho[move.cell_to] += move.charge;
+        if (!g.rho.empty()) {
+            g.rho[move.cell_from] -= move.charge;
+            g.rho[move.cell_to] += move.charge;
+        }
     }
     result.valid = true;
     return result;

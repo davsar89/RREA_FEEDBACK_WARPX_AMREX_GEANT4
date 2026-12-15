@@ -1454,7 +1454,14 @@ void RreaInteractionTables::BuildKineticStorage()
     for (std::size_t slot = 0; slot < s.conditional.size(); ++slot) {
         if (auto it = m_conditional_cdfs.find(conditional_names[slot]); it != m_conditional_cdfs.end()) {
             for (auto const& g : it->second) {
-                s.conditional[slot].push_back({g.primary_energy_eV, span(g.cdf_u), span(g.values)});
+                amrex::Real mean = g.cdf_u.front() * g.values.front();
+                for (amrex::Long i = 1; i < g.cdf_u.size(); ++i) {
+                    mean += amrex::Real(0.5)
+                        * (g.values[i - 1] + g.values[i])
+                        * (g.cdf_u[i] - g.cdf_u[i - 1]);
+                }
+                mean += (amrex::Real(1.0) - g.cdf_u.back()) * g.values.back();
+                s.conditional[slot].push_back({g.primary_energy_eV, mean, span(g.cdf_u), span(g.values)});
             }
         }
         v.m_conditional_cdfs[slot] = {s.conditional[slot].data(), s.conditional[slot].size()};

@@ -88,8 +88,6 @@ struct TransportSideEffects {
         std::numeric_limits<std::size_t>::max();
     RreaSecondaryGroup current_group;
     bool group_open = false;
-    bool invalidated = false;
-    bool repositioned = false;
     // Observation-only crossings are deferred with the physical side effects.
     // The complete batch is previewed (including cumulative overflow) before
     // any physical commit, then installed by a no-fail swap after replay.

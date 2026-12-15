@@ -7,8 +7,6 @@
 #include "RreaCouplingDetail.H"
 #include "RreaParticleSweep.H"
 
-#include "rrea/RreaFieldHandoff.H"
-
 #include "Fields.H"
 #include "Particles/MultiParticleContainer.H"
 #include "Particles/WarpXParticleContainer.H"
@@ -129,33 +127,21 @@ amrex::Real RreaWarpXCoupling::MobilityDensityRatio(amrex::Real transport_ratio)
     return transport_ratio * reference / amrex::Real(rrea::rho_loschmidt_kg_m3);
 }
 
-void RreaWarpXCoupling::EnsurePreviousPositionComponents(WarpX& warpx)
+void RreaWarpXCoupling::EnsureRreaParticleAttributes(WarpX& warpx)
 {
-    if (m_previous_position_components_ready) {
+    if (m_particle_attributes_ready) {
         return;
     }
-    auto ensure = [](WarpXParticleContainer& species, char const* name) {
+    if (m_electron_creation_bin_m > 0) {
+        auto& species = warpx.GetPartContainer().GetParticleContainerFromName(
+            m_seed_species_name);
         auto const names = species.GetRealSoANames();
-        if (std::find(names.begin(), names.end(), name) == names.end()) {
-            species.AddRealComp(name, true);
+        if (std::find(names.begin(), names.end(), rrea::electron_creation_attribute)
+            == names.end()) {
+            species.AddRealComp(rrea::electron_creation_attribute, true);
         }
-    };
-    auto add_for_species = [&](std::string const& species_name) {
-        auto& species =
-            warpx.GetPartContainer().GetParticleContainerFromName(species_name);
-        ensure(species, "rrea_prev_r");
-        ensure(species, "rrea_prev_z");
-        ensure(species, "rrea_prev_theta");
-        ensure(species, "rrea_prev_ux");
-        ensure(species, "rrea_prev_uy");
-        ensure(species, "rrea_prev_uz");
-        if (m_electron_creation_bin_m > 0 && species_name == m_seed_species_name)
-            ensure(species, rrea::electron_creation_attribute);
-    };
-    add_for_species(m_seed_species_name);
-    add_for_species(m_photon_species_name);
-    add_for_species(m_positron_species_name);
-    m_previous_position_components_ready = true;
+    }
+    m_particle_attributes_ready = true;
 }
 
 void RreaWarpXCoupling::CaptureRreaPositionsBeforePush(WarpX& warpx, int step)
@@ -165,41 +151,7 @@ void RreaWarpXCoupling::CaptureRreaPositionsBeforePush(WarpX& warpx, int step)
         return;
     }
     InitFromWarpX(warpx);
-    EnsurePreviousPositionComponents(warpx);
-    auto capture = [&](std::string const& species_name) {
-        auto& species =
-            warpx.GetPartContainer().GetParticleContainerFromName(species_name);
-        for (WarpXParIter pti(species, 0); pti.isValid(); ++pti) {
-            auto& attribs = pti.GetAttribs();
-            auto* const r = attribs[PIdx::r].dataPtr();
-            auto* const z = attribs[PIdx::z].dataPtr();
-            auto* const theta = attribs[PIdx::theta].dataPtr();
-            auto* const ux = attribs[PIdx::ux].dataPtr();
-            auto* const uy = attribs[PIdx::uy].dataPtr();
-            auto* const uz = attribs[PIdx::uz].dataPtr();
-            auto* const prev_r = pti.GetAttribs("rrea_prev_r").dataPtr();
-            auto* const prev_z = pti.GetAttribs("rrea_prev_z").dataPtr();
-            auto* const prev_theta = pti.GetAttribs("rrea_prev_theta").dataPtr();
-            auto* const prev_ux = pti.GetAttribs("rrea_prev_ux").dataPtr();
-            auto* const prev_uy = pti.GetAttribs("rrea_prev_uy").dataPtr();
-            auto* const prev_uz = pti.GetAttribs("rrea_prev_uz").dataPtr();
-            long const np = pti.numParticles();
-            amrex::ParallelFor(
-                np,
-                [=] AMREX_GPU_DEVICE(long i) noexcept {
-                    prev_r[i] = r[i];
-                    prev_z[i] = z[i];
-                    prev_theta[i] = theta[i];
-                    prev_ux[i] = ux[i];
-                    prev_uy[i] = uy[i];
-                    prev_uz[i] = uz[i];
-                });
-        }
-        GpuSynchronize();
-    };
-    capture(m_seed_species_name);
-    capture(m_photon_species_name);
-    capture(m_positron_species_name);
+    EnsureRreaParticleAttributes(warpx);
     if (m_maxwell_continuity_reprime_required) {
         // InjectScheduledSeeds runs immediately before this hook.  Deposit the
         // actual post-injection population on the same cell-centered adapter
@@ -248,6 +200,7 @@ void RreaWarpXCoupling::AfterParticlePushBeforeBoundaries(
         // transaction; this tail only split-refills the committed population,
         // before BeforeFieldSolve deposits charge. Both conserve that
         // deposited charge in every realization.
+        ABLASTR_PROFILE("RreaWarpXCoupling::AdaptivePopulationControl");
         ApplyAdaptivePopulationControl(warpx, step);
     }
     m_transport_completed_for_step = true;
@@ -260,14 +213,10 @@ void RreaWarpXCoupling::BuildBindings(WarpX& warpx)
     using ::warpx::fields::FieldType;
 
     auto& fields = warpx.GetMultiFabRegister();
-    if (!fields.has(FieldType::rho_fp, 0)
-        || !fields.has(FieldType::Efield_fp, Direction{0}, 0)
-        || !fields.has(FieldType::Efield_fp, Direction{2}, 0)) {
-        amrex::Abort("RREA coupling requires rho_fp, Er, and Ez fields");
+    if (!fields.has(FieldType::rho_fp, 0)) {
+        amrex::Abort("RREA coupling requires rho_fp to derive the level BoxArray");
     }
     auto* rho = fields.get(FieldType::rho_fp, 0);
-    m_native_er = fields.get(FieldType::Efield_fp, Direction{0}, 0);
-    m_native_ez = fields.get(FieldType::Efield_fp, Direction{2}, 0);
 
     // The solver-side grids must be genuinely cell-centered, and WarpX's
     // rho_fp is nodal: its nodal-tagged BoxArray has boxes that overlap at
@@ -289,7 +238,7 @@ void RreaWarpXCoupling::BuildBindings(WarpX& warpx)
     m_er_adapter->setVal(0.0);
     m_ez_adapter->setVal(0.0);
     m_density_ratio_field = std::make_unique<amrex::MultiFab>(
-        cell_ba, rho->DistributionMap(), 1, 0);
+        cell_ba, rho->DistributionMap(), 1, 1);
     m_density_ratio_field_refreshed = false;
 
     m_level = RreaAmrexLevelBinding{
@@ -342,6 +291,7 @@ void RreaWarpXCoupling::RefreshDensityRatioFields()
         amrex::ParallelFor(mfi.tilebox(), detail::FillDensityProfile{
             m_density_ratio_field->array(mfi), density_profile.data(), jlo});
     }
+    m_density_ratio_field->FillBoundary(geom.periodicity());
     GpuSynchronize();
     m_density_ratio_field_refreshed = true;
 }
@@ -359,16 +309,6 @@ void RreaWarpXCoupling::DepositParticleChargeToRreaGrid(WarpX& warpx)
         m_rho_adapter->nGrowVect(),
         WarpX::do_single_precision_comms,
         m_level.geom.periodicity());
-}
-
-void RreaWarpXCoupling::CopyAdaptersToWarpXFields()
-{
-    // Cell-center -> native staggering (averaging
-    // along every native NODE dim, one-sided at physical edges), so the field
-    // WarpX gathers sits at the location its deposition/gather kernels assume.
-    auto const& geom = m_level.geom;
-    rrea::InterpolateCellCenteredToNative(*m_er_adapter, *m_native_er, geom);
-    rrea::InterpolateCellCenteredToNative(*m_ez_adapter, *m_native_ez, geom);
 }
 
 bool RreaWarpXCoupling::PrepareCdElectronPlaneCrossings(
@@ -401,7 +341,7 @@ void RreaWarpXCoupling::ResetNetChordStep(WarpX& warpx, amrex::Real dt_s)
     m_netchord_grid.dz = geom.CellSize(1);
     m_netchord_grid.r_lo = geom.ProbLo(0);
     m_netchord_grid.z_lo = geom.ProbLo(1) - pad * geom.CellSize(1);
-    m_netchord_grid.resize();
+    m_netchord_grid.resize(/*allocate_rho=*/false);
     m_netchord_dt_s = dt_s;
     m_netchord_segment_count = 0;
     m_netchord_z_displacement_e_m = amrex::Real(0.0);
@@ -434,7 +374,7 @@ void RreaWarpXCoupling::AccumulateChargedSegment(
     if (charge_e_weight == amrex::Real(0.0)) {
         return;
     }
-    if (!(m_netchord_dt_s > amrex::Real(0.0)) || m_netchord_grid.rho.empty()) {
+    if (!(m_netchord_dt_s > amrex::Real(0.0)) || m_netchord_grid.jr.empty()) {
         amrex::Abort(
             "RREA net-chord segment arrived before the per-step scratch was armed");
     }
@@ -469,7 +409,7 @@ void RreaWarpXCoupling::AccumulateChargedEscape(
         return;
     }
     if (!(m_netchord_dt_s > amrex::Real(0.0))
-        || m_netchord_grid.rho.empty()
+        || m_netchord_grid.jr.empty()
         || m_netchord_physical_nr <= 0
         || m_netchord_physical_nz <= 0) {
         amrex::Abort(
@@ -550,11 +490,7 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
                        << ", time_s=" << time_s << ", dt_s=" << dt_s << "\n";
     }
 
-    // A restored initialization keeps the checkpointed rho adapter: the
-    // initialization callback runs before the first restarted push, and a
-    // fresh deposit here would replace that exact old-time state.  The
-    // first evolution solve deposits the post-push charge normally.
-    if (!(initialization && m_restored_from_checkpoint)) {
+    {
         // WarpX's own rho_fp is left undeposited: this hook replaces the
         // electrostatic solve, so nothing reads it.  The engine's charge is
         // deposited straight onto the cell-centred RREA grid, after post-push
@@ -564,22 +500,13 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
     }
 
     if (initialization) {
-        // Fresh initialization and checkpoint restore both have the actual
-        // particle adapter and persisted fluid state bound here. Scheduled
-        // injection, if any, re-primes once more in the pre-push hook.
+        // Fresh initialization only (WarpX skips BeforeFieldSolve(Initialization)
+        // on restart).  The run starts on the analytic ambient (scattered field
+        // zero) and seed charge builds its field dynamically at finite speed.
         m_advance->PrimeMaxwellContinuityReference();
         m_maxwell_continuity_reprime_required = false;
-        if (!m_restored_from_checkpoint) {
-            // The run starts on the analytic ambient (scattered field zero)
-            // and seed charge builds its field dynamically at finite speed.
-            CopyAdaptersToWarpXFields();
-            m_advance->SetMaxwellBoundaryRecordDir(m_output_dir);
-            m_advance->AppendMaxwellBoundaryRecord(static_cast<double>(time_s));
-        }
-        // Refresh physical field guards on both fresh initialization and
-        // restored native state so the first gather is independent of
-        // checkpointed ghost bytes.
-        warpx.ApplyEfieldBoundary(0, PatchType::fine, time_s);
+        m_advance->SetMaxwellBoundaryRecordDir(m_output_dir);
+        m_advance->AppendMaxwellBoundaryRecord(static_cast<double>(time_s));
         return true;
     }
 
@@ -601,6 +528,7 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
         detail::maximum_represented_charge_e(
             {m_seed_species_name, m_photon_species_name,
              m_positron_species_name}));
+    m_advance_config.compute_diagnostics = reduced_diag_due;
     m_advance->BindKineticCurrent(
         &m_netchord_grid.jr, &m_netchord_grid.jz,
         kNetChordPadCells, /*charge_per_index_flux_c=*/rrea::qe);
@@ -612,16 +540,6 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
     m_advance->AppendMaxwellBoundaryRecord(static_cast<double>(time_s));
     if (m_debug_actual_continuity_fixture) {
         VerifyActualContinuityFixtureAfterAdvance(warpx, step);
-    }
-
-    {
-        ABLASTR_PROFILE("RreaWarpXCoupling::FieldCopyback");
-        CopyAdaptersToWarpXFields();
-        // The RREA hook returns before WarpX's electrostatic solver can run
-        // its normal boundary path.  Apply the configured physical E-field
-        // boundary conditions after the valid nodal/Yee values have been
-        // synchronized and the interior guards filled.
-        warpx.ApplyEfieldBoundary(0, PatchType::fine, time_s);
     }
 
     if (!initialization && m_cd_plane_flux.Enabled()) {

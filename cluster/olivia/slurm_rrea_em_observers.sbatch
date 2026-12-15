@@ -20,18 +20,17 @@
 #                    dt 2.5 ns; Nyquist 50 MHz against a 300 kHz LF band edge
 #                    and the 0.5/5 MHz EFCM digitizer Nyquists)
 #   EM_AZIMUTH       azimuthal quadrature nodes, off-axis observers only; each
-#                    is repeated at twice the nodes and the relative
-#                    difference recorded in the observer metadata (3x the
-#                    quadrature cost, hence the 24 h limit)
+#                    is checked against 2N nodes via a half-shifted N-node pass
+#                    and the relative difference recorded in the metadata (2x
+#                    the quadrature cost)
 #   RADIO_PYTHON     Python with NumPy and Numba (default python3)
 #   EM_OBSERVERS     which of the three to run (default all); one observer at a
 #                    coarse stride is how you calibrate wall time before
 #                    committing to the full reduction
 #
-# Geometry is the figure's: a 100 km ground receiver, the ER-2 at 20 km MSL
-# 5 km ahead, and the nadir field mill on the axis. The nadir observer takes
-# the exact-axis path, where every ring has one retarded time and no azimuthal
-# quadrature is needed.
+# The geometry of each tag is OBSERVERS in compute_rrea_em_radio.py. The nadir
+# observer takes the exact-axis path, where every ring has one retarded time
+# and no azimuthal quadrature is needed.
 
 set -euo pipefail
 
@@ -57,22 +56,14 @@ echo "EM observer job ${SLURM_JOB_ID:-manual} on $(hostname)"
 echo "EM_INPUT_DIR=${EM_INPUT_DIR} stride=${EM_TIME_STRIDE} azimuth=${EM_AZIMUTH}"
 ls -l "${EM_INPUT_DIR}/rrea_em_boundary.bin"
 
-# altitude_km offset_km tag
-while read -r altitude offset tag; do
-    [[ " ${EM_OBSERVERS} " == *" ${tag} "* ]] || continue
-    echo "=== observer ${tag}: ${altitude} km MSL, ${offset} km offset ==="
+for tag in ${EM_OBSERVERS}; do
+    echo "=== observer ${tag} ==="
     "${RADIO_PYTHON}" scripts/compute_rrea_em_radio.py "${EM_INPUT_DIR}" \
-        --observer-altitude-km "${altitude}" \
-        --observer-offset-km "${offset}" \
+        --observer "${tag}" \
         --azimuth-samples "${EM_AZIMUTH}" \
         --convergence-check \
-        --time-stride "${EM_TIME_STRIDE}" \
-        --out "${OUT_DIR}/rrea_em_observer_${tag}.csv"
-done <<'OBSERVERS'
-0 100 ground
-20 5 aircraft
-20 0 nadir
-OBSERVERS
+        --time-stride "${EM_TIME_STRIDE}"
+done
 
 ls -l "${OUT_DIR}"/rrea_em_observer_*.csv
 date

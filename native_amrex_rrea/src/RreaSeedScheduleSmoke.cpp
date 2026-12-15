@@ -237,6 +237,13 @@ int main()
             "case,1,1,3,4,1,2500000,0.3,-0.4,-0.866,4,2\n"
             "case,2,1,3,4,1,2500000,0.3,-0.4,-0.866,4,3\n");
         validate(path);
+        rrea::RreaSeedSchedule seeds;
+        seeds.Load(path.string(), "case");
+        require(seeds.MatchesInjection(0,0,0) && seeds.MatchesInjection(1,1,1)
+                && seeds.MatchesInjection(3,9,2), "valid restart seed prefix rejected");
+        require(!seeds.MatchesInjection(0,0,1) && !seeds.MatchesInjection(3,9,1)
+                && !seeds.MatchesInjection(3,8,2) && !seeds.MatchesInjection(4,9,2),
+                "inconsistent restart time, weight or cursor accepted");
         write_species_file("case,0,0,1,0,0,1000,0,0,1,1,4\n");
         rrea::smoke::require_throws(
             [&]() { validate(path); }, "species_id=4 must be rejected");

@@ -53,8 +53,6 @@
     1000.0,
     100000000000.0
   ],
-  "photon_feedback_enabled": true,
-  "positron_transport_enabled": true,
   "provenance": {
     "builder": "rrea-schema6-builder-v5"
   },

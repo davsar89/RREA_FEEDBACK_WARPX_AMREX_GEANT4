@@ -66,12 +66,6 @@ enum class RreaChargedTerminalDisposition : int {
     PositronAnnihilation,
 };
 
-struct RreaContinuousSegmentLimit {
-    amrex::Real effective_end_fraction = amrex::Real(0.0);
-    bool reaches_cutoff = false;
-    bool valid = false;
-};
-
 // Authoritative spatial state for charged transport reconstructed from the
 // captured pre-push state.  WarpX's charged endpoint is deliberately not kept:
 // field impulses, elastic scattering, and discrete recoil can all change the
@@ -139,17 +133,10 @@ struct RreaRunningChargedChord {
     amrex::Real const end_x_m = state.x_m + scale * state.dir_x;
     amrex::Real const end_y_m = state.y_m + scale * state.dir_y;
     amrex::Real const end_z_m = state.z_m + scale * state.dir_z;
-    result.path = rrea::ClipRzTransportPath(
-        std::hypot(state.x_m, state.y_m),
-        std::atan2(state.y_m, state.x_m),
-        state.z_m,
-        std::hypot(end_x_m, end_y_m),
-        std::atan2(end_y_m, end_x_m),
-        end_z_m,
-        domain_r_lo_m,
-        domain_r_hi_m,
-        domain_z_lo_m,
-        domain_z_hi_m);
+    result.path = rrea::ClipRzTransportPathCartesian(
+        state.x_m, state.y_m, state.z_m,
+        end_x_m, end_y_m, end_z_m,
+        domain_r_lo_m, domain_r_hi_m, domain_z_lo_m, domain_z_hi_m);
     result.valid = std::isfinite(
             static_cast<double>(result.path.full_length_m))
         && result.path.in_domain_begin_fraction == amrex::Real(0.0);
@@ -190,74 +177,6 @@ struct RreaRunningChargedChord {
     return std::min(
         amrex::Real(1.0),
         birth_elapsed_step_fraction + residual_fraction * consumed);
-}
-
-// Locate the point where frozen-energy continuous stopping first reaches the
-// tracked-particle cutoff. integrated_loss_to(f) returns the non-negative
-// cumulative loss from begin_fraction through f. Sharing this limiter keeps
-// live and residual transport from booking drag or crossings past the stop.
-template <typename IntegratedLossTo>
-[[nodiscard]] inline RreaContinuousSegmentLimit
-RreaLimitContinuousSegmentAtCutoff(
-    amrex::Real begin_fraction,
-    amrex::Real end_fraction,
-    amrex::Real kinetic_energy_eV,
-    amrex::Real cutoff_energy_eV,
-    IntegratedLossTo&& integrated_loss_to)
-{
-    RreaContinuousSegmentLimit result{begin_fraction, false, false};
-    if (!std::isfinite(static_cast<double>(begin_fraction))
-        || !std::isfinite(static_cast<double>(end_fraction))
-        || !std::isfinite(static_cast<double>(kinetic_energy_eV))
-        || !std::isfinite(static_cast<double>(cutoff_energy_eV))
-        || !(end_fraction >= begin_fraction)
-        || !(kinetic_energy_eV >= cutoff_energy_eV)
-        || !(cutoff_energy_eV >= amrex::Real(0.0))) {
-        return result;
-    }
-    if (end_fraction == begin_fraction) {
-        result.valid = true;
-        result.reaches_cutoff = kinetic_energy_eV == cutoff_energy_eV;
-        return result;
-    }
-
-    amrex::Real const loss_to_cutoff_eV =
-        kinetic_energy_eV - cutoff_energy_eV;
-    amrex::Real const requested_loss_eV = integrated_loss_to(end_fraction);
-    if (!std::isfinite(static_cast<double>(requested_loss_eV))
-        || requested_loss_eV < amrex::Real(0.0)) {
-        return result;
-    }
-    result.valid = true;
-    if (requested_loss_eV < loss_to_cutoff_eV) {
-        result.effective_end_fraction = end_fraction;
-        return result;
-    }
-    result.reaches_cutoff = true;
-    if (loss_to_cutoff_eV == amrex::Real(0.0)) {
-        return result;
-    }
-
-    amrex::Real lo = begin_fraction;
-    amrex::Real hi = end_fraction;
-    for (int iteration = 0; iteration < 56; ++iteration) {
-        amrex::Real const mid = amrex::Real(0.5) * (lo + hi);
-        amrex::Real const loss_eV = integrated_loss_to(mid);
-        if (!std::isfinite(static_cast<double>(loss_eV))
-            || loss_eV < amrex::Real(0.0)) {
-            result.valid = false;
-            result.reaches_cutoff = false;
-            result.effective_end_fraction = begin_fraction;
-            return result;
-        }
-        if (loss_eV < loss_to_cutoff_eV) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    result.effective_end_fraction = amrex::Real(0.5) * (lo + hi);
-    return result;
 }
 
 // Terminal decision of one charged history: an OBSERVED domain exit (a
