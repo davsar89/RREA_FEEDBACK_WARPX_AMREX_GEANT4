@@ -54,6 +54,24 @@ def _checkpoint(root: Path, step: int, *, complete: bool = True,
     return path
 
 
+def test_moved_pocket_run_restarts_from_its_record(tmp_path: Path, monkeypatch) -> None:
+    """A restart restating no field inherits the pockets (recorded in another checkout)
+    and its own settings; the pockets' derived E0 is not inherited as if stated."""
+    import sys
+
+    import run_rrea_profiled_video_capture as driver
+    pockets = "EFIELD_profile/charge_pockets_d4km_318MV.csv"
+    record = {"charge_pockets": f"/cluster/work/repo_x/{pockets}", "e0_peak_kv_per_m": 116.2,
+              "n_cell_z": 504, "checkpoint_interval": 2000, "transport_rng_seed": 122}
+    (tmp_path / "command.json").write_text(
+        json.dumps({"metadata": {"resolved_driver_arguments": record}}))
+    monkeypatch.setattr(sys, "argv", ["run", "--warpx-exe", sys.executable, "--output-dir",
+                                      str(tmp_path), "--restart-checkpoint", "auto"])
+    args = driver.parse_args()
+    assert args.charge_pockets == driver.ROOT / pockets and args.e0_peak_kv_per_m is None
+    assert (args.n_cell_z, args.checkpoint_interval, args.transport_rng_seed) == (504, 2000, 122)
+
+
 def test_restart_auto_resolves_newest_complete_checkpoint(tmp_path: Path) -> None:
     _checkpoint(tmp_path, 10)
     newest = _checkpoint(tmp_path, 20)

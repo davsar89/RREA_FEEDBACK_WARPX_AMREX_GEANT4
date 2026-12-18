@@ -247,16 +247,12 @@ def frame_array_indices(capture_meta: dict[str, Any], frames: np.ndarray) -> dic
     Photon and positron grids use the electrons' energy threshold; they are
     not total-population grids."""
     arrays = list(require_video_metadata(capture_meta))
-    wanted = {"electron": "n_energetic_e_ge_threshold_m3", "positive_ion": "n_positive_ion_m3",
-              "photon": "n_photon_ge_threshold_m3", "positron": "n_positron_ge_threshold_m3",
-              "field": "abs_E_kVpm"}
-    # Charge-pocket captures add the charge; captures begun since 2026-12-18 the low-energy electrons.
-    optional = {"charge": "rho_C_m3", "low_e": "n_low_e_m3"}
-    if (frames.ndim != 4 or frames.shape[1] != len(arrays)
-            or sorted(set(arrays) - set(optional.values())) != sorted(wanted.values())):
+    keys = {"n_energetic_e_ge_threshold_m3": "electron", "n_positive_ion_m3": "positive_ion",
+            "n_photon_ge_threshold_m3": "photon", "n_positron_ge_threshold_m3": "positron",
+            "abs_E_kVpm": "field", "rho_C_m3": "charge", "n_low_e_m3": "low_e"}
+    if frames.ndim != 4 or frames.shape[1] != len(arrays) or not set(arrays) <= keys.keys():
         raise SystemExit(f"frames {frames.shape} with arrays {arrays} break the frame contract")
-    return {key: arrays.index(name) for key, name in wanted.items()} | {
-        key: arrays.index(name) if name in arrays else None for key, name in optional.items()}
+    return {keys[name]: index for index, name in enumerate(arrays)}
 
 
 class DensityPanel(NamedTuple):
@@ -292,16 +288,9 @@ DENSITY_PANELS = {
 }
 
 
-def map_grid(indices: dict[str, int | None], density_panels: list[str] | None) -> list[list[str]]:
-    """Two rows of maps (six make 3x2, seven or eight 4x2): energetic electrons,
-    by default the low-energy electrons beside the ions and charge, the >= 1 MeV
-    photons and positrons, |E| and the field fraction; unrecorded maps drop out."""
-    if density_panels is None:
-        density_panels = [kind for kind in ("low_e", "ion", "charge", "photon", "positron")
-                          if indices[DENSITY_PANELS[kind].source] is not None]
-    missing = [kind for kind in density_panels if indices[DENSITY_PANELS[kind].source] is None]
-    if missing:
-        raise SystemExit(f"--density-panels {','.join(missing)}: this capture did not record them")
+def map_grid(density_panels: list[str]) -> list[list[str]]:
+    """Two rows of maps: the energetic electrons, the density maps, |E| and the
+    field fraction."""
     ordered = ["electron", *density_panels, "abs", "fraction"]
     ncols = math.ceil(len(ordered) / 2)
     return [ordered[start:start + ncols] for start in range(0, len(ordered), ncols)]
@@ -318,16 +307,15 @@ def parse_density_panels(text: str) -> list[str]:
 
 def iter_cropped_arrays(
     frames: np.ndarray,
-    indices: dict[str, int | None],
+    indices: dict[str, int],
     r_slice: slice,
     *,
     electron_smooth_sigma: float,
     field_smooth_sigma: float,
 ) -> Iterable[tuple[np.ndarray, dict[str, np.ndarray], np.ndarray]]:
-    electron_index = int(indices["electron"])
-    field_index = int(indices["field"])
-    density_indices = {kind: indices[panel.source] for kind, panel in DENSITY_PANELS.items()
-                       if indices.get(panel.source) is not None}
+    electron_index = indices["electron"]
+    field_index = indices["field"]
+    density_indices = {kind: indices[panel.source] for kind, panel in DENSITY_PANELS.items()}
     for frame_index in range(frames.shape[0]):
         electron = np.asarray(frames[frame_index, electron_index, :, r_slice], dtype=float)
         field = np.asarray(frames[frame_index, field_index, :, r_slice], dtype=float)
@@ -344,7 +332,7 @@ def iter_cropped_arrays(
 
 def compute_limits(
     frames: np.ndarray,
-    indices: dict[str, int | None],
+    indices: dict[str, int],
     r_slice: slice,
     *,
     electron_smooth_sigma: float,
@@ -704,44 +692,24 @@ CURRENT_STRIP_COLOURS = {
 }
 
 
-def current_strip_series(
-    input_dir: Path, frames_end_s: float | None = None,
-) -> tuple[np.ndarray, dict[str, np.ndarray], str] | None:
-    """|Vertical current moment| per carrier for the bottom strip [kA km], and
-    how the fluid moment was split.
+def current_strip_series(input_dir: Path) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    """|Vertical current moment| per carrier for the bottom strip [kA km].
 
     Total is the moment Ampere's law is sourced from; positrons are omitted.
-    Pocket captures record the fluid moment's electron share, so the ions are
-    the remainder. Older captures sum both carriers into one fluid moment:
-    their ions come from extract_rrea_band_series.ion_current_row_moments_A_m
-    and the electrons are the remainder. None without either.
+    The engine records the fluid moment and its electrons' share; the ions
+    carry the rest.
     """
     from compute_rrea_radio_waveform import load_reduced
-    from extract_rrea_band_series import ION_CURRENT_FILE, load_ion_current_rows
 
     reduced = load_reduced(input_dir / "rrea_reduced.csv")
-    t_s = reduced["time_s"]
-    fluid = reduced["global_jz_fluid_A_m"]
     electron = reduced["global_jz_fluid_electron_A_m"]
-    if np.all(np.isfinite(electron)):
-        ion = np.abs(fluid - electron)
-        electron = np.abs(electron)
-        split = "the engine splits the fluid moment into low-energy electrons and ions"
-    else:
-        ions = load_ion_current_rows(input_dir)
-        if not sidecar_usable(ION_CURRENT_FILE, None if ions is None else ions["time_s"],
-                              frames_end_s):
-            return None
-        ion = np.interp(t_s, ions["time_s"], ions["row_moment_A_m"].sum(axis=1))
-        electron = np.abs(fluid) - ion
-        split = "fluid minus frame-estimated ions gives the low-energy electrons"
     curves = {
         "total": np.abs(reduced["maxwell_jz_moment_A_m"]),
-        "low-energy electrons": electron,
-        "ions": ion,
+        "low-energy electrons": np.abs(electron),
+        "ions": np.abs(reduced["global_jz_fluid_A_m"] - electron),
         "tracked (runaway) electrons": np.abs(reduced["global_jz_kinetic_e_A_m"]),
     }
-    return t_s * 1e6, {name: values * 1e-6 for name, values in curves.items()}, split
+    return reduced["time_s"] * 1e6, {name: values * 1e-6 for name, values in curves.items()}
 
 
 def plane_current_strip_series(
@@ -897,7 +865,7 @@ def render_plan_to_mp4(
     *,
     frames: np.ndarray,
     frame_meta: list[dict[str, Any]],
-    indices: dict[str, int | None],
+    indices: dict[str, int],
     plan: list[dict[str, Any]],
     panels_grid: list[list[str]],
     title: str,
@@ -919,7 +887,7 @@ def render_plan_to_mp4(
     dpi: int,
     optical_strip: tuple[np.ndarray, np.ndarray, np.ndarray, str, str] | None = None,
     lightcurve_strip: tuple[np.ndarray, np.ndarray, str, str] | None = None,
-    current_strip: tuple[np.ndarray, dict[str, np.ndarray], str] | None = None,
+    current_strip: tuple[np.ndarray, dict[str, np.ndarray]] | None = None,
     plane_current_strip: tuple[np.ndarray, dict[str, np.ndarray], float] | None = None,
 ) -> None:
     plt = apply_style()
@@ -927,12 +895,10 @@ def render_plan_to_mp4(
     if not plan:
         raise SystemExit(f"empty frame plan for {output_path}")
     kinds = [kind for row in panels_grid for kind in row]
-    electron_index = int(indices["electron"])
-    field_index = int(indices["field"])
+    electron_index = indices["electron"]
+    field_index = indices["field"]
     density_indices = {
-        kind: int(indices[panel.source])
-        for kind, panel in DENSITY_PANELS.items() if kind in kinds
-    }
+        kind: indices[panel.source] for kind, panel in DENSITY_PANELS.items() if kind in kinds}
     field0_raw = np.asarray(frames[0, field_index, :, r_slice], dtype=float)
     initial_field = smooth2d(field0_raw, field_smooth_sigma)
     initial_field = display_array(initial_field, symmetric_radius_display=symmetric_radius_display)
@@ -1183,9 +1149,10 @@ def render_plan_to_mp4(
         add_cursor(optical_axis, *strip_time_xlim_us)
 
     if current_axis is not None and current_strip is not None:
-        t_us, curves, split = current_strip
+        t_us, curves = current_strip
         draw_carrier_strip(current_axis, t_us, curves, unit="kA km",
-                           title=f"vertical current moment |M| (log): {split}; positrons omitted")
+                           title="vertical current moment |M| (log): the engine splits the fluid "
+                                 "moment into low-energy electrons and ions; positrons omitted")
         add_cursor(current_axis, *strip_time_xlim_us)
     if plane_axis is not None and plane_current_strip is not None:
         plane_t_us, plane_curves, slab_m = plane_current_strip
@@ -1263,7 +1230,7 @@ def render(
     symmetric_radius_display: bool,
     electron_smooth_sigma: float,
     field_smooth_sigma: float,
-    density_panels: list[str] | None,
+    density_panels: list[str],
     crf: int,
     preset: str,
     dpi: int,
@@ -1288,7 +1255,7 @@ def render(
     frames_end_s = max(float(row["time_s"]) for row in frame_meta)
     lightcurve_strip = lightcurve_strip_series(
         input_dir, lightcurve_species, frames_end_s=frames_end_s)
-    current_strip = current_strip_series(input_dir, frames_end_s=frames_end_s)
+    current_strip = current_strip_series(input_dir)
     plane_current_strip = (plane_current_strip_series(input_dir, frames_end_s=frames_end_s)
                            if plane_current else None)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -1332,7 +1299,7 @@ def render(
 
     # The run's peak ambient field (pockets: the realised on-axis peak).
     e0_kv_per_m = load_json(input_dir / "command.json")["metadata"]["e0_peak_kv_per_m"]
-    panels_grid = map_grid(indices, density_panels)
+    panels_grid = map_grid(density_panels)
     output_path = output_dir / output_name(
         r_max_display_m, fps, symmetric_radius_display, sum(map(len, panels_grid)))
     # A video is ONE file: every captured frame in schedule order, at the
@@ -1423,10 +1390,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--electron-smooth-sigma", type=float, default=0.7)
     parser.add_argument("--field-smooth-sigma", type=float, default=0.3)
     parser.add_argument(
-        "--density-panels", default=None,
+        "--density-panels", default="low_e,ion,charge,photon,positron",
         help="comma-separated density maps to render from "
-        f"{sorted(DENSITY_PANELS)} (default: low_e,ion,charge,photon,positron, "
-        "each when the capture recorded it). photon and positron "
+        f"{sorted(DENSITY_PANELS)} (default: %(default)s). photon and positron "
         "are the >= 1 MeV populations, same threshold as the electron map. "
         "The electron map, these maps, |E| and the field fraction share two rows.")
     parser.add_argument("--crf", type=int, default=14)
@@ -1476,8 +1442,7 @@ def main() -> None:
         symmetric_radius_display=args.symmetric_radius_display,
         electron_smooth_sigma=args.electron_smooth_sigma,
         field_smooth_sigma=args.field_smooth_sigma,
-        density_panels=(parse_density_panels(args.density_panels)
-                        if args.density_panels else None),
+        density_panels=parse_density_panels(args.density_panels),
         crf=args.crf,
         preset=args.preset,
         dpi=args.dpi,

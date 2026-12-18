@@ -8,6 +8,166 @@ Commit hashes quoted in entries up to and including 2026-11-10 belong to a
 history that was squashed to ten dated commits on that day; they no longer
 resolve and serve only as labels.
 
+## 2026-12-18: Astra reviews the closure and restart work; fixes; the integrated C20 test starts
+
+Why: GPT-6.3 Astra (high effort) reviewed `ba10a46` and `951d0b7`, the 10 ms readiness
+changes; every claim was checked (`reviews/2026-12-18_astra_closure100*.md`, untracked).
+It found the reaction update, density scaling and source transcriptions correct.
+
+Confirmed and fixed (`0c274d8`):
+- Restarts dropped every argument missing from the inheritance list: the checkpoint
+  interval (the restart wrote no checkpoints), the transport RNG seed, the pulse size
+  (1e9 became 1e12, which the schedule check refuses), macro counts and input tables.
+  Each argument now resolves as explicit, then recorded, then default; the launch and the
+  checkpoint-owned cutoff are never inherited. The inheritance also crashed on a run pulled
+  from OLIVIA, whose `command_attempts/` stays behind (two driver tests had failed since
+  `951d0b7`): it falls back to `command.json` and finds recorded inputs in this checkout.
+  A pocket run's recorded E0 is the pockets' derived peak and is not inherited
+  (`0c274d8` had made every pocket restart abort; caught before use, test added).
+  The engine loads the regenerated table (a five-step closure100 launch from main).
+- C&D plane diagnostics crashed (TypeError since `ba10a46`); the above-threshold search
+  stopped at 16 km whatever the domain.
+- Restarting `c20_k100` or `c20_lowe` met a spurious ambient-field change: their audits
+  hold a key the current audit no longer computes.
+- No table node sat at Morrow-Lowke's two-body zero (47.51 Td), so interpolation started
+  attachment at 45 Td (+80% net loss at 47.5 Td). No effect below 45 Td; the C20 run
+  peaked at 27.6 Td.
+- The dry-air two-body pytest accepted zero (`pytest.approx` with `rel` alone keeps
+  abs = 1e-12); the fit misses 180 Td by 4.15%.
+
+Corrected in the documents:
+- Detachment: Parkes' rate needs CO2 as third body, which gives 1 ms at 420 ppm, not µs.
+  The conduction phase needs no clustering argument: bare-O2⁻ detachment (Pancheshnyi
+  2013) is 0.35 s⁻¹ at 32 Td, adding 0.01% to the ion conductivity. At 45 Td the same
+  bound is about 40%, so above 40 Td the missing negative-ion chemistry is open.
+- The 1% H2O series is no bound on dry air (20% off the fit at 55 Td, 2.7x at 100 Td),
+  and a 24% prompt O⁻ electron return at 100 Td would turn net loss into growth.
+- The 50 keV cut is validated near 28 Td only. The study at 32 Td swaps regenerated
+  bundles with `--transport-config`; the tracking cutoff stays below the hard threshold.
+- The reversed pocket field reaches the walls (+10 kV/m at the C20 recording face).
+
+Measured, not changed:
+- PARMA's charged and photon budgets are separate: `c20_500us` schedules 100,000 of each
+  per 0.4 ms interval, 500 events/µs, so 10 ms needs 5 M events (a 1.5 GB schedule CSV),
+  twice the plan's figure.
+- A failed launch's attempt record still sets what the next restart inherits: it is the
+  latest stated command, and tying attempts to checkpoints would need an engine field.
+- The positron N_eff of 8 at 119 µs makes a 10 ms run one realization of re-firing.
+- The 29-node PARMA altitude grid spans 500 m on the 20 km domain (357 m before). Real
+  PARMA at 250 m moves every column birth rate by at most 0.05% (0.6% with all grids
+  doubled, the same on the old domain). Local photon births above 15 km differ by up to
+  12% node to node, as at 357 m (10%): the derived profile itself undulates by about
+  ±30% with a 2 km period at either spacing. Not pursued; the column rates are converged.
+- The three-body join from the measured 30 Td node to Morrow-Lowke at 33 Td attaches
+  6.4% more than Morrow-Lowke at 32 Td; the two differ by 20% at 30 Td, so it stays.
+- The stored PARMA table's altitude span is not checked against the domain, but no
+  restart can change the domain height: it is not an argument, and a restart takes the
+  recorded one (16 km for records that predate it).
+- The engine simplifications Astra lists (one exposure integral for both reaction
+  transfers, no halo for the reaction frequencies, one binding check, no unused density
+  argument) wait for the clean build after the integrated test.
+
+Integrated test (plan item 8) started at 23:24 on the workstation as `c20_500us`: 1x8,
+the closure100 engine with the code-identical snapshot `repo_916423b`, 504x504 cells over
+6–20 km, 10 ns, 50k target, 1e9 pulse plus PARMA. Segment 1 runs to 0.4 ms, the restart
+to 0.5 ms restates only what that snapshot's driver does not inherit, and `chk012000` is
+kept by hard link for the conduction re-estimate. About 1.15 s/step at first.
+
+## 2026-12-18: Round R14: one rank on a four-core machine; the production capture continues at 1x8
+
+Why: in the C20 run at 80–120 µs one rank waited 74% of its time in `ValidateTransaction`,
+and the 10 ms plan sizes the workstation test and the OLIVIA stages from s/step.
+
+Method: epoch-break restarts of run copies on the workstation (i7-4790, 4 cores, 8
+hardware threads). Every layout used all 8 threads: RREA loops take
+`--transport-omp-threads`, AMReX stays serial. Mean s/step after the first five steps.
+
+| Workload | 4x2 | 2x4 | 1x8 |
+|---|---|---|---|
+| C20 `c20_lowe` at 120 µs, `951d0b7`, 100 steps | 2.597 | 1.697 | 1.365 |
+| Production mesh, `pockets_seed1e9` at 5 µs, `181bdb2`, 40 steps | 5.783 | 3.781 | 3.376 |
+
+- The discharge column lives in one rank's boxes: at 4x2 the C20 ranks transported
+  electrons for 1.2–88.5 s each and waited on average 140 of 266 s in `ValidateTransaction`.
+  At 1x8 the serial AMReX work (`ReplayInto` 17.6 s, `Redistribute` 5.6 s) is 16% of
+  141 s. On OLIVIA's 32 cores 1x32 was slowest (R11c), so the OLIVIA C20 layout comes
+  from the devel benchmark, not from this round.
+- Not run: 8x1 would oversubscribe the four cores; `max_grid_size` 32 has no rank
+  imbalance left to fix at one rank, and a restart cannot change the BoxArray.
+- The seven-grid production capture reproduced its six-grid first attempt exactly through
+  8.25 µs: every reduced-CSV column at the 67 shared steps, the 34 shared frame weights
+  and the particle moments. It then continues at 1x8 from `chk004000` (10 µs) with an
+  epoch break (`restart_1x8.sh` on david-local): 4.05 s/step over its first 1000 steps
+  against 5.51 s/step at 4x2 over the 250 steps before the switch. That is 1.36x (26% less
+  wall time), short of the 1.71x of the replay from 5 µs; the difference was not profiled.
+- `c20_lowe`, the C20 run repeated from t = 0 on the engine that records low-energy
+  electrons, has the same reduced series as `c20_k100` at every sampled time;
+  `e116_videos/pockets_seed1e9_c20_120us.mp4` is its render.
+
+## 2026-12-18: Ion conduction re-arms the pocket field within 0.4 ms (estimate); 10 ms readiness
+
+Why: a flickering gamma-ray flash means the first pulse fires again milliseconds later, so
+a 10 ms pocket run must keep the full engine and contain the ms-scale processes. GPT-6.3
+Astra reviewed readiness (`reviews/2026-12-18_astra_10ms_readiness*.md`, untracked); every
+claim was checked.
+
+Method (scoping estimate, not engine physics; script and outputs untracked in
+`reviews/2026-12-18_10ms_conduction_estimate/`): from the C20 `c20_k100` state at 120 µs,
+dρ/dt = -∇·(σE) with σ = e(μ₊n₊ + μ₋n₋), exact ion-ion pair loss, no new ionization; E is
+the analytic pocket field plus an RZ finite-volume Poisson solution of the space charge, φ = 0
+on the walls. Halving the step changes nothing. G is the C&D axis gain at 276 kV/m, a field
+diagnostic, not the feedback factor.
+
+| t (ms) | G, top 16 km | G, top 20 km | G, walls at 40 km, ground | max E/N (Td) |
+|---|---|---|---|---|
+| 0.12 | 9.70 | 9.66 | 9.65 | 27.6 |
+| 0.29 | 10.90 | 10.82 | 10.81 | 29.8 |
+| 0.57 | 11.87 | 11.66 | 11.63 | 31.2 |
+| 1.4 | 12.97 | 12.57 | 12.52 | 31.7 |
+| 2.7 | 13.59 | 12.83 | 12.76 | 31.2 |
+| 10 | 13.79 | 11.80 | 11.70 | 28.9 |
+
+- The field regains the first pulse's 10.93 e-folds at t = 0.26–0.40 ms for α_ii 1–3e-12
+  m³/s and ion mobilities ±25%, while ions move only about 0.6 m in 10 ms; 6.2 and 7.7 C
+  cross 12.4 and 13.3 km by 10 ms. Only the full engine can say whether this re-fires.
+- For static fields the Silver-Müller walls act as conductors. A top at 16 km, 1.25 km above
+  the upper pocket's centre, adds 2.1 e-folds by 10 ms; at 20 km the walls' effect is
+  0.1, and the outer and bottom walls change G by less than 0.05.
+- E/N stays at or below 32 Td: below the two-body attachment onset and the fields where
+  detachment could matter, above the 28 Td where the 50 keV hard-secondary cut was validated.
+- Negligible over 10 ms: ion diffusion (0.5 mm), air motion (0.1–0.5 m), gas heating,
+  hydrometeor capture (0.8–8% of ions), storm charging (0.01 C), and detachment below about
+  35 Td even for bare O2⁻. (Corrected by the entry above: the clustering argument first
+  given here did not follow from its source.)
+- Rejected at first, adopted after the second review (entry above): Morrow-Lowke's
+  two-body zero at 47.5 Td as a table node. The 1% H2O value at 45 Td is not dry-air data.
+
+Changed:
+- Pocket runs span 6–20 km MSL (`charge_pocket_domain_height_m`), with the same cells:
+  `n_cell_z` defaults to 2016, and C20 uses 504. Taper (E125, C&D) runs keep 6–16 km,
+  because there a 20 km top lets the curl-free lateral fringe reach 1.8x threshold above
+  16 km. The pocket audit passes on 6–20 km: one region, worst fringe 0.91x. Video frames
+  keep 6–16 km.
+- Restarts inherit what they do not restate from the newest attempt's resolved
+  arguments, mesh and video size included (Astra: an omitted target on a C20 restart
+  silently became 400k); since the second review, every argument but the launch. Runs recorded before this change restart in their 16 km
+  domain. First contact (C20 mesh, 0-1.5 µs, restart restating no mesh argument): EM record
+  496 x 488 cells from 222 m to 13.78 km, continuous at 10 ns; seven frames at 504 x 360
+  over 6-16 km; PARMA top-face births at 20 km.
+- α_ii 2e-12 → 1.5e-12 m³/s: Brasseur & Chatel (1983) on the run's NRLMSISE-00 profile
+  gives 1.46–1.52e-12 over 11–14 km. In the estimate α_ii 1e-12 against 3e-12 moves G at
+  10 ms by 1.4 e-folds.
+- Electron closure to 100 Td with impact ionization (schema 4: the table holds W, D_L,
+  D_T, η3/N², η2/N, α/N; the loader derives the frequencies). The fluid reaction solves
+  dn_e/dt = S - (ν_att - ν_ion) n_e exactly; ionization adds n_e and n₊, attachment n₋.
+  The unused constant detachment channel is gone. Plan deviation: the plan meant to
+  replace Morrow-Lowke two-body attachment with a measured dry-air curve from de Urquijo
+  2024 Figs. 6/9, but neither figure nor Table 4 has dry air below 120 Td. Morrow-Lowke
+  A4/A5 stay, α/N (Morrow-Lowke) is added, and α - η matches the dry 120–180 Td column
+  within 4.2% (pytest). The 1% H2O column differs by 3–20% over 55–80 Td, attaches from
+  40–45 Td and is less attaching at 100 Td (-0.27 against -0.73e-19 cm²): a comparison
+  series, not a bound on dry air. BOLSIG+ extended `n2_c_excitation.csv` to 100 Td (old rows unchanged).
+
 ## 2026-12-18: The C20 discharge reshapes the pocket field and stops itself (bcc9ce4)
 
 Why: the supercritical k = 1.00 C20 run (entry below) was extended from its

@@ -105,20 +105,19 @@ private:
 
 // ---- Low-energy electron closure (measured-data E/N table) -----------------
 //
-// Field-dependent reduced FLUX mobility K0(E/N) and reference two-/three-body
-// attachment frequencies for the en_table_flux_v1 /
-// en_table_attachment_v1 fluid models, loaded directly from one semantic CSV.
-// Local coefficients are
-// K0/chi and nu2_ref*chi + nu3_ref*chi^2, with chi the density ratio;
-// the loader refuses a bundle whose reference density is not Loschmidt.
+// Field-dependent reduced FLUX mobility K0(E/N), reference two-/three-body
+// attachment and impact-ionization frequencies for the en_table_flux_v1 /
+// en_table_attachment_v1 fluid models, derived on load from one semantic CSV
+// of primary swarm data (schema 4). Local coefficients are K0/chi,
+// nu2_ref*chi + nu3_ref*chi^2 and nu_ion_ref*chi, with chi the density ratio
+// to the Loschmidt reference.
 //
-// Range policy is part of the loaded model, never silent: inside the
-// valid-range interpolation is piecewise log-linear on the positive
-// quantities (exact at nodes); BELOW range the lowest node is held and the
-// caller counts it (the production geometry guarantees ~zero-field volume,
-// so a strict below-range abort could never run); ABOVE range the caller
-// must abort before the coefficients are used. The two-body onset is nonnegative
-// linear-in-log(E/N) across a zero bracket and log-linear once positive.
+// Range policy is part of the loaded model, never silent: inside the valid
+// range interpolation is piecewise (RreaElectronClosure.H, exact at nodes);
+// BELOW range the lowest node is held and the caller counts it (the
+// production geometry guarantees ~zero-field volume, so a strict below-range
+// abort could never run); ABOVE range the caller must abort before the
+// coefficients are used.
 //
 // The owner validates tables on the host; View() exposes only immutable
 // numerical arrays to the GPU. The interpolation equation is shared.
@@ -130,29 +129,19 @@ class LowEnergyElectronClosure {
 public:
     LowEnergyElectronClosure() = default;
 
-    // Loads and fully validates one table: exact unit-bearing CSV header,
-    // strictly increasing E/N nodes, finite positive coefficients, and the
-    // internal derivation identities
-    // k2 = W_F*eta/N, nu2_ref = k2*N0, k3 = W_F*eta/N^2,
-    // nu3_ref = k3*N0^2, K0 = W_F/(E/N*N0). Throws
-    // std::runtime_error on any violation.
+    // Loads and fully validates one table (exact unit-bearing CSV header,
+    // strictly increasing E/N nodes, finite positive transport and
+    // three-body values, finite non-negative two-body values) and derives
+    // K0 = W_F/(E/N*N0), nu3_ref = W_F*eta/N^2*N0^2, nu2_ref = W_F*eta/N*N0
+    // and nu_ion_ref = W_F*alpha/N*N0. Throws std::runtime_error on any
+    // violation.
     static LowEnergyElectronClosure Load(std::string const& table_path);
 
     [[nodiscard]] bool Loaded() const noexcept { return !m_en_td.empty(); }
     [[nodiscard]] RreaElectronClosureView View() const noexcept
     {
-        return {m_en_td.size(),
-                m_en_td.data(),
-                m_log_en_td.data(),
-                m_k0_flux_ref.data(),
-                m_log_k0_flux_ref.data(),
-                m_nu2_ref.data(),
-                m_nu3_ref.data(),
-                m_log_nu3_ref.data(),
-                m_longitudinal_diffusion_ref.data(),
-                m_log_longitudinal_diffusion_ref.data(),
-                m_transverse_diffusion_ref.data(),
-                m_log_transverse_diffusion_ref.data()};
+        return {m_en_td.size(), m_en_td.data(), m_log_en_td.data(),
+                m_values.data(), m_log_values.data()};
     }
     [[nodiscard]] RreaElectronClosureCoefficients Evaluate(
         double en_td, RreaClosureRangeStatus& status) const noexcept;
@@ -166,15 +155,8 @@ public:
 private:
     GpuVector<double> m_en_td;
     GpuVector<double> m_log_en_td;
-    GpuVector<double> m_k0_flux_ref;
-    GpuVector<double> m_log_k0_flux_ref;
-    GpuVector<double> m_nu2_ref;
-    GpuVector<double> m_nu3_ref;
-    GpuVector<double> m_log_nu3_ref;
-    GpuVector<double> m_longitudinal_diffusion_ref;
-    GpuVector<double> m_log_longitudinal_diffusion_ref;
-    GpuVector<double> m_transverse_diffusion_ref;
-    GpuVector<double> m_log_transverse_diffusion_ref;
+    GpuVector<double> m_values;      // row-major, RreaClosureColumn order
+    GpuVector<double> m_log_values;
 };
 
 }  // namespace rrea

@@ -51,26 +51,28 @@ void execution_and_reductions()
 void closure_interpolation()
 {
     // Analytic fixtures, not production-table byte comparisons: K=2 EN,
-    // nu3=3 EN, DL=5 EN, DT=7 EN; nu2 has a zero-onset bracket.
-    rrea::GpuVector<double> table(33);
+    // nu3=3 EN, nu_ion=11 EN, DL=5 EN, DT=7 EN; nu2 has a zero-onset bracket.
+    constexpr int n = 3, nc = rrea::kClosureColumns;
+    rrea::GpuVector<double> table(2 * n * (1 + nc));
     double const en[] = {1.0, 10.0, 100.0};
     double const nu2[] = {0.0, 4.0, 16.0};
-    for (int j = 0; j < 3; ++j) {
+    double* const values = table.data() + 2 * n;
+    for (int j = 0; j < n; ++j) {
         table[j] = en[j];
-        table[3+j] = std::log(en[j]);
-        table[6+j] = 2.0 * en[j];
-        table[9+j] = std::log(table[6+j]);
-        table[12+j] = nu2[j];
-        table[15+j] = 3.0 * en[j];
-        table[18+j] = std::log(table[15+j]);
-        table[21+j] = 5.0 * en[j];
-        table[24+j] = std::log(table[21+j]);
-        table[27+j] = 7.0 * en[j];
-        table[30+j] = std::log(table[27+j]);
+        table[n + j] = std::log(en[j]);
+        double* const row = values + j * nc;
+        row[rrea::kClosureK0] = 2.0 * en[j];
+        row[rrea::kClosureNu2] = nu2[j];
+        row[rrea::kClosureNu3] = 3.0 * en[j];
+        row[rrea::kClosureNuIon] = 11.0 * en[j];
+        row[rrea::kClosureDL] = 5.0 * en[j];
+        row[rrea::kClosureDT] = 7.0 * en[j];
+        for (int c = 0; c < nc; ++c) {
+            row[n * nc + c] = row[c] > 0.0 ? std::log(row[c]) : 0.0;
+        }
     }
     auto const* p = table.data();
-    rrea::ElectronClosureViewT<double> const view{
-        3, p, p+3, p+6, p+9, p+12, p+15, p+18, p+21, p+24, p+27, p+30};
+    rrea::ElectronClosureViewT<double> const view{n, p, p + n, values, values + n * nc};
     rrea::GpuVector<double> queries{
         0.0, 0.1, 1.0, std::sqrt(10.0), 10.0, std::sqrt(1000.0), 100.0,
         101.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
@@ -97,6 +99,7 @@ void closure_interpolation()
         double const clipped = std::max(1.0, std::min(100.0, x));
         require_close(answers[i].k0_flux_ref_m2_per_vs, 2 * clipped, "closure K");
         require_close(answers[i].nu3_ref_per_s, 3 * clipped, "closure nu3");
+        require_close(answers[i].nu_ion_ref_per_s, 11 * clipped, "closure nu_ion");
         require_close(answers[i].longitudinal_diffusion_ref_m2_per_s,
                       5 * clipped, "closure DL");
         require_close(answers[i].transverse_diffusion_ref_m2_per_s,

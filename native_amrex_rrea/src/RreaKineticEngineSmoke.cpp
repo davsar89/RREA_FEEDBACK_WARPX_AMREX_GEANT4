@@ -305,15 +305,19 @@ void CheckHistoryPins(KineticStep k) {
         }
     }
     // A drag stop inside a chord books the physical energy, not the split one:
-    // in the uniform field all that is deposited is K0 + 1e4 eV/m (z_stop - z0).
+    // in the uniform field all that is deposited is K0 + 1e4 eV/m (z_stop - z0),
+    // and the mesh ops (the fluid source itself) carry it, less soft brems, as
+    // deposit / W_air ion pairs: drag pairs plus the demoted electron's cascade.
     k.coupling.density.scalar_ratio=0.02;
     auto const drag=RunBoth(k,RreaSecondarySpecies::Electron,250,0,0,2e4,0,0,1);
     for(auto const* fx:{&drag.live,&drag.newborn}) {
-        double z_stop=NAN;
-        for(auto const& g:fx->groups)for(auto const& op:g.ledger_entries)
+        double z_stop=NAN,pairs=0;
+        for(auto const& g:fx->groups)for(auto const& op:g.ledger_entries) {
             if(op.kind==RreaLedgerOpKind::AccumulateLowEnergyElectron)z_stop=op.a[1];
-        require_close_rel(fx->tally.transport_energy_loss_eV+fx->tally.photon_continuous_soft_brems_energy_eV,
-                          2e4+1e4*z_stop,1e-9,"an interior drag stop deposits K0 plus the work to the stop");
+            if(op.kind==RreaLedgerOpKind::AccumulateIonizationEvent)pairs+=op.a[2];
+        }
+        require_close_rel(pairs*k.tables.WAirEvPerIonPair()+fx->tally.photon_continuous_soft_brems_energy_eV,
+                          2e4+1e4*z_stop,1e-9,"an interior drag stop puts K0 plus the work to the stop into mesh ion pairs");
     }
     // A subcutoff photon (30 keV < 60 keV) thermalizes in place and closes the
     // photon energy ledger via photon_local_deposit_energy_eV.

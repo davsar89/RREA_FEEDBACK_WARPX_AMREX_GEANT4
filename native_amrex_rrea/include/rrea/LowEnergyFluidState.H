@@ -112,18 +112,15 @@ struct LowEnergyFluidConfig {
     double attachment_frequency_s = 2.0e6;
     // Attachment models: "constant" applies attachment_frequency_s
     // everywhere (the smokes' analytic control); "en_table_attachment_v1" is
-    // the production closure and consumes a caller-evaluated nu(E/N, rho)
-    // cell field, including its two- and three-body density dependence.
+    // the production closure and consumes caller-evaluated attachment
+    // nu(E/N, rho), with its two- and three-body density dependence, and
+    // impact-ionization frequencies as a two-component cell field.
     std::string attachment_model = "constant";
     // Effective room-temperature dry-air chemistry.  Keep electron-ion and
     // ion-ion pair losses separate: they consume different species even
     // though both conserve charge exactly.
     double electron_ion_recombination_coefficient_m3_per_s = 0.0;
     double ion_ion_recombination_coefficient_m3_per_s = 0.0;
-    // Collisional detachment n_neg -> n_e + M (charge conserving). Default 0
-    // because the active closure has no source-validated detachment rate; the
-    // channel remains available for an explicitly justified study value.
-    double detachment_frequency_s = 0.0;
 };
 
 // Rank-local realized-E/N accounting from one closure cell-field build.
@@ -139,8 +136,9 @@ struct LowEnergyClosureFieldDiagnostics {
 // Closure evaluation from the complete cell-centered field magnitude
 // |E| = hypot(Er, Ez) and the
 // Loschmidt-relative density ratio chi, evaluate E/N = |E|*1e21/(chi*N0) and
-// write the LOCAL coefficients mu_e = K0(E/N)/chi [m^2/Vs],
-// nu_att = nu2_ref(E/N)*chi + nu3_ref(E/N)*chi^2 [1/s], and the RZ tensor
+// write the LOCAL coefficients mu_e = K0(E/N)/chi [m^2/Vs], the attachment
+// nu_att = nu2_ref(E/N)*chi + nu3_ref(E/N)*chi^2 and ionization
+// nu_ion = nu_ion_ref(E/N)*chi [1/s] (components 0 and 1), and the RZ tensor
 // D = D_T I + (D_L-D_T) b b with b = E/|E| and D_L,D_T ~ 1/chi.
 // Any output may be null when its model is inactive.  The tensor output has
 // components (Drr, Drz, Dzz); at exactly zero field it becomes D_T I because
@@ -221,7 +219,7 @@ public:
         amrex::MultiFab const* attachment_frequency_cell = nullptr,
         bool clear_sources = true);
     // Spectral-rate bound for the local reaction Jacobian,
-    //   nu_att + nu_det + alpha_ei(ne+n_pos) + alpha_ii(n_pos+n_neg),
+    //   nu_att + nu_ion + alpha_ei(ne+n_pos) + alpha_ii(n_pos+n_neg),
     // used only to choose/check the reaction/transport splitting interval.
     // The initial probe can use the source-projected transport scratch state;
     // realized guards use the physical densities. Chemistry is unchanged.

@@ -1,7 +1,7 @@
 """Published dry-air swarm data anchoring the active low-energy closure.
 
-Production reads mobility, tensor diffusion and attachment from the zero--60
-Td hybrid dry-air bundle, which scripts/generate_rrea_fluid_closure_bundle.py
+Production reads mobility, tensor diffusion, attachment and ionization from the
+zero--100 Td hybrid dry-air bundle, which scripts/generate_rrea_fluid_closure_bundle.py
 builds from these rows; scripts/test_transport_physics.py checks the shipped
 table against them using unit-explicit conversions.
 
@@ -10,8 +10,8 @@ The primary source is J. de Urquijo, O. Gonzalez-Magana, E. Basurto and
 A. M. Juarez, J. Phys. D 57, 125205 (2024), DOI 10.1088/1361-6463/ad164a.
 Its dry-air flux data extend down to 3 Td.  The low-field extension uses Hegerberg &
 Reid's measured dry-air drift velocities, Milloy et al.'s zero-field mobility,
-Shimamori--Hatano's thermal attachment, Morrow--Lowke's attachment fit, and
-Dutton's diffusion data.
+Shimamori--Hatano's thermal attachment, Morrow--Lowke's attachment and
+ionization fits, and Dutton's diffusion data.
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ DE_URQUIJO_DRY_AIR_LONGITUDINAL_DIFFUSION = (
 # Dutton, J. Phys. Chem. Ref. Data 4, 577 (1975), Table 2.19 [docs/papers/1.555525.pdf]:
 # experimental transverse characteristic energy D_T/mu for dry CO2-free air.
 # Units are volts.  The full bracketing source grid is retained so every
-# closure node through 60 Td is interpolated, never extrapolated.
+# closure node through 100 Td is interpolated, never extrapolated.
 DUTTON_DRY_AIR_TRANSVERSE_DIFFUSION_TO_MOBILITY = (
     # E/N [Td], D_T/mu [V]
     (0.2980, 0.099), (0.600, 0.146), (0.894, 0.179),
@@ -106,6 +106,15 @@ MORROW_LOWKE_ETA3_PREF_CM5 = 4.7778e-59
 MORROW_LOWKE_ETA3_EXPONENT = -1.2749
 MORROW_LOWKE_ETA2_SLOPE = 6.089e-4
 MORROW_LOWKE_ETA2_INTERCEPT_CM2 = -2.893e-19
+# alpha/N = A exp(-B/(E/N)), (A [cm^2], B [V cm^2]) below / above 150 Td.
+MORROW_LOWKE_ALPHA_LOW = (6.619e-17, 5.593e-15)
+MORROW_LOWKE_ALPHA_HIGH = (2.0e-16, 7.248e-15)
+# de Urquijo et al. (2024) Table 4, dry air: (alpha-eta)/N [1e-19 cm^2].  The
+# dry column starts at 120 Td; below it only humid mixtures are printed, and at
+# 120-140 Td those lie 50-80% above dry air, so they are not dry-air data.
+DE_URQUIJO_DRY_AIR_NET_IONIZATION = (
+    (120.0, 1.81), (140.0, 6.63), (160.0, 14.7), (180.0, 26.5),
+)
 MORROW_LOWKE_CHARACTERISTIC_ENERGY_PREF_V = 0.3341e9
 MORROW_LOWKE_CHARACTERISTIC_ENERGY_EXPONENT = 0.54069
 # Shimamori & Hatano, Chem. Phys. 12, 439 (1976), DOI 10.1016/0301-0104(76)87082-6:
@@ -114,10 +123,9 @@ THERMAL_K3_O2_THIRD_BODY_CM6_S = 2.4e-30
 THERMAL_K3_N2_THIRD_BODY_CM6_S = 8.5e-32
 DRY_AIR_O2_FRACTION = 0.21
 DRY_AIR_N2_FRACTION = 0.79
-# The fluid has no impact-ionization channel; Morrow-Lowke alpha reaches 8% of
-# the two-body attachment at 60 Td (75% at 100 Td), so the table stops there and
-# the engine aborts above it rather than run without ionization.
-CLOSURE_MAX_EN_TD = 60.0
+# Transport data reach 100 Td (de Urquijo W_F and N*D_L, Dutton D_T/mu); the
+# engine aborts above the table rather than extrapolate.
+CLOSURE_MAX_EN_TD = 100.0
 
 
 def _primary_log_interp(rows: tuple[tuple[float, float], ...], x: float) -> float:
@@ -220,15 +228,15 @@ def low_field_diffusion_ref(
         d_t = k0_m2_per_v_s * dt_over_mu
     if en_td <= 1.0:
         return d_t, d_t
-    k0_1 = low_field_drift_m_s(1.0) / (
-        TOWNSEND_V_M2 * LOSCHMIDT_M3)
+    k0_1 = reduced_mobility_ref(1.0, low_field_drift_m_s(1.0))
     d_l_1 = low_field_diffusion_ref(1.0, k0_1)[1]
-    d_l_3 = diffusion_coefficients_ref(3.0, de_urquijo_row(3.0)[0])[0]
+    d_l_3 = diffusion_coefficients_ref(3.0, reduced_mobility_ref(3.0, 10900.0))[0]
     return _primary_log_interp(((1.0, d_l_1), (3.0, d_l_3)), en_td), d_t
 
 
 def high_field_nodes_td() -> tuple[float, ...]:
-    """Source-node union for the dry-air 30--60 Td transition."""
+    """Source-node union for the dry-air 30--100 Td range, plus the Morrow--Lowke
+    two-body zero, so the linear onset interpolation starts where the fit does."""
     return tuple(sorted(
         {row[0] for row in DE_URQUIJO_DRY_AIR_DRIFT
          if 30.0 < row[0] <= CLOSURE_MAX_EN_TD}
@@ -236,6 +244,7 @@ def high_field_nodes_td() -> tuple[float, ...]:
            if 30.0 < row[0] <= CLOSURE_MAX_EN_TD}
         | {row[0] for row in DUTTON_DRY_AIR_TRANSVERSE_DIFFUSION_TO_MOBILITY
            if 30.0 < row[0] <= CLOSURE_MAX_EN_TD}
+        | {-MORROW_LOWKE_ETA2_INTERCEPT_CM2 / (MORROW_LOWKE_ETA2_SLOPE * 1.0e-17)}
     ))
 
 
@@ -259,42 +268,15 @@ def morrow_lowke_eta2_over_n_cm2(en_td: float) -> float:
     )
 
 
-def two_body_coefficients_ref(
-    en_td: float, w_m_s: float
-) -> tuple[float, float, float]:
-    """DERIVED: eta/N [cm2], k2 [cm3/s], nu2(N0) [1/s]."""
-    eta_over_n = morrow_lowke_eta2_over_n_cm2(en_td)
-    k2 = w_m_s * 100.0 * eta_over_n
-    return eta_over_n, k2, k2 * LOSCHMIDT_CM3
+def morrow_lowke_alpha_over_n_cm2(en_td: float) -> float:
+    """Morrow--Lowke Appendix ionization coefficient alpha/N [cm^2]."""
+    a, b = MORROW_LOWKE_ALPHA_HIGH if en_td > 150.0 else MORROW_LOWKE_ALPHA_LOW
+    return a * math.exp(-b / (en_td * 1.0e-17))
 
 
-# --------------------------------------------------------------------------
-# DERIVED -- unit-explicit conversions from the de Urquijo dry-air columns.
-#
-#   W_F                 cm/s     (printed unit 1e5 cm/s)
-#   eta/N^2             cm^5     (printed unit 1e-39 cm^5)
-#   k3 = W_F * eta/N^2  cm^6/s
-#   N0^2                cm^-6
-#   nu3_ref = k3*N0^2   s^-1     (frequency at the reference density N0)
-#   K0 = W_F/(E/N * N0) m^2/V/s  (reduced flux mobility at N0)
-# --------------------------------------------------------------------------
-
-
-def derived_coefficients(
-    en_td: float,
-    w_units_1e5_cm_s: float,
-    eta_over_n2_units_1e39_cm5: float,
-) -> tuple[float, float, float]:
-    """DERIVED: (K0 [m^2/V/s], k3 [cm^6/s], nu3_ref [1/s]) from printed rows."""
-    if not (en_td > 0.0):
-        raise ValueError("E/N must be positive")
-    w_cm_s = w_units_1e5_cm_s * 1.0e5
-    w_m_s = w_cm_s * 1.0e-2
-    eta_over_n2_cm5 = eta_over_n2_units_1e39_cm5 * 1.0e-39
-    k0_m2_per_v_s = w_m_s / (en_td * TOWNSEND_V_M2 * LOSCHMIDT_M3)
-    k3_cm6_per_s = w_cm_s * eta_over_n2_cm5
-    nu3_ref_s = k3_cm6_per_s * LOSCHMIDT_CM3**2
-    return k0_m2_per_v_s, k3_cm6_per_s, nu3_ref_s
+def reduced_mobility_ref(en_td: float, w_m_s: float) -> float:
+    """DERIVED: reduced flux mobility K0 = W_F/(E/N N0) [m^2/V/s]."""
+    return w_m_s / (en_td * TOWNSEND_V_M2 * LOSCHMIDT_M3)
 
 
 def diffusion_coefficients_ref(
@@ -322,11 +304,3 @@ def diffusion_coefficients_ref(
     )
     d_t_ref_m2_per_s = k0_m2_per_v_s * dt_over_mu_v
     return d_l_ref_m2_per_s, d_t_ref_m2_per_s
-
-
-def de_urquijo_row(en_td: float) -> tuple[float, float, float]:
-    """DERIVED at an exact table node: (K0, k3, nu3_ref)."""
-    for td, w_u, eta_u in DE_URQUIJO_DRY_AIR:
-        if td == en_td:
-            return derived_coefficients(td, w_u, eta_u)
-    raise KeyError(f"{en_td} Td is not a de Urquijo dry-air node")

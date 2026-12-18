@@ -110,13 +110,6 @@ def test_fluid_closure_primary_source_sentinels() -> None:
     rows = {float(row["en_td"]): row for row in _closure_rows()}
     assert min(rows) == closure_anchors.ZERO_FIELD_PROXY_TD
     assert float(rows[0.1]["flux_drift_velocity_m_per_s"]) == 2550.0
-    # Direct unit conversion from printed 3 Td values, without the generator's
-    # derived_coefficients helper: W=10.9e5 cm/s, eta/N^2=50.30e-39 cm^5.
-    n0 = 2.6868e25  # reference density used by the shipped closure
-    assert float(rows[3.0]["reduced_flux_mobility_ref_m2_per_v_s"]) == pytest.approx(
-        10900.0 / (3e-21 * n0), rel=1e-6)
-    assert float(rows[3.0]["three_body_frequency_ref_s"]) == pytest.approx(
-        10.9e5 * 50.30e-39 * (n0 / 1e6)**2, rel=1e-6)
     drift = dict(closure_anchors.DE_URQUIJO_DRY_AIR_DRIFT)
     diffusion = dict(closure_anchors.DE_URQUIJO_DRY_AIR_LONGITUDINAL_DIFFUSION)
     attachment = dict(closure_anchors.DE_URQUIJO_DRY_AIR_ATTACHMENT)
@@ -152,19 +145,32 @@ def test_fluid_closure_carries_every_printed_source_value() -> None:
     for td, ratio in a.DUTTON_DRY_AIR_TRANSVERSE_DIFFUSION_TO_MOBILITY:
         if td <= a.CLOSURE_MAX_EN_TD:
             row = rows[td]
-            assert float(row["transverse_diffusion_ref_m2_per_s"]) / float(
-                row["reduced_flux_mobility_ref_m2_per_v_s"]) == pytest.approx(
+            assert float(row["transverse_diffusion_ref_m2_per_s"]) / a.reduced_mobility_ref(
+                td, float(row["flux_drift_velocity_m_per_s"])) == pytest.approx(
                 ratio, rel=2e-12, abs=0.0), td
     assert max(rows) == a.CLOSURE_MAX_EN_TD
     # The source's nonphysical 7 Td longitudinal-diffusion zero is excluded.
     assert float(rows[7.0]["longitudinal_diffusion_ref_m2_per_s"]) > 0.0
 
 
-def test_fluid_closure_two_body_attachment_has_an_onset() -> None:
+def test_fluid_closure_two_body_channels_have_onsets() -> None:
     """Ordering and positivity are refused by LowEnergyElectronClosure::Load."""
     rows = _closure_rows()
-    assert float(rows[0]["two_body_frequency_ref_s"]) == 0.0
-    assert float(rows[-1]["two_body_frequency_ref_s"]) > 0.0
+    for column in ("eta_over_n_cm2", "alpha_over_n_cm2"):
+        assert float(rows[0][column]) == 0.0 and float(rows[-1][column]) > 0.0
+    # de Urquijo measure no ionization through 30 Td.
+    assert all(float(r["alpha_over_n_cm2"]) == 0.0 for r in rows if float(r["en_td"]) <= 30.0)
+
+
+def test_fluid_closure_two_body_chain_meets_dry_air_data() -> None:
+    """Morrow-Lowke alpha/N minus the table's A4 eta/N, continued past the
+    100 Td end, meets de Urquijo's dry-air (alpha-eta)/N at 120-180 Td within
+    5%: dry-air two-body attachment is not measured below 120 Td, so this pins
+    the alpha transcription and the net two-body rate near the table top."""
+    a = closure_anchors
+    for td, net in a.DE_URQUIJO_DRY_AIR_NET_IONIZATION:
+        model = a.morrow_lowke_alpha_over_n_cm2(td) - a.morrow_lowke_eta2_over_n_cm2(td)
+        assert model == pytest.approx(net * 1.0e-19, rel=0.05, abs=0.0), td
 
 
 def test_table_container_round_trips_every_kind() -> None:

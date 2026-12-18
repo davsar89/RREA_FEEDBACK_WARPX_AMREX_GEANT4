@@ -67,7 +67,6 @@ rrea.fluid_attachment_model = constant
 rrea.fluid_attachment_frequency_s = 0.0
 rrea.electron_ion_recombination_coefficient_m3_s = 0.0
 rrea.ion_ion_recombination_coefficient_m3_s = 0.0
-rrea.fluid_detachment_frequency_s = 0.0
 rrea.electron_drift_enable = 1
 rrea.ion_drift_enable = 1
 rrea.electron_mobility_model = en_table_flux_v1

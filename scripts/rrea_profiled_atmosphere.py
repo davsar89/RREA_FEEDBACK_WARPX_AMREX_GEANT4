@@ -323,11 +323,12 @@ def probe_pocket_field(probe: Path, pockets: list[float],
     return [tuple(float(value) for value in line.split()) for line in result.stdout.splitlines()]
 
 
-def charge_pocket_axis_profile(probe: Path, path: Path, step_m: float = 10.0) -> Profile:
+def charge_pocket_axis_profile(
+        probe: Path, path: Path, domain_height_m: float, step_m: float = 10.0) -> Profile:
     """On-axis -Ez of the charge pockets over the domain: the field the C&D
     reference, the injection altitude and the audit read in this mode."""
     altitudes = [ALTITUDE_AT_Z0_M + step_m * k
-                 for k in range(round(DOMAIN_HEIGHT_M / step_m) + 1)]
+                 for k in range(round(domain_height_m / step_m) + 1)]
     field = probe_pocket_field(probe, load_charge_pockets(path), [(0.0, z) for z in altitudes])
     return Profile(path=Path(path), altitude_m=altitudes,
                    values=[-ez for _phi, _er, ez in field], value_column="minus_Ez_V_per_m")
@@ -516,15 +517,6 @@ def audit_ambient_field(
                 if cell in unseen:
                     unseen.remove(cell)
                     stack.append(cell)
-    # Pockets: the axis above the domain top, up to the threshold table's top,
-    # where the simulation cannot see a lobe the design might still have.
-    above_domain = {}
-    if charge_pockets:
-        top = altitude_at_z0_m + domain_height_m
-        above = [top + 10.0 * k for k in range(1, int((threshold.altitude_m[-1] - top) / 10.0) + 1)]
-        above_domain["max_axis_e_over_threshold_above_domain"] = max(
-            math.hypot(er, ez) / threshold.interpolate(z) for (_phi, er, ez), z in zip(
-                probe_pocket_field(probe, charge_pockets, [(0.0, z) for z in above]), above, strict=True))
     params = {
         "e0_peak_v_per_m": e0_peak_v_per_m,
         "taper_r_start_m": taper_r_start_m,
@@ -555,7 +547,6 @@ def audit_ambient_field(
         "n_super_threshold_pockets": n_pockets,
         "pockets_truncated": n_pockets > len(pockets),
         "pockets": pockets,
-        **above_domain,
     }
 
 
@@ -653,6 +644,7 @@ def coleman_dwyer_profile_reference(
     density_ratio: Profile,
     threshold_profile: Profile,
     e0_peak_v_per_m: float,
+    domain_height_m: float = DOMAIN_HEIGHT_M,
 ) -> dict[str, object] | None:
     """C&D 276 kV/m curve on the lowest above-threshold interval.
 
@@ -664,6 +656,7 @@ def coleman_dwyer_profile_reference(
         field=field,
         threshold=threshold_profile,
         density_ratio=density_ratio,
+        altitude_max_m=ALTITUDE_AT_Z0_M + domain_height_m,
         injection_buffer_m=50.0,
     )
     if region is None:
@@ -991,8 +984,6 @@ def read_csv_rows(path: Path) -> list[dict[str, str]]:
 def profile_metadata(field: Profile, density: Profile, threshold: Profile) -> dict[str, object]:
     return {
         "altitude_mapping": "altitude_m = altitude_at_z0_m + z_m",
-        "domain_altitude_min_m": ALTITUDE_AT_Z0_M,
-        "domain_altitude_max_m": ALTITUDE_AT_Z0_M + DOMAIN_HEIGHT_M,
         "field_profile_path": str(field.path),
         "field_profile_peak_abs_v_per_m": field.max_abs,
         "field_profile_zero_outside_range": True,
@@ -1017,9 +1008,10 @@ def write_json(path: Path, payload: object) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def ensure_profiles_cover_domain(field: Profile, density: Profile, threshold: Profile) -> None:
+def ensure_profiles_cover_domain(
+        field: Profile, density: Profile, threshold: Profile, domain_height_m: float) -> None:
     domain_min = ALTITUDE_AT_Z0_M
-    domain_max = ALTITUDE_AT_Z0_M + DOMAIN_HEIGHT_M
+    domain_max = ALTITUDE_AT_Z0_M + domain_height_m
     if field.altitude_m[0] > domain_min:
         raise ValueError(
             f"{field.path} does not cover profiled domain lower altitude "

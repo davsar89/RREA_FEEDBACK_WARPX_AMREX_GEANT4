@@ -81,7 +81,7 @@ def load_reduced(path: Path) -> dict:
             )
         out[key] = values
     # sigma|Ez|-weighted conduction-current moments, and the fluid moment's
-    # electron share (pocket captures only; NaN otherwise).
+    # electron share (NaN in captures from older engines).
     for key in ("fluid_current_rms_r_m", "fluid_current_rms_z_m",
                 "global_jz_fluid_electron_A_m"):
         out[key] = np.array([as_float(r, key) for r in ordered])

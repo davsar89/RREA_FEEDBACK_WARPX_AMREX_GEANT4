@@ -468,9 +468,6 @@ private:
     bool m_density_ratio_field_refreshed = false;
     bool m_video_schedule_loaded = false;
     bool m_video_stream_initialized = false;
-    // New captures record the low-energy electron map; a restarted capture
-    // keeps the arrays its video_capture_metadata.json lists (writer rank).
-    bool m_video_low_electrons = true;
     std::size_t m_next_video_frame = 0;
     amrex::Vector<RreaVideoFrameRequest> m_video_frames;
 };

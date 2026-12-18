@@ -111,14 +111,17 @@ the net moment can defeat the endpoint test. Check stability under extension.
 Captures driven by Gaussian charge pockets (`--charge-pockets`) do not have
 the taper's zero ambient at the walls. On the design of
 `EFIELD_profile/charge_pockets_d4km_318MV.csv`, the field at r = 10 km is about 1 kV/m.
-On the axis, Ez reverses above 15.4 km and reaches +17 kV/m (0.4 times the
-local threshold) at the 16 km top, across the Huygens top face. The bath's
-ionisation conducts there, outside the reconstruction surface (section 2).
-About 20% of the upper pocket's charge lies above the domain. Inside it the
-field is exact, because the potential is analytic. Above it the driver audit
-bounds the reversed axis field (below 0.8 times the threshold up to the
-threshold table's top). The pockets are static: storm charging is refused, and
-`MaxwellAmbientChargeC` is then only a plane flux.
+Their domain spans 6–20 km MSL (taper runs keep 6–16 km), so the upper pocket
+lies inside the Huygens surface; the video frames keep 6–16 km. The axis field
+reverses above 15.4 km (below 0.8 times the local threshold) and is still
++10 kV/m at the C20 recording face (19.78 km) and +9 kV/m at 20 km, so current
+it drives above the recording face is outside the surface (section 2). The
+field is exact, because the potential is analytic. The pockets are static:
+storm charging is refused, and `MaxwellAmbientChargeC` is then only a plane flux.
+Where the fluid sees 40–100 Td, its two-body attachment and ionization rest on
+the Morrow–Lowke fit, which dry-air data test only from 120 Td, and the missing
+detachment may matter (architecture guide, closure); compare
+`closure_realized_max_en_td` with 40 Td.
 
 ## Scientific priority
 

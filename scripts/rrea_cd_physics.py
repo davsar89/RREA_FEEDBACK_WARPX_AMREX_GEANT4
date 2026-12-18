@@ -155,7 +155,7 @@ def cd_model_settings(command: list[str]) -> dict:
         if token.startswith(("rrea.population_target_", "rrea.population_control_",
                              "rrea.population_split_", "rrea.charging_current_",
                              "rrea.material_", "rrea.ion_", "rrea.positive_ion_",
-                             "rrea.negative_ion_", "rrea.electron_ion_", "rrea.fluid_detachment_")):
+                             "rrea.negative_ion_", "rrea.electron_ion_")):
             key, value = token.removeprefix("rrea.").split("=", 1)
             settings[key] = value if key == "ion_mobility_model" else float(value)
     return settings

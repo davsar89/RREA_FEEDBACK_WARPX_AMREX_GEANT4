@@ -196,14 +196,15 @@ def _log_grid(minimum: float, maximum: float, count: int) -> list[float]:
 
 
 def _build_grids(
-    minimum_energy_eV: float, maximum_energy_eV: float, refine: int = 1
+    minimum_energy_eV: float, maximum_energy_eV: float, refine: int = 1,
+    domain_height_m: float = DOMAIN_HEIGHT_M,
 ) -> tuple[list[float], list[float], list[float], list[float]]:
     nz = (ALTITUDE_NODE_COUNT - 1) * refine + 1
     ne = SPECTRAL_ENERGY_NODE_COUNT * refine
     nea = (ANGULAR_ENERGY_NODE_COUNT - 1) * refine + 1
     nmu = (MU_NODE_COUNT - 1) * refine + 1
     alt_min_km = ALTITUDE_AT_Z0_M / 1000.0
-    alt_max_km = (ALTITUDE_AT_Z0_M + DOMAIN_HEIGHT_M) / 1000.0
+    alt_max_km = (ALTITUDE_AT_Z0_M + domain_height_m) / 1000.0
     altitude_km = [
         alt_min_km + (alt_max_km - alt_min_km) * i / (nz - 1) for i in range(nz)
     ]
@@ -327,6 +328,7 @@ def query_parma_table(
     probe: Path,
     transport_config: Path,
     density_profile: Path,
+    domain_height_m: float = DOMAIN_HEIGHT_M,
     refine: int = 1,
     probe_sampling: tuple[int, int] | None = None,
 ) -> ParmaSourceTable:
@@ -335,7 +337,7 @@ def query_parma_table(
     probe, both in the atmosphere of density_profile. probe_sampling optionally
     sets (samples per channel, seed) for independent convergence checks."""
     altitude_km, energy_eV, angular_energy_eV, mu = _build_grids(
-        minimum_energy_eV, maximum_energy_eV, refine
+        minimum_energy_eV, maximum_energy_eV, refine, domain_height_m
     )
     nz, ne, nea, nmu = len(altitude_km), len(energy_eV), len(angular_energy_eV), len(mu)
     depth = atmospheric_depth_g_cm2([1000.0 * a for a in altitude_km], density_profile)
@@ -927,8 +929,9 @@ def write_parma_seed_schedule(
             direction_phi = 2.0 * math.pi * q["direction_azimuth"]
             x = radius * math.cos(position_phi)
             y = radius * math.sin(position_phi)
-            # The domain is half-open in z: a top-face birth starts just inside.
-            z_m = (math.nextafter(DOMAIN_HEIGHT_M, 0.0) if region == "top"
+            # The domain (the table's span) is half-open in z: a top-face birth starts just inside.
+            z_m = (math.nextafter(1000.0 * table.altitude_km[-1] - ALTITUDE_AT_Z0_M, 0.0)
+                   if region == "top"
                    else altitude_km * 1000.0 - ALTITUDE_AT_Z0_M)
             sin_theta = math.sqrt(max(1.0 - mu * mu, 0.0))
             # PARMA mu=1 is downward; simulation +z is up.  Unit direction

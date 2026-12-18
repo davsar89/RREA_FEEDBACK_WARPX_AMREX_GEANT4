@@ -211,7 +211,7 @@ Modeling this therefore needs three coupled ingredients:
   relativistic feedback.
   \item \textbf{A low-energy plasma fluid} (electrons below a cutoff,
   positive and negative ions): far too numerous to track as particles;
-  represented as densities on the mesh, evolving by attachment,
+  represented as densities on the mesh, evolving by attachment, ionization,
   recombination, and drift, and producing a conductivity $\sigma$.
   \item \textbf{Self-consistent field feedback}: the electric field is the
   imposed thundercloud profile \emph{relaxed} by the conductivity and by the
@@ -621,7 +621,7 @@ the numbered walkthrough below follows the same arrows in execution order.
        pair, Bhabha, annihilation, GS elastic};
     \node[box, fill=nativefill, minimum width=6.2cm] (fluid) at (8.8,-3.7)
       {\textbf{Low-energy fluid} (AMReX mesh)\\
-       $n_e^{\mathrm{low}}$, $n_\pm$: sources, attachment,\\
+       $n_e^{\mathrm{low}}$, $n_\pm$: sources, attachment, ionization,\\
        recombination, drift and diffusion $\Rightarrow$ face current};
     \node[box, fill=nativefill, minimum width=6.0cm] (field) at (0,-3.7)
       {\textbf{Field solve}\\
@@ -881,8 +881,8 @@ use the realistic altitude profile, never a constant-density substitute.
 The same profile machinery can shape the
 imposed background field. The low-energy fluid follows suit: ion mobility
 is scaled by the same local density, re-expressed against the Loschmidt density
-$\rho_L$ at which reduced mobilities are quoted, and the electron mobility and
-attachment are read from the source-anchored $E/N$ closure table, whose reduced
+$\rho_L$ at which reduced mobilities are quoted, and the electron mobility,
+attachment and ionization are read from the source-anchored $E/N$ closure table, whose reduced
 field carries that density, so the chemistry and conductivity are
 consistent with the transport.
 
@@ -935,7 +935,7 @@ is $\tau_m = \varepsilon_0/\sigma$), and the fluid charge density. Each adaptive
 material substep uses a symmetric half-reaction/transport--Maxwell/half-reaction
 split.  The outer-step source-rate fields remain intact until the final half
 reaction, so their known integral is distributed exactly across the substeps;
-table attachment is re-evaluated after each updated field.  The transport stage computes
+table attachment and ionization are re-evaluated after each updated field.  The transport stage computes
 $\sigma = e \sum_s \mu_s\, n_s$ with mobilities scaled by air density, summed
 only over carriers that are actually advanced (a species counted in $\sigma$
 but held stationary would break charge continuity);
@@ -1090,7 +1090,11 @@ narrower than the threshold contour. The driver reads the axis field, the
 audit grid and the runaway radius from \code{rrea\_ambient\_field\_probe},
 built on the same header. The ambient does not vanish at the walls, so
 \code{MaxwellAmbientChargeC}, which assumes it does, is only a logged plane flux,
-and storm charging is refused.
+and storm charging is refused. Pocket runs span 6--20~km MSL
+(\path{charge_pocket_domain_height_m}; video frames keep 6--16~km): static
+fields end on the Silver--M\"uller walls as on a conductor, and a top 1.25~km
+above the upper pocket's centre adds about two C\&D e-folds to the axis field
+after 10~ms of ion conduction, against 0.1 at 20~km (JOURNAL, 2026-12-18).
 
 \textbf{Storm charging (optional).} \path{rrea.charging_current_A}
 (driver \path{--charging-current-A}, default 0, off) is a generator current
@@ -1223,13 +1227,11 @@ that control is part of the evidence above.
   \item[Video diagnostic] When enabled, the coupling resamples selected
   quantities onto a fixed $n_r \times n_z$ display grid at scheduled
   simulation times. The \code{rrea\_video\_frames\_binary\_v4}
-  contract stores five arrays, in order: energetic-electron density
+  contract stores seven arrays, in order: energetic-electron density
   above the threshold, positive-ion density, $|E|$, photon density above the
-  threshold, and positron density above the threshold; charge-pocket captures
-  add the total charge density $\varepsilon_0\nabla\cdot\mathbf E$
-  (ambient plus scattered, \code{TotalChargeDensity}), and captures begun
-  since 2026-12-18 the low-energy electron density (a restart keeps the
-  arrays its capture began with). Frames append to
+  threshold, positron density above the threshold, the total charge density
+  $\varepsilon_0\nabla\cdot\mathbf E$ (ambient plus scattered,
+  \code{TotalChargeDensity}), and the low-energy electron density. Frames append to
   \code{video\_frames.bin} with CSV/JSON sidecars, whose metadata lists the
   arrays in order.  These are display
   resamples, not state, so v4 narrows them to \code{float32} and byte-shuffles
@@ -1368,22 +1370,21 @@ flux; a leading zero interval is a sampling-occupancy floor. The render job refr
 render and drops a stale or missing strip rather than drawing it. The renderer
 also draws the optical source or irradiance series described below, but no
 radio waveform. Its bottom strip is the vertical current moment of the total,
-the tracked electrons, the ions and the low-energy electrons. Charge-pocket
-captures record the electrons' share of the fluid moment
-(\path{global_jz_fluid_electron_A_m}), the ions being the rest. Older captures
-report the last two only summed, as the fluid moment, so the same script writes the
-ion share from the frames (positive-ion density and $|E|$, the engine's mobility
-law, the domain $N_-/N_+$) and the electrons are the remainder. On the E125
-PARMA pulse the estimate exceeds the fluid moment minus $eN_ev_d$ (closure
+the tracked electrons, the ions and the low-energy electrons: the engine
+records the electrons' share of the fluid moment
+(\path{global_jz_fluid_electron_A_m}), the ions being the rest.
+\code{--plane-current-strip} adds a strip with each carrier's largest current
+through a horizontal plane: a \path{current_profile.csv} bin over its height is
+the mean current through the planes of that slab. The profile sums both fluid
+carriers, so the same script writes the ion share per mesh row from the frames
+(positive-ion density and $|E|$, the engine's mobility law, the domain
+$N_-/N_+$), put on the fluid bins' faces and subtracted slab by slab. On the
+E125 PARMA pulse this estimate exceeds the fluid moment minus $eN_ev_d$ (closure
 drift at the electron-weighted $E/N$) by 1.3--4\% at 120--700\,$\mu$s, as
 $|E|\ge|E_z|$ implies, and with $eN_ev_d$ it closes the fluid moment to
 1--10\% in the 65--66\,$\mu$s burst; both use the engine closure. The
 electron remainder is drawn only where positive, so it is unresolved below a
-few percent of the fluid moment (from about 150\,$\mu$s on that pulse).
-\code{--plane-current-strip} adds a strip with each carrier's largest current
-through a horizontal plane: a \path{current_profile.csv} bin over its height is
-the mean current through the planes of that slab. The ions are written per mesh
-row, put on the fluid bins' faces and subtracted slab by slab. Profiles from
+few percent of the fluid moment (from about 150\,$\mu$s on that pulse). Profiles from
 engines before the \code{fluid\_face\_overlap} column gave whole faces to one
 bin, so their fluid bins are 11 or 12 faces high, not $L/n_\mathrm{bins}$; the
 reader divides by the real height.
@@ -1449,7 +1450,7 @@ capture predates them.  Multiplying that rate by $W_\mathrm{air} = 33.97$\,eV
 gives the deposition rate. The script prints
 \code{transport\_energy\_loss\_eV} and its implied energy per pair as a
 consistency diagnostic, not a second deposition estimate: tracked-secondary
-energy is booked when created and again where it deposits, while
+and photon-transferred energy is booked when created and again where it deposits, while
 bremsstrahlung never enters the ion-pair tally. Soft bremsstrahlung below the
 cut is therefore also absent from the fluorescence driver; its share is printed
 alongside.
@@ -1695,23 +1696,49 @@ model-form or numerical uncertainties.
     before the Mott ratio belong to the earlier tail.
   \item \textbf{Low-energy fluid closure.} Production uses the dry-air
     \code{en\_table\_flux\_v1} mobility/diffusion tensor and
-    \code{en\_table\_attachment\_v1} attachment from
-    \path{electron_flux_mobility_attachment_diffusion.csv}. The table is
-    interpolated in $E/N$ and supplies flux mobility, longitudinal/transverse
-    diffusion, and a source-anchored dry-air attachment rate. Positive and negative
+    \code{en\_table\_attachment\_v1} attachment and ionization from
+    \path{electron_flux_mobility_attachment_diffusion.csv} (schema 4). The
+    table, interpolated in $E/N$, holds primary swarm data: flux drift
+    velocity $W$, longitudinal/transverse diffusion, $\eta_3/N^2$, $\eta_2/N$
+    and $\alpha/N$. The loader derives the reduced mobility and the reference
+    frequencies $W(\eta_3/N^2)N_0^2$, $W(\eta_2/N)N_0$ and $W(\alpha/N)N_0$, which scale as
+    $\chi^2$, $\chi$ and $\chi$ ($\chi=N/N_0$). The reaction solves
+    $dn_e/dt=S-(\nu_{\rm att}-\nu_{\rm ion})n_e$ exactly over a substep; each
+    ionization adds an electron and a positive ion, each attachment a negative
+    ion. Positive and negative
     ions retain lumped reduced mobilities (\path{config/rrea_defaults.json}).
     Electron--ion and ion--ion recombination are separate reaction channels;
-    detachment is implemented but deliberately zero. The v3 table joins
+    the ion--ion coefficient, $1.5\times10^{-12}$~m$^3$/s, is Brasseur and
+    Chatel's (1983) $6\times10^{-8}(300/T)^{1/2}+6\times10^{-26}N(300/T)^4$~cm$^3$/s
+    ($N$ in cm$^{-3}$) on the NRLMSISE-00 profile, 1.46--1.52$\times10^{-12}$ over 11--14~km.
+    Detachment is not modelled. Below about 35~Td it cannot matter: even if
+    every negative ion stayed bare O$_2^-$, Pancheshnyi's (2013) detachment
+    rate $1.24\times10^{-11}\exp[-(179/(8.8+E/N))^2]$~cm$^3$/s gives
+    0.35~s$^{-1}$ at 32~Td and $6.5\times10^{18}$~cm$^{-3}$, which adds 0.01\,\%
+    to the ion conductivity through electrons living 1.8~$\mu$s. At 45~Td the
+    same bound is 1300~s$^{-1}$ and about 40\,\%, so above 40~Td the missing
+    negative-ion chemistry (speciation, clustering, prompt O$^-$ associative
+    detachment, delayed release) is an open uncertainty. Clustering does not
+    settle it: Parkes (1973) measured O$_2^-$+CO$_2$ association only with CO$_2$
+    as third body (1~ms at 420~ppm), and the air rate is unmeasured. The v3 table joins
     Milloy's zero-field mobility and Hegerberg--Reid drift data to de~Urquijo
-    dry-air transport through 60~Td; Morrow--Lowke supplies separate
-    density-linear/two-body and density-squared/three-body attachment above
-    the measured 3--30~Td three-body band, and below 1~Td the three-body rate
+    dry-air transport through 100~Td. Morrow and Lowke (1997) supply the
+    three-body attachment above the measured 3--30~Td band and, above 30~Td,
+    the two-body attachment (zero below 47.51~Td, a table node) and the ionization.
+    Dry-air $(\alpha-\eta)/N$ is measured only from 120~Td (de~Urquijo et
+    al.\ 2024, Table~4), where the Morrow--Lowke difference matches it within
+    4.2\,\% (a pytest anchor). Their 1\,\%~H$_2$O series, the nearest data
+    below, is a comparison, not a bound on dry air: it attaches from
+    40--45~Td and differs from the fit by 20\,\% at 55~Td, 34\,\% at 90~Td and
+    a factor 2.7 at 100~Td ($-0.27$ against $-0.73\times10^{-19}$~cm$^2$).
+    Near 100~Td two large terms cancel: a 24\,\% prompt electron return from
+    dissociative attachment would turn the net loss into growth.
+    Below 1~Td the three-body rate
     is the thermal one with the Kossyi electron-temperature dependence (the
     Morrow--Lowke power law diverges as $E/N\to0$). Its positive
     $10^{-6}$-Td endpoint is the measured zero-field asymptote. The remaining
     model-form uncertainty is room-temperature dry-air data and two lumped ion
-    species in cold cloud air; above 60~Td is forbidden because the fluid has
-    no impact-ionisation channel, which reaches 8\,\% of attachment there.
+    species in cold cloud air; above 100~Td the engine aborts.
     Shimamori--Fessenden (1981, doi:10.1063/1.440853) measured distinct,
     partly opposing temperature dependences for O$_2$- and N$_2$-assisted
     thermal attachment at $p_{\rm O2}<10$ and $p_{\rm N2}<60$~Torr.
@@ -2025,8 +2052,11 @@ planes and times, rather than the mesh-dependent end planes.
 The retained hard-secondary threshold is therefore 50~keV for the observed
 near-28-Td regime. No resolved cutoff effect warrants a lower threshold;
 bulk pair/current precision in this study is a few percent, not 1\%.
-This does not validate the handoff throughout the fluid table's 60-Td
-domain. The runtime charged coefficients, secondary distributions, measured
+This validates the handoff near 28~Td only. The re-armed pocket field is
+expected to reach 32~Td, 13\,\% above the 50-keV drag balance, so the
+study is to be repeated there with bundles regenerated per cut and selected
+with \code{--transport-config}; \code{--low-energy-cutoff-eV} is the tracking
+cutoff, which the engine requires below the hard-secondary threshold. The runtime charged coefficients, secondary distributions, measured
 $W$ and energetic scattering remain unchanged. The extraction tool supplies
 reference CSVs; assembling runnable bundles remains a separate manual step.
 
@@ -2131,6 +2161,16 @@ node; different counts used different nodes.
 \toprule
 Machine & Resources & Time (s/unit) & Relative speed \\
 \midrule
+\multicolumn{4}{@{}l}{\textit{Workstation, 18 December 2026 at \texttt{951d0b7}: C20 pockets at 120~$\mu$s, 64-cell boxes}} \\
+Workstation & 1 rank $\times$ 8 threads & \textbf{1.365} & $1.90\times$ \\
+Workstation & 2 ranks $\times$ 4 threads & 1.697 & $1.53\times$ \\
+Workstation & 4 ranks $\times$ 2 threads & 2.597 & $1.00\times$ \\
+\addlinespace[3pt]
+\multicolumn{4}{@{}l}{\textit{Workstation, 18 December 2026 at \texttt{181bdb2}: E116 pockets, production mesh at 5~$\mu$s}} \\
+Workstation & 1 rank $\times$ 8 threads & \textbf{3.376} & $1.71\times$ \\
+Workstation & 2 ranks $\times$ 4 threads & 3.781 & $1.53\times$ \\
+Workstation & 4 ranks $\times$ 2 threads & 5.783 & $1.00\times$ \\
+\addlinespace[3pt]
 \multicolumn{4}{@{}l}{\textit{Historical: Olivia, 12 December 2026 at \texttt{2d52788}: E130 at 2.5--3.5~$\mu$s, 64-cell boxes}} \\
 Olivia & 4 ranks $\times$ 8 threads (default) & \textbf{0.915} & $1.080\times$ \\
 \addlinespace[3pt]
@@ -2167,8 +2207,18 @@ Olivia & Nadir observer (historical R9) & 0.000899 & --- \\
 \bottomrule
 \end{tabular*}
 \endgroup
-\par\medskip
-\begin{minipage}{\linewidth}\footnotesize
+\end{table}
+
+{\footnotesize\noindent Table~\ref{tab:backend-baseline} notes.
+Workstation 18 December rows (R14): Intel i7-4790 (4 cores, 8 hardware
+threads), Ubuntu 22.04, GCC 11.4, OpenMPI 4.1.2; one epoch-break restart per
+layout, mean of the steps after the first five, speed relative to $4\times2$ in
+the same group. C20: \code{c20\_lowe} at 120~$\mu$s ($504\times360$,
+$\Delta t=10$~ns; 67k electron, 965k photon, 41k positron macros), 100 steps.
+Production mesh: \code{pockets\_seed1e9} at 5~$\mu$s ($2000\times1440$,
+$\Delta t=2.5$~ns; 512k electron macros), 40 steps, on the engine of that
+running capture (\texttt{181bdb2}, not remeasured at \texttt{951d0b7}). Eight
+ranks would oversubscribe the four cores and were not run.
 Olivia 12 December row: historical (\texttt{2d52788}), E130 PARMA+pulse
 ($2000\times1440$, 64-cell boxes, $\Delta t=2.5$~ns) restarted from the common
 2.5~$\mu$s checkpoint (457k electron, 1.27M photon, 181k positron macros) for
@@ -2196,8 +2246,7 @@ R13 radio rows give medians of four alternating pairs on one active
 staging and interpolation, excluding indexing, geometry and JIT.
 The second value includes the shifted pass. Earlier rounds used different
 windows. Compare only paired timings within a round.
-\end{minipage}
-\end{table}
+\par}
 
 Historical rows: the local CPU is a Ryzen 9 7900 under WSL2; Olivia CPU rows
 used one AMD EPYC 9745 node, one MPI rank per allocated core and GCC 14.2;
@@ -2261,19 +2310,21 @@ R12c: radio conv.-check, ground & 0.049556 & 0.031647 & $1.566\times$ & [1.510, 
 R12c: radio conv.-check, aircraft & 0.043485 & 0.028870 & $1.507\times$ & [1.400, 1.622] \\
 R13: fixed delays, ground & 0.009012 & 0.007849 & $1.148\times$ & --- \\
 R13: fixed delays, aircraft & 0.008234 & 0.007437 & $1.107\times$ & --- \\
+R14: workstation $4\times2\to1\times8$, C20 & 2.597 & 1.365 & $1.90\times$ & \\
+R14: workstation $4\times2\to1\times8$, prod.\ mesh & 5.783 & 3.376 & $1.71\times$ & \\
 \bottomrule
 \end{tabular*}
 \endgroup
 \par\medskip
 \begin{minipage}{\linewidth}\footnotesize
-R1, R2, R4, R6, R8, R10, R11, R12 and R13 were kept. R3, R5 and R9 were rejected.
+R1, R2, R4, R6, R8, R10--R14 were kept. R3, R5 and R9 were rejected.
 Control timings differ across allocations: compare within each row, and do not
 multiply speedups or interpret paired intervals as across-node uncertainty.
 See the notes below and \path{../JOURNAL.md} for each round's protocol.
 \end{minipage}
 \end{table}
 
-\paragraph{Round notes (R1--R13).}
+\paragraph{Round notes (R1--R14).}
 R1's ``before'' is the GPU kinetic backend, since removed. R6 saves 8.7\% of
 step time. R7 measures scaling; one GPU remains the default.
 R8: NumPy/1 thread to Numba/12 threads, twice on 80 samples from the first
@@ -2292,6 +2343,12 @@ WSL2, shared), E125 at 7~$\mu$s ($4.4\times10^5$ electron macros,
 ranks layouts for 512-cell boxes only.
 R11--R13: the \path{JOURNAL.md} entries of 10--13 December 2026 record their
 changes, measurement windows and parity checks.
+R14 (18 December 2026, Table~\ref{tab:backend-baseline} notes): the discharge
+column sits in one rank's boxes, so at $4\times2$ the C20 ranks spent on average
+52\% of the replay waiting in \code{ValidateTransaction}. One rank removes the
+wait, and its serial AMReX work (\code{Redistribute}, ordered
+\code{ReplayInto}) took about 16\%. On Olivia's 32 cores the serial share dominates
+instead and $1\times32$ was slowest (R11c).
 \clearpage
 
 %=====================================================================
@@ -2380,14 +2437,14 @@ so they are build-scale, not minutes-scale.
 
 \subsection*{Low-energy fluid}
 \begin{itemize}\raggedright
-  \item Chemistry channels (exact-exponential attachment, pair-loss ODE, detachment): \code{LowEnergyFluidState} update, per-channel ODE comments; pin: \code{rrea\_low\_energy\_fluid\_smoke}
+  \item Chemistry channels (exact attachment--ionization balance, pair-loss ODE): \code{LowEnergyFluidState} update, per-channel ODE comments; pin: \code{rrea\_low\_energy\_fluid\_smoke}
   \item Closure coefficient interpolation (piecewise log-linear in E/N, linear coefficient across a zero-onset bracket, explicit range status): \code{ElectronClosureViewT::Evaluate} (\path{RreaElectronClosure.H}), used by the host owner and device kernels; pin: \code{rrea\_gpu\_primitives\_smoke} (analytic coefficients, exact nodes, onset and range policy) + \code{rrea\_low\_energy\_fluid\_smoke}
   \item en\_table closure evaluation (E/N, hold-below, abort-above), evaluated once per substep at the end of the fluid/Maxwell substep: \code{RreaAmrexAdvance::EvaluateClosureFields} driving \code{BuildElectronClosureCellFields} + the closure formulas in \path{LowEnergyFluidState.H}; pin: face-transport + \code{rrea\_low\_energy\_fluid\_smoke}
   \item Drift face flux (donor upwind) + diffusion tensor: \code{BuildExplicitFaceTransport}; pin: \code{rrea\_low\_energy\_face\_transport\_smoke} (+mpi4)
   \item FV update + positivity/outflow limiter: \code{ApplyExplicitCarrierTransport}; pin: same (limited-fraction diagnostics)
   \item Conductivity assembly: \code{ComputeConductivity}; pin: fluid smoke
   \item Mobility law (\code{absolute} vs \code{reduced\_stp\_density\_scaled}, and the conversion between the table density ratio $\rho/\rho_0$ and the reduced-mobility ratio $\rho/\rho_L$): \code{MobilityLaw} / \code{resolve\_mobility\_law} (\path{LowEnergyFluidState.H}) and \code{RreaWarpXCoupling::MobilityDensityRatio} (\path{RreaWarpXCoupling.cpp}), with $\rho_L = n_L M_{\mathrm{air}}/N_A$ derived in \path{RreaConstants.H}; model strings and mobility values are validated once, by \code{LowEnergyFluidState::ValidateCarrierTransportConfig}; pin: \code{rrea\_low\_energy\_fluid\_smoke} + \code{rrea\_low\_energy\_face\_transport\_smoke}
-  \item en\_table closure \emph{bundle} anchoring (zero-field--60~Td mobility, diffusion and two-/three-body attachment): \path{scripts/generate_rrea_fluid_closure_bundle.py} from the source rows in \path{scripts/verify_fluid_closure_anchors.py}; pin: primary-source anchor check over the shipped CSV in \path{test_transport_physics.py}
+  \item en\_table closure \emph{bundle} anchoring (zero-field--100~Td mobility, diffusion, two-/three-body attachment and ionization, dry-air $(\alpha-\eta)/N$ at 120--180~Td): \path{scripts/generate_rrea_fluid_closure_bundle.py} from the source rows in \path{scripts/verify_fluid_closure_anchors.py}; pin: primary-source anchor check over the shipped CSV in \path{test_transport_physics.py}
   \item Vacuum/subnormal rule: \path{LowEnergyFluidState.H} (bounded-freeze statement); pin: \code{run\_transport\_vacuum\_and\_seam\_test} in \code{rrea\_low\_energy\_face\_transport\_smoke}
   \item Reaction charge audit: in-update audit (throws at $512\varepsilon$); pin: fluid smoke
 \end{itemize}

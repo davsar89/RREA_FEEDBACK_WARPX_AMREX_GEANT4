@@ -413,7 +413,7 @@ void RreaAmrexAdvance::EvaluateClosureFields(
         ensure_fields(m_diffusion_tensor_e_cell, 3);
     }
     if (build_attachment) {
-        ensure_fields(m_nu_att_cell, 1);
+        ensure_fields(m_nu_att_cell, 2);  // attachment, ionization
     }
     LowEnergyClosureFieldDiagnostics local;
     BuildElectronClosureCellFields(

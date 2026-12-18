@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from rrea_profiled_atmosphere import (
-    ALTITUDE_AT_Z0_M, DOMAIN_HEIGHT_M, DOMAIN_RADIUS_M, load_charge_pockets)
+    ALTITUDE_AT_Z0_M, DOMAIN_RADIUS_M, load_charge_pockets)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -292,7 +292,7 @@ def profiled_overrides(
            f"rrea.profile_e0_peak_v_per_m={e0_v_per_m:.17g}"]),
         f"rrea.profile_altitude_msl_at_z0_m={ALTITUDE_AT_Z0_M:.17g}",
         f"rrea.acceleration_field_v_per_m={-abs(e0_v_per_m):.17g}",
-        f"rrea.acceleration_z_max_m={DOMAIN_HEIGHT_M:.17g}",
+        f"rrea.acceleration_z_max_m={args.domain_height_m:.17g}",
         "rrea.air_density_model=altitude_profile",
         f"rrea.density_profile_path={args.density_profile}",
         f"rrea.interaction_table_config={transport_config}",
@@ -306,7 +306,7 @@ def profiled_overrides(
         *([f"rrea.rng_seed={rng_seed}"] if rng_seed is not None else []),
         f"rrea.diag_interval={args.diag_interval}",
         f"rrea.output_dir={run_dir}",
-        f"geometry.prob_hi={DOMAIN_RADIUS_M:.17g} {DOMAIN_HEIGHT_M:.17g}",
+        f"geometry.prob_hi={DOMAIN_RADIUS_M:.17g} {args.domain_height_m:.17g}",
         f"amr.n_cell={args.n_cell_r} {args.n_cell_z}",
         f"max_step={max_step}",
         f"stop_time={stop_time_s:.17g}",

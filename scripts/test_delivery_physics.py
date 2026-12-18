@@ -107,22 +107,20 @@ def test_smoothing_does_not_darken_the_axis_or_the_edges() -> None:
     np.testing.assert_allclose(smooth2d(np.full((6, 9), 3.0), 0.7), 3.0)
 
 
+# The engine's frame grids, in its order.
+FRAME_INDICES = {"electron": 0, "positive_ion": 1, "field": 2, "photon": 3, "positron": 4,
+                 "charge": 5, "low_e": 6}
+
+
 def test_field_profile_scale_covers_late_axis_peak() -> None:
-    frames = np.zeros((2, 3, 2, 3), dtype=float)
+    frames = np.zeros((2, 7, 2, 3), dtype=float)
     frames[:, 0] = 1.0  # energetic electrons
     frames[:, 1] = 1.0  # positive ions
     frames[0, 2] = 2.0  # initial |E|
     frames[1, 2] = np.array([[3.0, 2.0, 1.0], [10.0, 2.0, 1.0]])
-    indices = {
-        "electron": 0,
-        "positive_ion": 1,
-        "field": 2,
-        "photon": None,
-        "positron": None,
-    }
     *_, profile_limit = compute_limits(
         frames,
-        indices,
+        FRAME_INDICES,
         slice(0, 3),
         electron_smooth_sigma=0.0,
         field_smooth_sigma=0.0,
@@ -132,15 +130,13 @@ def test_field_profile_scale_covers_late_axis_peak() -> None:
 
 def test_empty_population_gets_a_window_not_a_refusal() -> None:
     # Early in a run there are no photons yet: the panel exists but is empty.
-    frames = np.zeros((2, 5, 2, 3), dtype=float)
+    frames = np.zeros((2, 7, 2, 3), dtype=float)
     frames[:, 0] = 1.0  # energetic electrons
     frames[:, 1] = 1.0  # positive ions
     frames[:, 2] = 2.0  # |E|
     frames[:, 4] = 1.0  # positrons; photons (3) stay zero
-    indices = {"electron": 0, "positive_ion": 1, "field": 2,
-               "photon": 3, "positron": 4}
     _, density_limits, *_ = compute_limits(
-        frames, indices, slice(0, 3),
+        frames, FRAME_INDICES, slice(0, 3),
         electron_smooth_sigma=0.0, field_smooth_sigma=0.0)
     assert density_limits["photon"] == (-3.0, 3.0)
     assert all(np.isfinite(density_limits["positron"]))
@@ -485,29 +481,7 @@ def write_ion_rows(capture, times_s, rows):
              step=np.arange(len(times_s)), row_moment_A_m=np.array(rows, dtype=float))
 
 
-def test_current_strip_takes_low_energy_electrons_as_fluid_minus_ions(tmp_path):
-    from render_rrea_profiled_video import current_strip_series
-
-    columns = ["step", "time_s", "global_jz_kinetic_e_A_m", "global_jz_kinetic_e_ge_1MeV_A_m",
-               "global_jz_positron_A_m", "global_jz_fluid_A_m", "maxwell_jz_moment_A_m"]
-    with open(tmp_path / "rrea_reduced.csv", "w", newline="", encoding="utf-8") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(columns)
-        for step, t_s in ((400, 1e-6), (800, 2e-6), (1200, 3e-6)):
-            writer.writerow([step, t_s, -2e7, -1.8e7, -1e3, -6e8, -6.2e8])
-    write_ion_rows(tmp_path, [1e-6, 3e-6], [[0.4e7, 0.6e7], [1.2e7, 1.8e7]])
-    t_us, curves, split = current_strip_series(tmp_path, frames_end_s=3e-6)
-    assert "frame-estimated" in split
-    assert t_us == pytest.approx([1, 2, 3])
-    # kA km; the 1 us ion rows are summed and interpolated onto the reduced rows.
-    assert curves["ions"] == pytest.approx([10, 20, 30])
-    assert curves["low-energy electrons"] == pytest.approx([590, 580, 570])
-    assert curves["total"] == pytest.approx([620] * 3)
-    assert curves["tracked (runaway) electrons"] == pytest.approx([20] * 3)
-    assert current_strip_series(tmp_path, frames_end_s=10e-6) is None
-
-
-def test_current_strip_takes_pocket_ions_from_the_engine_split(tmp_path):
+def test_current_strip_takes_the_ions_from_the_engine_split(tmp_path):
     from render_rrea_profiled_video import current_strip_series
 
     with open(tmp_path / "rrea_reduced.csv", "w", encoding="utf-8") as handle:
@@ -516,10 +490,13 @@ def test_current_strip_takes_pocket_ions_from_the_engine_split(tmp_path):
                      "global_jz_fluid_electron_A_m,maxwell_jz_moment_A_m\n")
         for step, t_s in ((400, 1e-6), (800, 2e-6)):
             handle.write(f"{step},{t_s},-2e7,-1.8e7,-1e3,-6e8,-5.9e8,-6.2e8\n")
-    _, curves, split = current_strip_series(tmp_path)  # no ion file
-    assert "engine" in split
+    t_us, curves = current_strip_series(tmp_path)
+    assert t_us == pytest.approx([1, 2])
+    # kA km
     assert curves["ions"] == pytest.approx([10, 10])
     assert curves["low-energy electrons"] == pytest.approx([590, 590])
+    assert curves["total"] == pytest.approx([620, 620])
+    assert curves["tracked (runaway) electrons"] == pytest.approx([20, 20])
 
 
 @pytest.mark.parametrize("overlap", [True, False])
@@ -588,28 +565,18 @@ def test_bottom_strips_share_one_time_axis():
     plt.close(fig)
 
 
-@pytest.mark.parametrize("extra,grid", [
-    ([], [["electron", "ion", "photon"], ["positron", "abs", "fraction"]]),
-    (["rho_C_m3"], [["electron", "ion", "charge", "photon"], ["positron", "abs", "fraction"]]),
-    (["rho_C_m3", "n_low_e_m3"],
-     [["electron", "low_e", "ion", "charge"], ["photon", "positron", "abs", "fraction"]]),
-])
-def test_low_energy_electrons_sit_beside_the_ions(extra, grid):
-    from render_rrea_profiled_video import frame_array_indices, map_grid
+def test_standard_video_puts_the_low_energy_electrons_beside_the_ions(monkeypatch):
+    from render_rrea_profiled_video import (
+        frame_array_indices, map_grid, parse_args, parse_density_panels)
     from rrea_video_stream import VIDEO_V4_FORMAT
 
-    arrays = ["n_energetic_e_ge_threshold_m3", "n_positive_ion_m3", "abs_E_kVpm",
-              "n_photon_ge_threshold_m3", "n_positron_ge_threshold_m3", *extra]
-    meta = dict(format=VIDEO_V4_FORMAT, arrays_per_frame=arrays)
-    indices = frame_array_indices(meta, np.zeros((1, len(arrays), 2, 2)))
-    # Captures older than an optional map keep their layout without it.
-    assert map_grid(indices, None) == grid
-    if "n_low_e_m3" not in extra:
-        with pytest.raises(SystemExit):
-            map_grid(indices, ["low_e"])
+    monkeypatch.setattr(sys, "argv", ["render", "capture"])
+    assert map_grid(parse_density_panels(parse_args().density_panels)) == [
+        ["electron", "low_e", "ion", "charge"], ["photon", "positron", "abs", "fraction"]]
+    arrays = ["n_energetic_e_ge_threshold_m3", "abs_E_kVpm", "n_unknown_m3"]
     with pytest.raises(SystemExit):
-        frame_array_indices(dict(meta, arrays_per_frame=[*arrays, "n_unknown_m3"]),
-                            np.zeros((1, len(arrays) + 1, 2, 2)))
+        frame_array_indices(dict(format=VIDEO_V4_FORMAT, arrays_per_frame=arrays),
+                            np.zeros((1, len(arrays), 2, 2)))
 
 
 def test_optical_load_reduced_recovers_first_interval(tmp_path):

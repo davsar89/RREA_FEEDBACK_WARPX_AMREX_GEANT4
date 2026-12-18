@@ -144,10 +144,14 @@ permits supported rank-count and reduced-schema deviations; incompatible state
 or mesh formats remain fatal. This is the sanctioned route for moving a
 checkpoint between OLIVIA and this laptop at a different rank count.
 
-An omitted `--low-energy-cutoff-eV` inherits the checkpoint value. Changing it
+A restart inherits every argument it does not restate from the run's newest
+attempt record (from `command.json` when `command_attempts/` stayed behind);
+recorded input files missing on this machine are found again in this checkout.
+The launch (executable, layout, run root, step cap) is never inherited, and an
+omitted `--low-energy-cutoff-eV` takes the checkpoint value. Changing it
 requires an epoch break. A declared PARMA field change retains the initial
-source radius, atmosphere, sampling interval and pulse position. Supply the
-original source model and realization. Keep using the new field on subsequent
+source radius, atmosphere, sampling interval and pulse position; a different
+source model or realization is refused. Keep using the new field on subsequent
 continuations. C&D runs spanning different physical conditions are excluded
 from the ensemble report. A rank change alone keeps a run eligible.
 
@@ -279,11 +283,13 @@ latest frame. The field is the saved magnitude in the first radial cell,
 as in the standard video; every panel includes the 284 kV/m threshold scaled
 by the run's density relative to the project's standard-air reference.
 
-Unqualified video/radio requests use these defaults: one MP4 of the
-energetic-electron, low-energy electron, ion, charge (charge pockets), photon,
-positron, absolute-field and field-fraction maps, each map the capture
-recorded, with the peak field and frame time at the top, the population,
-optical and current-moment strips (16:9 with eight maps), and the standard multiband radio figure. `--plane-current-strip` (render `RENDER_EXTRA_ARGS`) adds the
+Unqualified video/radio requests use these defaults: one 16:9 MP4 of eight
+maps in two rows (energetic electrons, low-energy electrons, ions, charge
+density; photons, positrons, |E|, field fraction), with the peak field and frame
+time at the top, the population, optical and current-moment strips, and the
+standard multiband radio figure. Captures from older engines (fewer than seven
+frame arrays) lack grids these maps need; the renderer of commit 9129b03 draws
+them. `--plane-current-strip` (render `RENDER_EXTRA_ARGS`) adds the
 largest current through a horizontal plane per carrier, on request only.
 The video optical strip uses cloud-transported irradiance for completed
 captures and source rates for previews, on the source-time axis all strips

@@ -36,7 +36,6 @@ void validate_reaction_rates(LowEnergyFluidConfig const& config)
 {
     for (double rate : {
              config.attachment_frequency_s,
-             config.detachment_frequency_s,
              config.electron_ion_recombination_coefficient_m3_per_s,
              config.ion_ion_recombination_coefficient_m3_per_s}) {
         if (!std::isfinite(rate) || rate < 0.0) {
@@ -123,25 +122,19 @@ void LowEnergyFluidState::UpdateFromIonizationSource(
             " or 'en_table_attachment_v1'");
     }
     bool const table_attachment = config.attachment_model == "en_table_attachment_v1";
-    if (table_attachment != (attachment_frequency_cell != nullptr)) {
+    if (table_attachment != (attachment_frequency_cell != nullptr)
+        || (table_attachment && attachment_frequency_cell->nComp() < 2)) {
         throw std::runtime_error(
-            "en_table_attachment_v1 requires exactly its evaluated "
-            "attachment-frequency cell field (and no other model may bind one)");
+            "en_table_attachment_v1 requires exactly its evaluated attachment "
+            "and ionization cell field (and no other model may bind one)");
     }
 
     validate_reaction_rates(config);
     double const attachment_frequency = config.attachment_frequency_s;
-    double const attachment_decay = std::exp(-attachment_frequency * dt);
-    double const source_attachment_factor = (attachment_frequency > 0.0)
-        ? -std::expm1(-attachment_frequency * dt) / attachment_frequency
-        : dt;
     double const electron_ion_recombination =
         config.electron_ion_recombination_coefficient_m3_per_s;
     double const ion_ion_recombination =
         config.ion_ion_recombination_coefficient_m3_per_s;
-    double const detachment = config.detachment_frequency_s;
-    double const detachment_fraction =
-        detachment > 0.0 ? -std::expm1(-detachment * dt) : 0.0;
 
     amrex::Array4<amrex::Real const> attach_factors_default{};
 
@@ -161,19 +154,14 @@ RREA_HOST_OMP_PARALLEL
         amrex::ParallelFor(
             bx,
             [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-                // The constant model keeps the precomputed scalar factors.
-                // The en_table path reads the caller-evaluated nu(E/N, rho)
-                // field, which changes every step with the field.  Both use
-                // expm1 so the source integral stays accurate at small nu*dt.
-                double nu = attachment_frequency;
-                double decay = attachment_decay;
-                double source_factor = source_attachment_factor;
-                if (table_attachment) {
-                    nu = static_cast<double>(attach_nu_cell(i, j, k));
-                    double const x = nu * dt;
-                    decay = std::exp(-x);
-                    source_factor = (nu > 0.0) ? -std::expm1(-x) / nu : dt;
-                }
+                // The en_table path reads the caller-evaluated attachment and
+                // ionization frequencies, which change every step with the
+                // field; the constant model has no ionization.
+                double const nu = table_attachment
+                    ? static_cast<double>(attach_nu_cell(i, j, k, 0))
+                    : attachment_frequency;
+                double const nu_ion = table_attachment
+                    ? static_cast<double>(attach_nu_cell(i, j, k, 1)) : 0.0;
                 double const low_electron_source_rate =
                     amrex::max(src_low_electron(i, j, k), 0.0);
                 double const positive_ion_source_density =
@@ -200,27 +188,30 @@ RREA_HOST_OMP_PARALLEL
                     - old_nn
                     - old_ne - low_electron_source_density);
 
-                // Exact update for dne/dt = S_low - nu_att*ne over this step,
-                // assuming the ionization source is constant during dt.
-                double const new_ne = (nu > 0.0)
-                    ? old_ne * decay
-                        + low_electron_source_rate * source_factor
-                    : old_ne + low_electron_source_density;
+                // Exact update for dne/dt = S - (nu - nu_ion) ne over this
+                // step, the source S constant during dt (expm1 and a series keep
+                // small x = (nu - nu_ion) dt exact).  The electron time integral
+                // I = ne phi1 + S phi2 splits the transfers: nu_ion I electrons
+                // ionize, each with a positive ion, and the rest of the loss
+                // attaches, so np - nn - ne changes through the sources alone.
+                double const net = nu - nu_ion;
+                double const x = net * dt;
+                double const phi1 = x != 0.0 ? -std::expm1(-x) / net : dt;
+                double const phi2 = std::abs(x) < 1.0e-2  // (dt - phi1) / net
+                    ? dt * dt * (0.5 - x * (1.0 / 6.0 - x * (1.0 / 24.0
+                          - x * (1.0 / 120.0 - x / 720.0))))
+                    : (dt - phi1) / net;
+                double const new_ne = old_ne * std::exp(-x)
+                    + low_electron_source_rate * phi1;
+                double const ionized = nu_ion
+                    * (old_ne * phi1 + low_electron_source_rate * phi2);
                 double const attached = amrex::max(
-                    old_ne + low_electron_source_density - new_ne,
+                    old_ne + low_electron_source_density + ionized - new_ne,
                     0.0);
 
                 ne(i, j, k) = amrex::max(new_ne, 0.0);
-                np(i, j, k) = old_np + positive_ion_source_density;
+                np(i, j, k) = old_np + positive_ion_source_density + ionized;
                 nn(i, j, k) = old_nn + attached;
-
-                // Detachment n_neg -> n_e (exact linear transfer, charge
-                // conserving; np - nn - ne is invariant).
-                if (detachment_fraction > 0.0) {
-                    double const freed = nn(i, j, k) * detachment_fraction;
-                    nn(i, j, k) -= freed;
-                    ne(i, j, k) += freed;
-                }
 
                 // Effective O4+ electron-ion recombination, followed by the
                 // separate positive/negative-ion channel.  Each substep is
@@ -305,13 +296,13 @@ double LowEnergyFluidState::MaxReactionFrequency(
     bool use_prepared_densities)
 {
     bool const table_attachment = config.attachment_model == "en_table_attachment_v1";
-    if (table_attachment != (attachment_frequency_cell != nullptr)) {
+    if (table_attachment != (attachment_frequency_cell != nullptr)
+        || (table_attachment && attachment_frequency_cell->nComp() < 2)) {
         throw std::runtime_error(
             "reaction stiffness requires the selected attachment binding");
     }
     validate_reaction_rates(config);
     double const nu_constant = config.attachment_frequency_s;
-    double const detachment = config.detachment_frequency_s;
     double const alpha_ei = config.electron_ion_recombination_coefficient_m3_per_s;
     double const alpha_ii = config.ion_ion_recombination_coefficient_m3_per_s;
     amrex::Array4<amrex::Real const> nu_default{};
@@ -325,9 +316,9 @@ RREA_HOST_OMP_PARALLEL
         auto const nu = table_attachment
             ? attachment_frequency_cell->const_array(mfi) : nu_default;
         amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
-            double const attachment = table_attachment
-                ? static_cast<double>(nu(i, j, k)) : nu_constant;
-            rate(i, j, k) = attachment + detachment
+            double const attachment_ionization = table_attachment
+                ? static_cast<double>(nu(i, j, k, 0) + nu(i, j, k, 1)) : nu_constant;
+            rate(i, j, k) = attachment_ionization
                 + alpha_ei * (amrex::max(ne(i, j, k), 0.0)
                               + amrex::max(np(i, j, k), 0.0))
                 + alpha_ii * (amrex::max(np(i, j, k), 0.0)

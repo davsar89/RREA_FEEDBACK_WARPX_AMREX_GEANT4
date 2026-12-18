@@ -1272,12 +1272,9 @@ LowEnergyElectronClosure LowEnergyElectronClosure::Load(
 
     constexpr char const* expected_header =
         "en_td,flux_drift_velocity_m_per_s,"
-        "reduced_flux_mobility_ref_m2_per_v_s,"
         "longitudinal_diffusion_ref_m2_per_s,"
         "transverse_diffusion_ref_m2_per_s,eta_over_n2_cm5,"
-        "three_body_rate_cm6_per_s,three_body_frequency_ref_s,"
-        "eta_over_n_cm2,two_body_rate_cm3_per_s,"
-        "two_body_frequency_ref_s,relative_uncertainty_mobility,"
+        "eta_over_n_cm2,alpha_over_n_cm2,relative_uncertainty_mobility,"
         "relative_uncertainty_three_body,relative_uncertainty_two_body,"
         "source_row";
     std::istringstream csv(file_text(table_path));
@@ -1290,7 +1287,7 @@ LowEnergyElectronClosure LowEnergyElectronClosure::Load(
     }
     if (trim(line) != expected_header) {
         throw std::runtime_error(
-            "electron closure table header must exactly match schema 3");
+            "electron closure table header must exactly match schema 4");
     }
     double const n0_cm3 = n_loschmidt_m3 * 1.0e-6;
     while (std::getline(csv, line)) {
@@ -1298,101 +1295,47 @@ LowEnergyElectronClosure LowEnergyElectronClosure::Load(
             continue;
         }
         auto const cells = split_csv_line(line);
-        if (cells.size() != 15U) {
+        if (cells.size() != 11U) {
             throw std::runtime_error(
-                "electron closure table row must have exactly 15 columns");
+                "electron closure table row must have exactly 11 columns");
         }
-        double const en_td = parse_number<double>(cells[0], "en_td");
-        double const w_m_s = parse_number<double>(
-            cells[1], "flux_drift_velocity_m_per_s");
-        double const k0 = parse_number<double>(
-            cells[2], "reduced_flux_mobility_ref_m2_per_v_s");
-        double const longitudinal_diffusion_ref = parse_number<double>(
-            cells[3], "longitudinal_diffusion_ref_m2_per_s");
-        double const transverse_diffusion_ref = parse_number<double>(
-            cells[4], "transverse_diffusion_ref_m2_per_s");
-        double const eta_cm5 =
-            parse_number<double>(cells[5], "eta_over_n2_cm5");
-        double const k3 = parse_number<double>(
-            cells[6], "three_body_rate_cm6_per_s");
-        double const nu3_ref = parse_number<double>(
-            cells[7], "three_body_frequency_ref_s");
-        double const eta2_cm2 = parse_number<double>(
-            cells[8], "eta_over_n_cm2");
-        double const k2 = parse_number<double>(
-            cells[9], "two_body_rate_cm3_per_s");
-        double const nu2_ref = parse_number<double>(
-            cells[10], "two_body_frequency_ref_s");
-        for (double value : {
-                 en_td,
-                 w_m_s,
-                 k0,
-                 longitudinal_diffusion_ref,
-                 transverse_diffusion_ref,
-                 eta_cm5,
-                 k3,
-                 nu3_ref}) {
-            if (!std::isfinite(value) || !(value > 0.0)) {
+        double value[7];
+        for (int c = 0; c < 7; ++c) {
+            value[c] = parse_number<double>(cells[c], "electron closure value");
+            // eta/N and alpha/N may be zero below their onsets.
+            if (!std::isfinite(value[c]) || value[c] < 0.0
+                || (c < 5 && value[c] == 0.0)) {
                 throw std::runtime_error(
-                    "electron closure table values must be finite and "
-                    "positive: " + line);
+                    "electron closure values must be finite, positive for "
+                    "transport and three-body attachment, non-negative for "
+                    "two-body rates: " + line);
             }
         }
-        for (double value : {eta2_cm2, k2, nu2_ref}) {
-            if (!std::isfinite(value) || value < 0.0) {
-                throw std::runtime_error(
-                    "electron closure two-body values must be finite and "
-                    "non-negative: " + line);
-            }
-        }
-        if ((eta2_cm2 == 0.0) != (k2 == 0.0)
-            || (k2 == 0.0) != (nu2_ref == 0.0)) {
-            throw std::runtime_error(
-                "electron closure two-body columns must become positive together");
-        }
+        double const en_td = value[0];
         if (!closure.m_en_td.empty() && !(en_td > closure.m_en_td.back())) {
             throw std::runtime_error(
                 "electron closure E/N nodes must be strictly increasing");
         }
-        if (cells[14].empty()) {
+        if (cells[10].empty()) {
             throw std::runtime_error(
                 "electron closure table rows must carry a source_row id");
         }
-        // Re-derive the physics chain so a hand-edited coefficient cannot
-        // load: k2 = W_F*eta/N, nu2_ref = k2*N0,
-        // k3 = W_F*eta/N^2, nu3_ref = k3*N0^2, K0 = W_F/(E/N*N0).
-        double const k2_expected = (w_m_s * 100.0) * eta2_cm2;
-        double const nu2_expected = k2_expected * n0_cm3;
-        double const k3_expected = (w_m_s * 100.0) * eta_cm5;
-        double const nu3_expected = k3_expected * n0_cm3 * n0_cm3;
-        double const k0_expected =
-            w_m_s / (en_td * townsend_v_m2 * n_loschmidt_m3);
-        if (std::abs(k2 - k2_expected) > 1.0e-9 * std::max(k2_expected, 1.0e-300)
-            || std::abs(nu2_ref - nu2_expected)
-                > 1.0e-9 * std::max(nu2_expected, 1.0e-300)
-            || std::abs(k3 - k3_expected) > 1.0e-9 * k3_expected
-            || std::abs(nu3_ref - nu3_expected) > 1.0e-9 * nu3_expected
-            || std::abs(k0 - k0_expected) > 1.0e-9 * k0_expected) {
-            throw std::runtime_error(
-                "electron closure row fails its derivation identity "
-                "(two-/three-body rates, frequencies, and K0): "
-                + line);
-        }
+        // Frequencies at N0 from the rate coefficients W_F * eta/N^2, W_F * eta/N
+        // and W_F * alpha/N (cm units); diffusion is stored at N0.
+        double const w_cm_s = value[1] * 100.0;
+        double row[kClosureColumns];
+        row[kClosureK0] = value[1] / (en_td * townsend_v_m2 * n_loschmidt_m3);
+        row[kClosureNu3] = w_cm_s * value[4] * n0_cm3 * n0_cm3;
+        row[kClosureNu2] = w_cm_s * value[5] * n0_cm3;
+        row[kClosureNuIon] = w_cm_s * value[6] * n0_cm3;
+        row[kClosureDL] = value[2];
+        row[kClosureDT] = value[3];
         closure.m_en_td.push_back(en_td);
         closure.m_log_en_td.push_back(std::log(en_td));
-        closure.m_k0_flux_ref.push_back(k0);
-        closure.m_log_k0_flux_ref.push_back(std::log(k0));
-        closure.m_nu2_ref.push_back(nu2_ref);
-        closure.m_nu3_ref.push_back(nu3_ref);
-        closure.m_log_nu3_ref.push_back(std::log(nu3_ref));
-        closure.m_longitudinal_diffusion_ref.push_back(
-            longitudinal_diffusion_ref);
-        closure.m_log_longitudinal_diffusion_ref.push_back(
-            std::log(longitudinal_diffusion_ref));
-        closure.m_transverse_diffusion_ref.push_back(
-            transverse_diffusion_ref);
-        closure.m_log_transverse_diffusion_ref.push_back(
-            std::log(transverse_diffusion_ref));
+        for (double const y : row) {
+            closure.m_values.push_back(y);
+            closure.m_log_values.push_back(y > 0.0 ? std::log(y) : 0.0);
+        }
     }
     if (closure.m_en_td.size() < 2U) {
         throw std::runtime_error(

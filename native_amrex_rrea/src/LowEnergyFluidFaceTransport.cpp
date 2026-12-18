@@ -959,10 +959,15 @@ void BuildElectronClosureCellFields(
         // finite-value validation sees a fully initialized field.  Ghosts
         // only: the kernel writes every valid cell on every branch.
         field->setBndry(0.0);
-        // Neither output is restricted to one component; the kernel writes
-        // only component zero.
-        if (field->nComp() > 1) {
-            field->setVal(0.0, 1, field->nComp() - 1);
+        // The kernel writes the mobility, or the attachment and ionization
+        // frequencies; further components are zeroed.
+        int const written = field == nu_att_cell ? 2 : 1;
+        if (field->nComp() < written) {
+            throw std::runtime_error(
+                "the closure attachment field needs attachment and ionization components");
+        }
+        if (field->nComp() > written) {
+            field->setVal(0.0, written, field->nComp() - written);
         }
     }
     if (write_diffusion) {
@@ -1021,7 +1026,7 @@ RREA_HOST_OMP_PARALLEL
             // A cell the closure cannot evaluate still owes a defined value.
             auto const clear_outputs = [&]() {
                 if (write_mobility) { mu(i, j, k) = 0.0; }
-                if (write_attachment) { nu(i, j, k) = 0.0; }
+                if (write_attachment) { nu(i, j, k, 0) = nu(i, j, k, 1) = 0.0; }
                 if (write_diffusion) {
                     diffusion(i, j, k, 0) = diffusion(i, j, k, 1)
                         = diffusion(i, j, k, 2) = 0.0;
@@ -1067,10 +1072,12 @@ RREA_HOST_OMP_PARALLEL
                 mu(i, j, k) = static_cast<amrex::Real>(local_mu);
             }
             if (write_attachment) {
-                nu(i, j, k) = static_cast<amrex::Real>(
+                nu(i, j, k, 0) = static_cast<amrex::Real>(
                     static_cast<double>(coefficients.nu2_ref_per_s) * chi
                     + static_cast<double>(coefficients.nu3_ref_per_s)
                         * chi * chi);
+                nu(i, j, k, 1) = static_cast<amrex::Real>(
+                    static_cast<double>(coefficients.nu_ion_ref_per_s) * chi);
             }
             if (write_diffusion) {
                 double const d_l = static_cast<double>(

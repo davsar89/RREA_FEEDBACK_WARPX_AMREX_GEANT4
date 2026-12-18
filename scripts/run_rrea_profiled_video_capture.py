@@ -81,6 +81,15 @@ from rrea_run_support import (
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = ROOT / "runs_rrea/profiled_video_capture"
 
+
+def recorded_input(path: str) -> Path:
+    """A recorded input file; if a moved run left it behind, the same repository file in
+    this checkout (the longest recorded tail that exists here)."""
+    recorded = Path(path)
+    tails = (ROOT.joinpath(*recorded.parts[i:]) for i in range(1, len(recorded.parts)))
+    return next((p for p in (recorded, *tails) if p.exists()), recorded)
+
+
 def resolve_max_step(requested: int | None, stop_time_s: float, dt_s: float) -> int:
     required = required_time_steps(stop_time_s, dt_s)
     effective = required if requested is None else requested
@@ -746,26 +755,27 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
     pockets = load_charge_pockets(args.charge_pockets) if args.charge_pockets else None
     if pockets:
         # The pockets define the field; its realised on-axis peak is the E0 of record.
-        field = charge_pocket_axis_profile(probe, args.charge_pockets)
+        field = charge_pocket_axis_profile(probe, args.charge_pockets, args.domain_height_m)
         args.e0_peak_kv_per_m = field.max_abs / 1000.0
     else:
         field = load_field_profile(args.field_profile)
     density = load_density_ratio_profile(args.density_profile)
     threshold = threshold_from_density(density)
-    ensure_profiles_cover_domain(field, density, threshold)
+    ensure_profiles_cover_domain(field, density, threshold, args.domain_height_m)
     e0_v_per_m = args.e0_peak_kv_per_m * 1000.0
     cd_reference = coleman_dwyer_profile_reference(
         field=field,
         density_ratio=density,
         threshold_profile=threshold,
         e0_peak_v_per_m=e0_v_per_m,
+        domain_height_m=args.domain_height_m,
     )
     # A pulse already scheduled at the original field's threshold stays there.
     source = previous["coleman_dwyer_reference"] if restart_chk and has_pulse else cd_reference
     if source is None and (has_pulse or not has_parma):
         raise SystemExit(f"E0={args.e0_peak_kv_per_m:g} kV/m has no above-threshold region")
     args.cd_plane_z_m = (
-        build_cd_plane_z_m(cd_reference, args.n_cell_z)
+        build_cd_plane_z_m(cd_reference, args.n_cell_z, domain_height_m=args.domain_height_m)
         if args.cd_plane_diagnostics and cd_reference is not None
         else []
     )
@@ -800,6 +810,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         threshold=threshold,
         e0_peak_v_per_m=e0_v_per_m,
         domain_radius_m=args.domain_radius_m,
+        domain_height_m=args.domain_height_m,
         taper_r_start_m=args.field_taper_r_start_m,
         taper_r_end_m=args.field_taper_r_end_m,
         charge_pockets=pockets,
@@ -840,7 +851,8 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
                     else [float(v)] if isinstance(v, (int, float)) else [])
         audit_path = args.output_dir / "ambient_field_audit.json"
         stored = json.loads(audit_path.read_text()) if audit_path.is_file() else {}
-        old, new = leaves(stored), leaves({key: taper_audit.get(key) for key in stored})
+        kept = [key for key in stored if key in taper_audit]  # retired diagnostics drop out
+        old, new = leaves({k: stored[k] for k in kept}), leaves({k: taper_audit[k] for k in kept})
         field_changed = not old or len(old) != len(new) or not all(
             math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-9) for a, b in zip(old, new, strict=True))
         if field_changed and not args.restart_epoch_break:
@@ -907,6 +919,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
                 probe=args.warpx_exe.parent / "rrea_interaction_table_probe",
                 transport_config=transport_config,
                 density_profile=args.density_profile,
+                domain_height_m=args.domain_height_m,
             )
             background, parma_audit = write_parma_seed_schedule(
                 target,
@@ -1140,7 +1153,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         "video_logical_view_count": video_logical_view_count,
         "video_frame_interval_s": args.video_frame_interval_s,
         "domain_radius_m": args.domain_radius_m,
-        "domain_height_m": DOMAIN_HEIGHT_M,
+        "domain_height_m": args.domain_height_m,
         "n_cell_r": args.n_cell_r,
         "n_cell_z": args.n_cell_z,
         "field_taper_r_start_m": args.field_taper_r_start_m,
@@ -1184,11 +1197,11 @@ def require_together(args: argparse.Namespace, flag: str, reason: str) -> None:
 
 # The production low-energy fluid closure.  Both models read the measured
 # dry-air swarm bundle: a field-dependent flux mobility mu(E/N) and attachment
-# frequency nu(E/N, rho).
+# and ionization frequencies nu(E/N, rho).
 ELECTRON_MOBILITY_MODEL = "en_table_flux_v1"
 FLUID_ATTACHMENT_MODEL = "en_table_attachment_v1"
 # Ion drift, lumped dry-air chemistry (effective O4+ electron-ion loss,
-# separate ion-ion loss, detachment; see LowEnergyFluidState.cpp), the
+# separate ion-ion loss; see LowEnergyFluidState.cpp), the
 # material-update accuracy controls and the storm charging current (A; 0 is
 # off, MaxwellAmbientChargeC): (driver option, engine key, type).
 # Defaults come from config/rrea_defaults.json capture_defaults, late-resolved
@@ -1205,7 +1218,6 @@ FLUID_KNOBS = (
      "electron_ion_recombination_coefficient_m3_s", finite_float),
     ("ion_ion_recombination_coefficient_m3_s",
      "ion_ion_recombination_coefficient_m3_s", finite_float),
-    ("detachment_frequency_s", "fluid_detachment_frequency_s", finite_float),
     ("material_conduction_target", "material_conduction_target", finite_float),
     ("material_conduction_guard", "material_conduction_guard", finite_float),
     ("material_diffusion_target", "material_diffusion_target", finite_float),
@@ -1272,14 +1284,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--population-control-interval",
         type=int,
-        default=DEFAULT_POPULATION_CONTROL_INTERVAL,
-        help="steps between population-control passes",
+        default=None,
+        help="steps between population-control passes (config default)",
     )
     parser.add_argument(
         "--population-controller-rng-salt",
         type=nonnegative_int,
-        default=DEFAULT_POPULATION_CONTROLLER_RNG_SALT,
-        help="controller-only RNG ensemble salt; transport draws are unchanged",
+        default=None,
+        help="controller-only RNG ensemble salt; transport draws are unchanged (config default)",
     )
     parser.add_argument(
         "--population-split-min-weight", type=finite_float, default=None,
@@ -1448,16 +1460,45 @@ def parse_args() -> argparse.Namespace:
             choices=(["absolute", "reduced_stp_density_scaled"]
                      if name == "ion_mobility_model" else None))
     parser.add_argument("--electron-closure-table", type=Path, default=None)
+    actions = [action for action in parser._actions if action.dest != "help"]
+    defaults = {action.dest: action.default for action in actions}
+    parser.set_defaults(**dict.fromkeys(defaults))  # None now marks an argument not given
     args = parser.parse_args()
     # Late resolution from the single source (config/rrea_defaults.json):
     # these argparse defaults are None on purpose so the json value fills
     # every launch path identically and never bakes into provenance.
-    for key in (
-        "dt_s", "stop_time_s", "n_cell_z",
-        "channel_radius_m", "seed_time_window_s", "diag_interval",
-        "video_frame_interval_s", "checkpoint_keep",
-        *(name for name, _key, _kind in FLUID_KNOBS),
-    ):
+    configured = ("dt_s", "stop_time_s", "n_cell_z", "channel_radius_m",
+                  "seed_time_window_s", "diag_interval", "video_frame_interval_s",
+                  "checkpoint_keep", *(name for name, _key, _kind in FLUID_KNOBS))
+    # A restart continues its own experiment: an argument it does not restate comes from
+    # the run's last recorded command (the first one if the attempts stayed on the cluster),
+    # with its input files found again in this checkout when the run moved, before any
+    # default. The launch itself and the checkpoint-owned cutoff are never inherited.
+    launch = {"output_dir", "run_root", "overwrite_output", "warpx_exe", "launcher", "nice",
+              "ranks", "cpus_per_rank", "omp_threads", "transport_omp_threads", "max_step",
+              "checkpoint_prefix", "restart_checkpoint", "restart_epoch_break",
+              "restart_epoch_reason", "low_energy_cutoff_eV"}
+    args.output_dir = args.output_dir or defaults["output_dir"]
+    records = (sorted((args.output_dir / "command_attempts").glob("attempt_*.json"))
+               or [args.output_dir / "command.json"])
+    previous = (json.loads(records[-1].read_text())["metadata"]["resolved_driver_arguments"]
+                if args.restart_checkpoint is not None else {})
+    if previous.get("charge_pockets"):  # the pockets define the field; E0 is their peak
+        previous["e0_peak_kv_per_m"] = None
+    for action in actions:
+        if getattr(args, action.dest) is None:
+            value = None if action.dest in launch else previous.get(action.dest)
+            setattr(args, action.dest, defaults[action.dest] if value is None
+                    else recorded_input(value) if action.type is Path else value)
+    # Pocket runs reach 20 km MSL so the top wall, a conductor for static fields,
+    # stays far from the upper pocket. Taper runs, and restarts recorded before
+    # pocket runs had their own height, keep 16 km.
+    args.domain_height_m = previous.get("domain_height_m") or CAPTURE_DEFAULTS[
+        "charge_pocket_domain_height_m" if args.charge_pockets and not previous
+        else "domain_height_m"]
+    if args.n_cell_z is None:  # the configured cell height on this run's domain
+        args.n_cell_z = round(CAPTURE_DEFAULTS["n_cell_z"] * args.domain_height_m / DOMAIN_HEIGHT_M)
+    for key in configured:
         if getattr(args, key) is None:
             setattr(args, key, CAPTURE_DEFAULTS[key])
     # Resolve the one closure table from the canonical configuration.
@@ -1473,17 +1514,18 @@ def parse_args() -> argparse.Namespace:
     args.field_taper_r_start_m, args.field_taper_r_end_m = (
         (TAPER_START_DOMAIN_FRACTION * DOMAIN_RADIUS_M, DOMAIN_RADIUS_M)
         if args.charge_pockets is None else (None, None))
-    # Capture the full domain and crop only while rendering. Pixel counts
-    # default to native resolution; the C&D campaign may request thumbnails.
+    # Capture the full radius over the standard 6-16 km window (a pocket run's
+    # height above it only distances the lid) and crop while rendering.
+    # Pixel counts default to native resolution; the C&D campaign may request thumbnails.
     args.video_r_min_m = 0.0
     args.video_r_max_m = args.domain_radius_m
     args.video_z_min_m = 0.0
-    args.video_z_max_m = CAPTURE_DEFAULTS["domain_height_m"]
+    args.video_z_max_m = DOMAIN_HEIGHT_M
     args.energy_threshold_eV = ENERGY_THRESHOLD_EV
     if args.video_nr is None:
         args.video_nr = args.n_cell_r
     if args.video_nz is None:
-        args.video_nz = args.n_cell_z
+        args.video_nz = round(args.n_cell_z * DOMAIN_HEIGHT_M / args.domain_height_m)
     # Epoch escalation: flag and reason are paired in both directions and are
     # meaningful only on a restart.
     require_together(args, "restart_epoch_break", "restart_epoch_reason")
@@ -1508,6 +1550,10 @@ def parse_args() -> argparse.Namespace:
         # BoxArray remains checkpoint-portable. Scaling must not change mesh
         # layout.
         args.max_grid_size = CAPTURE_DEFAULTS["max_grid_size"]
+    if args.population_control_interval is None:
+        args.population_control_interval = DEFAULT_POPULATION_CONTROL_INTERVAL
+    if args.population_controller_rng_salt is None:
+        args.population_controller_rng_salt = DEFAULT_POPULATION_CONTROLLER_RNG_SALT
     if args.seed_source_model is None:
         # The JSON selector is authoritative; the CLI flag exists for explicit
         # per-run and campaign choices only.
@@ -1711,8 +1757,6 @@ def parse_args() -> argparse.Namespace:
         raise SystemExit("give exactly one of --e0-peak-kv-per-m and --charge-pockets")
     if args.e0_peak_kv_per_m is not None and not args.e0_peak_kv_per_m >= 0:
         raise SystemExit("--e0-peak-kv-per-m must be non-negative")
-    if args.detachment_frequency_s < 0.0:
-        raise SystemExit("--detachment-frequency-s must be non-negative")
     return args
 
 

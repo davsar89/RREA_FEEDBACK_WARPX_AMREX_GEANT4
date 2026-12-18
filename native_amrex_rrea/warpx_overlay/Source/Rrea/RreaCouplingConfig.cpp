@@ -543,7 +543,6 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query(
         "ion_ion_recombination_coefficient_m3_s",
         m_advance_config.fluid.ion_ion_recombination_coefficient_m3_per_s);
-    pp.query("fluid_detachment_frequency_s", m_advance_config.fluid.detachment_frequency_s);
     pp.query("material_conduction_target", m_advance_config.material_conduction_target);
     pp.query("material_conduction_guard", m_advance_config.material_conduction_guard);
     pp.query("material_diffusion_target", m_advance_config.material_diffusion_target);

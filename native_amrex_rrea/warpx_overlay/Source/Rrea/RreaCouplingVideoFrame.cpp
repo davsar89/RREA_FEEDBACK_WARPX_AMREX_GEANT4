@@ -27,7 +27,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
-#include <iterator>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -214,9 +213,6 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     std::vector<amrex::Real> low_electron_volume(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> field_volume_sum(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> field_volume(cell_count, amrex::Real(0.0));
-    // Charge pockets: the frames also carry the charge density, the source the
-    // pocket field and its screening are read from.
-    bool const record_charge = !m_advance_config.field_initializer.charge_pockets.empty();
     std::vector<amrex::Real> charge_volume_sum(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> charge_volume(cell_count, amrex::Real(0.0));
     // Photon and positron
@@ -378,10 +374,8 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
             amrex::Real const ez = ez_arr(i, j, k);
             rebin_cell(i, j, std::sqrt(er * er + ez * ez) / amrex::Real(1000.0),
                        field_volume_sum, field_volume);
-            if (record_charge) {
-                rebin_cell(i, j, m_advance->TotalChargeDensity(i, j),
-                           charge_volume_sum, charge_volume);
-            }
+            rebin_cell(i, j, m_advance->TotalChargeDensity(i, j),
+                       charge_volume_sum, charge_volume);
         });
     }
 
@@ -477,17 +471,6 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                         + std::to_string(m_video_frame_write_count)
                         + " already-written frames");
                 }
-                // Appended frames keep the layout the capture started with,
-                // so captures older than the low-energy electron map stay
-                // without it.
-                std::ifstream meta(
-                    join_path(m_video_diag_output_dir, "video_capture_metadata.json"));
-                if (!meta) {
-                    amrex::Abort("RREA video restart: video_capture_metadata.json is missing from "
-                                 + m_video_diag_output_dir);
-                }
-                std::string const text{std::istreambuf_iterator<char>(meta), {}};
-                m_video_low_electrons = text.find("\"n_low_e_m3\"") != std::string::npos;
             }
             m_video_stream_initialized = true;
         }
@@ -549,9 +532,7 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                     summary << std::setprecision(17)
                             << "{\n"
                             << "  \"format\": \"rrea_video_frames_binary_v4\",\n"
-                            << "  \"arrays_per_frame\": [\"n_energetic_e_ge_threshold_m3\", \"n_positive_ion_m3\", \"abs_E_kVpm\", \"n_photon_ge_threshold_m3\", \"n_positron_ge_threshold_m3\""
-                            << (record_charge ? ", \"rho_C_m3\"" : "")
-                            << (m_video_low_electrons ? ", \"n_low_e_m3\"" : "") << "],\n"
+                            << "  \"arrays_per_frame\": [\"n_energetic_e_ge_threshold_m3\", \"n_positive_ion_m3\", \"abs_E_kVpm\", \"n_photon_ge_threshold_m3\", \"n_positron_ge_threshold_m3\", \"rho_C_m3\", \"n_low_e_m3\"],\n"
                             << "  \"nr\": " << nr << ",\n"
                             << "  \"nz\": " << nz << ",\n"
                             << "  \"r_min_m\": " << r_min_m << ",\n"
@@ -583,9 +564,8 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                 std::vector<unsigned char> blob;
                 std::vector<amrex::Real const*> arrays{
                     electron_density.data(), positive_ion_density.data(),
-                    abs_e_kvpm.data(), photon_density.data(), positron_density.data()};
-                if (record_charge) { arrays.push_back(charge_c_m3.data()); }
-                if (m_video_low_electrons) { arrays.push_back(low_electron_density.data()); }
+                    abs_e_kvpm.data(), photon_density.data(), positron_density.data(),
+                    charge_c_m3.data(), low_electron_density.data()};
                 rrea::video::EncodeFrame(arrays, electron_density.size(), blob);
 
                 std::ofstream frames(

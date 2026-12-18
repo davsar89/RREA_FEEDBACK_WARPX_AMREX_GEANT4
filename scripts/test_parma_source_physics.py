@@ -513,7 +513,10 @@ def test_field_epoch_keeps_the_original_injection(tmp_path, monkeypatch, model):
     monkeypatch.setattr(driver, "ensure_parma_source_table", lambda *a, **kw: table)
     monkeypatch.setitem(driver.PARMA_CONTINUOUS_SOURCE_DEFAULTS, "macro_count", 32)
 
+    launches = []
+
     def launch(command, directory, threads, *, provenance, **kwargs):
+        launches.append(provenance["resolved_driver_arguments"])
         if not (directory / "command.json").exists():
             (directory / "command.json").write_text(json.dumps(dict(command=command, metadata=provenance)))
 
@@ -522,8 +525,12 @@ def test_field_epoch_keeps_the_original_injection(tmp_path, monkeypatch, model):
     monkeypatch.setattr(driver, "require_restart_video_config_match", lambda *a: None)
     monkeypatch.setattr(driver, "trim_restart_capture", lambda *a, **kw: {})
     argv = ["run", "--run-root", str(tmp_path), "--output-dir", str(output),
-            "--warpx-exe", sys.executable, "--seed-source-model", model, "--macro-count", "32"]
-    monkeypatch.setattr(sys, "argv", argv + ["--e0-peak-kv-per-m", "105", "--stop-time-s", "1e-5"])
+            "--warpx-exe", sys.executable]
+    # The restart restates only its field and stop time: the rest is the run's own.
+    own = ["--seed-source-model", model, "--macro-count", "32", "--transport-rng-seed", "122",
+           "--checkpoint-interval", "500",
+           *(["--injected-real-electrons", "1e9"] if model == "parma_plus_1mev_pulse" else [])]
+    monkeypatch.setattr(sys, "argv", argv + own + ["--e0-peak-kv-per-m", "105", "--stop-time-s", "1e-5"])
     original = driver.run_capture(driver.parse_args())
     schedule = output / "profiled_video_seed_schedule.csv"
     initial = read_schedule(schedule)
@@ -542,6 +549,9 @@ def test_field_epoch_keeps_the_original_injection(tmp_path, monkeypatch, model):
     resumed = driver.run_capture(driver.parse_args())
     extended = read_schedule(schedule)
     assert resumed["case_id"] == original["case_id"]
+    kept = ("seed_source_model", "macro_count", "transport_rng_seed", "checkpoint_interval",
+            "injected_real_electrons")
+    assert [launches[-1][k] for k in kept] == [launches[0][k] for k in kept]
     assert extended[:len(initial)] == initial and len(extended) > len(initial)
     assert all(float(r["time_s"]) >= 1e-5 for r in extended[len(initial):])
 

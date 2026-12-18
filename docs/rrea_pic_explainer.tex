@@ -273,7 +273,7 @@ below $1\,\mathrm{MeV}$; the $1\,\mathrm{MeV}$ threshold in the figures (which
 label these ``energetic electrons'') is a display cut, not a physics cutoff \\
 \midrule
 \textbf{Fluid} & low-energy electrons, positive and negative ions, as densities
-on the mesh, with mobilities and attachment, contributing conductivity
+on the mesh, with mobilities, attachment and ionization, contributing conductivity
 $\sigma$ \\
 \bottomrule
 \end{tabular}
@@ -424,7 +424,8 @@ external anchors.
     seeding; the optical CloudScat transfer is separate and does include it.
   \item Cold-cloud and humidity corrections to the room-temperature dry-air
     electron closure, and species-resolved ion chemistry; the dry-air closure
-    table stops at 60~Td, since the fluid has no impact-ionisation channel.
+    table stops at 100~Td, and between 40 and 100~Td its attachment rests on
+    the Morrow--Lowke fit, unmeasured in dry air.
   \item Charged transport is first order in the outer step; quantitative
     claims need timestep and population ladders (Section~\ref{sec:macro}).
   \item A leading zero in a sparsely sampled population lightcurve cannot by itself

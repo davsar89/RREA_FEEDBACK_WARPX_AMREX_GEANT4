@@ -4,7 +4,6 @@
 #include "rrea/RreaConstants.H"
 #include "rrea/RreaInteractionTables.H"
 #include "rrea/RreaSmokeRequire.H"
-#include "RreaClosureSmokeTable.H"
 
 #include <AMReX.H>
 #include <AMReX_BoxArray.H>
@@ -18,6 +17,8 @@
 #include <algorithm>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -363,29 +364,6 @@ void run_smoke()
         }
     }
 
-    // Detachment: exact linear transfer n_neg -> n_e, charge conserving.
-    {
-        rrea::LowEnergyFluidState det(
-            mobility_domain.ba, mobility_domain.dm, 1);
-        det.LowElectronDensity().setVal(2.0);
-        det.PositiveIonDensity().setVal(9.0);
-        det.NegativeIonDensity().setVal(5.0);
-        det.ComputeFluidChargeDensity();
-        rrea::LowEnergyFluidConfig det_config;
-        det_config.attachment_frequency_s = 0.0;
-        det_config.detachment_frequency_s = 4.0;
-        det.UpdateFromIonizationSource(0.3, det_config);
-        double const survived = 5.0 * std::exp(-4.0 * 0.3);
-        require(
-            std::abs(first_value(det.NegativeIonDensity()) - survived)
-                < 1.0e-12 * 5.0,
-            "detachment does not follow the exact linear decay");
-        require(
-            std::abs(first_value(det.LowElectronDensity())
-                     - (2.0 + 5.0 - survived)) < 1.0e-12 * 5.0,
-            "detached electrons were not returned to the electron fluid");
-    }
-
     // Conductivity and persisted drift charge must use exactly the same
     // enabled species.  Disabled carriers may intentionally carry zero or
     // otherwise-unused mobility settings.
@@ -682,25 +660,53 @@ void run_smoke()
 
 // ---- semantic electron-closure loader --------------------------------------
 //
-// Hermetic: writes its own synthetic table (a subset of real de Urquijo
-// rows, regenerated through the same derivation identities the loader
-// enforces), then exercises semantic validation, node reproduction and the
-// above-range refusal.  Interpolation and the range policy are pinned on the
-// shared view by rrea_gpu_primitives_smoke.
+// Hermetic: writes its own schema-4 table (a subset of real de Urquijo rows
+// with synthetic two-body values), then checks the loader's derived
+// frequencies against the governing rate identities, semantic rejection and
+// the above-range refusal.  Interpolation and the range policy are pinned on
+// the shared view by rrea_gpu_primitives_smoke.
 
-using rrea_closure_smoke::Row;
-auto const& closure_smoke_derive = rrea_closure_smoke::derive;
-auto const& closure_smoke_csv = rrea_closure_smoke::csv_text;
+struct ClosureRow {
+    double en_td;
+    double w_1e5_cm_s;
+    double eta3_1e39_cm5;
+    double eta2_1e19_cm2 = 0.0;
+    double alpha_1e19_cm2 = 0.0;
+    double longitudinal_diffusion_ref_m2_per_s = 0.03;
+    double transverse_diffusion_ref_m2_per_s = 0.05;
+};
 
 // The three de Urquijo rows every closure fixture loads: 4, 9 and 16 Td.
-std::vector<Row> const closure_rows = {
-    {4.0, 12.4, 38.40, 0.0}, {9.0, 18.9, 12.20, 2.0}, {16.0, 27.8, 6.81, 4.0}};
+std::vector<ClosureRow> const closure_rows = {
+    {4.0, 12.4, 38.40}, {9.0, 18.9, 12.20, 2.0, 0.5}, {16.0, 27.8, 6.81, 4.0, 1.0}};
+
+std::string write_closure_table(
+    std::filesystem::path const& dir, std::vector<ClosureRow> const& rows)
+{
+    std::filesystem::create_directories(dir);
+    auto const path = dir / "electron_closure.csv";
+    std::ofstream csv(path, std::ios::binary);
+    csv << "en_td,flux_drift_velocity_m_per_s,longitudinal_diffusion_ref_m2_per_s,"
+           "transverse_diffusion_ref_m2_per_s,eta_over_n2_cm5,eta_over_n_cm2,"
+           "alpha_over_n_cm2,relative_uncertainty_mobility,"
+           "relative_uncertainty_three_body,relative_uncertainty_two_body,source_row\n"
+        << std::setprecision(17);
+    for (std::size_t index = 0; index < rows.size(); ++index) {
+        auto const& row = rows[index];
+        csv << row.en_td << ',' << row.w_1e5_cm_s * 1.0e3 << ','
+            << row.longitudinal_diffusion_ref_m2_per_s << ','
+            << row.transverse_diffusion_ref_m2_per_s << ','
+            << row.eta3_1e39_cm5 * 1.0e-39 << ',' << row.eta2_1e19_cm2 * 1.0e-19
+            << ',' << row.alpha_1e19_cm2 * 1.0e-19 << ",0.015,0.1,0.2,smoke_r"
+            << index << '\n';
+    }
+    return path.string();
+}
 
 rrea::LowEnergyElectronClosure load_closure_rows(std::filesystem::path const& dir)
 {
     std::filesystem::remove_all(dir);
-    return rrea::LowEnergyElectronClosure::Load(rrea_closure_smoke::write_table(
-        dir, closure_smoke_csv(closure_rows, 0.0, 1.0)));
+    return rrea::LowEnergyElectronClosure::Load(write_closure_table(dir, closure_rows));
 }
 
 void run_electron_closure_smoke()
@@ -712,46 +718,54 @@ void run_electron_closure_smoke()
                 && closure.MinEnTd() == 4.0 && closure.MaxEnTd() == 16.0,
             "closure table range did not load faithfully");
 
-    // Exact node reproduction, including the derived arithmetic itself.
+    // Exact node reproduction of the rate identities K0 = W/(E/N N0) and
+    // nu = W * (cross section / N) * N0^m, in the loader's arithmetic order.
+    double const n0_cm3 = rrea::n_loschmidt_m3 * 1.0e-6;
+    auto const same = [](double got, double want) {
+        return std::abs(got - want) <= 1.0e-15 * std::abs(want);
+    };
     for (auto const& row : closure_rows) {
-        auto const expected = closure_smoke_derive(row);
+        double const w_m_s = row.w_1e5_cm_s * 1.0e3;
+        double const w_cm_s = w_m_s * 100.0;
         auto const got = closure.EvaluateHost(row.en_td);
-        require(std::abs(got.k0_flux_ref_m2_per_vs - expected.k0)
-                        <= 1.0e-15 * expected.k0
-                    && std::abs(got.nu3_ref_per_s - expected.nu3)
-                        <= 1.0e-15 * expected.nu3
-                    && std::abs(got.nu2_ref_per_s - expected.nu2)
-                        <= 1.0e-15 * std::max(expected.nu2, 1.0)
-                    && std::abs(
-                           got.longitudinal_diffusion_ref_m2_per_s
-                           - expected.longitudinal_diffusion_ref)
-                        <= 1.0e-15 * expected.longitudinal_diffusion_ref
-                    && std::abs(
-                           got.transverse_diffusion_ref_m2_per_s
-                           - expected.transverse_diffusion_ref)
-                        <= 1.0e-15 * expected.transverse_diffusion_ref,
+        require(same(got.k0_flux_ref_m2_per_vs,
+                     w_m_s / (row.en_td * rrea::townsend_v_m2 * rrea::n_loschmidt_m3))
+                    && same(got.nu3_ref_per_s,
+                            w_cm_s * (row.eta3_1e39_cm5 * 1.0e-39) * n0_cm3 * n0_cm3)
+                    && same(got.nu2_ref_per_s,
+                            w_cm_s * (row.eta2_1e19_cm2 * 1.0e-19) * n0_cm3)
+                    && same(got.nu_ion_ref_per_s,
+                            w_cm_s * (row.alpha_1e19_cm2 * 1.0e-19) * n0_cm3)
+                    && same(got.longitudinal_diffusion_ref_m2_per_s,
+                            row.longitudinal_diffusion_ref_m2_per_s)
+                    && same(got.transverse_diffusion_ref_m2_per_s,
+                            row.transverse_diffusion_ref_m2_per_s),
                 "closure node evaluation did not reproduce the table row");
     }
     require_throws(
         [&]() { (void)closure.EvaluateHost(16.5); },
         "EvaluateHost accepted an above-range E/N");
-    // Semantic failures: a broken two-body chain and a broken K0 derivation.
+    // Semantic failures: a negative two-body rate, a zero drift velocity and
+    // non-increasing E/N nodes.
     auto require_load_rejected = [&dir](
-                                     std::string const& csv,
+                                     std::vector<ClosureRow> const& rows,
                                      char const* message) {
-        auto const rejected = rrea_closure_smoke::write_table(dir, csv);
+        auto const rejected = write_closure_table(dir, rows);
         require_throws(
             [&rejected]() {
                 (void)rrea::LowEnergyElectronClosure::Load(rejected);
             },
             message);
     };
-    require_load_rejected(
-        closure_smoke_csv(closure_rows, 1.0, 1.0),
-        "loader accepted a broken two-body derivation chain");
-    require_load_rejected(
-        closure_smoke_csv(closure_rows, 0.0, 1.01),
-        "loader accepted a row violating the derivation identity");
+    auto broken = closure_rows;
+    broken[1].alpha_1e19_cm2 = -1.0;
+    require_load_rejected(broken, "loader accepted a negative ionization rate");
+    broken = closure_rows;
+    broken[2].w_1e5_cm_s = 0.0;
+    require_load_rejected(broken, "loader accepted a zero drift velocity");
+    broken = closure_rows;
+    broken[2].en_td = broken[1].en_td;
+    require_load_rejected(broken, "loader accepted non-increasing E/N nodes");
     fs::remove_all(dir);
 }
 
@@ -776,7 +790,7 @@ void run_closure_builder_smoke()
     amrex::MultiFab ne(domain.ba, domain.dm, 1, 0);
     amrex::MultiFab source(domain.ba, domain.dm, 1, 0);
     amrex::MultiFab mu(domain.ba, domain.dm, 1, 1);
-    amrex::MultiFab nu(domain.ba, domain.dm, 1, 1);
+    amrex::MultiFab nu(domain.ba, domain.dm, 2, 1);
     amrex::MultiFab diffusion(domain.ba, domain.dm, 3, 1);
     ne.setVal(2.0e12);
     source.setVal(3.0e18);
@@ -820,14 +834,14 @@ void run_closure_builder_smoke()
     // at E/N = 5e4 * 1e21 / (0.25 * N0) = 7.44 Td, inside [4, 16].
     require(diag.above_range_cells == 0 && diag.invalid_cells == 0,
             "builder range accounting is wrong for the manufactured state");
-    auto value_at = [&](amrex::MultiFab const& field, int row) {
+    auto value_at = [&](amrex::MultiFab const& field, int row, int comp = 0) {
         for (amrex::MFIter mfi(field, false); mfi.isValid(); ++mfi) {
             auto const bx = mfi.validbox();
             auto const arr = field.const_array(mfi);
             if (bx.smallEnd(1) <= domain_lo[1] + row
                 && domain_lo[1] + row <= bx.bigEnd(1)) {
                 return static_cast<double>(
-                    arr(bx.smallEnd(0), domain_lo[1] + row, 0));
+                    arr(bx.smallEnd(0), domain_lo[1] + row, 0, comp));
             }
         }
         throw std::runtime_error("row not found on this rank layout");
@@ -847,53 +861,49 @@ void run_closure_builder_smoke()
                 && std::abs(value_at(nu, 2) - expected_nu_row2)
                     <= 1.0e-12 * expected_nu_row2,
             "density scaling failed for mobility or two-/three-body attachment");
-    auto diffusion_value_at = [&](int component, int row) {
-        for (amrex::MFIter mfi(diffusion, false); mfi.isValid(); ++mfi) {
-            auto const bx = mfi.validbox();
-            auto const arr = diffusion.const_array(mfi);
-            if (bx.smallEnd(1) <= domain_lo[1] + row
-                && domain_lo[1] + row <= bx.bigEnd(1)) {
-                return static_cast<double>(
-                    arr(bx.smallEnd(0), domain_lo[1] + row, 0, component));
-            }
-        }
-        throw std::runtime_error("diffusion row not found on this rank layout");
-    };
+    // 7.44 Td lies between the 4 Td zero and the 9 Td ionization node, so
+    // this also crosses the zero onset; ionization scales as chi.
+    double const nu_ion_row0 = closure_at_row0.nu_ion_ref_per_s * 0.25;
+    require(nu_ion_row0 > 0.0
+                && std::abs(value_at(nu, 0, 1) - nu_ion_row0) <= 1.0e-12 * nu_ion_row0
+                && std::abs(value_at(nu, 2, 1) - 2.0 * nu_ion_row0) <= 1.0e-12 * nu_ion_row0,
+            "ionization frequency is not nu_ion_ref * chi");
     double const d_l =
         closure_at_row0.longitudinal_diffusion_ref_m2_per_s / 0.25;
     double const d_t =
         closure_at_row0.transverse_diffusion_ref_m2_per_s / 0.25;
     require(
-        std::abs(diffusion_value_at(0, 0)
+        std::abs(value_at(diffusion, 0, 0)
                  - (d_t + (d_l - d_t) * 0.36)) <= 1.0e-12 * d_t
-            && std::abs(diffusion_value_at(1, 0)
+            && std::abs(value_at(diffusion, 0, 1)
                         - (d_l - d_t) * 0.48) <= 1.0e-12 * d_t
-            && std::abs(diffusion_value_at(2, 0)
+            && std::abs(value_at(diffusion, 0, 2)
                         - (d_t + (d_l - d_t) * 0.64)) <= 1.0e-12 * d_t,
         "closure builder did not form the field-aligned diffusion tensor");
     require(
-        std::abs(diffusion_value_at(0, 1) - d_t) <= 1.0e-12 * d_t
-            && std::abs(diffusion_value_at(1, 1)) <= 1.0e-14 * d_t
-            && std::abs(diffusion_value_at(2, 1) - d_l) <= 1.0e-12 * d_l,
+        std::abs(value_at(diffusion, 1, 0) - d_t) <= 1.0e-12 * d_t
+            && std::abs(value_at(diffusion, 1, 1)) <= 1.0e-14 * d_t
+            && std::abs(value_at(diffusion, 1, 2) - d_l) <= 1.0e-12 * d_l,
         "axial field did not map D_T/D_L onto the RZ tensor");
     require(
-        std::abs(diffusion_value_at(0, 2)
-                 - 0.5 * diffusion_value_at(0, 0)) <= 1.0e-12 * d_t
-            && std::abs(diffusion_value_at(1, 2)
-                        - 0.5 * diffusion_value_at(1, 0)) <= 1.0e-12 * d_t
-            && std::abs(diffusion_value_at(2, 2)
-                        - 0.5 * diffusion_value_at(2, 0)) <= 1.0e-12 * d_l,
+        std::abs(value_at(diffusion, 2, 0)
+                 - 0.5 * value_at(diffusion, 0, 0)) <= 1.0e-12 * d_t
+            && std::abs(value_at(diffusion, 2, 1)
+                        - 0.5 * value_at(diffusion, 0, 1)) <= 1.0e-12 * d_t
+            && std::abs(value_at(diffusion, 2, 2)
+                        - 0.5 * value_at(diffusion, 0, 2)) <= 1.0e-12 * d_l,
         "diffusion did not scale as 1/density at fixed E/N");
     double const held_d_t =
-        closure_smoke_derive(closure_rows[0]).transverse_diffusion_ref / 0.25;
+        closure_rows[0].transverse_diffusion_ref_m2_per_s / 0.25;
     require(
-        std::abs(diffusion_value_at(0, 3) - held_d_t)
+        std::abs(value_at(diffusion, 3, 0) - held_d_t)
                 <= 1.0e-12 * held_d_t
-            && std::abs(diffusion_value_at(1, 3)) <= 1.0e-14 * held_d_t
-            && std::abs(diffusion_value_at(2, 3) - held_d_t)
+            && std::abs(value_at(diffusion, 3, 1)) <= 1.0e-14 * held_d_t
+            && std::abs(value_at(diffusion, 3, 2) - held_d_t)
                 <= 1.0e-12 * held_d_t,
         "zero field must have isotropic transverse diffusion");
-    double const k0_lowest = closure_smoke_derive(closure_rows[0]).k0;
+    double const k0_lowest =
+        closure.EvaluateHost(closure_rows[0].en_td).k0_flux_ref_m2_per_vs;
     require(std::abs(value_at(mu, 3) - k0_lowest / 0.25)
                 <= 1.0e-12 * (k0_lowest / 0.25),
             "held-below cells must carry the lowest node's coefficients");
@@ -932,6 +942,7 @@ void run_closure_builder_smoke()
         for (amrex::MFIter mfi(mu, false); mfi.isValid(); ++mfi) {
             if (!mfi.validbox().contains(domain_lo)) { continue; }
             require(mu.array(mfi)(i, j, 0) == 0.0 && nu.array(mfi)(i, j, 0) == 0.0
+                        && nu.array(mfi)(i, j, 0, 1) == 0.0
                         && diffusion.array(mfi)(i, j, 0, 0) == 0.0
                         && diffusion.array(mfi)(i, j, 0, 1) == 0.0
                         && diffusion.array(mfi)(i, j, 0, 2) == 0.0,
@@ -978,7 +989,7 @@ void run_closure_multibox_smoke()
         amrex::MultiFab ne(ba, dm, 1, 0);
         amrex::MultiFab source(ba, dm, 1, 0);
         amrex::MultiFab mu(ba, dm, 1, 1);
-        amrex::MultiFab nu(ba, dm, 1, 1);
+        amrex::MultiFab nu(ba, dm, 2, 1);
         amrex::MultiFab diffusion(ba, dm, 3, 1);
         for (amrex::MFIter mfi(er, false); mfi.isValid(); ++mfi) {
             auto const bx = mfi.validbox();
@@ -1048,7 +1059,7 @@ void run_table_attachment_smoke()
     auto att_domain = make_domain(4, 4, 4.0, 4.0);
     amrex::MultiFab density(att_domain.ba, att_domain.dm, 1, 0);
     density.setVal(0.25);
-    amrex::MultiFab nu_field(att_domain.ba, att_domain.dm, 1, 1);
+    amrex::MultiFab nu_field(att_domain.ba, att_domain.dm, 2, 1);
 
     rrea::LowEnergyFluidConfig table_config;
     table_config.attachment_model = "en_table_attachment_v1";
@@ -1062,7 +1073,8 @@ void run_table_attachment_smoke()
         fluid.LowElectronDensity().setVal(1.0e12);
         fluid.LowElectronSourceRate().setVal(source_rate);
         fluid.ComputeFluidChargeDensity();
-        nu_field.setVal(nu);
+        nu_field.setVal(nu, 0, 1);
+        nu_field.setVal(0.0, 1, 1);
         fluid.UpdateFromIonizationSource(dt, table_config, &density, &nu_field);
         double const x = nu * dt;
         double const expected = 1.0e12 * std::exp(-x)
@@ -1079,6 +1091,42 @@ void run_table_attachment_smoke()
                         <= 1.0e-10 * expected,
                     "tiny-nu*dt attachment lost precision (naive 1-exp?)");
         }
+    }
+
+    // Impact ionization: dne/dt = S - (nu - nu_ion) ne for net loss, net
+    // growth, a series-branch rate and balance, against a long-double
+    // reference: nu_ion I new pairs and nu I attachments, I = int ne dt.
+    double const nu_att = 2.5e7;
+    for (double nu_ion : {1.0e7, 4.0e7, nu_att - 1.0e3, nu_att}) {
+        rrea::LowEnergyFluidState fluid(att_domain.ba, att_domain.dm, 1);
+        fluid.LowElectronDensity().setVal(1.0e12);
+        fluid.PositiveIonDensity().setVal(3.0e12);
+        fluid.NegativeIonDensity().setVal(2.0e12);
+        fluid.LowElectronSourceRate().setVal(source_rate);
+        fluid.ComputeFluidChargeDensity();
+        nu_field.setVal(nu_att, 0, 1);
+        nu_field.setVal(nu_ion, 1, 1);
+        require(std::abs(fluid.MaxReactionFrequency(table_config, &nu_field)
+                         - (nu_att + nu_ion)) <= 1.0e-15 * (nu_att + nu_ion),
+                "reaction stiffness must count attachment plus ionization");
+        fluid.UpdateFromIonizationSource(dt, table_config, &density, &nu_field);
+        long double const t = dt, net = nu_att - nu_ion;
+        long double const phi1 = net != 0 ? -std::expm1(-net * t) / net : t;
+        long double const phi2 = net != 0 ? (t - phi1) / net : t * t / 2;
+        long double const integral = 1.0e12L * phi1 + source_rate * phi2;
+        auto const close = [](double got, long double want, char const* what) {
+            require(std::abs(got - want) <= 1.0e-12L * want, what);
+        };
+        close(first_value(fluid.LowElectronDensity()),
+              1.0e12L * std::exp(-net * t) + source_rate * phi1,
+              "ionization/attachment balance does not match the exact solution");
+        close(first_value(fluid.PositiveIonDensity()) - 3.0e12, nu_ion * integral,
+              "ionization must add nu_ion * int(ne dt) positive ions");
+        close(first_value(fluid.NegativeIonDensity()) - 2.0e12, nu_att * integral,
+              "attachment must add nu_att * int(ne dt) negative ions");
+        require(fluid.LastReactionChargeConservationResidual()
+                    <= 512.0 * std::numeric_limits<amrex::Real>::epsilon(),
+                "ionization changed the local fluid charge");
     }
 
     // Fail-closed bindings: a table model without its field, and a field
@@ -1101,10 +1149,6 @@ void run_table_attachment_smoke()
         const_config.attachment_frequency_s = -1.0;
         require_throws([&]() { fluid.UpdateFromIonizationSource(dt, const_config); },
             "negative attachment frequency did not throw");
-        const_config.attachment_frequency_s = 0.0;
-        const_config.detachment_frequency_s = -1.0;
-        require_throws([&]() { fluid.MaxReactionFrequency(const_config); },
-            "negative detachment frequency did not throw");
     }
 }
 
