@@ -35,7 +35,7 @@
     "seed_time_window_s": 0.0,
     "diag_interval": 50,
     "injected_real_electrons": 1000000000000.0,
-    "video_frame_interval_s": 1E-06,
+    "video_frame_interval_s": 2.5E-07,
     "ion_mobility_model": "reduced_stp_density_scaled",
     "positive_ion_reduced_mobility_stp_m2_per_vs": 0.00014,
     "negative_ion_reduced_mobility_stp_m2_per_vs": 0.00019,

@@ -645,11 +645,8 @@ void RreaAmrexAdvance::AdvanceOneStep(
     m_jz_average.resize(m_maxwell.ez.size());
     GpuFill(GpuModule::Fluid, m_jr_average.data(), m_jr_average.size(), 0.0);
     GpuFill(GpuModule::Fluid, m_jz_average.data(), m_jz_average.size(), 0.0);
-    if (do_diag) {
-        m_jz_fluid_average.resize(m_maxwell.ez.size());
-        GpuFill(GpuModule::Fluid, m_jz_fluid_average.data(), m_jz_fluid_average.size(), 0.0);
-    } else {
-        m_jz_fluid_average.clear();
+    for (auto* average : {&m_jz_fluid_average, &m_jz_fluid_electron_average}) {
+        average->assign(do_diag ? m_maxwell.ez.size() : 0, 0.0);
     }
     double const energy_before = do_diag
         ? MaxwellFieldEnergy(m_maxwell, &m_ambient)
@@ -720,6 +717,8 @@ void RreaAmrexAdvance::AdvanceOneStep(
         auto const* const jr_total = m_jr_total.data();
         auto const* const jz_total = m_jz_total.data();
         auto const* const jz_fluid = do_diag ? m_jz_fluid.data() : nullptr;
+        auto* const jz_electron_average = do_diag ? m_jz_fluid_electron_average.data() : nullptr;
+        auto const* const jz_electron = do_diag ? m_jz_fluid_electron.data() : nullptr;
         GpuFor(GpuModule::Fluid, m_jr_total.size(), [=] RREA_HOST_DEVICE(std::size_t f) {
             jr_average[f] += jr_total[f] / coupling_substeps;
         });
@@ -727,6 +726,7 @@ void RreaAmrexAdvance::AdvanceOneStep(
             jz_average[f] += jz_total[f] / coupling_substeps;
             if (do_diag) {
                 jz_fluid_average[f] += jz_fluid[f] / coupling_substeps;
+                jz_electron_average[f] += jz_electron[f] / coupling_substeps;
             }
         });
         // Leapfrog B -> absorber -> E.  Joule work and the discrete boundary
@@ -811,11 +811,11 @@ void RreaAmrexAdvance::AssembleTotalFaceCurrent(bool include_fluid_jz)
     // loss of transverse pad support are tested, not only documented.  Normal
     // current on the physical boundary face is retained; no guard current is
     // clamped inward.  Both arms are rank-local, so both directions of both
-    // arms (plus fluid-only Jz on diagnostic steps) concatenate into ONE
-    // Allreduce per substep.
+    // arms (plus fluid-only and fluid-electron Jz on diagnostic steps)
+    // concatenate into ONE Allreduce per substep.
     std::size_t const er_faces = m_maxwell.er.size();
     std::size_t const ez_faces = m_maxwell.ez.size();
-    m_current_buffer.resize(er_faces + (include_fluid_jz ? 2 : 1) * ez_faces);
+    m_current_buffer.resize(er_faces + (include_fluid_jz ? 3 : 1) * ez_faces);
     face_to_full_vector(
         *m_face_number_flux[0], {qe, -qe, -qe}, m_maxwell.nr + 1,
         m_er_face_count, m_current_buffer.data(), er_faces);
@@ -825,6 +825,9 @@ void RreaAmrexAdvance::AssembleTotalFaceCurrent(bool include_fluid_jz)
     auto* const buffer = m_current_buffer.data();
     if (include_fluid_jz) {
         GpuCopy(GpuModule::Fluid, buffer + er_faces, buffer + er_faces + ez_faces, ez_faces);
+        face_to_full_vector(
+            *m_face_number_flux[1], {0.0, 0.0, -qe}, m_maxwell.nr,
+            m_ez_face_count, buffer + er_faces + 2 * ez_faces, ez_faces);
     }
     auto const* const kinetic_r = m_jr_kinetic.data();
     auto const* const kinetic_z = m_jz_kinetic.data();
@@ -843,7 +846,10 @@ void RreaAmrexAdvance::AssembleTotalFaceCurrent(bool include_fluid_jz)
     GpuCopy(GpuModule::Fluid, buffer + er_faces, m_jz_total.data(), ez_faces);
     if (include_fluid_jz) {
         m_jz_fluid.resize(ez_faces);
+        m_jz_fluid_electron.resize(ez_faces);
         GpuCopy(GpuModule::Fluid, buffer + er_faces + ez_faces, m_jz_fluid.data(), ez_faces);
+        GpuCopy(GpuModule::Fluid, buffer + er_faces + 2 * ez_faces,
+                m_jz_fluid_electron.data(), ez_faces);
     }
 }
 

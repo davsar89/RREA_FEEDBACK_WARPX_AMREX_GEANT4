@@ -28,6 +28,8 @@ from rrea_profiled_atmosphere import (
     DOMAIN_RADIUS_M,
     ensure_profiles_cover_domain,
     load_density_ratio_profile,
+    charge_pocket_axis_profile,
+    load_charge_pockets,
     load_field_profile,
     threshold_from_density,
     profile_metadata,
@@ -619,8 +621,9 @@ def capture_feature_overrides(
         f"rrea.video_diag_z_min_m={args.video_z_min_m:.17g}",
         f"rrea.video_diag_z_max_m={args.video_z_max_m:.17g}",
         f"rrea.video_diag_energy_threshold_eV={args.energy_threshold_eV:.17g}",
-        f"rrea.field_taper_r_start_m={args.field_taper_r_start_m:.17g}",
-        f"rrea.field_taper_r_end_m={args.field_taper_r_end_m:.17g}",
+        *([f"rrea.field_taper_r_start_m={args.field_taper_r_start_m:.17g}",
+           f"rrea.field_taper_r_end_m={args.field_taper_r_end_m:.17g}"]
+          if args.charge_pockets is None else []),
         "rrea.ion_drift_enable=1",
         f"rrea.electron_mobility_model={ELECTRON_MOBILITY_MODEL}",
         f"rrea.fluid_attachment_model={FLUID_ATTACHMENT_MODEL}",
@@ -693,6 +696,8 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
     args.base_input = args.base_input.expanduser().resolve()
     args.transport_config = transport_config = args.transport_config.expanduser().resolve()
     args.field_profile = args.field_profile.expanduser().resolve()
+    if args.charge_pockets is not None:
+        args.charge_pockets = args.charge_pockets.expanduser().resolve()
     args.density_profile = args.density_profile.expanduser().resolve()
     if args.run_root is not None:
         args.run_root = Path(os.path.abspath(args.run_root.expanduser()))
@@ -709,6 +714,9 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         ("base input", args.base_input),
         ("transport configuration", transport_config),
         ("field profile", args.field_profile),
+        *([("charge pockets", args.charge_pockets),
+           ("field probe", args.warpx_exe.parent / "rrea_ambient_field_probe")]
+          if args.charge_pockets is not None else []),
         ("density profile", args.density_profile),
     ):
         if not path.is_file():
@@ -734,7 +742,14 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         # One identity for the checkpoint and seed stream, independent of later E0.
         case_id = f"{args.seed_source_model}_r{args.seed_realization_id:03d}_{uuid4().hex}"
     # Defer a fresh-run output wipe until every read-only preflight has passed.
-    field = load_field_profile(args.field_profile)
+    probe = args.warpx_exe.parent / "rrea_ambient_field_probe"
+    pockets = load_charge_pockets(args.charge_pockets) if args.charge_pockets else None
+    if pockets:
+        # The pockets define the field; its realised on-axis peak is the E0 of record.
+        field = charge_pocket_axis_profile(probe, args.charge_pockets)
+        args.e0_peak_kv_per_m = field.max_abs / 1000.0
+    else:
+        field = load_field_profile(args.field_profile)
     density = load_density_ratio_profile(args.density_profile)
     threshold = threshold_from_density(density)
     ensure_profiles_cover_domain(field, density, threshold)
@@ -787,28 +802,27 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         domain_radius_m=args.domain_radius_m,
         taper_r_start_m=args.field_taper_r_start_m,
         taper_r_end_m=args.field_taper_r_end_m,
+        charge_pockets=pockets,
+        probe=probe,
     )
     fringe_loc = taper_audit["max_fringe_er_over_threshold_location"]
     print(
-        f"field taper {args.field_taper_r_start_m:g}->"
-        f"{args.field_taper_r_end_m:g} m: column potential span "
+        ("charge pockets" if pockets else f"field taper {args.field_taper_r_start_m:g}->"
+         f"{args.field_taper_r_end_m:g} m") + ": column potential span "
         f"{taper_audit['column_potential_span_v'] / 1e6:.1f} MV, max fringe |Er| = "
         f"{taper_audit['max_fringe_er_v_per_m'] / 1e3:.1f} kV/m "
         f"({taper_audit['max_fringe_over_e0']:.2f} x E0), worst "
         f"{taper_audit['max_fringe_er_over_threshold']:.2f}x local threshold at "
         f"r={fringe_loc['r_m']:.0f} m z={fringe_loc['z_m']:.0f} m; "
         f"super-threshold fringe pockets: "
-        f"{taper_audit['n_super_threshold_pockets']} "
-        "(full-domain field-grid audit)"
+        f"{taper_audit['n_super_threshold_pockets']}, reversed super-threshold cells: "
+        f"{taper_audit['n_reversed_super_threshold_cells']}, super-threshold regions: "
+        f"{taper_audit['n_super_threshold_regions']} (full-domain field-grid audit)"
     )
     if not taper_audit["passed"] and not args.allow_taper_fringe:
-        worst = max(taper_audit["pockets"], key=lambda p: p["er_over_threshold"])
         raise SystemExit(
-            f"ambient field audit FAILED: {taper_audit['n_super_threshold_pockets']} "
-            "super-threshold radial-fringe pocket(s) (worst "
-            f"|Er| {abs(worst['er_v_per_m']) / 1e3:.1f} kV/m = "
-            f"{worst['er_over_threshold']:.2f}x "
-            f"threshold at r={worst['r_m']:.0f} m z={worst['z_m']:.0f} m); pass "
+            "ambient field audit FAILED: a second runaway region (radial-fringe pockets, "
+            "reversed cells or a disconnected region, above); pass "
             "--allow-taper-fringe to accept this audited configuration"
         )
     if not taper_audit["passed"]:
@@ -862,7 +876,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         # cylinder reaches the outermost radius with |E| >= E_th and never
         # ends inside the flat-field core.
         args.parma_source_radius_m = max(
-            args.field_taper_r_start_m, taper_audit["runaway_radius_m"])
+            args.field_taper_r_start_m or 0.0, taper_audit["runaway_radius_m"])
 
     def write_schedule(target: Path) -> float:
         """Superpose pulse + PARMA sources; the C&D cohort remains isolated."""
@@ -1063,6 +1077,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             "warpx_executable": str(args.warpx_exe.resolve()),
             "base_input": str(args.base_input.resolve()),
             "field_profile": str(args.field_profile.resolve()),
+            "charge_pockets": args.charge_pockets and str(args.charge_pockets),
             "density_profile": str(args.density_profile.resolve()),
             "transport_config": str(transport_config),
             "seed_schedule": str(schedule),
@@ -1237,7 +1252,11 @@ def parse_args() -> argparse.Namespace:
             "when allocating multiple CPUs per rank solely for scoped RREA OpenMP."
         ),
     )
-    parser.add_argument("--e0-peak-kv-per-m", type=finite_float, required=True)
+    parser.add_argument("--e0-peak-kv-per-m", type=finite_float, default=None)
+    parser.add_argument(
+        "--charge-pockets", type=Path, default=None,
+        help="Gaussian charge-pocket design CSV (charge_C, altitude_km_MSL, sigma_km), "
+        "instead of --field-profile/--e0-peak-kv-per-m and the taper")
     parser.add_argument(
         "--population-target-electron-macros",
         type=nonnegative_int,
@@ -1450,8 +1469,10 @@ def parse_args() -> argparse.Namespace:
     args.domain_radius_m = DOMAIN_RADIUS_M
     if args.n_cell_r is None:
         args.n_cell_r = round(DOMAIN_RADIUS_M / CELL_SIZE_M)
-    args.field_taper_r_start_m = TAPER_START_DOMAIN_FRACTION * DOMAIN_RADIUS_M
-    args.field_taper_r_end_m = DOMAIN_RADIUS_M
+    # Charge pockets carry their own lateral field: no taper.
+    args.field_taper_r_start_m, args.field_taper_r_end_m = (
+        (TAPER_START_DOMAIN_FRACTION * DOMAIN_RADIUS_M, DOMAIN_RADIUS_M)
+        if args.charge_pockets is None else (None, None))
     # Capture the full domain and crop only while rendering. Pixel counts
     # default to native resolution; the C&D campaign may request thumbnails.
     args.video_r_min_m = 0.0
@@ -1686,8 +1707,10 @@ def parse_args() -> argparse.Namespace:
             continue
         if value is None or value <= 0:
             raise SystemExit(f"--{name.replace('_', '-')} must be positive")
-    if not math.isfinite(args.e0_peak_kv_per_m) or args.e0_peak_kv_per_m < 0:
-        raise SystemExit("--e0-peak-kv-per-m must be finite and non-negative")
+    if (args.e0_peak_kv_per_m is None) == (args.charge_pockets is None):
+        raise SystemExit("give exactly one of --e0-peak-kv-per-m and --charge-pockets")
+    if args.e0_peak_kv_per_m is not None and not args.e0_peak_kv_per_m >= 0:
+        raise SystemExit("--e0-peak-kv-per-m must be non-negative")
     if args.detachment_frequency_s < 0.0:
         raise SystemExit("--detachment-frequency-s must be non-negative")
     return args

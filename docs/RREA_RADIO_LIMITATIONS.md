@@ -106,6 +106,20 @@ only the supported window: a 100 µs capture can end around 65 µs on the ground
 panel. A late pulse, a persistent change of static field, or cancellation in
 the net moment can defeat the endpoint test. Check stability under extension.
 
+## 7. Charge-pocket captures
+
+Captures driven by Gaussian charge pockets (`--charge-pockets`) do not have
+the taper's zero ambient at the walls. On the design of
+`EFIELD_profile/charge_pockets_d4km_318MV.csv`, the field at r = 10 km is about 1 kV/m.
+On the axis, Ez reverses above 15.4 km and reaches +17 kV/m (0.4 times the
+local threshold) at the 16 km top, across the Huygens top face. The bath's
+ionisation conducts there, outside the reconstruction surface (section 2).
+About 20% of the upper pocket's charge lies above the domain. Inside it the
+field is exact, because the potential is analytic. Above it the driver audit
+bounds the reversed axis field (below 0.8 times the threshold up to the
+threshold table's top). The pockets are static: storm charging is refused, and
+`MaxwellAmbientChargeC` is then only a plane flux.
+
 ## Scientific priority
 
 Source convergence sets the LF content, which the fluid conduction current

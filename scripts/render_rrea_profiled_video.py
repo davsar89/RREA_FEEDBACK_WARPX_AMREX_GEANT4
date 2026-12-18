@@ -250,9 +250,13 @@ def frame_array_indices(capture_meta: dict[str, Any], frames: np.ndarray) -> dic
     wanted = {"electron": "n_energetic_e_ge_threshold_m3", "positive_ion": "n_positive_ion_m3",
               "photon": "n_photon_ge_threshold_m3", "positron": "n_positron_ge_threshold_m3",
               "field": "abs_E_kVpm"}
-    if frames.ndim != 4 or frames.shape[1] != len(arrays) or sorted(arrays) != sorted(wanted.values()):
-        raise SystemExit(f"frames {frames.shape} with arrays {arrays} break the five-array contract")
-    return {key: arrays.index(name) for key, name in wanted.items()}
+    # Charge-pocket captures add the charge; captures begun since 2026-12-18 the low-energy electrons.
+    optional = {"charge": "rho_C_m3", "low_e": "n_low_e_m3"}
+    if (frames.ndim != 4 or frames.shape[1] != len(arrays)
+            or sorted(set(arrays) - set(optional.values())) != sorted(wanted.values())):
+        raise SystemExit(f"frames {frames.shape} with arrays {arrays} break the frame contract")
+    return {key: arrays.index(name) for key, name in wanted.items()} | {
+        key: arrays.index(name) if name in arrays else None for key, name in optional.items()}
 
 
 class DensityPanel(NamedTuple):
@@ -260,27 +264,47 @@ class DensityPanel(NamedTuple):
     title: str
     quantity: str  # colourbar reads "log10 <quantity> density (m^-3)"
     cmap: str
+    signed: bool = False  # linear nC m^-3 on a symmetric scale instead of log10
 
 
 # Every density panel renders identically (log10 of a per-volume density), so
 # they share one code path rather than each growing a slot of its own -- but
 # labels and colours travel with each source key to prevent cross-species
 # mislabelling.
-# Only the ion grid is unthresholded: photon/positron are the >= 1 MeV
-# populations, the same cut as the electron map.
+# Only the ion and low-energy electron grids are unthresholded: photon/positron
+# are the >= 1 MeV populations, the same cut as the electron map.
 #
-# One species, one colour ramp.  All four (magma for electrons, below) are
-# perceptually uniform and colourblind-safe, and they separate by mid-range
-# hue -- red, orange, green, blue -- which is where most pixels sit.  They do
+# One species, one perceptually uniform, colourblind-safe ramp: magma
+# (energetic electrons, below), inferno, plasma, viridis and cividis.  They
 # share a near-black low end, so an empty panel looks the same in all of them.
 DENSITY_PANELS = {
+    "low_e": DensityPanel(
+        "low_e", "Low-energy electrons on AMReX mesh", "low-energy electron", "inferno"),
     "ion": DensityPanel(
         "positive_ion", "Positive ions on AMReX mesh", "positive ion", "plasma"),
     "photon": DensityPanel(
         "photon", "Photons, E >= 1 MeV", "photon", "viridis"),
     "positron": DensityPanel(
         "positron", "Positrons, E >= 1 MeV", "positron", "cividis"),
+    # eps0 div E: the charge pockets plus the discharge's screening charge.
+    "charge": DensityPanel(
+        "charge", "Charge density, eps0 div E", "charge", "RdBu_r", signed=True),
 }
+
+
+def map_grid(indices: dict[str, int | None], density_panels: list[str] | None) -> list[list[str]]:
+    """Two rows of maps (six make 3x2, seven or eight 4x2): energetic electrons,
+    by default the low-energy electrons beside the ions and charge, the >= 1 MeV
+    photons and positrons, |E| and the field fraction; unrecorded maps drop out."""
+    if density_panels is None:
+        density_panels = [kind for kind in ("low_e", "ion", "charge", "photon", "positron")
+                          if indices[DENSITY_PANELS[kind].source] is not None]
+    missing = [kind for kind in density_panels if indices[DENSITY_PANELS[kind].source] is None]
+    if missing:
+        raise SystemExit(f"--density-panels {','.join(missing)}: this capture did not record them")
+    ordered = ["electron", *density_panels, "abs", "fraction"]
+    ncols = math.ceil(len(ordered) / 2)
+    return [ordered[start:start + ncols] for start in range(0, len(ordered), ncols)]
 
 
 def parse_density_panels(text: str) -> list[str]:
@@ -302,7 +326,8 @@ def iter_cropped_arrays(
 ) -> Iterable[tuple[np.ndarray, dict[str, np.ndarray], np.ndarray]]:
     electron_index = int(indices["electron"])
     field_index = int(indices["field"])
-    density_indices = {kind: indices[panel.source] for kind, panel in DENSITY_PANELS.items()}
+    density_indices = {kind: indices[panel.source] for kind, panel in DENSITY_PANELS.items()
+                       if indices.get(panel.source) is not None}
     for frame_index in range(frames.shape[0]):
         electron = np.asarray(frames[frame_index, electron_index, :, r_slice], dtype=float)
         field = np.asarray(frames[frame_index, field_index, :, r_slice], dtype=float)
@@ -370,6 +395,9 @@ def compute_limits(
         if positive.size:
             electron_logs.append(thin(np.log10(positive)))
         for kind, grid in densities.items():
+            if DENSITY_PANELS[kind].signed:
+                density_logs[kind].append(thin(np.abs(grid.ravel()) * 1.0e9))
+                continue
             grid_positive = grid[grid > 0.0]
             if grid_positive.size:
                 density_logs[kind].append(thin(np.log10(grid_positive)))
@@ -403,8 +431,13 @@ def compute_limits(
     empty_window = (-3.0, 3.0)
     electron_limits = (log_window(drain(electron_logs), 6.5)
                        if electron_logs else empty_window)
+    def signed_window(flat: np.ndarray) -> tuple[float, float]:
+        half = float(np.nanpercentile(flat, 99.7)) or 1.0
+        return (-half, half)
+
     density_limits: dict[str, tuple[float, float]] = {
-        kind: (log_window(drain(logs), 7.0) if logs else empty_window)
+        kind: (empty_window if not logs else signed_window(drain(logs))
+               if DENSITY_PANELS[kind].signed else log_window(drain(logs), 7.0))
         for kind, logs in density_logs.items()
     }
     field_limits = robust_limits(drain(field_values))
@@ -659,6 +692,10 @@ def lightcurve_strip_series(
 
 # Bottom-strip curves, label -> colour; the optical blue/red and the
 # lightcurve cyan are not reused.
+# Strip text and line sizes: legible when the ~8K frame is shown on a 1080p-1440p
+# screen, a quarter to a third of its pixels.
+STRIP_FONT = 22
+STRIP_LW = 3.0
 CURRENT_STRIP_COLOURS = {
     "total": "#ffffff",
     "low-energy electrons": "#ffb74d",
@@ -669,31 +706,42 @@ CURRENT_STRIP_COLOURS = {
 
 def current_strip_series(
     input_dir: Path, frames_end_s: float | None = None,
-) -> tuple[np.ndarray, dict[str, np.ndarray]] | None:
-    """|Vertical current moment| per carrier for the bottom strip [kA km].
+) -> tuple[np.ndarray, dict[str, np.ndarray], str] | None:
+    """|Vertical current moment| per carrier for the bottom strip [kA km], and
+    how the fluid moment was split.
 
     Total is the moment Ampere's law is sourced from; positrons are omitted.
-    The engine sums low-energy electrons and ions into one fluid moment, so
-    the ions come from extract_rrea_band_series.ion_current_row_moments_A_m
-    and the electrons are the remainder. None without a current ion file.
+    Pocket captures record the fluid moment's electron share, so the ions are
+    the remainder. Older captures sum both carriers into one fluid moment:
+    their ions come from extract_rrea_band_series.ion_current_row_moments_A_m
+    and the electrons are the remainder. None without either.
     """
     from compute_rrea_radio_waveform import load_reduced
     from extract_rrea_band_series import ION_CURRENT_FILE, load_ion_current_rows
 
-    ions = load_ion_current_rows(input_dir)
-    if not sidecar_usable(ION_CURRENT_FILE, None if ions is None else ions["time_s"],
-                          frames_end_s):
-        return None
     reduced = load_reduced(input_dir / "rrea_reduced.csv")
     t_s = reduced["time_s"]
-    ion = np.interp(t_s, ions["time_s"], ions["row_moment_A_m"].sum(axis=1))
+    fluid = reduced["global_jz_fluid_A_m"]
+    electron = reduced["global_jz_fluid_electron_A_m"]
+    if np.all(np.isfinite(electron)):
+        ion = np.abs(fluid - electron)
+        electron = np.abs(electron)
+        split = "the engine splits the fluid moment into low-energy electrons and ions"
+    else:
+        ions = load_ion_current_rows(input_dir)
+        if not sidecar_usable(ION_CURRENT_FILE, None if ions is None else ions["time_s"],
+                              frames_end_s):
+            return None
+        ion = np.interp(t_s, ions["time_s"], ions["row_moment_A_m"].sum(axis=1))
+        electron = np.abs(fluid) - ion
+        split = "fluid minus frame-estimated ions gives the low-energy electrons"
     curves = {
         "total": np.abs(reduced["maxwell_jz_moment_A_m"]),
-        "low-energy electrons": np.abs(reduced["global_jz_fluid_A_m"]) - ion,
+        "low-energy electrons": electron,
         "ions": ion,
         "tracked (runaway) electrons": np.abs(reduced["global_jz_kinetic_e_A_m"]),
     }
-    return t_s * 1e6, {name: values * 1e-6 for name, values in curves.items()}
+    return t_s * 1e6, {name: values * 1e-6 for name, values in curves.items()}, split
 
 
 def plane_current_strip_series(
@@ -751,12 +799,16 @@ def time_synced_strip_axes(parent: Any, names: list[str],
     sharex ties the strips together: zooming changes window_us for all of
     them at once, and no strip can get its own time scale. A series longer
     than the window (the millisecond cloud-scattered optical tail) is cut at
-    its end. Every strip keeps its own tick labels.
+    its end. Every strip keeps its own tick labels; the time label sits under
+    the bottom one.
     """
     axes = np.atleast_1d(parent.subplots(len(names), 1, sharex=True))
     for ax in axes:
-        ax.tick_params(labelbottom=True)
+        ax.tick_params(labelbottom=True, labelsize=STRIP_FONT - 2)
+        ax.yaxis.get_offset_text().set_fontsize(STRIP_FONT - 2)
+        ax.grid(alpha=0.2)
     axes[0].set_xlim(*window_us)
+    axes[-1].set_xlabel("t (µs)", fontsize=STRIP_FONT)
     return dict(zip(names, axes, strict=True))
 
 
@@ -765,16 +817,13 @@ def draw_carrier_strip(ax, t_us: np.ndarray, curves: dict[str, np.ndarray], *,
     """One log-scale carrier strip: three decades below the total's peak."""
     for name, values in curves.items():
         ax.plot(t_us, np.where(values > 0.0, values, np.nan),
-                lw=0.8, color=CURRENT_STRIP_COLOURS[name], label=name)
+                lw=STRIP_LW, color=CURRENT_STRIP_COLOURS[name], label=name)
     peak = float(np.nanmax(curves["total"]))
     ax.set_yscale("log")
     ax.set_ylim(1e-3 * peak, 2.0 * peak)
-    ax.set_xlabel("t (us)", fontsize=8)
-    ax.set_ylabel(unit, fontsize=8)
-    ax.tick_params(labelsize=7)
-    ax.set_title(title, fontsize=8)
-    ax.grid(alpha=0.2)
-    ax.legend(loc="upper right", fontsize=7, ncol=4)
+    ax.set_ylabel(unit, fontsize=STRIP_FONT)
+    ax.set_title(title, fontsize=STRIP_FONT)
+    ax.legend(loc="upper left", fontsize=STRIP_FONT - 2, ncol=4)
 
 
 def optical_strip_series(
@@ -870,7 +919,7 @@ def render_plan_to_mp4(
     dpi: int,
     optical_strip: tuple[np.ndarray, np.ndarray, np.ndarray, str, str] | None = None,
     lightcurve_strip: tuple[np.ndarray, np.ndarray, str, str] | None = None,
-    current_strip: tuple[np.ndarray, dict[str, np.ndarray]] | None = None,
+    current_strip: tuple[np.ndarray, dict[str, np.ndarray], str] | None = None,
     plane_current_strip: tuple[np.ndarray, dict[str, np.ndarray], float] | None = None,
 ) -> None:
     plt = apply_style()
@@ -928,20 +977,24 @@ def render_plan_to_mp4(
         if kind == "electron":
             return electron_log_for_plot(electron)
         if kind in DENSITY_PANELS:
+            if DENSITY_PANELS[kind].signed:
+                return densities[kind] * 1.0e9
             return electron_log_for_plot(densities[kind])
         return field_for_panel(field, initial_field, kind)
 
     nrows = len(panels_grid)
     ncols = max(len(row) for row in panels_grid)
-    # Full-width strips go below the maps, 1.9 in each. The maps keep their own
+    # Full-width strips go below the maps, 2.9 in each: two rows of four maps and
+    # the three standard strips make a 16:9 frame. The maps keep their own
     # subfigure, sized as without strips, so adding a strip never resizes them.
     strips = {name: strip for name, strip in (
         ("lightcurve", lightcurve_strip), ("optical", optical_strip),
         ("current", current_strip), ("plane", plane_current_strip))
         if strip is not None}
     # Wide per-column budget because aspect="auto" gives extra width to maps.
-    maps_height_in = 6.1 * nrows
-    fig_height_in = maps_height_in + 1.9 * len(strips)
+    maps_height_in = 7.6 * nrows
+    strips_height_in = 2.9 * len(strips)
+    fig_height_in = maps_height_in + strips_height_in
     fig = plt.figure(figsize=(10.0 * ncols + 2.6, fig_height_in), dpi=dpi, layout="constrained")
     # Constrained-layout row gaps are a fraction of the whole figure: scale the
     # default 0.02 to the map block so strips do not widen the gaps between maps.
@@ -951,7 +1004,7 @@ def render_plan_to_mp4(
     maps, strip_axes = fig, {}
     if strips:
         maps, strip_fig = fig.subfigures(
-            2, 1, height_ratios=[maps_height_in, 1.9 * len(strips)], hspace=0.0)
+            2, 1, height_ratios=[maps_height_in, strips_height_in], hspace=0.0)
         strip_axes = time_synced_strip_axes(strip_fig, list(strips), strip_time_xlim_us)
     lightcurve_axis = strip_axes.get("lightcurve")
     optical_axis = strip_axes.get("optical")
@@ -962,7 +1015,7 @@ def render_plan_to_mp4(
     # profile, updated every frame alongside the image panels.
     profile_axis = maps.add_subplot(gs[:, 0])
     axs = [[maps.add_subplot(gs[i, j + 1]) for j in range(ncols)] for i in range(nrows)]
-    artists: list[tuple[str, Any, Any]] = []
+    artists: list[tuple[str, Any]] = []
     electron_axis = None
     for i, row in enumerate(panels_grid):
         for j in range(ncols):
@@ -975,7 +1028,7 @@ def render_plan_to_mp4(
                 im = draw_panel(
                     axis, panel_data(kind, electron, densities, field),
                     cmap=cmap_e, limits=electron_log_limits, extent=extent)
-                title_obj = axis.set_title(
+                electron_title = axis.set_title(
                     f"Energetic electrons, E >= 1 MeV\nN_view = {first['n_view']:.3e}"
                 )
                 fig.colorbar(im, cax=axis.inset_axes([1.012, 0.0, 0.022, 1.0])).set_label("log10 smoothed weighted density (m^-3)")
@@ -988,22 +1041,20 @@ def render_plan_to_mp4(
                     cmap=density_cmaps[kind], limits=kind_limits,
                     extent=extent)
                 axis.set_title(panel.title)
-                title_obj = None
                 fig.colorbar(im, cax=axis.inset_axes([1.012, 0.0, 0.022, 1.0])).set_label(
-                    f"log10 {panel.quantity} density (m^-3)")
+                    f"{panel.quantity} density (nC m^-3)" if panel.signed
+                    else f"log10 {panel.quantity} density (m^-3)")
             else:
                 config = config_by_kind[kind]
                 im = draw_panel(
                     axis, panel_data(kind, electron, densities, field),
                     cmap=config["cmap"], limits=config["limits"],
                     extent=extent)
-                title_obj = axis.set_title(
-                    f"{config['title_prefix']}\ntime = {first['time_us']:.3f} us"
-                )
+                axis.set_title(config["title_prefix"])
                 fig.colorbar(im, cax=axis.inset_axes([1.012, 0.0, 0.022, 1.0])).set_label(config["label"])
             axis.set_xlabel(x_label)
             axis.set_ylabel("altitude MSL (km)")
-            artists.append((kind, im, title_obj))
+            artists.append((kind, im))
 
     # Field profile panel: the radial mean and the user-labelled r=0 slice
     # share one |E| scale. With symmetric display the mirrored half duplicates
@@ -1054,12 +1105,16 @@ def render_plan_to_mp4(
     profile_axis.set_title("Field magnitude profiles |E|(z)")
     profile_axis.legend(loc="lower right", fontsize=7, framealpha=0.4)
 
-    maps.suptitle(title, fontsize=13)
+    # The frame time, large enough to read when the video is shown scaled down.
+    def frame_title(time_us: float) -> str:
+        return f"{title}      t = {time_us:.2f} µs"
+
+    suptitle = maps.suptitle(frame_title(first["time_us"]), fontsize=40, fontweight="bold")
 
     cursor_min_us = None
     cursors: list[Any] = []
 
-    def add_cursor(ax: Any, lo: float, hi: float, lw: float = 0.9) -> None:
+    def add_cursor(ax: Any, lo: float, hi: float, lw: float = 0.8 * STRIP_LW) -> None:
         """Frame-time marker on a time axis."""
         line = ax.axvline(min(max(first["time_us"], lo), hi),
                           lw=lw, color="white", alpha=0.85)
@@ -1111,42 +1166,26 @@ def render_plan_to_mp4(
 
     if lightcurve_axis is not None and lightcurve_strip is not None:
         lc_t_us, lc_n, lc_label, lc_y_label = lightcurve_strip
-        lightcurve_axis.plot(
-            lc_t_us, lc_n, lw=0.8, color="#40c4ff"
-        )
+        lightcurve_axis.plot(lc_t_us, lc_n, lw=STRIP_LW, color="#40c4ff")
         lightcurve_axis.set_ylim(bottom=0.0)
-        if optical_axis is None:
-            lightcurve_axis.set_xlabel("t (us)", fontsize=8)
-        lightcurve_axis.set_ylabel(lc_y_label, fontsize=8)
-        lightcurve_axis.tick_params(labelsize=7)
-        lightcurve_axis.set_title(lc_label, fontsize=8)
-        lightcurve_axis.grid(alpha=0.2)
+        lightcurve_axis.set_ylabel(lc_y_label, fontsize=STRIP_FONT)
+        lightcurve_axis.set_title(lc_label, fontsize=STRIP_FONT)
         add_cursor(lightcurve_axis, *strip_time_xlim_us)
 
     if optical_axis is not None and optical_strip is not None:
         opt_t_us, opt_337, opt_777, opt_label, opt_unit = optical_strip
-        optical_axis.plot(
-            opt_t_us, opt_337, lw=0.8,
-            color="#64b5f6", label="337.1 nm",
-        )
-        optical_axis.plot(
-            opt_t_us, opt_777, lw=0.8,
-            color="#ef5350", label="777.4 nm",
-        )
+        optical_axis.plot(opt_t_us, opt_337, lw=STRIP_LW, color="#64b5f6", label="337.1 nm")
+        optical_axis.plot(opt_t_us, opt_777, lw=STRIP_LW, color="#ef5350", label="777.4 nm")
         optical_axis.set_ylim(bottom=0.0)
-        optical_axis.set_xlabel("t (us)", fontsize=8)
-        optical_axis.set_ylabel(opt_unit, fontsize=8)
-        optical_axis.tick_params(labelsize=7)
-        optical_axis.set_title(opt_label, fontsize=8)
-        optical_axis.grid(alpha=0.2)
-        optical_axis.legend(loc="upper right", fontsize=7)
+        optical_axis.set_ylabel(opt_unit, fontsize=STRIP_FONT)
+        optical_axis.set_title(opt_label, fontsize=STRIP_FONT)
+        optical_axis.legend(loc="upper left", fontsize=STRIP_FONT - 2)
         add_cursor(optical_axis, *strip_time_xlim_us)
 
     if current_axis is not None and current_strip is not None:
-        draw_carrier_strip(
-            current_axis, *current_strip, unit="kA km",
-            title="vertical current moment |M| (log): fluid minus frame-estimated "
-                  "ions gives the low-energy electrons; positrons omitted")
+        t_us, curves, split = current_strip
+        draw_carrier_strip(current_axis, t_us, curves, unit="kA km",
+                           title=f"vertical current moment |M| (log): {split}; positrons omitted")
         add_cursor(current_axis, *strip_time_xlim_us)
     if plane_axis is not None and plane_current_strip is not None:
         plane_t_us, plane_curves, slab_m = plane_current_strip
@@ -1179,18 +1218,10 @@ def render_plan_to_mp4(
             )
             profile_line.set_data(profile_now, alt_centers_km)
             axis_profile_line.set_data(profile_axis_now, alt_centers_km)
-            for kind, im, title_obj in artists:
+            for kind, im in artists:
                 im.set_data(panel_data(kind, electron, densities, field))
-                if title_obj is None:
-                    continue
-                if kind == "electron":
-                    title_obj.set_text(
-                        f"Energetic electrons, E >= 1 MeV\nN_view = {entry['n_view']:.3e}"
-                    )
-                else:
-                    title_obj.set_text(
-                        f"{config_by_kind[kind]['title_prefix']}\ntime = {entry['time_us']:.3f} us"
-                    )
+            electron_title.set_text(f"Energetic electrons, E >= 1 MeV\nN_view = {entry['n_view']:.3e}")
+            suptitle.set_text(frame_title(entry["time_us"]))
             for cursor, x_lo, x_hi in cursors:
                 cursor_x = min(max(float(entry["time_us"]), x_lo), x_hi)
                 cursor.set_xdata([cursor_x, cursor_x])
@@ -1232,7 +1263,7 @@ def render(
     symmetric_radius_display: bool,
     electron_smooth_sigma: float,
     field_smooth_sigma: float,
-    density_panels: list[str],
+    density_panels: list[str] | None,
     crf: int,
     preset: str,
     dpi: int,
@@ -1295,18 +1326,15 @@ def render(
     if peak_energetic <= 0.0:
         tgf_tag = ""
     elif peak_energetic < WEAK_TGF_PEAK_ENERGETIC_WEIGHT:
-        tgf_tag = " -- weak TGF"
+        tgf_tag = ": weak TGF"
     else:
-        tgf_tag = " -- TGF"
+        tgf_tag = ": TGF"
 
-    # Wrap the electron, selected density and field panels into the
-    # nearest-square grid.
-    ordered = ["electron"] + density_panels + ["abs", "fraction"]
-    ncols_grid = math.ceil(math.sqrt(len(ordered)))
-    panels_grid = [ordered[start:start + ncols_grid]
-                   for start in range(0, len(ordered), ncols_grid)]
+    # The run's peak ambient field (pockets: the realised on-axis peak).
+    e0_kv_per_m = load_json(input_dir / "command.json")["metadata"]["e0_peak_kv_per_m"]
+    panels_grid = map_grid(indices, density_panels)
     output_path = output_dir / output_name(
-        r_max_display_m, fps, symmetric_radius_display, len(ordered))
+        r_max_display_m, fps, symmetric_radius_display, sum(map(len, panels_grid)))
     # A video is ONE file: every captured frame in schedule order, at the
     # fixed capture spacing.
     render_plan_to_mp4(
@@ -1315,7 +1343,7 @@ def render(
         indices=indices,
         plan=build_frame_plan(render_map["frames"], frame_meta),
         panels_grid=panels_grid,
-        title=f"Profiled RREA{tgf_tag}",
+        title=f"Profiled RREA{tgf_tag}      peak E₀ = {e0_kv_per_m:.0f} kV/m",
         output_path=output_path,
         fps=fps,
         r_slice=r_slice,
@@ -1395,12 +1423,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--electron-smooth-sigma", type=float, default=0.7)
     parser.add_argument("--field-smooth-sigma", type=float, default=0.3)
     parser.add_argument(
-        "--density-panels", default="ion,photon,positron",
+        "--density-panels", default=None,
         help="comma-separated density maps to render from "
-        f"{sorted(DENSITY_PANELS)} (default: %(default)s). photon and positron "
+        f"{sorted(DENSITY_PANELS)} (default: low_e,ion,charge,photon,positron, "
+        "each when the capture recorded it). photon and positron "
         "are the >= 1 MeV populations, same threshold as the electron map. "
-        "The electron map, these maps, |E| and the field fraction share one "
-        "near-square grid.")
+        "The electron map, these maps, |E| and the field fraction share two rows.")
     parser.add_argument("--crf", type=int, default=14)
     parser.add_argument("--preset", default="slow")
     parser.add_argument("--dpi", type=int, default=180)
@@ -1448,7 +1476,8 @@ def main() -> None:
         symmetric_radius_display=args.symmetric_radius_display,
         electron_smooth_sigma=args.electron_smooth_sigma,
         field_smooth_sigma=args.field_smooth_sigma,
-        density_panels=parse_density_panels(args.density_panels),
+        density_panels=(parse_density_panels(args.density_panels)
+                        if args.density_panels else None),
         crf=args.crf,
         preset=args.preset,
         dpi=args.dpi,

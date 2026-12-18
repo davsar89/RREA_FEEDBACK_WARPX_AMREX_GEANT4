@@ -147,6 +147,14 @@ public:
     void SetAmbientScale(double scale);
     [[nodiscard]] double AmbientScale() const noexcept { return m_ambient_scale; }
     [[nodiscard]] double AmbientChargeC() const noexcept { return m_ambient_charge_c; }
+    [[nodiscard]] MaxwellTMRZ const& Ambient() const noexcept { return m_ambient; }
+    // Charge density the total field implies in cell (i, j), eps0 div(E_ambient
+    // + E_scattered): the thundercloud charge plus the discharge's space charge.
+    [[nodiscard]] double TotalChargeDensity(int i, int j) const
+    {
+        return eps0 * (m_maxwell.DivergenceRZ(m_ambient.er, m_ambient.ez, i, j)
+                       + m_maxwell.DivergenceRZ(m_maxwell.er, m_maxwell.ez, i, j));
+    }
 
     void AdvanceOneStep(
         double dt_s,
@@ -211,14 +219,17 @@ public:
         return m_last_diagnostics;
     }
     // z-binned moment sum Jz dV of the last step's fluid face current, the
-    // substep average Maxwell received (replicated on every rank).
-    [[nodiscard]] std::vector<double> FluidCurrentMomentProfile(int nbins) const
+    // substep average Maxwell received (replicated on every rank); with
+    // electrons_only, the low-energy electrons' share (the ions carry the rest).
+    [[nodiscard]] std::vector<double> FluidCurrentMomentProfile(
+        int nbins, bool electrons_only = false) const
     {
-        if (m_jz_fluid_average.size() != m_maxwell.ez.size()) {
+        auto const& jz = electrons_only ? m_jz_fluid_electron_average : m_jz_fluid_average;
+        if (jz.size() != m_maxwell.ez.size()) {
             throw std::runtime_error(
                 "FluidCurrentMomentProfile requires compute_diagnostics=true on the last step");
         }
-        return MaxwellJzMomentProfile(m_maxwell, m_jz_fluid_average, nbins);
+        return MaxwellJzMomentProfile(m_maxwell, jz, nbins);
     }
 
 private:
@@ -309,6 +320,8 @@ private:
     GpuVector<double> m_jz_average;
     GpuVector<double> m_jz_fluid;
     GpuVector<double> m_jz_fluid_average;
+    GpuVector<double> m_jz_fluid_electron;
+    GpuVector<double> m_jz_fluid_electron_average;
     std::unique_ptr<amrex::MultiFab> m_maxwell_rho_previous;
     bool m_maxwell_continuity_primed = false;
     // Previous step's realized substep count; a change is logged.

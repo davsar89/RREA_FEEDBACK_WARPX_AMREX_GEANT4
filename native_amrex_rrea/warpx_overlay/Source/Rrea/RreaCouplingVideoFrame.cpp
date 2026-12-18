@@ -1,6 +1,6 @@
 // Video-frame capture for RreaWarpXCoupling: the frame schedule, the per-frame
-// species/ion/field grids, the energetic-electron spatial moments, and the
-// video-v4 stream writer.
+// species/ion/low-energy electron/field grids, the energetic-electron spatial
+// moments, and the video-v4 stream writer.
 
 #include "RreaWarpXCoupling.H"
 
@@ -27,6 +27,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -209,8 +210,15 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     std::vector<amrex::Real> electron_weight(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> positive_ion_density_volume_sum(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> positive_ion_volume(cell_count, amrex::Real(0.0));
+    std::vector<amrex::Real> low_electron_density_volume_sum(cell_count, amrex::Real(0.0));
+    std::vector<amrex::Real> low_electron_volume(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> field_volume_sum(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> field_volume(cell_count, amrex::Real(0.0));
+    // Charge pockets: the frames also carry the charge density, the source the
+    // pocket field and its screening are read from.
+    bool const record_charge = !m_advance_config.field_initializer.charge_pockets.empty();
+    std::vector<amrex::Real> charge_volume_sum(cell_count, amrex::Real(0.0));
+    std::vector<amrex::Real> charge_volume(cell_count, amrex::Real(0.0));
     // Photon and positron
     // population grids are captured per frame alongside the electron map so
     // a species video (e-/e+/gamma) can be rendered later.  The same video
@@ -346,13 +354,17 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     };
 
     auto const& positive_ion_mf = m_advance->Fluid().PositiveIonDensity();
+    auto const& low_electron_mf = m_advance->Fluid().LowElectronDensity();
     // Untiled: the loop body covers validbox(), so a tiled iterator would
     // rebin every cell once per tile.
     for (amrex::MFIter mfi(positive_ion_mf); mfi.isValid(); ++mfi) {
         auto const npos_arr = positive_ion_mf.const_array(mfi);
+        auto const ne_arr = low_electron_mf.const_array(mfi);
         amrex::LoopOnCpu(mfi.validbox(), [&](int i, int j, int k) noexcept {
             rebin_cell(i, j, npos_arr(i, j, k),
                        positive_ion_density_volume_sum, positive_ion_volume);
+            rebin_cell(i, j, ne_arr(i, j, k),
+                       low_electron_density_volume_sum, low_electron_volume);
         });
     }
 
@@ -366,6 +378,10 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
             amrex::Real const ez = ez_arr(i, j, k);
             rebin_cell(i, j, std::sqrt(er * er + ez * ez) / amrex::Real(1000.0),
                        field_volume_sum, field_volume);
+            if (record_charge) {
+                rebin_cell(i, j, m_advance->TotalChargeDensity(i, j),
+                           charge_volume_sum, charge_volume);
+            }
         });
     }
 
@@ -376,8 +392,12 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     global_vector_sum(positron_weight_grid);
     global_vector_sum(positive_ion_density_volume_sum);
     global_vector_sum(positive_ion_volume);
+    global_vector_sum(low_electron_density_volume_sum);
+    global_vector_sum(low_electron_volume);
     global_vector_sum(field_volume_sum);
     global_vector_sum(field_volume);
+    global_vector_sum(charge_volume_sum);
+    global_vector_sum(charge_volume);
     particle_moments.macro_count = global_count_sum(particle_moments.macro_count);
     {
         std::vector<amrex::Real> moment_sums = {
@@ -404,7 +424,9 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     std::vector<amrex::Real> photon_density(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> positron_density(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> positive_ion_density(cell_count, amrex::Real(0.0));
+    std::vector<amrex::Real> low_electron_density(cell_count, amrex::Real(0.0));
     std::vector<amrex::Real> abs_e_kvpm(cell_count, amrex::Real(0.0));
+    std::vector<amrex::Real> charge_c_m3(cell_count, amrex::Real(0.0));
     amrex::Real total_energetic_weight = amrex::Real(0.0);
     for (int iz = 0; iz < nz; ++iz) {
         for (int ir = 0; ir < nr; ++ir) {
@@ -421,8 +443,15 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                 positive_ion_density[index] =
                     positive_ion_density_volume_sum[index] / positive_ion_volume[index];
             }
+            if (low_electron_volume[index] > amrex::Real(0.0)) {
+                low_electron_density[index] =
+                    low_electron_density_volume_sum[index] / low_electron_volume[index];
+            }
             if (field_volume[index] > amrex::Real(0.0)) {
                 abs_e_kvpm[index] = field_volume_sum[index] / field_volume[index];
+            }
+            if (charge_volume[index] > amrex::Real(0.0)) {
+                charge_c_m3[index] = charge_volume_sum[index] / charge_volume[index];
             }
             total_energetic_weight += electron_weight[index];
         }
@@ -448,6 +477,17 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                         + std::to_string(m_video_frame_write_count)
                         + " already-written frames");
                 }
+                // Appended frames keep the layout the capture started with,
+                // so captures older than the low-energy electron map stay
+                // without it.
+                std::ifstream meta(
+                    join_path(m_video_diag_output_dir, "video_capture_metadata.json"));
+                if (!meta) {
+                    amrex::Abort("RREA video restart: video_capture_metadata.json is missing from "
+                                 + m_video_diag_output_dir);
+                }
+                std::string const text{std::istreambuf_iterator<char>(meta), {}};
+                m_video_low_electrons = text.find("\"n_low_e_m3\"") != std::string::npos;
             }
             m_video_stream_initialized = true;
         }
@@ -509,7 +549,9 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                     summary << std::setprecision(17)
                             << "{\n"
                             << "  \"format\": \"rrea_video_frames_binary_v4\",\n"
-                            << "  \"arrays_per_frame\": [\"n_energetic_e_ge_threshold_m3\", \"n_positive_ion_m3\", \"abs_E_kVpm\", \"n_photon_ge_threshold_m3\", \"n_positron_ge_threshold_m3\"],\n"
+                            << "  \"arrays_per_frame\": [\"n_energetic_e_ge_threshold_m3\", \"n_positive_ion_m3\", \"abs_E_kVpm\", \"n_photon_ge_threshold_m3\", \"n_positron_ge_threshold_m3\""
+                            << (record_charge ? ", \"rho_C_m3\"" : "")
+                            << (m_video_low_electrons ? ", \"n_low_e_m3\"" : "") << "],\n"
                             << "  \"nr\": " << nr << ",\n"
                             << "  \"nz\": " << nz << ",\n"
                             << "  \"r_min_m\": " << r_min_m << ",\n"
@@ -539,11 +581,12 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                 // after, so the two metadata columns index this exact blob
                 // even if a previous restart trimmed the file.
                 std::vector<unsigned char> blob;
-                rrea::video::EncodeFrame(
-                    {electron_density.data(), positive_ion_density.data(),
-                     abs_e_kvpm.data(), photon_density.data(),
-                     positron_density.data()},
-                    electron_density.size(), blob);
+                std::vector<amrex::Real const*> arrays{
+                    electron_density.data(), positive_ion_density.data(),
+                    abs_e_kvpm.data(), photon_density.data(), positron_density.data()};
+                if (record_charge) { arrays.push_back(charge_c_m3.data()); }
+                if (m_video_low_electrons) { arrays.push_back(low_electron_density.data()); }
+                rrea::video::EncodeFrame(arrays, electron_density.size(), blob);
 
                 std::ofstream frames(
                     join_path(m_video_diag_output_dir, "video_frames.bin"),

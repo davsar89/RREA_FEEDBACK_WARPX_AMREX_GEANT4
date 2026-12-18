@@ -1069,10 +1069,28 @@ does not remove the circulation constraint). A usable fade width therefore
 satisfies
 $w \gtrsim 1.875\,\Delta\phi_z/(2\,E_{\mathrm{acceptable}})$.
 The driver audits the fringe against the local density-scaled runaway
-threshold, aborting on any super-threshold pocket. The loaded
+threshold, aborting on any super-threshold pocket, on a reversed
+super-threshold cell, or on a second super-threshold region. The loaded
 vertical profile is already approximately zero
 at the domain floor and exactly zero above its upper support, so it needs no
 separate vertical taper.
+
+\textbf{Charge pockets (instead of the profile and taper).} With
+\path{rrea.initial_field_mode=charge_pockets} and \path{rrea.charge_pockets}
+(charge~C, altitude~m MSL, $\sigma$~m per pocket; driver
+\path{--charge-pockets <csv>}) the background is the exact potential of
+Gaussian clouds centred on the axis,
+\[\rho_i = q_i(2\pi)^{-3/2}\sigma_i^{-3}e^{-R_i^2/2\sigma_i^2},\qquad
+\phi = \sum_i q_i\,\mathrm{erf}(R_i/\sqrt2\sigma_i)/(4\pi\varepsilon_0R_i)\]
+(\code{GaussianPocketField}, \path{RreaChargePockets.H}), filled at the same
+cell-centre and boundary-face positions and realized by the same
+\code{InitializeBackgroundState}. Poisson then sets the lateral extent of the
+high field: a dipole's field lines diverge, so the multiplying core is
+narrower than the threshold contour. The driver reads the axis field, the
+audit grid and the runaway radius from \code{rrea\_ambient\_field\_probe},
+built on the same header. The ambient does not vanish at the walls, so
+\code{MaxwellAmbientChargeC}, which assumes it does, is only a logged plane flux,
+and storm charging is refused.
 
 \textbf{Storm charging (optional).} \path{rrea.charging_current_A}
 (driver \path{--charging-current-A}, default 0, off) is a generator current
@@ -1205,9 +1223,13 @@ that control is part of the evidence above.
   \item[Video diagnostic] When enabled, the coupling resamples selected
   quantities onto a fixed $n_r \times n_z$ display grid at scheduled
   simulation times. The \code{rrea\_video\_frames\_binary\_v4}
-  contract stores exactly five arrays, in order: energetic-electron density
+  contract stores five arrays, in order: energetic-electron density
   above the threshold, positive-ion density, $|E|$, photon density above the
-  threshold, and positron density above the threshold. Frames append to
+  threshold, and positron density above the threshold; charge-pocket captures
+  add the total charge density $\varepsilon_0\nabla\cdot\mathbf E$
+  (ambient plus scattered, \code{TotalChargeDensity}), and captures begun
+  since 2026-12-18 the low-energy electron density (a restart keeps the
+  arrays its capture began with). Frames append to
   \code{video\_frames.bin} with CSV/JSON sidecars, whose metadata lists the
   arrays in order.  These are display
   resamples, not state, so v4 narrows them to \code{float32} and byte-shuffles
@@ -1346,8 +1368,10 @@ flux; a leading zero interval is a sampling-occupancy floor. The render job refr
 render and drops a stale or missing strip rather than drawing it. The renderer
 also draws the optical source or irradiance series described below, but no
 radio waveform. Its bottom strip is the vertical current moment of the total,
-the tracked electrons, the ions and the low-energy electrons. The engine reports
-the last two only summed, as the fluid moment, so the same script writes the
+the tracked electrons, the ions and the low-energy electrons. Charge-pocket
+captures record the electrons' share of the fluid moment
+(\path{global_jz_fluid_electron_A_m}), the ions being the rest. Older captures
+report the last two only summed, as the fluid moment, so the same script writes the
 ion share from the frames (positive-ion density and $|E|$, the engine's mobility
 law, the domain $N_-/N_+$) and the electrons are the remainder. On the E125
 PARMA pulse the estimate exceeds the fluid moment minus $eN_ev_d$ (closure
@@ -1368,7 +1392,8 @@ the cursor marks one instant everywhere. The cloud-transported optical series
 drops the direct light delay $(z_\mathrm{obs}-z_\mathrm{src})/c$ to join it, so
 any later light is in-cloud scattering delay, and its millisecond tail is cut at
 the last frame. The maps sit in their own subfigure, sized as without strips,
-so strips add height and never resize them.
+so strips add height and never resize them; two rows of four maps and the three
+standard strips make a 16:9 frame.
 
 For a creation map, \code{rrea.electron\_creation\_bin\_m=25} enables a
 25-m-bin weighted first-passage diagnostic at 1\,MeV. Each electron contributes
@@ -2339,8 +2364,9 @@ so they are build-scale, not minutes-scale.
   \item Axis regularity + CFL gate: solver loops + \path{RreaAmrexAdvance.cpp} gate; pin: \code{rrea\_maxwell\_tm\_rz\_smoke} (axis) + \code{rrea\_amrex\_advance\_smoke} (the two-dimensional Yee CFL refusal)
   \item Discrete RZ metric (cell/dual volumes, r-weighted divergence): \code{MaxwellTMRZLayout} members and pointer-only views (\path{RreaMaxwellTMRZ.H}); pin: closed-domain exact energy conservation + Gauss pins in the same smoke
   \item Ambient construction (curl-free taper): \path{RreaFieldInitializer.H} ($\phi$/taper) + \code{InitializeBackgroundState} (\path{RreaAmrexAdvance.cpp}; face realization, curl$\,\equiv 0$ verified fail-closed at every start, then committed as the $t=0$ field); pin: advance smoke + the Python $|f'|_{max}$ identity pin
+  \item Charge-pocket ambient (exact Gaussian-cloud potential and field, with the $R\to0$ series): \code{GaussianPocketField} / \code{ChargePocketsFromTriples} (\path{RreaChargePockets.H}), filled by \code{InitializePhi} and sampled for the driver by \code{rrea\_ambient\_field\_probe}; pin: \code{run\_charge\_pocket\_smoke} in \code{rrea\_amrex\_advance\_smoke} (centre, far field, $-\nabla\phi$ and series seam, parser, second-order face fields and Gauss flux) + the Joule/Poynting ledger with an ambient nonzero on the walls in \code{rrea\_maxwell\_tm\_rz\_smoke}
   \item Storm charging ($Q_0$ and the ambient scale $s$, restored from the checkpoint): \code{MaxwellAmbientChargeC} (\path{RreaMaxwellTMRZ.H}) + \code{SetAmbientScale} (\path{RreaAmrexAdvance.cpp}); pin: \code{rrea\_amrex\_advance\_smoke} (uniform-field $Q_0$, growth $1+It/Q_0$ without scattered field, restart order)
-  \item Total-current assembly (fluid $+$ kinetic face current in one concatenated allreduce per substep): \code{AssembleTotalFaceCurrent} (\path{RreaAmrexAdvance.cpp}); pin: continuity gate exercises it
+  \item Total-current assembly (fluid $+$ kinetic face current in one concatenated allreduce per substep): \code{AssembleTotalFaceCurrent} (\path{RreaAmrexAdvance.cpp}), which on diagnostic steps also keeps the electrons' share of the fluid current (\code{FluidCurrentMomentProfile(n, true)}); pin: continuity gate exercises it + the electron-only fluid check in \code{rrea\_amrex\_advance\_smoke}
   \item Material-continuity cell identity and cancellation scale, $\rho^{n+1}-\rho^n+\Delta t\,\nabla\!\cdot J$ in SI: \code{EvaluateMaterialContinuity} (\path{RreaMaterialContinuity.H}), shared by the reduction and its witness; pin: \code{rrea\_gpu\_primitives\_smoke} (analytic RZ divergence, conserved state, unmatched charge, nonfinite state) + advance smoke
   \item Continuity reference priming (the seed batch's own charge enters $\rho^n$ before any particle moves, so an injection is not read as a continuity violation): \code{PrimeMaxwellContinuityReference} (\path{RreaAmrexAdvance.cpp}); pin: \code{rrea\_amrex\_advance\_smoke}
   \item Adaptive symmetric material substeps + continuity gate (+ charge-resolution floor): \code{AdvanceOneStep} selects from source-projected conduction, diffusion and reaction stiffness, applies half-reaction/transport--Maxwell/half-reaction, and time-averages the shared currents for \code{VerifyMaterialContinuity}; pin: fluid/advance smokes (including neutral source bursts, +mpi4)
@@ -2405,7 +2431,7 @@ so they are build-scale, not minutes-scale.
   \item Strict ceilings are memory backstops, not a physical process: a collective preflight in the coupling (in a unit-weight C\&D run an abort is itself a result, electron count above five times the 276 reference)
   \item Plane-flux observable: \path{RreaPlaneFlux.H}; pin: transport-path smoke + report-side pins
   \item Event-source shell-volume normalization + off-box deposit routing (direct deposits through cached per-box \code{Array4} views and an $O(1)$ 2D cell-route table, with beyond-ghost deposits routed to their exact owning cells in one collective flush): \path{RreaEventAccumulator.H} + \path{native_amrex_rrea/src/RreaEventAccumulator.cpp}; pin: \code{rrea\_event\_accumulator\_smoke} (+mpi4 for the off-rank route)
-  \item Video-frame binning (the five display arrays resampled onto the fixed $n_r\times n_z$ grid on the same shell volume, then float32/shuffle/deflate): \path{RreaCouplingVideoFrame.cpp} + \path{RreaVideoFrameCodec.H}; pin: \path{scripts/test_driver_restart_safety.py} (the v4 stream contract)
+  \item Video-frame binning (the five to seven display arrays resampled onto the fixed $n_r\times n_z$ grid on the same shell volume, then float32/shuffle/deflate): \path{RreaCouplingVideoFrame.cpp} + \path{RreaVideoFrameCodec.H}; pin: \path{scripts/test_driver_restart_safety.py} (the v4 stream contract)
 \end{itemize}
 
 \subsection*{Observables and analysis (Python unless noted)}

@@ -2,6 +2,7 @@
 #define RREA_FIELD_INITIALIZER_H
 
 #include "rrea/RreaAltitudeProfile.H"
+#include "rrea/RreaChargePockets.H"
 
 #include <AMReX_Geometry.H>
 #include <AMReX_MultiFab.H>
@@ -22,6 +23,9 @@ struct FieldInitializerConfig {
     double taper_r_start_m = -1.0;
     double taper_r_end_m = -1.0;
     RreaAltitudeProfile ez_altitude_profile;
+    // Non-empty: phi is the Gaussian charge-pocket potential
+    // (RreaChargePockets.H, centres in domain z) instead of the profile.
+    std::vector<ChargePocket> charge_pockets;
 
     bool TaperActive() const noexcept
     {

@@ -397,6 +397,12 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
             geom0.ProbHi(1),
             std::numeric_limits<amrex::Real>::max());
         columns.emplace_back("global_jz_fluid_A_m", total(current_profile_fluid));
+        // Pocket captures also record the electrons' share (ions are the rest);
+        // older captures keep their schema, so their restarts still append.
+        if (!m_advance_config.field_initializer.charge_pockets.empty()) {
+            columns.emplace_back("global_jz_fluid_electron_A_m", total(
+                m_advance->FluidCurrentMomentProfile(kRreaCurrentProfileBins, true)));
+        }
         columns.emplace_back(
             "fluid_current_rms_r_m", global_ohmic.fluid_current_rms_r_m);
         columns.emplace_back(

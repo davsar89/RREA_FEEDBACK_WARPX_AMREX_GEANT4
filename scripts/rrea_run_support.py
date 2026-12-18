@@ -19,7 +19,8 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
-from rrea_profiled_atmosphere import ALTITUDE_AT_Z0_M, DOMAIN_HEIGHT_M, DOMAIN_RADIUS_M
+from rrea_profiled_atmosphere import (
+    ALTITUDE_AT_Z0_M, DOMAIN_HEIGHT_M, DOMAIN_RADIUS_M, load_charge_pockets)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -281,11 +282,15 @@ def profiled_overrides(
     return [
         f"rrea.case_id={case_id}",
         f"rrea.seed_schedule_path={schedule}",
-        "rrea.initial_field_mode=altitude_profile",
-        f"rrea.field_profile_path={args.field_profile}",
+        *(["rrea.initial_field_mode=charge_pockets",
+           "rrea.charge_pockets=" + " ".join(
+               f"{value:.17g}" for value in load_charge_pockets(args.charge_pockets))]
+          if getattr(args, "charge_pockets", None) else
+          ["rrea.initial_field_mode=altitude_profile",
+           f"rrea.field_profile_path={args.field_profile}",
+           f"rrea.profile_phi_integration_step_m={CELL_SIZE_M:.17g}",
+           f"rrea.profile_e0_peak_v_per_m={e0_v_per_m:.17g}"]),
         f"rrea.profile_altitude_msl_at_z0_m={ALTITUDE_AT_Z0_M:.17g}",
-        f"rrea.profile_phi_integration_step_m={CELL_SIZE_M:.17g}",
-        f"rrea.profile_e0_peak_v_per_m={e0_v_per_m:.17g}",
         f"rrea.acceleration_field_v_per_m={-abs(e0_v_per_m):.17g}",
         f"rrea.acceleration_z_max_m={DOMAIN_HEIGHT_M:.17g}",
         "rrea.air_density_model=altitude_profile",

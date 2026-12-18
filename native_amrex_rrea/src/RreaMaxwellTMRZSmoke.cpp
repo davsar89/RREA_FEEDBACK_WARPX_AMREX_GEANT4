@@ -59,31 +59,30 @@ struct Noise {
 
 // Er/Ez as the compatible Yee-face gradient of one smooth potential: the
 // discrete curl of such a field is round-off zero (the production ambient
-// is built the same way).
-rrea::MaxwellTMRZ gradient_field(int nr, int nz, double dr, double dz)
+// is built the same way).  With walls, the outer-r and both z wall faces also
+// carry the half-cell difference to the wall potential, as for charge pockets,
+// whose ambient does not vanish there.
+rrea::MaxwellTMRZ gradient_field(int nr, int nz, double dr, double dz, bool walls = false)
 {
     auto f = make_mesh(nr, nz, dr, dz);
-    rrea::GpuVector<double> phi(static_cast<std::size_t>(f.nr) * f.nz, 0.0);
-    auto p = [&](int i, int j) -> double& {
-        return phi[static_cast<std::size_t>(i)
-                   + static_cast<std::size_t>(f.nr) * j];
+    auto const potential = [](double r, double z) {
+        return 0.013 * r * r + 0.021 * r * z - 0.017 * z * z + 3.0 * std::sin(0.01 * r);
+    };
+    // Cell centres, and the wall positions for wall indices -1 and nr / nz.
+    auto const p = [&](int i, int j) {
+        double const r = i == f.nr ? f.nr * f.dr : (i + 0.5) * f.dr;
+        double const z = j < 0 ? 0.0 : j == f.nz ? f.nz * f.dz : (j + 0.5) * f.dz;
+        return potential(r, z);
     };
     for (int j = 0; j < f.nz; ++j) {
-        for (int i = 0; i < f.nr; ++i) {
-            double const r = (i + 0.5) * f.dr;
-            double const z = (j + 0.5) * f.dz;
-            p(i, j) = 0.013 * r * r + 0.021 * r * z
-                - 0.017 * z * z + 3.0 * std::sin(0.01 * r);
+        for (int i = 1; i < f.nr + (walls ? 1 : 0); ++i) {
+            f.Er(i, j) = -(p(i, j) - p(i - 1, j)) / (i == f.nr ? 0.5 * f.dr : f.dr);
         }
     }
-    for (int j = 0; j < f.nz; ++j) {
-        for (int i = 1; i < f.nr; ++i) {
-            f.Er(i, j) = -(p(i, j) - p(i - 1, j)) / f.dr;
-        }
-    }
-    for (int j = 1; j < f.nz; ++j) {
+    for (int j = walls ? 0 : 1; j < f.nz + (walls ? 1 : 0); ++j) {
         for (int i = 0; i < f.nr; ++i) {
-            f.Ez(i, j) = -(p(i, j) - p(i, j - 1)) / f.dz;
+            double const spacing = (j == 0 || j == f.nz) ? 0.5 * f.dz : f.dz;
+            f.Ez(i, j) = -(p(i, j) - p(i, j - 1)) / spacing;
         }
     }
     return f;
@@ -349,9 +348,9 @@ void closed_domain_energy_is_conserved()
 //   dU_E(ambient-relative) + dU_B(mixed) + dt (Joule + Poynting) = 0
 // with Joule and the boundary term taken as the mean over E^n and E^{n+1}
 // at the fixed half-step B, exactly as the production ledger forms them.
-void joule_and_poynting_close_the_open_step()
+void joule_and_poynting_close_the_open_step(bool ambient_on_walls)
 {
-    auto ambient = gradient_field(10, 14, 5.0, 7.0);
+    auto ambient = gradient_field(10, 14, 5.0, 7.0, ambient_on_walls);
     auto f = make_mesh(10, 14, 5.0, 7.0);
     Noise noise;
     for (int j = 0; j < f.nz; ++j) {
@@ -519,7 +518,8 @@ int main()
     gauss_constraint_follows_continuity_current();
     ambient_relative_energy_includes_cross_term();
     closed_domain_energy_is_conserved();
-    joule_and_poynting_close_the_open_step();
+    joule_and_poynting_close_the_open_step(false);
+    joule_and_poynting_close_the_open_step(true);
     if (failures) {
         std::fprintf(stderr, "rrea_maxwell_tm_rz_smoke: %d FAILURES\n",
                      failures);

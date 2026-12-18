@@ -242,6 +242,8 @@ def test_ambient_audit_production_taper_passes_with_stated_margins() -> None:
     audit = _production_ambient_audit(125.0e3)
     assert audit["passed"]
     assert audit["n_super_threshold_pockets"] == 0
+    assert audit["n_super_threshold_regions"] == 1
+    assert audit["n_reversed_super_threshold_cells"] == 0
     # Curl-free construction: max fringe |Er| = |f'|max * span/2 exactly
     # (phi_ref is the midrange, |f'|max = 1.875/width at the fade midpoint).
     width = (1.0 - TAPER_START_DOMAIN_FRACTION) * DOMAIN_RADIUS_M
@@ -264,6 +266,24 @@ def test_ambient_audit_production_taper_passes_with_stated_margins() -> None:
     edge = taper_weight(audit["runaway_radius_m"], start, DOMAIN_RADIUS_M)
     assert edge * audit["max_e_over_threshold"] == pytest.approx(1.0, abs=0.02)
     assert _production_ambient_audit(60.0e3)["runaway_radius_m"] == 0.0
+
+
+@pytest.mark.parametrize("second_lobe", [1.0, -1.0])
+def test_ambient_audit_rejects_a_second_runaway_region(second_lobe: float) -> None:
+    # Two super-threshold bands split by a sub-threshold gap, the upper one
+    # upward or reversed: a second runaway region is not the experiment.
+    from rrea_profiled_atmosphere import Profile, audit_ambient_field, load_threshold_profile
+
+    z_m = [0.0, 4000.0, 4500.0, 5500.0, 6000.0, 7000.0, 7500.0, 8500.0, 9000.0, DOMAIN_HEIGHT_M]
+    shape = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, second_lobe, second_lobe, 0.0, 0.0]
+    field = Profile(Path("synthetic"), [ALTITUDE_AT_Z0_M + z for z in z_m], shape, "shape")
+    audit = audit_ambient_field(field=field, threshold=load_threshold_profile(),
+                                e0_peak_v_per_m=125.0e3, domain_radius_m=DOMAIN_RADIUS_M,
+                                nr=8, nz=160)
+    assert not audit["passed"]
+    assert audit["n_super_threshold_pockets"] == 0
+    assert audit["n_super_threshold_regions"] == 2
+    assert (audit["n_reversed_super_threshold_cells"] > 0) == (second_lobe < 0.0)
 
 
 def test_ambient_audit_flags_only_taper_created_pockets_when_hot() -> None:

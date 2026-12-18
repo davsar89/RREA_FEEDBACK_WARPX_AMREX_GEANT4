@@ -7,6 +7,7 @@ import bisect
 import csv
 import json
 import math
+import subprocess
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -300,6 +301,38 @@ def profiled_abs_field_v_per_m(field: Profile, e0_peak_v_per_m: float, altitude_
     return abs(profiled_minus_ez_v_per_m(field, e0_peak_v_per_m, altitude_m))
 
 
+def load_charge_pockets(path: Path) -> list[float]:
+    """Flat (charge C, altitude m MSL, sigma m) triples of a charge-pocket design
+    CSV (charge_C, altitude_km_MSL, sigma_km), as rrea.charge_pockets takes them."""
+    with Path(path).open(newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    if not rows:
+        raise ValueError(f"{path} lists no charge pockets")
+    return [value for row in rows for value in (
+        float(row["charge_C"]), 1000.0 * float(row["altitude_km_MSL"]), 1000.0 * float(row["sigma_km"]))]
+
+
+def probe_pocket_field(probe: Path, pockets: list[float],
+                       points: list[tuple[float, float]]) -> list[tuple[float, float, float]]:
+    """(phi V, Er, Ez V/m) at (r m, altitude m MSL) points from the engine's own
+    charge-pocket field (RreaChargePockets.H, via rrea_ambient_field_probe)."""
+    result = subprocess.run(  # float(): a NumPy scalar's repr is not a number
+        [str(probe), *(repr(float(value)) for value in pockets)],
+        input="\n".join(f"{float(r)!r} {float(z)!r}" for r, z in points),
+        capture_output=True, text=True, check=True)
+    return [tuple(float(value) for value in line.split()) for line in result.stdout.splitlines()]
+
+
+def charge_pocket_axis_profile(probe: Path, path: Path, step_m: float = 10.0) -> Profile:
+    """On-axis -Ez of the charge pockets over the domain: the field the C&D
+    reference, the injection altitude and the audit read in this mode."""
+    altitudes = [ALTITUDE_AT_Z0_M + step_m * k
+                 for k in range(round(DOMAIN_HEIGHT_M / step_m) + 1)]
+    field = probe_pocket_field(probe, load_charge_pockets(path), [(0.0, z) for z in altitudes])
+    return Profile(path=Path(path), altitude_m=altitudes,
+                   values=[-ez for _phi, _er, ez in field], value_column="minus_Ez_V_per_m")
+
+
 def taper_weight(r_m: float, r_start_m: float, r_end_m: float) -> float:
     """f(r) of the C2 quintic radial taper, f = 1 - S(t), S(t)=6t^5-15t^4+10t^3
     (ports RreaFieldInitializer::taper_f): 1 inside r_start, 0 outside r_end."""
@@ -350,6 +383,8 @@ def audit_ambient_field(
     nr: int = 240,
     nz: int = 480,
     pocket_cap: int = 64,
+    charge_pockets: list[float] | None = None,
+    probe: Path | None = None,
 ) -> dict:
     """2-D (r,z) audit of the FULL ambient field vs the local RREA threshold.
 
@@ -377,6 +412,12 @@ def audit_ambient_field(
     `runaway_radius_m` is the outermost scanned radius where |E| reaches the
     local threshold at any height (0 when none does): beyond it no seed can
     run away, so it bounds the cosmic-ray source cylinder.
+
+    With `charge_pockets` the field is the engine's pocket field (from
+    `probe`) and `field` its axis profile; there is no taper.  For either
+    model the gate also requires the super-threshold cells to form ONE
+    connected region with no reversed (-Ez <= 0) cell: a second runaway
+    region is not the experiment.
     """
     has_taper = taper_r_start_m is not None or taper_r_end_m is not None
     if has_taper:
@@ -398,6 +439,13 @@ def audit_ambient_field(
     threshold_z = [threshold.interpolate(altitude_at_z0_m + z) for z in z_grid]
     if min(threshold_z) <= 0.0:
         raise ValueError("threshold profile must be strictly positive over the domain")
+    pocket_grid = None
+    if charge_pockets:
+        pocket_grid = probe_pocket_field(probe, charge_pockets, [
+            (domain_radius_m * i / nr, altitude_at_z0_m + z)
+            for i in range(nr + 1) for z in z_grid])
+    hot: set[tuple[int, int]] = set()
+    n_reversed = 0
 
     max_fringe_er = 0.0
     max_fringe_loc = {"r_m": 0.0, "z_m": 0.0, "er_v_per_m": 0.0}
@@ -416,8 +464,11 @@ def audit_ambient_field(
         else:
             f, fp = 1.0, 0.0
         for k in range(nz + 1):
-            ez = f * e_axial[k]
+            ez = f * e_axial[k]  # -Ez, positive in the avalanche column
             er = -fp * (phi[k] - phi_ref)
+            if pocket_grid is not None:
+                _phi, er, ez = pocket_grid[i * (nz + 1) + k]
+                ez = -ez
             abs_er = abs(er)
             if abs_er > max_fringe_er:
                 max_fringe_er = abs_er
@@ -426,6 +477,8 @@ def audit_ambient_field(
             ratio = e_total / threshold_z[k]
             if ratio >= 1.0:
                 runaway_radius = r
+                hot.add((i, k))
+                n_reversed += ez <= 0.0
             if ratio > max_ratio:
                 max_ratio = ratio
                 max_ratio_loc = {
@@ -452,6 +505,26 @@ def audit_ambient_field(
                         "er_over_threshold": fringe_ratio,
                     })
 
+    n_regions = 0
+    unseen = set(hot)
+    while unseen:
+        n_regions += 1
+        stack = [unseen.pop()]
+        while stack:
+            i, k = stack.pop()
+            for cell in ((i + 1, k), (i - 1, k), (i, k + 1), (i, k - 1)):
+                if cell in unseen:
+                    unseen.remove(cell)
+                    stack.append(cell)
+    # Pockets: the axis above the domain top, up to the threshold table's top,
+    # where the simulation cannot see a lobe the design might still have.
+    above_domain = {}
+    if charge_pockets:
+        top = altitude_at_z0_m + domain_height_m
+        above = [top + 10.0 * k for k in range(1, int((threshold.altitude_m[-1] - top) / 10.0) + 1)]
+        above_domain["max_axis_e_over_threshold_above_domain"] = max(
+            math.hypot(er, ez) / threshold.interpolate(z) for (_phi, er, ez), z in zip(
+                probe_pocket_field(probe, charge_pockets, [(0.0, z) for z in above]), above, strict=True))
     params = {
         "e0_peak_v_per_m": e0_peak_v_per_m,
         "taper_r_start_m": taper_r_start_m,
@@ -464,7 +537,9 @@ def audit_ambient_field(
     }
     return {
         "audit": "rrea_ambient_field_v2",
-        "passed": n_pockets == 0,
+        "passed": n_pockets == 0 and n_reversed == 0 and n_regions <= 1,
+        "n_reversed_super_threshold_cells": n_reversed,
+        "n_super_threshold_regions": n_regions,
         "parameters": params,
         "column_potential_span_v": max(phi) - min(phi),
         "axial_e_and_threshold_v_per_m": [e_axial, threshold_z],  # the field a restart must keep
@@ -480,6 +555,7 @@ def audit_ambient_field(
         "n_super_threshold_pockets": n_pockets,
         "pockets_truncated": n_pockets > len(pockets),
         "pockets": pockets,
+        **above_domain,
     }
 
 

@@ -167,8 +167,8 @@ def band_series(
         z_lo_m_msl=lo if z_lo_m_msl is None else z_lo_m_msl,
         z_hi_m_msl=hi if z_hi_m_msl is None else z_hi_m_msl,
         what=f"{species} band")
-    # frame_array_indices enforces the exact five-array order, so both
-    # grids are always present by the time we get here.
+    # frame_array_indices enforces the five required arrays, so both grids
+    # are always present by the time we get here.
     grid_index = frame_array_indices(capture_meta, frames)[species]
     volumes = ring_volumes_m3(capture_meta)[cells.cols]
     # One frame at a time keeps peak memory at one inflated frame regardless

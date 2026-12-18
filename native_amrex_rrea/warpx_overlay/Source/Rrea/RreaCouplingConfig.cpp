@@ -608,8 +608,10 @@ void RreaWarpXCoupling::ReadParameters()
     }
     pp.query("initial_field_mode", m_initial_field_mode);
     m_initial_field_mode = lower_copy(m_initial_field_mode);
-    if (m_initial_field_mode != "constant" && m_initial_field_mode != "altitude_profile") {
-        amrex::Abort("rrea.initial_field_mode must be 'constant' or 'altitude_profile'");
+    if (m_initial_field_mode != "constant" && m_initial_field_mode != "altitude_profile"
+        && m_initial_field_mode != "charge_pockets") {
+        amrex::Abort("rrea.initial_field_mode must be 'constant', 'altitude_profile' "
+                     "or 'charge_pockets'");
     }
     pp.query("acceleration_field_v_per_m", m_advance_config.field_initializer.ez_acceleration_v_per_m);
     amrex::Real profile_e0_peak_v_per_m =
@@ -662,6 +664,30 @@ void RreaWarpXCoupling::ReadParameters()
             "minus_Ez_kV_per_m",
             amrex::Real(1000.0),
             amrex::Real(1000.0));
+    }
+    if (m_initial_field_mode == "charge_pockets") {
+        // Gaussian pockets (RreaChargePockets.H): their analytic field does not
+        // vanish at the walls, so neither the taper nor the storm-charging Q0
+        // (the flux of an ambient that does) applies.
+        auto& field = m_advance_config.field_initializer;
+        std::vector<double> triples;
+        pp.queryarr("charge_pockets", triples);
+        if (!profile_altitude_set
+            || !std::isfinite(static_cast<double>(m_profile_altitude_msl_at_z0_m))) {
+            amrex::Abort("rrea.initial_field_mode=charge_pockets requires a finite "
+                         "profile_altitude_msl_at_z0_m");
+        }
+        if (field.taper_r_start_m >= 0.0 || field.taper_r_end_m >= 0.0
+            || m_advance_config.charging_current_a != 0.0) {
+            amrex::Abort("rrea.initial_field_mode=charge_pockets takes no field taper "
+                         "and no charging_current_A");
+        }
+        try {
+            field.charge_pockets = rrea::ChargePocketsFromTriples(
+                triples, static_cast<double>(m_profile_altitude_msl_at_z0_m));
+        } catch (std::exception const& error) {
+            amrex::Abort(std::string("rrea.charge_pockets: ") + error.what());
+        }
     }
 
     m_ledger.low_energy_cutoff_eV = m_low_energy_cutoff_eV;

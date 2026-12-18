@@ -60,8 +60,9 @@ project rules here, never in a project `CLAUDE.md`. Procedures are indexed by
   frames. A longer series (the cloud-scattered optical tail) is cut at the
   last frame; it never gets its own axis or widens the shared one. Adding a
   strip never resizes the map panels.
-- Video capture cadence is 1 microsecond. Receive user approval before changing
-  it; storage or performance optimization does not authorize a change.
+- Video capture cadence is 0.25 microsecond (user decision, 2026-12-18).
+  Receive user approval before changing it; storage or performance
+  optimization does not authorize a change.
 - Download products to repo-root `eNNN_radio/` and `eNNN_videos/` (gitignored;
   NNN is peak E0 in kV/m). Only a different E0 creates another folder; encode
   run/condition differences in filenames.

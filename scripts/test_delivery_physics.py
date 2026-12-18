@@ -496,7 +496,8 @@ def test_current_strip_takes_low_energy_electrons_as_fluid_minus_ions(tmp_path):
         for step, t_s in ((400, 1e-6), (800, 2e-6), (1200, 3e-6)):
             writer.writerow([step, t_s, -2e7, -1.8e7, -1e3, -6e8, -6.2e8])
     write_ion_rows(tmp_path, [1e-6, 3e-6], [[0.4e7, 0.6e7], [1.2e7, 1.8e7]])
-    t_us, curves = current_strip_series(tmp_path, frames_end_s=3e-6)
+    t_us, curves, split = current_strip_series(tmp_path, frames_end_s=3e-6)
+    assert "frame-estimated" in split
     assert t_us == pytest.approx([1, 2, 3])
     # kA km; the 1 us ion rows are summed and interpolated onto the reduced rows.
     assert curves["ions"] == pytest.approx([10, 20, 30])
@@ -504,6 +505,21 @@ def test_current_strip_takes_low_energy_electrons_as_fluid_minus_ions(tmp_path):
     assert curves["total"] == pytest.approx([620] * 3)
     assert curves["tracked (runaway) electrons"] == pytest.approx([20] * 3)
     assert current_strip_series(tmp_path, frames_end_s=10e-6) is None
+
+
+def test_current_strip_takes_pocket_ions_from_the_engine_split(tmp_path):
+    from render_rrea_profiled_video import current_strip_series
+
+    with open(tmp_path / "rrea_reduced.csv", "w", encoding="utf-8") as handle:
+        handle.write("step,time_s,global_jz_kinetic_e_A_m,global_jz_kinetic_e_ge_1MeV_A_m,"
+                     "global_jz_positron_A_m,global_jz_fluid_A_m,"
+                     "global_jz_fluid_electron_A_m,maxwell_jz_moment_A_m\n")
+        for step, t_s in ((400, 1e-6), (800, 2e-6)):
+            handle.write(f"{step},{t_s},-2e7,-1.8e7,-1e3,-6e8,-5.9e8,-6.2e8\n")
+    _, curves, split = current_strip_series(tmp_path)  # no ion file
+    assert "engine" in split
+    assert curves["ions"] == pytest.approx([10, 10])
+    assert curves["low-energy electrons"] == pytest.approx([590, 590])
 
 
 @pytest.mark.parametrize("overlap", [True, False])
@@ -570,6 +586,30 @@ def test_bottom_strips_share_one_time_axis():
     assert all(label.get_visible() for ax in axes.values()
                for label in ax.get_xticklabels())
     plt.close(fig)
+
+
+@pytest.mark.parametrize("extra,grid", [
+    ([], [["electron", "ion", "photon"], ["positron", "abs", "fraction"]]),
+    (["rho_C_m3"], [["electron", "ion", "charge", "photon"], ["positron", "abs", "fraction"]]),
+    (["rho_C_m3", "n_low_e_m3"],
+     [["electron", "low_e", "ion", "charge"], ["photon", "positron", "abs", "fraction"]]),
+])
+def test_low_energy_electrons_sit_beside_the_ions(extra, grid):
+    from render_rrea_profiled_video import frame_array_indices, map_grid
+    from rrea_video_stream import VIDEO_V4_FORMAT
+
+    arrays = ["n_energetic_e_ge_threshold_m3", "n_positive_ion_m3", "abs_E_kVpm",
+              "n_photon_ge_threshold_m3", "n_positron_ge_threshold_m3", *extra]
+    meta = dict(format=VIDEO_V4_FORMAT, arrays_per_frame=arrays)
+    indices = frame_array_indices(meta, np.zeros((1, len(arrays), 2, 2)))
+    # Captures older than an optional map keep their layout without it.
+    assert map_grid(indices, None) == grid
+    if "n_low_e_m3" not in extra:
+        with pytest.raises(SystemExit):
+            map_grid(indices, ["low_e"])
+    with pytest.raises(SystemExit):
+        frame_array_indices(dict(meta, arrays_per_frame=[*arrays, "n_unknown_m3"]),
+                            np.zeros((1, len(arrays) + 1, 2, 2)))
 
 
 def test_optical_load_reduced_recovers_first_interval(tmp_path):

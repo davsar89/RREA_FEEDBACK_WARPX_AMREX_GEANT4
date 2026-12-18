@@ -11,6 +11,8 @@
 #include <AMReX_MultiFab.H>
 #include <AMReX_Print.H>
 
+#include <algorithm>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -287,6 +289,117 @@ void run_tapered_field_smoke()
         advance.LastDiagnostics().maxwell_charge_continuity_max_relative
             <= rrea::kMaterialContinuityRelativeTolerance,
         "time-averaged substep current failed full-step continuity");
+    // Electrons are the only carrier here, so they carry the whole fluid moment,
+    // negative: they drift up against the downward field.
+    auto const fluid_moment = advance.FluidCurrentMomentProfile(8);
+    auto const electron_moment = advance.FluidCurrentMomentProfile(8, true);
+    require(electron_moment == fluid_moment
+                && *std::min_element(fluid_moment.begin(), fluid_moment.end()) < 0.0,
+            "the electron share of an electron-only fluid current is not all of it");
+}
+
+// Gaussian charge pockets (RreaChargePockets.H): the closed forms at their
+// limits, then the engine's Yee faces against the exact field and Gauss's law
+// (a cylinder enclosing q (1 - e^(-a^2/2s^2)) erf(h/sqrt2 s)), both converging
+// at second order.
+void run_charge_pocket_smoke()
+{
+    double constexpr q = 1.0e-3;
+    double constexpr sigma = 8.0;
+    double constexpr zc = 32.0;
+    rrea::ChargePocket const pocket{q, zc, sigma};
+    double const kq = q / (4.0 * rrea::pi * rrea::eps0);
+    auto const at = [&](double r, double z) {
+        return rrea::GaussianPocketField(r, z, &pocket, 1);
+    };
+    rrea::smoke::require_close_rel(at(0.0, zc).phi_v / (kq * std::sqrt(2.0 / rrea::pi) / sigma),
+                                   1.0, 1.0e-15, "pocket-centre potential");
+    require(at(0.0, zc).ez_v_per_m == 0.0, "the field at a pocket centre is not zero");
+    double const far_r = std::hypot(30.0, 70.0);
+    rrea::smoke::require_close_rel(at(30.0, zc + 70.0).phi_v * far_r / kq, 1.0, 1.0e-13,
+                                   "far potential is not the point charge's");
+    // E = -grad phi on both sides of the series switch (x = 1e-2) and in the bulk;
+    // below it the series must also match the closed form.
+    for (double const x : {0.99e-2, 1.01e-2, 0.7, 2.0}) {
+        double const radius = x * std::sqrt(2.0) * sigma;
+        double const r = 0.6 * radius;
+        double const z = zc + 0.8 * radius;
+        double const h = 1.0e-4 * sigma;
+        auto const exact = at(r, z);
+        double const er = -(at(r + h, z).phi_v - at(r - h, z).phi_v) / (2.0 * h);
+        double const ez = -(at(r, z + h).phi_v - at(r, z - h).phi_v) / (2.0 * h);
+        double const magnitude = std::hypot(exact.er_v_per_m, exact.ez_v_per_m);
+        require(std::hypot(er - exact.er_v_per_m, ez - exact.ez_v_per_m) <= 1.0e-6 * magnitude,
+                "pocket field is not -grad phi");
+        double const closed = kq * (std::erf(x) - 2.0 / std::sqrt(rrea::pi) * x * std::exp(-x * x))
+            / (radius * radius);
+        require(std::abs(magnitude / closed - 1.0) <= 1.0e-9
+                    && std::abs(exact.phi_v * radius / (kq * std::erf(x)) - 1.0) <= 1.0e-12,
+                "pocket series and closed form disagree");
+    }
+    require(rrea::ChargePocketsFromTriples({1.0, 12000.0, 800.0}, 6000.0)[0].z_m == 6000.0,
+            "pocket altitude is not moved into the domain frame");
+    for (std::vector<double> const& bad : std::vector<std::vector<double>>{
+             {}, {1.0, 2.0}, {1.0, 2.0, 0.0}, {std::nan(""), 2.0, 3.0}}) {
+        require_throws([&]() { (void)rrea::ChargePocketsFromTriples(bad, 0.0); },
+                       "a malformed charge-pocket list was accepted");
+    }
+
+    double field_error[2];
+    double gauss_error[2];
+    for (int level = 0; level < 2; ++level) {
+        int const n = 1 << level;   // cells per metre
+        double const d = 1.0 / n;
+        auto domain = rrea::smoke::MakeRzDomain(32 * n, 64 * n, 32.0, 64.0, 16);
+        amrex::MultiFab rho(domain.ba, domain.dm, 1, 0);
+        amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
+        amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
+        rrea::RreaAmrexLevelBinding binding{
+            domain.geom, domain.ba, domain.dm, &rho, &er, &ez, nullptr};
+        rrea::RreaAmrexAdvance advance(binding, 1);
+        rrea::FieldInitializerConfig config;
+        config.charge_pockets = {pocket};
+        advance.InitializeBackgroundState(config);   // includes the curl check
+        auto const& a = advance.Ambient();
+        // Interior faces at their centres; a wall face's half-cell difference is
+        // centred a quarter cell inside the wall.
+        auto const inset = [](int index, int last) {
+            return index == 0 ? 0.25 : index == last ? last - 0.25 : double(index);
+        };
+        double worst = 0.0;
+        double scale = 0.0;
+        for (int j = 0; j < a.nz; ++j) {
+            for (int i = 1; i <= a.nr; ++i) {
+                double const exact = at(inset(i, a.nr) * d, (j + 0.5) * d).er_v_per_m;
+                worst = std::max(worst, std::abs(a.Er(i, j) - exact));
+                scale = std::max(scale, std::abs(exact));
+            }
+        }
+        for (int j = 0; j <= a.nz; ++j) {
+            for (int i = 0; i < a.nr; ++i) {
+                double const exact = at((i + 0.5) * d, inset(j, a.nz) * d).ez_v_per_m;
+                worst = std::max(worst, std::abs(a.Ez(i, j) - exact));
+            }
+        }
+        field_error[level] = worst / scale;
+        int const ia = 24 * n;
+        int const j0 = 8 * n;
+        int const j1 = 56 * n;
+        double flux = 0.0;
+        for (int j = j0; j < j1; ++j) { flux += a.Er(ia, j) * 2.0 * rrea::pi * 24.0 * d; }
+        for (int i = 0; i < ia; ++i) {
+            flux += (a.Ez(i, j1) - a.Ez(i, j0)) * rrea::pi * d * d * (2 * i + 1);
+        }
+        double const enclosed = q * (1.0 - std::exp(-24.0 * 24.0 / (2.0 * sigma * sigma)))
+            * std::erf(24.0 / (std::sqrt(2.0) * sigma));
+        gauss_error[level] = std::abs(rrea::eps0 * flux / enclosed - 1.0);
+    }
+    amrex::Print() << "charge pockets: face error " << field_error[0] << " -> " << field_error[1]
+                   << ", Gauss error " << gauss_error[0] << " -> " << gauss_error[1] << "\n";
+    require(field_error[0] < 2.0e-3 && field_error[0] > 3.0 * field_error[1],
+            "pocket Yee faces do not converge to the exact field at second order");
+    require(gauss_error[0] < 2.0e-3 && gauss_error[0] > 3.0 * gauss_error[1],
+            "pocket face flux does not converge to the enclosed charge at second order");
 }
 
 void run_conditioned_continuity_case(
@@ -494,6 +607,7 @@ int main(int argc, char** argv)
         run_tapered_field_smoke();
         run_conditioned_continuity_smoke();
         run_storm_charging_smoke();
+        run_charge_pocket_smoke();
         amrex::Print() << "rrea_amrex_advance_smoke passed\n";
     } catch (std::exception const& exc) {
         result = 1;

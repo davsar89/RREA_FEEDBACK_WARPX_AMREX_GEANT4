@@ -8,6 +8,117 @@ Commit hashes quoted in entries up to and including 2026-11-10 belong to a
 history that was squashed to ten dated commits on that day; they no longer
 resolve and serve only as labels.
 
+## 2026-12-18: The C20 discharge reshapes the pocket field and stops itself (bcc9ce4)
+
+Why: the supercritical k = 1.00 C20 run (entry below) was extended from its
+80 µs checkpoint to 120 µs to see the quench about two days before the
+production capture reaches it. Numbers to 115.7 µs; axis fields are the video's
+first-radial-cell |E| with C&D e-folds at 276 kV/m.
+
+- N≥1MeV grows by e every 9–10 µs to 3.6e16 at 80 µs, holds 3.5–4.5e16 to
+  105 µs (peak 4.55e16 at 94 µs) and falls to 1.3e16 by 115 µs (e-folding
+  10 µs). The closure's max E/N climbs from 17.2 to 27.0 Td, under the 60 Td
+  limit.
+- The field is reshaped, not removed: 10.9 e-folds on the axis become 9.8. The
+  above-threshold length shrinks from 2.72 to 1.25 km while the peak rises from
+  116 to 185 kV/m (2.6x threshold) at 12.2 km. The current leaves +2.3 C below the
+  most-crossed plane, mostly at 12.3–13.1 km, and -2.3 C spread over
+  13.1–14.8 km, so the field dies in the upper half of the runaway region and
+  grows below it. The shorter region no longer
+  sustains the feedback, and the discharge decays with most of the field in
+  place: the currents drew 203 MJ, 6% of the 3.26 GJ in the domain.
+- Charge: 2.34 C through the most-crossed plane at 13.1 km (98% fluid, 2%
+  kinetic electrons), 10–90% of it between 78 and 107 µs, peak 122 kA at 94 µs.
+  The charge moment change is -3.6 C km: low-energy electrons 91%, ions 7%,
+  kinetic electrons 2%. That is 5.5% of a pocket's 42.5 C, against about 29 C
+  for E125, at the low end of the plan's 2–7 C slender-column estimate. By the
+  120 µs end: 2.41 C and -3.7 C km, with 26 kA still flowing through that plane.
+
+Caveats: C20 amplitudes have differed from C10 by up to 50% (2026-11-25), and
+the ion phase continues past 120 µs (27% of ∫M dt in E125). Plane currents use
+the renderer's plane-current definition on `rrea_video/current_profile.csv`.
+
+## 2026-12-18: The pocket design is supercritical; no charge pump (C20, bcc9ce4)
+
+Why: the 1e9 production capture `pockets_seed1e9` (production mesh, david-local)
+was to be pumped, charges raised step by step, if it showed no self-sustained
+feedback; at production resolution its second and third generations were
+10–17 h away. Scaling both charges by k adds 0.37 C&D e-folds per percent; the
+ambient audit passes to k = 1.10 (±46.75 C, 128 kV/m, 14.6 e-folds, 360 MV
+column span), |Er| reaches the local threshold beside the lower pocket from
+k = 1.11, and reversed super-threshold cells appear by k = 1.20. C20 (504 x 360,
+dt 10 ns, 50k-electron target, the configuration of the 2026-11-25 threshold)
+ran the production seed, 1e9 x 1 MeV pulse plus PARMA, at k = 1.00 and 1.10:
+
+| k | N≥1MeV gen-1 peak | trough | later |
+|---|---|---|---|
+| 1.00 | 1.77e13 at 10.5 µs | 1.55e12 at 14 µs | 1.43e14 at 26.5 µs, 3.1e14 at 37 µs, 9.4e14 at 46 µs |
+| 1.10 | 7.0e14 at 11.5 µs | 1.06e14 at 14 µs | 2.0e16 at 26 µs (stopped) |
+
+- The second population rises 3.5 µs after the gen-1 peak and crests at
+  26.5 µs; a third crest follows at 37 µs. The modulation dies out (crest over
+  the next minimum: 11, 1.27, 1.01), and from 30 µs N≥1MeV, low-energy
+  electrons and ions e-fold together at 0.10–0.13/µs (8–10 µs).
+- At k = 1.00 N e-folds at 0.4/µs over 16–23 µs and gen-2 crests near 8x gen-1,
+  with n_e at most 3e11 m^-3 (relaxation about 1 ms): feedback, not screening,
+  shapes the curve. At 46 µs n_e is at most 1.6e12 m^-3 (about 170 µs), the
+  currents have drawn 0.94 MJ (3e-4) of the 3.3 GJ ambient energy in the
+  domain, and the closure's max E/N is still 17.2 Td. At k = 1.10 n_e reaches
+  4e13 m^-3 (about 7 µs) by 26 µs.
+
+Conclusion: at its design charge the 0.25–0.5 km core is above the feedback
+threshold, though only by a few percent of charge. The wide E125-shape geometry
+gave gen-2/gen-1 = 0.026 and 0.153 at 5.8 and 7.0 e-folds, a trend that reaches
+about 45 at 10.9; the compact core costs only a factor of about 5. Gen-2/gen-1
+overstates the asymptotic factor (gen-1 starts on axis with the full gain): per
+round it is about 2–3 (gen-3/gen-2 crest ratio 2.2; 0.1/µs over the 10 µs
+crest spacing). ln γ falls by 0.13 per percent of charge between k = 1.10 and
+1.00 (a floor: k = 1.10 was screening) and by 0.54 on the wide-geometry slope,
+so the threshold lies roughly 1.5–8% below the design, and a pump step should
+be 1–2%. The steady growth settles it: no pump is needed. n_e reached the
+k = 1.10 density at 72–80 µs; the quench is the entry above. The production
+capture continues at k = 1.00: it was paused
+(SIGSTOP of its session, safe since the driver times only checkpoint rotation)
+for the 1.5 h scan, resumed at step 604 and runs at 5.2 s/step, so its quench
+is about two days away on david-local. Runs (untracked):
+`~/rrea_local_build/pockets_runs/c20_k100` (workstation) and `c20_k110`
+(david-local).
+
+## 2026-12-18: Charge-pocket field and a local trial (main d3c44cb, be50669)
+
+E125's runaway region is 5.4 km wide, and no taper narrows it: the curl-free
+fringe of a narrow fade reaches 2.6–6.5 times the local threshold. The new
+`--charge-pockets` mode takes the exact field of Gaussian charge clouds instead,
+so the lateral extent is Poisson's. Design (`EFIELD_profile/charge_pockets_d4km_318MV.csv`):
++42.5 C at 14.75 km (σ 1.5 km) over −42.5 C at 10.75 km (σ 1.0 km), 318 MV
+between centres, 116 kV/m on-axis peak at 12.2 km, 10.91 C&D e-folds at 276 kV/m
+over 11.35–14.03 km, 17 Td at most, threshold contour 1.75 km. The field lines
+diverge, so the multiplying core is 0.25–0.5 km: 8.0, 2.9 and 0.7 e-folds along
+the lines from r = 0.25, 0.5 and 0.75 km. Rejected: d = 4.5–5 km. With E125-like
+e-folds and the upper pocket in the domain, every such design has a reversed
+super-threshold lobe above the upper pocket.
+
+OLIVIA was under maintenance, so everything ran on david-local: clean production
+RZ build, 29/29 RREA ctests (pocket faces and Gauss flux converge at second
+order), pytest 154. Local trial, 400x288 mesh (25 m x 34.7 m), 1e9 x 1 MeV pulse
+plus PARMA, 4 ranks x 2 threads, 50k-electron target, 2 µs then a restart to
+5 µs:
+
+- Pulse at 11.35–11.39 km, PARMA e± within 1.75 km (photons fill the domain by design).
+- First frame: |E| matches the probe to 8e-4 of the peak; eps0 div E matches the
+  analytic charge to 3e-4 inside, 1.7% on the top wall row (first-order wall faces).
+- The restart needed no epoch break; growth per 125 ns runs 1.17–1.22 across it.
+- N≥1MeV 5.7e8, 1.8e9, 8.1e9, 4.2e10, 2.1e11 at 1–5 µs: 1.62 e-folds/µs at
+  3–5 µs, against v/λ = 1.68 from C&D at the 12.2 km peak (0.89c).
+- Electrons carry 99.4–99.5% of the fluid moment; fluid, kinetic and positron
+  moments sum to the Maxwell moment within 2.5e-4.
+
+Also rejected: an unconditional reduced-CSV column (readers refuse a CSV that
+starts mid-run, so continued E125-family captures would break; pocket captures
+only), and the 3x3 video grid for seven maps (4x2 now). Next: the OLIVIA runs of
+the plan, 1e9 to 30 µs and 1e12 staged to 30, 80 and 200 µs, once their CPU-hours
+are approved (the 2026-12-13 captures averaged 1.45k CPU-h each).
+
 ## 2026-12-15: Bloat cleanup after a read-only audit
 
 Retired: the CPU C&D planner (`submit_rrea_cd_campaign.py`; a case is now one

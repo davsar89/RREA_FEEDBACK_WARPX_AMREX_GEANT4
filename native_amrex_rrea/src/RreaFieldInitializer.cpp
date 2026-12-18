@@ -1,6 +1,7 @@
 #include "rrea/RreaFieldInitializer.H"
 
 #include "rrea/RreaConstants.H"
+#include "rrea/RreaGpu.H"
 
 #include <AMReX_Array4.H>
 #include <AMReX_GpuQualifiers.H>
@@ -131,6 +132,40 @@ void validate_taper(
     }
 }
 
+// Pocket potential at every cell centre; a ghost takes the potential at the
+// boundary face it borders (per axis), the convention of the profile fill, so
+// compatible_gradient_to_faces differences the wall faces over half a cell.
+void InitializePocketPhi(
+    amrex::MultiFab& phi,
+    amrex::Geometry const& geom,
+    FieldInitializerConfig const& config)
+{
+    GpuVector<ChargePocket> pockets(
+        config.charge_pockets.begin(), config.charge_pockets.end());
+    auto const* const pocket = pockets.data();
+    int const count = static_cast<int>(pockets.size());
+    auto const dx = geom.CellSizeArray();
+    auto const plo = geom.ProbLoArray();
+    auto const prob_hi = geom.ProbHiArray();
+    auto const domain = geom.Domain();
+    int const rlo = domain.smallEnd(0);
+    int const rhi = domain.bigEnd(0);
+    int const zlo = domain.smallEnd(axial_dir);
+    int const zhi = domain.bigEnd(axial_dir);
+    for (amrex::MFIter mfi(phi, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
+        amrex::Box const bx = mfi.growntilebox(phi.nGrowVect());
+        auto const arr = phi.array(mfi);
+        amrex::ParallelFor(bx, [=] AMREX_GPU_DEVICE(int i, int j, int k) noexcept {
+            double const r = i < rlo ? plo[0] : i > rhi ? prob_hi[0]
+                : plo[0] + (i - rlo + 0.5) * dx[0];
+            double const z = j < zlo ? plo[axial_dir] : j > zhi ? prob_hi[axial_dir]
+                : plo[axial_dir] + (j - zlo + 0.5) * dx[axial_dir];
+            arr(i, j, k) = GaussianPocketField(r, z, pocket, count).phi_v;
+        });
+    }
+    GpuSynchronize();  // the pocket list must outlive every fill kernel
+}
+
 }  // namespace
 
 void RreaFieldInitializer::InitializePhi(
@@ -140,6 +175,10 @@ void RreaFieldInitializer::InitializePhi(
 {
     validate_taper(geom, config);
     phi.setVal(0.0);
+    if (!config.charge_pockets.empty()) {
+        InitializePocketPhi(phi, geom, config);
+        return;
+    }
     auto const dx = geom.CellSizeArray();
     auto const plo = geom.ProbLoArray();
     auto const phi_domain = geom.Domain();

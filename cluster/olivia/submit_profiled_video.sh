@@ -3,7 +3,7 @@
 #
 #   python scripts/olivia.py script cluster/olivia/submit_profiled_video.sh \
 #       RUN_TAG=<tag> --warpx-exe /.../warpx.rz.MPI.OMP.DP.PDP.EB \
-#       --e0-peak-kv-per-m <field> [more driver flags]
+#       --e0-peak-kv-per-m <field> | --charge-pockets <csv> [more driver flags]
 #
 # KEY=VALUE arguments set this submitter (RUN_TAG, WALLTIME, MEMORY, QOS,
 # NTASKS, CPUS_PER_TASK); every other argument goes verbatim to

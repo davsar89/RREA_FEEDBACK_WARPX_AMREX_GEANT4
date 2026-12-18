@@ -116,6 +116,13 @@ python scripts/run_rrea_profiled_video_capture.py \
 can be changed or switched off at a restart; the architecture guide gives the
 model.
 
+`--charge-pockets <csv>` replaces `--e0-peak-kv-per-m`, the profile and the
+taper with the exact field of Gaussian charge pockets (columns `charge_C`,
+`altitude_km_MSL`, `sigma_km`; example
+`EFIELD_profile/charge_pockets_d4km_318MV.csv`). The driver reads the field
+from `rrea_ambient_field_probe`, installed beside the executable; the audit
+also sets the PARMA radius. Storm charging is refused in this mode.
+
 ## Restart
 
 Use the same driver with `--restart-checkpoint`. Machine, launcher and paths
@@ -272,10 +279,11 @@ latest frame. The field is the saved magnitude in the first radial cell,
 as in the standard video; every panel includes the 284 kV/m threshold scaled
 by the run's density relative to the project's standard-air reference.
 
-Unqualified video/radio requests use these defaults: one six-panel MP4
-(electron, ion, photon, positron, absolute field, field fraction), with the
-population, optical and current-moment strips, and the standard multiband
-radio figure. `--plane-current-strip` (render `RENDER_EXTRA_ARGS`) adds the
+Unqualified video/radio requests use these defaults: one MP4 of the
+energetic-electron, low-energy electron, ion, charge (charge pockets), photon,
+positron, absolute-field and field-fraction maps, each map the capture
+recorded, with the peak field and frame time at the top, the population,
+optical and current-moment strips (16:9 with eight maps), and the standard multiband radio figure. `--plane-current-strip` (render `RENDER_EXTRA_ARGS`) adds the
 largest current through a horizontal plane per carrier, on request only.
 The video optical strip uses cloud-transported irradiance for completed
 captures and source rates for previews, on the source-time axis all strips

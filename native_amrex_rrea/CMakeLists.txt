@@ -130,6 +130,13 @@ rrea_require_target_ipo(rrea_interaction_table_probe)
 rrea_configure_gpu_target(rrea_interaction_table_probe)
 install(TARGETS rrea_interaction_table_probe RUNTIME DESTINATION bin)
 
+# The field probe serves the driver the engine's charge-pocket ambient
+# (RreaChargePockets.H); it is AMReX-free, so Slurm jobs may spawn it.
+add_executable(rrea_ambient_field_probe src/RreaAmbientFieldProbe.cpp)
+target_include_directories(rrea_ambient_field_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_features(rrea_ambient_field_probe PRIVATE cxx_std_17)
+install(TARGETS rrea_ambient_field_probe RUNTIME DESTINATION bin)
+
 if(RREA_AMREX_BUILD_TESTS)
     # Register equation- and component-level native smokes.  The WarpX fork's
     # hook enables CTest; warpx_overlay/Source/Rrea registers the
