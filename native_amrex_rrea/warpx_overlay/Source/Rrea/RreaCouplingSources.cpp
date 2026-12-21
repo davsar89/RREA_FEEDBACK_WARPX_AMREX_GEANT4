@@ -79,6 +79,10 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
 
     // One batch per seed species, at index species_id - 1.
     std::array<RreaParticleBatch, 3> buffers;
+    // AMReX drops a particle above its roundoff edge, which can lie an ulp below
+    // ProbHi (z*dxi rounds to n_cell on 128 cells): a top-face birth starts on
+    // that edge, so no seed is lost after its energy is booked.
+    amrex::ParticleReal const z_kept_max = warpx.Geom(0).RoundOffHi()[1];
 
     amrex::Real const event_window_end = time_s + dt_s;
     while (m_next_seed_event < m_seed_schedule.Size()) {
@@ -98,7 +102,7 @@ void RreaWarpXCoupling::InjectScheduledSeeds(
         auto& buffer = buffers[event.species_id - 1];
         buffer.x.push_back(static_cast<amrex::ParticleReal>(event.x_m));
         buffer.y.push_back(static_cast<amrex::ParticleReal>(event.y_m));
-        buffer.z.push_back(static_cast<amrex::ParticleReal>(event.z_m));
+        buffer.z.push_back(std::min(static_cast<amrex::ParticleReal>(event.z_m), z_kept_max));
         // One momentum primitive serves the three species.
         auto const momentum = rrea::RreaMomentumAlong(
             event.ux, event.uy, event.uz, event.kinetic_energy_eV, photon);
