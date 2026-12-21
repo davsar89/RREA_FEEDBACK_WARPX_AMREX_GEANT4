@@ -326,6 +326,8 @@ def apply_style():
     import matplotlib.pyplot as plt
 
     plt.style.use("dark_background")
+    # Map text as large as the strips' (STRIP_FONT), so every label reads at a third of the frame.
+    plt.rcParams.update({"font.size": STRIP_FONT - 4, "axes.titlesize": STRIP_FONT - 2})
     return plt
 
 
@@ -338,7 +340,7 @@ def panel_config(
         return {
             "label": "1 + (|E| - |E$_0$|) / max|E$_0$|",
             "title_prefix": (
-                "Field change / peak ambient |E$_0$|, autoscaled around 1"),
+                "Field change / peak ambient |E$_0$|\nautoscaled around 1"),
             "limits": fraction_limits,
             "cmap": "coolwarm",
         }
@@ -815,7 +817,7 @@ def render_plan_to_mp4(
     optical_axis = strip_axes.get("optical")
     current_axis = strip_axes.get("current")
     plane_axis = strip_axes.get("plane")
-    gs = maps.add_gridspec(nrows, ncols + 1, width_ratios=[0.32] + [1.0] * ncols)
+    gs = maps.add_gridspec(nrows, ncols + 1, width_ratios=[0.45] + [1.0] * ncols)
     # Leftmost column, spanning the image rows: on-axis |E|(z) altitude
     # profile, updated every frame alongside the image panels.
     profile_axis = maps.add_subplot(gs[:, 0])
@@ -880,21 +882,21 @@ def render_plan_to_mp4(
         lw=0.9,
         ls="--",
         color="0.6",
-        label="t = 0 mean over shown r",
+        label="t = 0, mean\nover shown r",
     )
     (profile_line,) = profile_axis.plot(
         profile_now,
         alt_centers_km,
         lw=1.4,
         color="#40c4ff",
-        label="mean over shown r now",
+        label="now, mean\nover shown r",
     )
     (axis_profile_line,) = profile_axis.plot(
         profile_axis_now,
         alt_centers_km,
         lw=1.4,
         color="#ff5252",
-        label="r = 0 now",
+        label="now, r = 0",
     )
     # One fixed scale, measured over every captured profile before rendering,
     # prevents late compression fronts from clipping or making the axis shift.
@@ -905,8 +907,9 @@ def render_plan_to_mp4(
     profile_axis.set_ylim(extent[2], extent[3])
     profile_axis.set_xlabel("|E| (kV/m)")
     profile_axis.set_ylabel("altitude MSL (km)")
-    profile_axis.set_title("Field magnitude profiles |E|(z)")
-    profile_axis.legend(loc="lower right", fontsize=7, framealpha=0.4)
+    profile_axis.set_title("|E|(z) profiles")
+    # Short handles keep the legend in the empty high-|E| corner, off the curves.
+    profile_axis.legend(loc="lower right", handlelength=1.2, framealpha=0.4)
 
     # The frame time, large enough to read when the video is shown scaled down.
     def frame_title(time_us: float) -> str:
