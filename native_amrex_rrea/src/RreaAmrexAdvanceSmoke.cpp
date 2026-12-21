@@ -530,44 +530,73 @@ void run_conditioned_continuity_smoke()
 // Storm charging in vacuum: Q0 is the column flux of a uniform field, the
 // ambient grows as 1 + I t/Q0 with no scattered field, and a restart that sets
 // the scale before building the ambient reproduces the charged field.
-void run_storm_charging_smoke()
+// Storm charging scales the ambient by s = 1 + I t / Q0 until the runaway
+// stop latches; a restart restores s and the latch.
+void run_storm_charging_case(rrea::FieldInitializerConfig const& field, double q0)
 {
     Level level;
     auto& [domain, rho, er, ez, binding] = level;
     rrea::RreaAmrexAdvanceConfig config;
     config.maximum_represented_charge_e = 1.0;
-    config.field_initializer.ez_acceleration_v_per_m = -4.0e5;
-    config.field_initializer.acceleration_z_max_m = 64.0;
     rrea::RreaAmrexAdvance advance(binding, 1);
-    advance.InitializeBackgroundState(config.field_initializer);
-    double const q0 = rrea::eps0 * 4.0e5 * rrea::pi * 16.0 * 16.0;
+    advance.InitializeBackgroundState(field);
     rrea::smoke::require_close_rel(advance.AmbientChargeC() / q0, 1.0, 1.0e-14,
-        "ambient charge is not the column flux of the uniform field");
+        "storm-charging Q0 is not the column flux or the transferred pocket charge");
+    double const ez_min = ez.min(0);
+    double const ez_max = ez.max(0);
     double constexpr dt_s = 1.0e-9;
-    int constexpr steps = 5;
     config.charging_current_a = 1.0e-3 * q0 / dt_s;   // 0.1% per step
+    config.charging_stop_runaways = 1.0e12;
     advance.PrimeMaxwellContinuityReference();
     std::vector<double> jr(static_cast<std::size_t>(16 + 3) * (32 + 4), 0.0);
     std::vector<double> jz(static_cast<std::size_t>(16 + 2) * (32 + 5), 0.0);
-    for (int n = 0; n < steps; ++n) {
-        advance.BindKineticCurrent(&jr, &jz, 2, rrea::qe);
-        advance.AdvanceOneStep(dt_s, config);
-    }
-    double const expected = -4.0e5 * (1.0 + 1.0e-3 * steps);
-    auto const require_field = [&](char const* label) {
-        rrea::smoke::require_close_rel(ez.min(0) / expected, 1.0, 1.0e-12, label);
-        rrea::smoke::require_close_rel(ez.max(0) / expected, 1.0, 1.0e-12, label);
+    auto const step = [&](rrea::RreaAmrexAdvance& a) {
+        a.BindKineticCurrent(&jr, &jz, 2, rrea::qe);
+        a.AdvanceOneStep(dt_s, config);
     };
-    require_field("charged ambient is not (1 + I t/Q0) E0");
+    auto const require_scale = [&](char const* label) {
+        rrea::smoke::require_close_rel(ez.min(0) / (1.005 * ez_min), 1.0, 1.0e-12, label);
+        rrea::smoke::require_close_rel(ez.max(0) / (1.005 * ez_max), 1.0, 1.0e-12, label);
+    };
+    for (int n = 0; n < 5; ++n) {
+        require(!advance.UpdateChargingStop(0.5e12, n * dt_s, config),
+                "charging stopped below its runaway level");
+        step(advance);
+    }
+    require_scale("charged ambient is not (1 + I t/Q0) E0");
     require(advance.LastDiagnostics().maxwell_btheta_max_t == 0.0
                 && advance.LastDiagnostics().maxwell_energy_balance_residual_j == 0.0,
             "storm charging produced a scattered field");
+    require(advance.UpdateChargingStop(1.0e12, 5 * dt_s, config)
+                && !advance.UpdateChargingStop(2.0e12, 6 * dt_s, config)
+                && advance.ChargingStoppedAt() == 5 * dt_s,
+            "the charging stop did not latch once at its runaway level");
+    step(advance);
+    require_scale("charging continued after its stop");
     rrea::RreaAmrexAdvance restarted(binding, 1);
     restarted.SetAmbientScale(advance.AmbientScale());
-    restarted.InitializeBackgroundState(config.field_initializer);
-    require_field("restart did not restore the charged ambient");
+    restarted.SetChargingStoppedAt(advance.ChargingStoppedAt());
+    restarted.InitializeBackgroundState(field);
+    require_scale("restart did not restore the charged ambient");
+    restarted.PrimeMaxwellContinuityReference();
+    step(restarted);
+    require_scale("a restart after the stop resumed charging");
     require_throws([&]() { restarted.SetAmbientScale(0.0); },
                    "a non-positive storm-charge scale was accepted");
+}
+
+// The uniform column (Q0 its flux) and a neutral pocket pair (Q0 the moved charge).
+void run_storm_charging_smoke()
+{
+    rrea::FieldInitializerConfig column;
+    column.ez_acceleration_v_per_m = -4.0e5;
+    column.acceleration_z_max_m = 64.0;
+    run_storm_charging_case(column, rrea::eps0 * 4.0e5 * rrea::pi * 16.0 * 16.0);
+    rrea::FieldInitializerConfig pockets;
+    pockets.charge_pockets = {{1.0e-3, 22.0, 4.0}, {-1.0e-3, 10.0, 3.0}};
+    run_storm_charging_case(pockets, 1.0e-3);
+    require(rrea::PocketTransferCharge({pockets.charge_pockets[0]}) == 0.0,
+            "a non-neutral pocket list moves charge");
 }
 
 }  // namespace

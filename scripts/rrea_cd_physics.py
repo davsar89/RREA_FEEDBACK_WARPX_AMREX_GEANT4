@@ -153,7 +153,7 @@ def cd_model_settings(command: list[str]) -> dict:
     settings = {}
     for token in command:
         if token.startswith(("rrea.population_target_", "rrea.population_control_",
-                             "rrea.population_split_", "rrea.charging_current_",
+                             "rrea.population_split_", "rrea.charging_",
                              "rrea.material_", "rrea.ion_", "rrea.positive_ion_",
                              "rrea.negative_ion_", "rrea.electron_ion_")):
             key, value = token.removeprefix("rrea.").split("=", 1)

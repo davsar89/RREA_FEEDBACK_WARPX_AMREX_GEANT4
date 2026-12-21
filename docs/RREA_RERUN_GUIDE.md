@@ -121,7 +121,17 @@ taper with the exact field of Gaussian charge pockets (columns `charge_C`,
 `altitude_km_MSL`, `sigma_km`; example
 `EFIELD_profile/charge_pockets_d4km_318MV.csv`). The driver reads the field
 from `rrea_ambient_field_probe`, installed beside the executable; the audit
-also sets the PARMA radius. Storm charging is refused in this mode.
+also sets the PARMA radius. Storm charging moves charge between neutral
+pockets; `--charging-stop-runaways <N>` ends it once N real electrons above
+1 MeV are in the domain.
+
+`--setup <name>` starts a named experiment of `config/rrea_defaults.json`
+(`setups`); explicit arguments override it and a restart keeps its own.
+- `pockets_pulse`: ±42.5 C (116 kV/m), PARMA bath and a 1e9-electron pulse.
+- `pockets_charging`: ±40 C (109 kV/m), below the feedback threshold, PARMA
+  bath only, charged at 1 kA until 1e12 runaways. Check after the first
+  segment that `N_kinetic_e_ge_1MeV_real` levels off well below the stop
+  count while `ambient_charge_scale` rises; else raise it at the restart.
 
 ## Restart
 

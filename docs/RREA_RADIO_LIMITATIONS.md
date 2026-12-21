@@ -116,8 +116,9 @@ lies inside the Huygens surface; the video frames keep 6–16 km. The axis field
 reverses above 15.4 km (below 0.8 times the local threshold) and is still
 +10 kV/m at the C20 recording face (19.78 km) and +9 kV/m at 20 km, so current
 it drives above the recording face is outside the surface (section 2). The
-field is exact, because the potential is analytic. The pockets are static:
-storm charging is refused, and `MaxwellAmbientChargeC` is then only a plane flux.
+field is exact, because the potential is analytic. Storm charging scales the
+pockets quasi-statically and carries no generator current, so it adds no
+radio source.
 Where the fluid sees 40–100 Td, its two-body attachment and ionization rest on
 the Morrow–Lowke fit, which dry-air data test only from 120 Td, and the missing
 detachment may matter (architecture guide, closure); compare

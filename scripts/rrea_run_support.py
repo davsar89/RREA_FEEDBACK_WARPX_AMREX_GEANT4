@@ -157,6 +157,7 @@ POPULATION_CEILING_FACTORS = {
     for species in ("electron", "photon", "positron")
 }
 CAPTURE_DEFAULTS = RREA_DEFAULTS["capture_defaults"]
+SETUPS = RREA_DEFAULTS["setups"]
 CELL_SIZE_M = float(CAPTURE_DEFAULTS["cell_size_m"])
 TAPER_START_DOMAIN_FRACTION = float(
     CAPTURE_DEFAULTS["field_taper_start_fraction"])

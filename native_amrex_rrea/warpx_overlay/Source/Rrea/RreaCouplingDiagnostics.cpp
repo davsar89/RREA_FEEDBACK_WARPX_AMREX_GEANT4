@@ -74,8 +74,8 @@ constexpr int kRreaCurrentProfileBins = 128;
 // run away, the first to go when the cutoff rises; each energy is in its
 // column name, so changing one makes a new column.  The moments serve the
 // offline radio-waveform reconstruction (architecture guide, "From Simulation
-// to Radio, Longitudinal-Field and Optical Observables"); diagnostics only,
-// never fed back into the physics.
+// to Radio, Longitudinal-Field and Optical Observables").  Only the electron
+// weight >= 1 MeV feeds back, as the storm-charging stop's runaway count.
 struct SpeciesCensus {
     amrex::Long macro_count = 0;
     amrex::Real total_weight = amrex::Real(0.0);
@@ -212,13 +212,13 @@ bool RreaWarpXCoupling::ArchiveCsvIfHeaderChanged(
     return true;
 }
 
-void RreaWarpXCoupling::AppendReducedDiagnostics(
+amrex::Real RreaWarpXCoupling::AppendReducedDiagnostics(
     std::string const& dir,
     int step,
     amrex::Real time_s) const
 {
     if (!m_initialized || !m_advance || !m_events) {
-        return;
+        return amrex::Real(0.0);
     }
     auto const& fluid = m_advance->Fluid();
     auto const& geom0 = m_level.geom;
@@ -579,7 +579,7 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
     }
 
     if (!amrex::ParallelDescriptor::IOProcessor()) {
-        return;
+        return electrons.weight_ge_1MeV;
     }
     std::string const path = join_path(dir, "rrea_reduced.csv");
     std::set<std::string> reduced_column_names;
@@ -657,17 +657,15 @@ void RreaWarpXCoupling::AppendReducedDiagnostics(
         }
         profile << "\n";
     }
+    return electrons.weight_ge_1MeV;
 }
 
-void RreaWarpXCoupling::WriteDiagnostics(
+amrex::Real RreaWarpXCoupling::WriteDiagnostics(
     std::string const& dir,
     int step,
     amrex::Real time_s)
 {
-    if (!m_initialized) {
-        return;
-    }
-    AppendReducedDiagnostics(dir, step, time_s);
+    return m_initialized ? AppendReducedDiagnostics(dir, step, time_s) : amrex::Real(0.0);
 }
 
 }  // namespace rrea::warpx

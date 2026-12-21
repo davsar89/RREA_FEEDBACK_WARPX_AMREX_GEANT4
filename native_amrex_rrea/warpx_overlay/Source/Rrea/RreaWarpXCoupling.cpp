@@ -552,7 +552,12 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
         // population, and the reduced CSV's macro-count telemetry sawtooths
         // with the resample by design (weight sums do not).
         RefreshNativeParticleCounts(warpx);
-        WriteDiagnostics(m_output_dir, step, time_s);
+        amrex::Real const runaways = WriteDiagnostics(m_output_dir, step, time_s);
+        if (m_advance->UpdateChargingStop(runaways, time_s, m_advance_config)) {
+            amrex::Print() << "RREA storm charging stopped at t=" << time_s
+                           << " s: N_e>=1MeV=" << runaways << ", ambient_charge_scale="
+                           << m_advance->AmbientScale() << "\n";
+        }
     }
 
     m_events->Reset();

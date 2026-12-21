@@ -72,6 +72,21 @@ struct PocketField {
     return out;
 }
 
+// Storm-charging Q0 of the pockets: a generator current I between neutral
+// pockets gives dQ+/dt = I, so the field scales as (1 + I t / Q0) with Q0 the
+// positive charge.  A non-neutral list moves no charge between pockets: 0.
+[[nodiscard]] inline double PocketTransferCharge(
+    std::vector<ChargePocket> const& pockets) noexcept
+{
+    double positive = 0.0;
+    double net = 0.0;
+    for (ChargePocket const& pocket : pockets) {
+        positive += pocket.charge_c > 0.0 ? pocket.charge_c : 0.0;
+        net += pocket.charge_c;
+    }
+    return std::abs(net) <= 1.0e-12 * positive ? positive : 0.0;
+}
+
 // Pockets from flat (charge C, altitude m MSL, sigma m) triples, centres moved
 // into the frame whose z = 0 lies at altitude_at_z0_m.
 inline std::vector<ChargePocket> ChargePocketsFromTriples(

@@ -178,7 +178,8 @@ public:
         amrex::Real time_s,
         SpaceChargeSolvePurpose purpose);
 
-    void WriteDiagnostics(
+    // Returns the row's real >= 1 MeV electron count on every rank (0 if none).
+    amrex::Real WriteDiagnostics(
         std::string const& dir,
         int step,
         amrex::Real time_s);
@@ -242,7 +243,7 @@ private:
     void ReadMeshFields(std::string const& dir);
     void WriteMetadata(std::string const& dir) const;
     void ReadMetadata(std::string const& dir);
-    void AppendReducedDiagnostics(
+    amrex::Real AppendReducedDiagnostics(
         std::string const& dir,
         int step,
         amrex::Real time_s) const;

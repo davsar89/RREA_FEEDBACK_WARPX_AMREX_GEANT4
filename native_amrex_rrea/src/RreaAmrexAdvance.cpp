@@ -363,7 +363,9 @@ void RreaAmrexAdvance::InitializeBackgroundState(
             "max |curl_theta| = " + std::to_string(curl_max)
             + " against gradient scale " + std::to_string(scale_max));
     }
-    m_ambient_charge_c = MaxwellAmbientChargeC(m_ambient);
+    m_ambient_charge_c = config.charge_pockets.empty()
+        ? MaxwellAmbientChargeC(m_ambient)
+        : PocketTransferCharge(config.charge_pockets);
     m_background_field_initialized = true;
     double const restored_scale = m_ambient_scale;
     m_ambient_scale = 1.0;
@@ -387,6 +389,17 @@ void RreaAmrexAdvance::SetAmbientScale(double scale)
         CommitMaxwellTotalField();
     }
     m_ambient_scale = scale;
+}
+
+bool RreaAmrexAdvance::UpdateChargingStop(
+    double runaways, double time_s, RreaAmrexAdvanceConfig const& config) noexcept
+{
+    if (config.charging_current_a == 0.0 || !(config.charging_stop_runaways > 0.0)
+        || m_charging_stopped_at_s >= 0.0 || !(runaways >= config.charging_stop_runaways)) {
+        return false;
+    }
+    m_charging_stopped_at_s = time_s;
+    return true;
 }
 
 void RreaAmrexAdvance::EvaluateClosureFields(
@@ -550,9 +563,9 @@ void RreaAmrexAdvance::AdvanceOneStep(
             "the Maxwell TM step requires the kinetic net-chord current to "
             "be bound before AdvanceOneStep");
     }
-    // Storm charging dQ/dt = I (MaxwellAmbientChargeC), held constant within
+    // Storm charging dQ0/dt = I until the stop latches, held constant within
     // the step so the energy ledger below closes against one ambient.
-    if (config.charging_current_a != 0.0) {
+    if (config.charging_current_a != 0.0 && m_charging_stopped_at_s < 0.0) {
         SetAmbientScale(m_ambient_scale
             + config.charging_current_a * dt_s / m_ambient_charge_c);
     }
@@ -1016,9 +1029,12 @@ void RreaAmrexAdvance::ValidateEvolutionConfig(
             "RreaAmrexAdvance requires a positive finite maximum represented charge");
     }
     if (!std::isfinite(config.charging_current_a)
+        || !std::isfinite(config.charging_stop_runaways)
+        || config.charging_stop_runaways < 0.0
         || (config.charging_current_a != 0.0 && !(m_ambient_charge_c > 0.0))) {
         throw std::runtime_error(
-            "storm charging needs a finite current and a charged ambient (Q0 > 0)");
+            "storm charging needs a finite current, a finite non-negative stop "
+            "count and a charged ambient (Q0 > 0: layers or neutral pockets)");
     }
     double const controls[] = {
         config.material_conduction_target,

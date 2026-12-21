@@ -1088,8 +1088,8 @@ high field: a dipole's field lines diverge, so the multiplying core is
 narrower than the threshold contour. The driver reads the axis field, the
 audit grid and the runaway radius from \code{rrea\_ambient\_field\_probe},
 built on the same header. The ambient does not vanish at the walls, so
-\code{MaxwellAmbientChargeC}, which assumes it does, is only a logged plane flux,
-and storm charging is refused. Pocket runs span 6--20~km MSL
+\code{MaxwellAmbientChargeC}, which assumes it does, is only a plane flux, and
+storm charging takes $Q_0$ from the pockets (below). Pocket runs span 6--20~km MSL
 (\path{charge_pocket_domain_height_m}; video frames keep 6--16~km): static
 fields end on the Silver--M\"uller walls as on a conductor, and a top 1.25~km
 above the upper pocket's centre adds about two C\&D e-folds to the axis field
@@ -1101,8 +1101,10 @@ $I$ through the plane between the main charge layers. Every external charge
 layer grows in proportion, $\mathbf E_{\rm amb}(t)=s(t)\,\mathbf E_{\rm
 amb}(0)$ with $\mathrm ds/\mathrm dt=I/Q_0$, where
 $Q_0=\varepsilon_0\max_z\left|\int E_{z,\rm amb}\,\mathrm dA\right|$ is, by
-Gauss, the charge above that plane (\code{MaxwellAmbientChargeC}). The
-generator current is curl-free and cancelled by the ambient's displacement
+Gauss, the charge above that plane (\code{MaxwellAmbientChargeC}). Between
+neutral pockets the generator moves $Q_0=\sum_i\max(q_i,0)$
+(\code{PocketTransferCharge}); a non-neutral set moves none and refuses a
+current. The generator current is curl-free and cancelled by the ambient's displacement
 current, so it adds no $B_\theta$ and no radiation: only the ambient that every
 consumer adds is scaled, once per outer step, which keeps the energy ledger
 closed. For the default geometry $Q_0\approx133$~C at $E_0=125$~kV/m and the
@@ -1110,6 +1112,23 @@ peak field rises by $0.94$~V/m per ms per ampere, independent of $E_0$. The
 checkpoint carries $s$, so the current may be switched on, off or changed at
 a restart; the reduced CSV records it as \path{ambient_charge_scale}. The
 fringe audit and the C\&D planes refer to the initial ambient.
+\path{rrea.charging_stop_runaways} $N_{\rm stop}$ (default 0, never) ends the
+charging for good once a reduced row counts $N_{\rm stop}$ real electrons
+above 1~MeV (\code{UpdateChargingStop}); feedback then drives the discharge.
+The checkpoint carries the stop time: a restart after it stays stopped, a
+rollback before it replays the approach.
+
+A natural current near 1~A raises the axis gain of the d4km pockets by
+only $\kappa I\approx8\times10^{-4}$ e-folds per ms ($\kappa=\mathrm dG/\mathrm
+dQ\approx0.83$~C$^{-1}$; Dwyer and Liu, AGU 2023, AE23B-2665, reach feedback
+after about 0.65~s). The \path{pockets_charging} setup therefore starts at
+$\pm40$~C, below the threshold that the e116 pulse places near 40.3--41.2~C,
+and charges at 1~kA. Over a feedback cycle $T\approx15~\mu$s it stops at
+$\ln\gamma\approx\sqrt{2\kappa IT\ln(N_{\rm stop}/N_{\rm crit})}\approx0.3$
+for a near-threshold glow $N_{\rm crit}\sim10^{10}$--$10^{11}$ (0.01 at 1~A,
+1.2--1.7 for e116), but shortens that glow from about 0.1~s to under a
+millisecond, so the charge it conducts before the first pulse is not
+reproduced.
 
 \subsection{Residual ion drift and delayed field enhancement: the E125 pulse}
 \label{sec:ion-afterglow}
@@ -2421,7 +2440,7 @@ so they are build-scale, not minutes-scale.
   \item Discrete RZ metric (cell/dual volumes, r-weighted divergence): \code{MaxwellTMRZLayout} members and pointer-only views (\path{RreaMaxwellTMRZ.H}); pin: closed-domain exact energy conservation + Gauss pins in the same smoke
   \item Ambient construction (curl-free taper): \path{RreaFieldInitializer.H} ($\phi$/taper) + \code{InitializeBackgroundState} (\path{RreaAmrexAdvance.cpp}; face realization, curl$\,\equiv 0$ verified fail-closed at every start, then committed as the $t=0$ field); pin: advance smoke + the Python $|f'|_{max}$ identity pin
   \item Charge-pocket ambient (exact Gaussian-cloud potential and field, with the $R\to0$ series): \code{GaussianPocketField} / \code{ChargePocketsFromTriples} (\path{RreaChargePockets.H}), filled by \code{InitializePhi} and sampled for the driver by \code{rrea\_ambient\_field\_probe}; pin: \code{run\_charge\_pocket\_smoke} in \code{rrea\_amrex\_advance\_smoke} (centre, far field, $-\nabla\phi$ and series seam, parser, second-order face fields and Gauss flux) + the Joule/Poynting ledger with an ambient nonzero on the walls in \code{rrea\_maxwell\_tm\_rz\_smoke}
-  \item Storm charging ($Q_0$ and the ambient scale $s$, restored from the checkpoint): \code{MaxwellAmbientChargeC} (\path{RreaMaxwellTMRZ.H}) + \code{SetAmbientScale} (\path{RreaAmrexAdvance.cpp}); pin: \code{rrea\_amrex\_advance\_smoke} (uniform-field $Q_0$, growth $1+It/Q_0$ without scattered field, restart order)
+  \item Storm charging ($Q_0$, the ambient scale $s$ and the runaway stop, both restored from the checkpoint): \code{MaxwellAmbientChargeC} (\path{RreaMaxwellTMRZ.H}) or \code{PocketTransferCharge} (\path{RreaChargePockets.H}) + \code{SetAmbientScale} / \code{UpdateChargingStop} (\path{RreaAmrexAdvance.cpp}); pin: \code{run\_storm\_charging\_smoke} in \code{rrea\_amrex\_advance\_smoke} (uniform-field and neutral-pocket $Q_0$, growth $1+It/Q_0$ without scattered field, the stop latch, restart order)
   \item Total-current assembly (fluid $+$ kinetic face current in one concatenated allreduce per substep): \code{AssembleTotalFaceCurrent} (\path{RreaAmrexAdvance.cpp}), which on diagnostic steps also keeps the electrons' share of the fluid current (\code{FluidCurrentMomentProfile(n, true)}); pin: continuity gate exercises it + the electron-only fluid check in \code{rrea\_amrex\_advance\_smoke}
   \item Material-continuity cell identity and cancellation scale, $\rho^{n+1}-\rho^n+\Delta t\,\nabla\!\cdot J$ in SI: \code{EvaluateMaterialContinuity} (\path{RreaMaterialContinuity.H}), shared by the reduction and its witness; pin: \code{rrea\_gpu\_primitives\_smoke} (analytic RZ divergence, conserved state, unmatched charge, nonfinite state) + advance smoke
   \item Continuity reference priming (the seed batch's own charge enters $\rho^n$ before any particle moves, so an injection is not read as a continuity violation): \code{PrimeMaxwellContinuityReference} (\path{RreaAmrexAdvance.cpp}); pin: \code{rrea\_amrex\_advance\_smoke}

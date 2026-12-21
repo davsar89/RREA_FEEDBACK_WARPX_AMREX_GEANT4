@@ -72,6 +72,34 @@ def test_moved_pocket_run_restarts_from_its_record(tmp_path: Path, monkeypatch) 
     assert (args.n_cell_z, args.checkpoint_interval, args.transport_rng_seed) == (504, 2000, 122)
 
 
+def test_setup_fills_a_fresh_run_and_a_restart_keeps_its_own(tmp_path: Path, monkeypatch) -> None:
+    """A setup supplies a fresh run's experiment beneath its explicit arguments; a
+    restart inherits its recorded setup and refuses another."""
+    import sys
+
+    import run_rrea_profiled_video_capture as driver
+    from rrea_run_support import resolved_driver_arguments
+    out = tmp_path / "out"
+    monkeypatch.setattr(sys, "argv", ["run", "--warpx-exe", sys.executable, "--output-dir",
+                                      str(out), "--run-root", str(tmp_path), "--setup",
+                                      "pockets_charging", "--charging-stop-runaways", "1e13"])
+    args = driver.parse_args()
+    assert args.charge_pockets == driver.ROOT / "EFIELD_profile/charge_pockets_d4km_299MV.csv"
+    assert (args.seed_source_model, args.parma_source_radius_m, args.charging_current_A,
+            args.charging_stop_runaways) == ("parma_continuous_column", 1750.0, 1000.0, 1e13)
+    out.mkdir()
+    (out / "command.json").write_text(json.dumps(
+        {"metadata": {"resolved_driver_arguments": resolved_driver_arguments(args)}}))
+    restart = ["run", "--warpx-exe", sys.executable, "--output-dir", str(out),
+               "--restart-checkpoint", "auto"]
+    monkeypatch.setattr(sys, "argv", [*restart, "--setup", "pockets_pulse"])
+    with pytest.raises(SystemExit, match="recorded setup"):
+        driver.parse_args()
+    monkeypatch.setattr(sys, "argv", restart)
+    args = driver.parse_args()
+    assert (args.setup, args.charging_stop_runaways) == ("pockets_charging", 1e13)
+
+
 def test_restart_auto_resolves_newest_complete_checkpoint(tmp_path: Path) -> None:
     _checkpoint(tmp_path, 10)
     newest = _checkpoint(tmp_path, 20)

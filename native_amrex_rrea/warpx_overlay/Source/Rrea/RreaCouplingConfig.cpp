@@ -544,6 +544,7 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query("material_min_substeps", m_advance_config.material_min_substeps);
     pp.query("material_max_substeps", m_advance_config.material_max_substeps);
     pp.query("charging_current_A", m_advance_config.charging_current_a);
+    pp.query("charging_stop_runaways", m_advance_config.charging_stop_runaways);
     pp.query("positive_ion_mobility_m2_per_vs", m_advance_config.fluid.positive_ion_mobility_m2_per_vs);
     pp.query("negative_ion_mobility_m2_per_vs", m_advance_config.fluid.negative_ion_mobility_m2_per_vs);
     m_advance_config.fluid.ion_drift_enable = query_bool(pp, "ion_drift_enable", false);
@@ -658,8 +659,8 @@ void RreaWarpXCoupling::ReadParameters()
     }
     if (m_initial_field_mode == "charge_pockets") {
         // Gaussian pockets (RreaChargePockets.H): their analytic field does not
-        // vanish at the walls, so neither the taper nor the storm-charging Q0
-        // (the flux of an ambient that does) applies.
+        // vanish at the walls, so no taper applies; storm charging takes Q0
+        // from the transferred pocket charge (PocketTransferCharge).
         auto& field = m_advance_config.field_initializer;
         std::vector<double> triples;
         pp.queryarr("charge_pockets", triples);
@@ -668,10 +669,8 @@ void RreaWarpXCoupling::ReadParameters()
             amrex::Abort("rrea.initial_field_mode=charge_pockets requires a finite "
                          "profile_altitude_msl_at_z0_m");
         }
-        if (field.taper_r_start_m >= 0.0 || field.taper_r_end_m >= 0.0
-            || m_advance_config.charging_current_a != 0.0) {
-            amrex::Abort("rrea.initial_field_mode=charge_pockets takes no field taper "
-                         "and no charging_current_A");
+        if (field.taper_r_start_m >= 0.0 || field.taper_r_end_m >= 0.0) {
+            amrex::Abort("rrea.initial_field_mode=charge_pockets takes no field taper");
         }
         try {
             field.charge_pockets = rrea::ChargePocketsFromTriples(
@@ -851,6 +850,8 @@ void RreaWarpXCoupling::InitFromWarpX(WarpX& warpx)
                    << ", altitude_z0_msl_m=" << m_profile_altitude_msl_at_z0_m
                    << ", rng_scheme=" << m_rng_scheme
                    << ", charging_current_A=" << m_advance_config.charging_current_a
+                   << ", charging_stop_runaways=" << m_advance_config.charging_stop_runaways
+                   << ", charging_stopped_at_s=" << m_advance->ChargingStoppedAt()
                    << ", ambient_charge_C=" << m_advance->AmbientChargeC()
                    << ", ambient_charge_scale=" << m_advance->AmbientScale()
                    << "\n";

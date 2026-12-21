@@ -49,9 +49,12 @@ struct RreaAmrexAdvanceConfig {
     double material_reaction_guard = 0.1;
     int material_min_substeps = 2;
     int material_max_substeps = 64;
-    // Storm charging current (A) through the plane between the main charge
-    // layers (MaxwellAmbientChargeC); 0 keeps the ambient fixed.
+    // Storm charging current (A): dQ0/dt between the main charge layers
+    // (MaxwellAmbientChargeC) or the pockets (PocketTransferCharge); 0 keeps
+    // the ambient fixed.  Charging stops for good once the real >= 1 MeV
+    // electron count reaches charging_stop_runaways (0: never).
     double charging_current_a = 0.0;
+    double charging_stop_runaways = 0.0;
     // Non-owning binding for the en_table_* fluid models; must outlive the
     // advance and be Loaded() whenever either table model is selected.
     LowEnergyElectronClosure const* electron_closure = nullptr;
@@ -147,6 +150,12 @@ public:
     void SetAmbientScale(double scale);
     [[nodiscard]] double AmbientScale() const noexcept { return m_ambient_scale; }
     [[nodiscard]] double AmbientChargeC() const noexcept { return m_ambient_charge_c; }
+    // The charging stop rule, applied at each runaway census; true on the call
+    // that latches.  The stop time (-1 while charging) is checkpointed.
+    bool UpdateChargingStop(
+        double runaways, double time_s, RreaAmrexAdvanceConfig const& config) noexcept;
+    void SetChargingStoppedAt(double time_s) noexcept { m_charging_stopped_at_s = time_s; }
+    [[nodiscard]] double ChargingStoppedAt() const noexcept { return m_charging_stopped_at_s; }
     [[nodiscard]] MaxwellTMRZ const& Ambient() const noexcept { return m_ambient; }
     // Charge density the total field implies in cell (i, j), eps0 div(E_ambient
     // + E_scattered): the thundercloud charge plus the discharge's space charge.
@@ -301,6 +310,7 @@ private:
     MaxwellTMRZ m_ambient;   // curl-free ambient Er/Ez (no Btheta), at scale s
     double m_ambient_scale = 1.0;
     double m_ambient_charge_c = 0.0;   // Q0 of the unit-scale ambient
+    double m_charging_stopped_at_s = -1.0;
     // Faces shared by adjacent boxes are counted once per owner in the
     // replicated reduction; the multiplicities are mesh geometry, fixed once.
     GpuVector<double> m_er_face_count;

@@ -10,6 +10,7 @@ import json
 import math
 import os
 import shutil
+import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
@@ -66,6 +67,7 @@ from rrea_run_support import (
     DEFAULT_SEED_MACRO_COUNT,
     DEFAULT_SEED_SOURCE_MODEL,
     PARMA_CONTINUOUS_SOURCE_DEFAULTS,
+    SETUPS,
     checkpoint_belongs_to,
     profiled_overrides,
     prepare_fresh_output_directory,
@@ -1206,8 +1208,9 @@ ELECTRON_MOBILITY_MODEL = "en_table_flux_v1"
 FLUID_ATTACHMENT_MODEL = "en_table_attachment_v1"
 # Ion drift, lumped dry-air chemistry (effective O4+ electron-ion loss,
 # separate ion-ion loss; see LowEnergyFluidState.cpp), the
-# material-update accuracy controls and the storm charging current (A; 0 is
-# off, MaxwellAmbientChargeC): (driver option = engine key rrea.<name>, type).
+# material-update accuracy controls, the storm charging current (A; 0 is off)
+# and the real >= 1 MeV electron count that stops it (0: never):
+# (driver option = engine key rrea.<name>, type).
 # Defaults come from config/rrea_defaults.json capture_defaults, late-resolved
 # after parsing; the attempt record keeps the resolved values.
 FLUID_KNOBS = (
@@ -1227,6 +1230,7 @@ FLUID_KNOBS = (
     ("material_min_substeps", int),
     ("material_max_substeps", int),
     ("charging_current_A", finite_float),
+    ("charging_stop_runaways", finite_float),
 )
 
 
@@ -1265,6 +1269,10 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument("--e0-peak-kv-per-m", type=finite_float, default=None)
+    parser.add_argument(
+        "--setup", choices=sorted(SETUPS),
+        help="named experiment (config/rrea_defaults.json setups) of a fresh run; "
+        "explicit arguments override it, a restart keeps its own")
     parser.add_argument(
         "--charge-pockets", type=Path, default=None,
         help="Gaussian charge-pocket design CSV (charge_C, altitude_km_MSL, sigma_km), "
@@ -1464,6 +1472,16 @@ def parse_args() -> argparse.Namespace:
     defaults = {action.dest: action.default for action in actions}
     parser.set_defaults(**dict.fromkeys(defaults))  # None now marks an argument not given
     args = parser.parse_args()
+    if args.setup is not None and args.restart_checkpoint is None:
+        # The setup's arguments are parsed ahead of the explicit ones, which win.
+        option = {action.dest: action for action in actions if action.option_strings}
+        if unknown := set(SETUPS[args.setup]) - set(option):
+            raise SystemExit(f"setup {args.setup} sets unknown arguments {sorted(unknown)}")
+        args = parser.parse_args([
+            token for key, value in SETUPS[args.setup].items()
+            for token in (option[key].option_strings[0],
+                          str(ROOT / value if option[key].type is Path else value))]
+            + sys.argv[1:])
     # Late resolution from the single source (config/rrea_defaults.json):
     # these argparse defaults are None on purpose so the json value fills
     # every launch path identically and never bakes into provenance.
@@ -1483,6 +1501,8 @@ def parse_args() -> argparse.Namespace:
                or [args.output_dir / "command.json"])
     previous = (json.loads(records[-1].read_text())["metadata"]["resolved_driver_arguments"]
                 if args.restart_checkpoint is not None else {})
+    if previous and args.setup not in (None, previous.get("setup")):
+        raise SystemExit("a restart continues its recorded setup; do not pass another --setup")
     if previous.get("charge_pockets"):  # the pockets define the field; E0 is their peak
         previous["e0_peak_kv_per_m"] = None
     for action in actions:

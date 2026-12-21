@@ -1,5 +1,5 @@
 {
-  "_comment": "Run-defining defaults; scripts/rrea_run_support.py validates them on load.",
+  "_comment": "Run-defining defaults; scripts/rrea_run_support.py validates them on load. setups: named experiments for the capture driver's --setup, as its arguments (paths repository-relative).",
   "population_target_electron_macros": 400000,
   "population_target_photon_factor": 16.0,
   "population_control_interval": 10,
@@ -54,7 +54,22 @@
     "material_min_substeps": 2,
     "material_max_substeps": 64,
     "charging_current_A": 0.0,
+    "charging_stop_runaways": 0.0,
     "checkpoint_keep": 2,
     "max_grid_size": 64
+  },
+  "setups": {
+    "pockets_pulse": {
+      "charge_pockets": "EFIELD_profile/charge_pockets_d4km_318MV.csv",
+      "seed_source_model": "parma_plus_1mev_pulse",
+      "injected_real_electrons": 1000000000.0
+    },
+    "pockets_charging": {
+      "charge_pockets": "EFIELD_profile/charge_pockets_d4km_299MV.csv",
+      "seed_source_model": "parma_continuous_column",
+      "parma_source_radius_m": 1750.0,
+      "charging_current_A": 1000.0,
+      "charging_stop_runaways": 1000000000000.0
+    }
   }
 }
