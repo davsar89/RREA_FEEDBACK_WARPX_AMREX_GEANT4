@@ -3,7 +3,7 @@
 
 // Encoding for the rrea_video_frames_binary_v4 frame stream.
 //
-// A frame is five display-resampled nz*nr scalar fields.  Each is narrowed to
+// A frame is the display-resampled nz*nr scalar fields of the v4 layout.  Each is narrowed to
 // float32 and given one lossless permutation plus deflate, per frame,
 // independently:
 //
@@ -36,7 +36,7 @@ namespace rrea::video {
 
 /*! Encode one whole frame: narrow, shuffle, deflate.
  *
- * \param arrays  the five field buffers, in the fixed v4 array order
+ * \param arrays  the field buffers, in the fixed v4 array order
  * \param out     receives the compressed blob (resized to the exact length)
  *
  * Aborts rather than writing a short or unverifiable frame: a truncated frame

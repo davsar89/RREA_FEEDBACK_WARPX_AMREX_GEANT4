@@ -43,7 +43,7 @@ from rrea_parma_source import (
 from rrea_profiled_atmosphere import (
     ALTITUDE_AT_Z0_M, DEFAULT_DENSITY_PROFILE, DOMAIN_HEIGHT_M, DOMAIN_RADIUS_M,
     ELECTRON_REST_ENERGY_EV, atmospheric_depth_g_cm2, local_profile, write_seed_schedule)
-from rrea_run_support import load_rrea_defaults, DEFAULTS_PATH
+from rrea_run_support import load_rrea_defaults, DEFAULTS_PATH, required_time_steps
 from run_rrea_profiled_video_capture import require_compatible_schedule
 
 MIN_EV = 1.0e5
@@ -534,18 +534,28 @@ def test_field_epoch_keeps_the_original_injection(tmp_path, monkeypatch, model):
     original = driver.run_capture(driver.parse_args())
     schedule = output / "profiled_video_seed_schedule.csv"
     initial = read_schedule(schedule)
-    chk = output / "chk004000/rrea_checkpoint"
-    chk.mkdir(parents=True)
-    (chk / "COMPLETE").touch()
-    (chk / "metadata.json").write_text(json.dumps({
-        "case_id": original["case_id"], "low_energy_cutoff_eV": 1000,
-        "video_frame_write_count": 11, "cd_plane_write_count": 0}))
+
+    def checkpoint(step: int) -> None:
+        chk = output / f"chk{step:06d}/rrea_checkpoint"
+        chk.mkdir(parents=True)
+        (chk / "COMPLETE").touch()
+        (chk / "metadata.json").write_text(json.dumps({
+            "case_id": original["case_id"], "low_energy_cutoff_eV": 1000,
+            "video_frame_write_count": 11, "cd_plane_write_count": 0}))
+
+    checkpoint(4000)
     (output / "parma_source_table.txt").touch()
-    monkeypatch.setattr(sys, "argv", argv + ["--e0-peak-kv-per-m", "110", "--stop-time-s", "2e-5",
-                        "--restart-checkpoint", "auto"])
+    # The next segment stops exactly on a stream photon of the second interval
+    # (stratified times repeat each interval), so its last step passes that seed.
+    dt = launches[0]["dt_s"]
+    stop = 1e-5 + min(float(r["time_s"]) for r in initial
+                      if r["species_id"] == "3" and float(r["time_s"]) > 0)
+    restart = argv + ["--e0-peak-kv-per-m", "110", "--restart-checkpoint", "auto"]
+    monkeypatch.setattr(sys, "argv", restart + ["--stop-time-s", repr(stop)])
     with pytest.raises(SystemExit, match="ambient field"):
         driver.run_capture(driver.parse_args())
-    sys.argv.extend(["--restart-epoch-break", "--restart-epoch-reason", "new_field"])
+    epoch = ["--restart-epoch-break", "--restart-epoch-reason", "new_field"]
+    sys.argv.extend(epoch)
     resumed = driver.run_capture(driver.parse_args())
     extended = read_schedule(schedule)
     assert resumed["case_id"] == original["case_id"]
@@ -554,6 +564,15 @@ def test_field_epoch_keeps_the_original_injection(tmp_path, monkeypatch, model):
     assert [launches[-1][k] for k in kept] == [launches[0][k] for k in kept]
     assert extended[:len(initial)] == initial and len(extended) > len(initial)
     assert all(float(r["time_s"]) >= 1e-5 for r in extended[len(initial):])
+    # A seed before that segment's last step ends, even when the engine's clock
+    # overshoots it by rounding, was in its schedule: none appears later.
+    steps = required_time_steps(stop, dt)
+    checkpoint(steps)
+    monkeypatch.setattr(sys, "argv", restart + ["--stop-time-s", "2e-5", *epoch])
+    driver.run_capture(driver.parse_args())
+    final = read_schedule(schedule)
+    assert final[:len(extended)] == extended
+    assert all(float(r["time_s"]) > steps * dt * (1 + 1e-9) for r in final[len(extended):])
 
 
 def test_pulse_addition_preserves_parma_and_extends_only_the_stream(tmp_path):

@@ -15,8 +15,8 @@ an unreduced capture still pulls cleanly.
 
     python scripts/extract_rrea_band_series.py <capture_dir>
 
-writes both species at their default bands in one pass; each frame
-contributes one contiguous block of mesh rows per species. It also writes the
+writes both species at their default bands, one pass over the frames each;
+each frame contributes one contiguous block of mesh rows per species. It also writes the
 ion share of the fluid current per mesh row (ion_current_row_moments_A_m),
 which the engine reports only summed with the low-energy electrons.
 """
@@ -32,12 +32,11 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
-from render_rrea_profiled_video import frame_array_indices, load_frames
 from rrea_profiled_atmosphere import (
     RHO_LOSCHMIDT_KG_M3, capture_density_profile, load_air_density_profile,
     read_csv_rows)
 from rrea_run_support import ELEMENTARY_CHARGE
-from rrea_video_stream import dedup_reduced_rows_by_step
+from rrea_video_stream import dedup_reduced_rows_by_step, frame_array_indices, load_frames
 
 # One altitude band per species, echoed into every row. Keyed by the
 # frame_array_indices key, which IS the species name, so there is no second

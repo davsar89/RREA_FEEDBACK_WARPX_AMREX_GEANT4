@@ -32,7 +32,13 @@ std::unique_ptr<amrex::MultiFab> make_scalar_field(
     return std::make_unique<amrex::MultiFab>(ba, dm, 1, n_grow);
 }
 
-void validate_reaction_rates(LowEnergyFluidConfig const& config)
+// The one reaction-configuration check: finite non-negative rates, a known
+// attachment model, and the en_table field (attachment and ionization
+// frequencies in components 0 and 1) bound exactly when that model is
+// selected.  Returns whether it is.
+bool table_reaction_binding(
+    LowEnergyFluidConfig const& config,
+    amrex::MultiFab const* attachment_frequency_cell)
 {
     for (double rate : {
              config.attachment_frequency_s,
@@ -43,6 +49,19 @@ void validate_reaction_rates(LowEnergyFluidConfig const& config)
                 "fluid reaction rates must be finite and non-negative");
         }
     }
+    bool const table = config.attachment_model == "en_table_attachment_v1";
+    if (!table && config.attachment_model != "constant") {
+        throw std::runtime_error(
+            "rrea.fluid_attachment_model must be 'constant'"
+            " or 'en_table_attachment_v1'");
+    }
+    if (table != (attachment_frequency_cell != nullptr)
+        || (table && attachment_frequency_cell->nComp() < 2)) {
+        throw std::runtime_error(
+            "en_table_attachment_v1 requires exactly its evaluated attachment "
+            "and ionization cell field (and no other model may bind one)");
+    }
+    return table;
 }
 
 // Exact nonnegative update for one binary pair-loss channel
@@ -107,7 +126,6 @@ void LowEnergyFluidState::SetVal(double value)
 void LowEnergyFluidState::UpdateFromIonizationSource(
     double dt,
     LowEnergyFluidConfig const& config,
-    amrex::MultiFab const* density_ratio,
     amrex::MultiFab const* attachment_frequency_cell,
     bool clear_sources)
 {
@@ -115,21 +133,8 @@ void LowEnergyFluidState::UpdateFromIonizationSource(
     if (!std::isfinite(dt) || dt < 0.0) {
         throw std::runtime_error("LowEnergyFluidState requires non-negative dt");
     }
-    if (config.attachment_model != "constant"
-        && config.attachment_model != "en_table_attachment_v1") {
-        throw std::runtime_error(
-            "rrea.fluid_attachment_model must be 'constant'"
-            " or 'en_table_attachment_v1'");
-    }
-    bool const table_attachment = config.attachment_model == "en_table_attachment_v1";
-    if (table_attachment != (attachment_frequency_cell != nullptr)
-        || (table_attachment && attachment_frequency_cell->nComp() < 2)) {
-        throw std::runtime_error(
-            "en_table_attachment_v1 requires exactly its evaluated attachment "
-            "and ionization cell field (and no other model may bind one)");
-    }
-
-    validate_reaction_rates(config);
+    bool const table_attachment =
+        table_reaction_binding(config, attachment_frequency_cell);
     double const attachment_frequency = config.attachment_frequency_s;
     double const electron_ion_recombination =
         config.electron_ion_recombination_coefficient_m3_per_s;
@@ -190,10 +195,10 @@ RREA_HOST_OMP_PARALLEL
 
                 // Exact update for dne/dt = S - (nu - nu_ion) ne over this
                 // step, the source S constant during dt (expm1 and a series keep
-                // small x = (nu - nu_ion) dt exact).  The electron time integral
-                // I = ne phi1 + S phi2 splits the transfers: nu_ion I electrons
-                // ionize, each with a positive ion, and the rest of the loss
-                // attaches, so np - nn - ne changes through the sources alone.
+                // small x = (nu - nu_ion) dt exact).  The electron exposure
+                // I = int ne dt = ne phi1 + S phi2 sets both transfers: nu_ion I
+                // electrons ionize, each with a positive ion, and nu I attach,
+                // so np - nn - ne changes through the sources alone.
                 double const net = nu - nu_ion;
                 double const x = net * dt;
                 double const phi1 = x != 0.0 ? -std::expm1(-x) / net : dt;
@@ -203,11 +208,9 @@ RREA_HOST_OMP_PARALLEL
                     : (dt - phi1) / net;
                 double const new_ne = old_ne * std::exp(-x)
                     + low_electron_source_rate * phi1;
-                double const ionized = nu_ion
-                    * (old_ne * phi1 + low_electron_source_rate * phi2);
-                double const attached = amrex::max(
-                    old_ne + low_electron_source_density + ionized - new_ne,
-                    0.0);
+                double const exposure = old_ne * phi1 + low_electron_source_rate * phi2;
+                double const ionized = nu_ion * exposure;
+                double const attached = nu * exposure;
 
                 ne(i, j, k) = amrex::max(new_ne, 0.0);
                 np(i, j, k) = old_np + positive_ion_source_density + ionized;
@@ -295,13 +298,8 @@ double LowEnergyFluidState::MaxReactionFrequency(
     amrex::MultiFab const* attachment_frequency_cell,
     bool use_prepared_densities)
 {
-    bool const table_attachment = config.attachment_model == "en_table_attachment_v1";
-    if (table_attachment != (attachment_frequency_cell != nullptr)
-        || (table_attachment && attachment_frequency_cell->nComp() < 2)) {
-        throw std::runtime_error(
-            "reaction stiffness requires the selected attachment binding");
-    }
-    validate_reaction_rates(config);
+    bool const table_attachment =
+        table_reaction_binding(config, attachment_frequency_cell);
     double const nu_constant = config.attachment_frequency_s;
     double const alpha_ei = config.electron_ion_recombination_coefficient_m3_per_s;
     double const alpha_ii = config.ion_ion_recombination_coefficient_m3_per_s;

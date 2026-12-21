@@ -17,9 +17,7 @@ if [[ "$MPI" != ON && "$MPI" != OFF ]]; then
     echo 'MPI must be ON or OFF' >&2
     exit 2
 fi
-for program in cmake; do
-    command -v "$program" >/dev/null || { echo "Missing $program" >&2; exit 2; }
-done
+command -v cmake >/dev/null || { echo 'Missing cmake' >&2; exit 2; }
 if [[ ! -f "$WARPX_SOURCE/CMakeLists.txt" || ! -f "$AMREX_SOURCE/CMakeLists.txt" ]]; then
     echo 'Populate the pinned WarpX and AMReX sources first (see docs/GPU_PORT.md).' >&2
     echo "WarpX: $WARPX_SOURCE; AMReX: $AMREX_SOURCE" >&2

@@ -27,36 +27,23 @@ using rrea::csv_text::trim;
 
 using rrea::csv_text::parse_number;
 
-std::string require_cell(
+// The named cell of a row, empty past the row's end; an absent column is an
+// error unless it is optional.
+std::string cell(
     amrex::Vector<std::string> const& row,
     std::map<std::string, int> const& columns,
-    char const* name)
+    char const* name,
+    bool optional = false)
 {
     auto const it = columns.find(name);
     if (it == columns.end()) {
-        throw std::runtime_error(std::string("Missing seed schedule column: ") + name);
-    }
-    int const index = it->second;
-    if (index < 0 || static_cast<std::size_t>(index) >= row.size()) {
-        return {};
-    }
-    return row[static_cast<std::size_t>(index)];
-}
-
-std::string optional_cell(
-    amrex::Vector<std::string> const& row,
-    std::map<std::string, int> const& columns,
-    char const* name)
-{
-    auto const it = columns.find(name);
-    if (it == columns.end()) {
+        if (!optional) {
+            throw std::runtime_error(std::string("Missing seed schedule column: ") + name);
+        }
         return {};
     }
     int const index = it->second;
-    if (index < 0 || static_cast<std::size_t>(index) >= row.size()) {
-        return {};
-    }
-    return row[static_cast<std::size_t>(index)];
+    return index < row.size() ? row[index] : std::string{};
 }
 
 }  // namespace
@@ -84,13 +71,13 @@ void RreaSeedSchedule::Load(std::string const& path, std::string const& case_id)
         }
         auto const row = split_csv_line(line);
         RreaSeedEvent event;
-        auto const row_case = require_cell(row, columns, "case_id");
+        auto const row_case = cell(row, columns, "case_id");
         if (!case_id.empty() && row_case != case_id) {
             continue;
         }
-        std::string const macro = optional_cell(row, columns, "macro_index");
+        std::string const macro = cell(row, columns, "macro_index", true);
         event.macro_index = macro.empty() ? line_number : parse_number<int>(macro, "macro_index");
-        std::string const species = optional_cell(row, columns, "species_id");
+        std::string const species = cell(row, columns, "species_id", true);
         event.species_id = species.empty()
             ? RreaSeedSpeciesElectron
             : parse_number<int>(species, "species_id");
@@ -101,19 +88,19 @@ void RreaSeedSchedule::Load(std::string const& path, std::string const& case_id)
                 "RREA seed species_id must be 1 (electron), 2 (positron) or 3 (photon)");
         }
         event.time_s = parse_number<amrex::Real>(
-            require_cell(row, columns, "time_s"),
+            cell(row, columns, "time_s"),
             "time_s");
-        event.x_m = parse_number<amrex::Real>(require_cell(row, columns, "x_m"), "x_m");
-        event.y_m = parse_number<amrex::Real>(require_cell(row, columns, "y_m"), "y_m");
-        event.z_m = parse_number<amrex::Real>(require_cell(row, columns, "z_m"), "z_m");
+        event.x_m = parse_number<amrex::Real>(cell(row, columns, "x_m"), "x_m");
+        event.y_m = parse_number<amrex::Real>(cell(row, columns, "y_m"), "y_m");
+        event.z_m = parse_number<amrex::Real>(cell(row, columns, "z_m"), "z_m");
         event.kinetic_energy_eV = parse_number<amrex::Real>(
-            require_cell(row, columns, "kinetic_energy_eV"),
+            cell(row, columns, "kinetic_energy_eV"),
             "kinetic_energy_eV");
-        event.ux = parse_number<amrex::Real>(require_cell(row, columns, "ux"), "ux");
-        event.uy = parse_number<amrex::Real>(require_cell(row, columns, "uy"), "uy");
-        event.uz = parse_number<amrex::Real>(require_cell(row, columns, "uz"), "uz");
+        event.ux = parse_number<amrex::Real>(cell(row, columns, "ux"), "ux");
+        event.uy = parse_number<amrex::Real>(cell(row, columns, "uy"), "uy");
+        event.uz = parse_number<amrex::Real>(cell(row, columns, "uz"), "uz");
         event.weight_real_electrons = parse_number<amrex::Real>(
-            require_cell(row, columns, "weight_real_electrons"),
+            cell(row, columns, "weight_real_electrons"),
             "weight_real_electrons");
         events.push_back(std::move(event));
     }

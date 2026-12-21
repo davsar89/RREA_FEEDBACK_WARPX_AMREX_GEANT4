@@ -209,7 +209,6 @@ LowEnergyFaceTransportDiagnostics LowEnergyFluidState::BuildExplicitFaceTranspor
     amrex::MultiFab const* electron_mobility_cell,
     amrex::MultiFab const* electron_diffusion_tensor_cell)
 {
-    auto const metric = fluid_metric(geom);
     double const scalar_transport_density = config.transport_density_ratio;
 
     BL_PROFILE("LowEnergyFluidState::BuildExplicitFaceTransport");
@@ -570,11 +569,9 @@ void LowEnergyFluidState::ApplyExplicitCarrierTransport(
     double dt,
     amrex::Geometry const& geom,
     amrex::Array<amrex::MultiFab*, AMREX_SPACEDIM> const& face_number_flux,
-    LowEnergyFluidConfig const& config,
-    amrex::MultiFab const* density_ratio)
+    LowEnergyFluidConfig const& config)
 {
     auto const metric = fluid_metric(geom);
-    double const scalar_transport_density = config.transport_density_ratio;
 
     BL_PROFILE("LowEnergyFluidState::ApplyExplicitCarrierTransport");
     if (!m_explicit_transport_prepared) {
@@ -951,9 +948,9 @@ void BuildElectronClosureCellFields(
         if (field == nullptr) {
             continue;
         }
-        if (field->nGrow() < 1) {
+        if (field == mu_e_cell && field->nGrow() < 1) {
             throw std::runtime_error(
-                "closure cell fields need >= 1 ghost cell for the face stencil");
+                "the closure mobility field needs >= 1 ghost cell for the face stencil");
         }
         // Defines the never-read out-of-domain ghosts so downstream
         // finite-value validation sees a fully initialized field.  Ghosts
@@ -1114,10 +1111,8 @@ RREA_HOST_OMP_CRITICAL
         }
     }
     }
-    for (amrex::MultiFab* field : {mu_e_cell, nu_att_cell}) {
-        if (field != nullptr) {
-            field->FillBoundary(geom.periodicity());
-        }
+    if (mu_e_cell != nullptr) {
+        mu_e_cell->FillBoundary(geom.periodicity());
     }
     if (write_diffusion) {
         electron_diffusion_tensor_cell->FillBoundary(geom.periodicity());

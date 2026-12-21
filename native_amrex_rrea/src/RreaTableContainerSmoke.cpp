@@ -100,6 +100,9 @@ void run_smoke()
     require_throws(
         [&]() { (void)rrea::json_text::value(json, "missing", "smoke"); },
         "shared JSON reader did not report a missing string");
+    require_throws(
+        [&]() { (void)rrea::json_text::value(R"({"key":42,"next":"x"})", "key", "smoke"); },
+        "shared JSON reader read the next key's text as a numeric key's string");
 
     namespace fs = std::filesystem;
     fs::path const dir = fs::temp_directory_path() / "rrea_table_container_smoke";
@@ -217,15 +220,6 @@ void run_smoke()
 
 int main(int argc, char** argv)
 {
-    rrea::smoke::InitializeAmrexSmoke(argc, argv);
-    int result = 0;
-    try {
-        run_smoke();
-        amrex::Print() << "rrea_table_container_smoke passed\n";
-    } catch (std::exception const& exc) {
-        result = 1;
-        amrex::AllPrint() << "rrea_table_container_smoke failed: " << exc.what() << "\n";
-    }
-    amrex::Finalize();
-    return result;
+    return rrea::smoke::RunAmrexSmoke(
+        argc, argv, "rrea_table_container_smoke", [] { run_smoke(); });
 }

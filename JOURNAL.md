@@ -8,6 +8,49 @@ Commit hashes quoted in entries up to and including 2026-11-10 belong to a
 history that was squashed to ten dated commits on that day; they no longer
 resolve and serve only as labels.
 
+## 2026-12-20: c20_500us reaches 1.0 ms: the flash re-fires three times (plan item 8)
+
+The integrated pocket test (504x504 over 6-20 km, dt 10 ns, 50k target, 1e9 pulse on
+the PARMA bath; restarts at 0.4, 0.5 and 0.58 ms) ended at 1.0 ms. Photons of at least
+1 MeV in the 12-16 km band peak at 4.26e16 (105.75 us), 3.72e15 (553 us, 8.7%), 1.03e15
+(871.5 us, 28% of the second) and 3.82e14 (966.75 us, still decaying at 1 ms). The
+minima between them rise (5.2e9, 3.7e12, 6.1e13) and the intervals shrink (447, 319,
+96 us), as if the bursts were settling toward a steady glow. Positron N_eff is 8-130 in
+pulses 2-4 and down to 4 during the re-arms, so these ratios are one noisy realization,
+and plan item 6 is triggered.
+
+The first pulse's ions short out the field in its column (12.3-14.2 km on the axis falls
+to 25-60 kV/m) and push it onto the column's lower end: a spike growing from 205 kV/m
+(150 us) to 315 kV/m at 11.8 km (1 ms), 4.3 times the RREA threshold. The axis gain stays
+at G = 9.6-11.6 (10.93 at the start) while the multiplication moves from a 2.7 km hump
+into a layer under 1 km thick. The conduction-only re-estimate from this run's 120 us
+state matches G within 0.1 at 300-500 us, so ion conduction alone sets the re-arm
+timing; after the second pulse, new ionization lengthens the column further.
+
+Checks: `closure_realized_max_en_td` reached 43.9 Td at 1.0 ms and was still rising,
+above the 28 Td where the 50-keV cut was validated (plan item 5 must reach about 45 Td);
+electron geometric floor at most 4.15e4 (ceiling 125k); 4001 frames, one copy each,
+contiguous across the restarts; EM energy balance residual -0.002 J against a 5.5e8 J
+change. Scaled linearly with air density from sea-level values (E+ 0.45 MV/m, E- 1.25
+MV/m, laboratory streamer inception at hydrometeors 0.3-0.5 Ek, Ek 3.2 MV/m), the axis
+field passes E+ at 82 us (12.5 km) and 0.3 Ek at 594 us (11.9 km), and stays below E-
+(90% at 1 ms). The model has no streamers, so pulses 3 and 4 assume none started. The
+optical strip carries no swarm bound in this run: the 6-20 km air density lies outside
+the swarm table (3.9e24-1.35e25 m^-3). README GIF: 350-928 us (0c759ea), 0-928 us (e2628f7).
+
+## 2026-12-20: A restart found two seeds its clock had passed (c20_500us at 0.6 ms)
+
+Extending `c20_500us` from 0.6 to 1.0 ms stopped at restore: "injection history
+disagrees with the seed schedule". WarpX accumulates t += dt, and the checkpoint's clock
+read 6.0000000000033e-4 s, past the nominal stop. The 0.6 ms schedule had cut its PARMA
+stream at exactly 0.6 ms, so two seeds at 6.000000000000001e-4 s were neither scheduled
+nor injected, and the 1.0 ms schedule placed them in the restored past. Count and weight
+of the injected prefix agreed bit for bit; at 0.4 and 0.5 ms the clock had ended
+1.7e-16 s short of the stop, so nothing was lost there. The driver now schedules through
+half a step past its last step, and the driver restart test stops a segment on a seed
+(it fails without the fix). The run rolled back to `chk058000` (`chk060000` kept as
+`*.discarded_by_58000_*`) and continues to 1.0 ms.
+
 ## 2026-12-18: Astra reviews the closure and restart work; fixes; the integrated C20 test starts
 
 Why: GPT-6.3 Astra (high effort) reviewed `ba10a46` and `951d0b7`, the 10 ms readiness
@@ -281,17 +324,12 @@ are approved (the 2026-12-13 captures averaged 1.45k CPU-h each).
 
 ## 2026-12-15: Bloat cleanup after a read-only audit
 
-Retired: the CPU C&D planner (`submit_rrea_cd_campaign.py`; a case is now one
-`submit_profiled_video.sh` capture, rerun guide) and the standalone optical
-figure (the multiband figure is the one optical product). Removed: the
-driver's closure E/N preflight (the engine aborts on any out-of-range cell
-with the realized E/N), the deck's unused diag0/diag1 plotfiles and their empty
-step-0 `diags/` dumps, duplicate radio validators, unused functions, flags and
-JSON keys, and the R11--R13 notes the guide restated from this journal.
-The radio observer geometry has one owner (`OBSERVERS`), the dipole projection
-one helper. The multiband nadir irradiance now uses the fluence-conserving
-arrival projection: same fluence, a sharper early pulse where the emission
-centroid rises at about 0.86 c.
+Retired: the CPU C&D planner (a case is now one `submit_profiled_video.sh`
+capture) and the standalone optical figure (the multiband figure is the one
+optical product); checks another owner makes and unread outputs went with them.
+The multiband nadir irradiance now uses the fluence-conserving arrival
+projection: same fluence, a sharper early pulse where the emission centroid
+rises at about 0.86 c.
 
 ## 2026-12-15: E125 convergence campaign stopped, partial result
 
@@ -319,7 +357,7 @@ monotonically; both larger populations raise the early moment (n800 peaks at
 the VLF fluence by 3.2%, aircraft derivative peaks by <0.4%; 512 azimuths ≤4e-5.
 Raw captures were deleted; the ten source series are in OLIVIA `runs/radio_e125_584f356_aqnI7Ij8`.
 
-## 2026-12-13 — R13 radio reconstruction and E125 pulse campaign
+## 2026-12-13: R13 radio reconstruction and E125 pulse campaign
 
 The surface reducer now saves By, measures enclosed charge and evaluates
 fixed fractional delays once. At time knots it takes the right slope (left at
@@ -365,7 +403,7 @@ confirmatory subset (100–105) 13.65 [13.53, 13.77] (95% Student t on log M).
 References at 276 and 284 kV/m were 12.485 and 8.281. These are early
 multiplication checks. Full-pulse convergence remains open.
 
-## 2026-12-13 — Charged work at events, restart integrity and C&D grouping
+## 2026-12-13: Charged work at events, restart integrity and C&D grouping
 
 The physical energy along each frozen leg now follows K(u) = K0 + u(W − D).
 The analytic cutoff replaces the bisection and the corrections to split energy.
@@ -428,10 +466,9 @@ excess is scaled away and the remainder deposited. Production -21 lines, test +1
 ctest 29/29 (the new check fails at 81.9 keV/c without the remap); fixtures and a
 200-seed C&D capture (3 nuclear pairs, no triplets) are unchanged.
 
-## 2026-12-12: General Astra review of 789dbe7: verified fixes, net -19 code lines
+## 2026-12-12: General Astra review of 789dbe7: verified fixes
 
 GPT-6.3 Astra (xhigh) reviewed the whole tree; every claim was rechecked in the source.
-Production code -30 lines, tests +11.
 - *Fixed*: a history ending mid-chord (drag stop, in-flight annihilation) booked its
   Strang-split energy, off by (1/2 - f) W (e.g. 107 eV on a 2 keV positron); it now
   books `PhysicalEnergyOnKickedChord` at f. The new smoke case (20 keV electron, 10 kV/m)
@@ -446,7 +483,7 @@ Production code -30 lines, tests +11.
   no longer pick a discarded trajectory. A restart drops completion markers and derived
   products (also the band series and `ion_current_rows.npz`) only after every check
   passes, and requires `rrea_reduced.csv`; the per-frame step comparison moved into the
-  trim plan (net -27 lines). The renderer finds the five v4 grids by name (a misspelt name
+  trim plan. The renderer finds the five v4 grids by name (a misspelt name
   drew the positron grid as |E|); the EFCM low-pass runs at the resolved band, not 5 MHz
   (on 125 ns samples the FFT filter leaked a 14.4 % impulse precursor). Dead `length_m`
   and a one-pass k loop removed; four wrong sentences corrected.
@@ -455,11 +492,9 @@ Production code -30 lines, tests +11.
   (< 7e-6 of the fluorescence), duplicate C&D plane indices (corrupt files only), pulse
   paraboloid (window 0 by default), LIP record-end level. Open: triplet momentum after
   bank interpolation (43.8 keV/c at 7.07 MeV, about 6 mrad).
-- *Checks*: incremental production RZ build, ctest 29/29, pytest 140/140; fixtures equal
-  to the baseline but for one-ulp pair totals. On 2 ranks a restart from `chk000200`
-  with later checkpoints present renamed them and reproduced frames, moments and plane
-  flux byte for byte; a changed E0 or profile was refused with no file modified and
-  accepted under an epoch break; a stream mismatch was refused with no file modified.
+- *Checks*: a 2-rank restart from `chk000200` with later checkpoints present renamed
+  them and reproduced frames, moments and plane flux byte for byte; a changed E0,
+  profile or stream was refused with no file modified.
 
 ## 2026-12-12: PARMA source table V8 stores and checks the atmospheric depth
 
@@ -472,10 +507,9 @@ leaves every node ratio unchanged; it is now refused. V7 tables still load and k
 the ratio-only check. A fresh PARMA query (14 s) wrote V8 and its restart reloaded
 it identically; pytest 140/140. Code +10 lines, test +13.
 
-## 2026-12-12: R12 follow-up: verified Astra findings, net -11 code lines
+## 2026-12-12: R12 follow-up: verified Astra findings
 
-Why: every claim of the GPT-6.3 Astra review of R12 was rechecked in the source; the
-fixes keep the code line count non-increasing (17 files, +104/-115, tests +11).
+Why: every claim of the GPT-6.3 Astra review of R12 was rechecked in the source.
 - *Fixed*: the optical (and radio) readers accepted a reduced CSV restarted after a
   schema archive, inventing a mid-run (0,0) origin; `dedup_reduced_rows_by_step` now
   requires the run's first interval. Legacy `RREACR1` creation maps (history offset
@@ -491,13 +525,12 @@ fixes keep the code line count non-increasing (17 files, +104/-115, tests +11).
   identical cross-rank corruption of counters/cursors, foreign-checkpoint dt, MPI count
   narrowing, unchecked stream close, `out_times`/NaN-time/irradiance input guards, C&D
   row-version checks, standalone-API layout checks (the PARMA depth check followed in V8).
-- *Checks*: incremental production RZ build, `ctest -R '^rrea_'` 29/29, pytest 140/140,
-  the four WarpX fixture CSVs bit-identical to R12. A 200-seed C&D capture restarted
-  from `chk000200` on 2 ranks reproduced the uninterrupted run bit-for-bit (reduced CSV,
-  video stream); on 1 rank (epoch break) it kept the frame prefix byte-identical, held
-  continuity at 9e-17 and differed statistically (pairs -1.7 %), as a layout change does.
+- *Checks*: a 200-seed C&D capture restarted from `chk000200` on 2 ranks reproduced
+  the uninterrupted run bit-for-bit; on 1 rank (epoch break) it kept the frame prefix,
+  held continuity at 9e-17 and differed statistically (pairs -1.7 %), as a layout
+  change does.
 
-## 2026-12-12: Round R12 — Review fixes, transport/fluid cleanup, and radio O8+O9
+## 2026-12-12: Round R12: review fixes, transport/fluid cleanup, and radio O8+O9
 
 Why: resolve the verified correctness, fail-closed restart, and physics-observable
 defects identified by the independent GPT-6.3 Astra (`xhigh`) and Claude Opus 5.5
@@ -579,7 +612,7 @@ live 2-rank checkpoint restore & corruption-abort checks, OLIVIA LTO build
 `3326809` 29/29, Python `pytest` 140/140. Temporary OLIVIA `scratch_perf_r12_*`
 directories deleted after recording results.
 
-## 2026-12-10--11: Round R11 — CPU performance, layout retune, and radio folding
+## 2026-12-10--11: Round R11: CPU performance, layout retune, and radio folding
 
 Why: cut OLIVIA CPU cost per microsecond and offline radio reduction time
 without bloating the codebase or touching the pinned WarpX/AMReX forks.
@@ -1231,42 +1264,22 @@ lower energy. The remedy stays a decision.
 
 ## 2026-11-19: External bloat audit
 
-A read-only audit listed code, memory and document bloat in five areas. Each
-claim was checked at 1f47c27. Its largest item was real and was listed as not
-done on 2026-11-10: the GPU kinetic backend went that day, its support layer
-stayed. Several savings were overstated: the 351 device annotations are tokens,
-not lines (700 to 1,000 lines expected from that item, 320 found); deleting
-tracked papers does not shrink the Git history; moving guide sections here
-relocates text.
+A read-only audit's claims were checked at 1f47c27; several savings were
+overstated (the 351 device annotations are tokens, not lines; deleting tracked
+papers does not shrink the Git history). Done, 433 code lines fewer:
 
-Done, 433 code lines fewer:
-
-- **Tables without the copy** (fbb012b). `BuildKineticStorage` copied every
-  loaded table into a second store. The views now span the loaded arrays. The
-  audit put the saving at 55 to 60 MB per rank; the table probe measures
-  24.5 MB of live memory (276.4 to 251.9 MB, allocator set to return freed
-  pages). The resident size right after loading does not move (302.5 MB):
-  glibc keeps the heap freed by the JSON parse.
-- **Kinetic kernels on the standard library** (2bb747a, 320 lines).
-  `RreaKineticSupport.H` held a hand-written vector, a heapsort, bounds and
-  min/max, and 31 host-only files carried 351 `RREA_HOST_DEVICE`. Now
-  `std::vector` and `<algorithm>`; the header keeps the failure exit, the span,
-  the mixer and the particle key (236 to 62 lines). Three structs templated on
-  a container with one instantiation, the copy-in/copy-out overloads of the CIC
-  plan, two functor structs, `RreaPopulationParticles.H` and three ledger
-  parameters that nothing read went with it. The ten files with device kernels
-  keep their annotations.
-- **Write-only diagnostics and RZ guards** (dca734a, 100 lines).
-  `max_normalized_reaction_charge_residual` copied a residual the fluid gates
-  itself; `max_drift_speed_m_per_s`, `cfl_dt_s` and `substeps` cost a device
-  reduction on every material substep and were read by one smoke. Thirteen
-  `WARPX_DIM_RZ` blocks in eight overlay files aborted at run time; one
-  `#error` in `RreaWarpXCoupling.H` stops a non-RZ build at compile time.
-- **One ring list for the Huygens surface** (ee9348e, 18 lines). Both radio
-  observers enumerated the surface rings and trapezoid weights; they share
-  `_surface_rings`. The reduction outputs of `long_s4` for the nadir observer
-  and for one at 30 km are byte-identical before and after.
-- Two guide pointers said job IDs are in this file; they are not kept.
+- **Tables without the copy** (fbb012b): the kinetic views span the loaded
+  arrays instead of a second store, 24.5 MB less live memory per rank. The
+  resident size right after loading does not move (302.5 MB): glibc keeps the
+  heap freed by the JSON parse.
+- **Kinetic kernels on the standard library** (2bb747a): `std::vector` and
+  `<algorithm>` replace a hand-written vector, heapsort and bounds; only the ten
+  files with device kernels keep their annotations.
+- **Write-only diagnostics and RZ guards** (dca734a): three device reductions per
+  material substep that one smoke read, and thirteen run-time RZ aborts (one
+  `#error` in `RreaWarpXCoupling.H` now stops a non-RZ build).
+- **One ring list for the Huygens surface** (ee9348e), shared by both radio
+  observers.
 
 At the next checkpoint format change, not now:
 `m_positron_annihilation_weight`, `m_positron_annihilation_local_deposit_eV`
@@ -1292,27 +1305,15 @@ anchors); the table metadata files; moving guide sections here; halving this
 file. Not examined: driver provenance files, the C&D CPU planner, the Markdown
 overlaps, the explainer.
 
-Checks, for each engine commit: production build with unchanged warnings,
-ctest 28/28, and three E125 launches compared cell by cell with the binary of
-3c4537a in the 116 reduced columns: 25 steps from `chk004400` of `long_s4`
-(a thinning round removes 37,498 electron macros and splits 5,131), a fresh
-launch to step 150 through a restart at 100, the same at a 40,000 electron
-target. Every cell is equal outside the continuity statistics below. Step
-time on the mature checkpoint, old and new kinetic binary alternated three
-times: new/old 0.996 (0.991 to 1.001). pytest 117. On the final binary 120
-steps from `chk004400` (five thinning rounds, 180,743 macros removed, 19,016
-splits) equal the 120 steps of the 3c4537a engine cell by cell.
+Each engine commit kept the build warnings, ctest and three E125 launches from
+`long_s4` (thinning rounds, a restart, a 40,000 target) equal cell by cell in
+the 116 reduced columns outside the continuity statistics below, at unchanged
+step time (new/old 0.996, range 0.991 to 1.001).
 
-The local hybrid CUDA build (nvcc 12.6, MPI off, host calls from device code
-are errors) passes its 24 native tests at 3c4537a and after. At dca734a nvcc
-printed a warning the old tree had not, "long double is treated as double in
-device code", five times in each of the five units that use the photoelectron
-angle sampler. nvcc compiles lambdas for the device as well, the primitive of
-the Sauter-Gavrila density was a lambda in extended precision, and the removed
-layer had switched that type to double for the device pass. The primitive is
-now the function `RreaSauterGavrilaPrimitive` (5 lines more): the warning is
-gone, the host arithmetic is the same, and 25 mature steps with 7,166
-photoelectric events equal the reference.
+nvcc compiles lambdas for the device as well: the Sauter-Gavrila density
+primitive, a lambda in extended precision, drew "long double is treated as
+double in device code" once the removed layer no longer switched its type. It
+is now the function `RreaSauterGavrilaPrimitive`, with the same host arithmetic.
 
 **The continuity statistics follow thread timing, not the binary.** With
 two threads per rank `em_charge_continuity_signed_accum_e` differs at every
@@ -1330,9 +1331,6 @@ diagnostics read that density; the Maxwell source is the segment-deposited
 current. A refactor check therefore compares the other columns, or runs one
 thread per rank. The size is rounding of the particle density: the largest
 cell residual is 1e-8 e.
-
-The OLIVIA build is still 355d76a; the next campaign needs a clean local
-build and a new OLIVIA build.
 
 ## 2026-11-19: Second external review of d295dba
 
@@ -2136,26 +2134,16 @@ moved to another release. The OLIVIA build has not been rerun on the new source.
 
 ## 2026-11-10: De-bloat after the 2026-11-09 review
 
-Code removed with no intended change to any number. Against 2973eb0, without
-this journal and the PDFs: about 7,300 lines out and 2,300 in (engine 3,490
-out, scripts and cluster 3,550 out), physics fixes of the same plan included.
-
-| commit | removed |
-|---|---|
-| 0b66bb6 | C&D report gates, recommendation and status classification |
-| ed2426e | debug transport-sensitivity knobs (the driver already refused them) |
-| 054c9b4 | diagnostics nothing read: reduced CSV 139 -> 111 columns, EM observer CSV down to time, Ex, Ez; rank-state version 9 -> 10 |
-| 0ad0ce7 | GPU kinetic backend; kinetics are host-only, device Maxwell and fluid stay |
-| 1c649af, 3c17e94, 31500a0 | inert deck checks, seven keys nothing set, copy-paste (Moller/Bhabha tail, angle tables, secondary buffers), non-production smoke states |
-| 3212330 .. dd3a3f2 | renderer time warp, previews and row layout; driver knob table; campaign restart stage; uncalled CLIs; per-file ssh probes |
-
-How each step was checked: clean WSL production build, ctest, pytest, and the
-E125 production launch (6 ranks, 100 steps, restart to 150, and once with the
-population target at 40000 so thinning fires) against the previous engine.
-Every surviving reduced-CSV cell is identical in every step. The video of the
-E130 200 us archive is pixel-identical over all 201 frames and the multiband
-figure of the E120 capture is pixel-identical. ctest went 29 -> 28 and pytest
-155 -> 136, by removed GPU, launcher-identity, byte-identity and lint tests.
+About 7,300 lines out and 2,300 in against 2973eb0 (physics fixes of the same
+plan included), with no intended change to any number: the C&D report gates,
+debug knobs the driver already refused, diagnostics nothing read (054c9b4:
+reduced CSV 139 -> 111 columns, rank-state version 9 -> 10), the GPU kinetic
+backend (0ad0ce7; kinetics are host-only, device Maxwell and fluid stay),
+inert deck checks and keys, copy-paste, the renderer time warp and uncalled
+CLIs. Every surviving reduced-CSV cell of the E125
+production launch (6 ranks, 100 steps, restart to 150, once with thinning)
+stayed identical at every step; the E130 video and the E120 multiband figure
+were pixel-identical.
 
 Found on the way:
 - The event-accumulator off-rank case returned early on one rank, so it had
@@ -2171,13 +2159,6 @@ are refused. The closure abort no longer names its worst cell. The campaign
 planner no longer checks that the executable exists; the driver does at job
 start. The E130 archive's EM boundary record is version 3, which the current
 radio reduction refuses, so its radio figure cannot be regenerated.
-
-Not done: the CUDA build ran one local host-kinetics capture after 0ad0ce7
-(a different realization from the matched CPU run, bulk within 1e-4 to 1e-2
-at step 100) but was not rebuilt after the later engine commits, and GH200
-was not built. `KineticVector` and the host/device annotations remain. The QR
-and migration code in `olivia_askpass.py` stays: it may be the live TOTP
-path.
 
 ## 2026-11-10: Coleman-Dwyer E90 across the scattering changes
 

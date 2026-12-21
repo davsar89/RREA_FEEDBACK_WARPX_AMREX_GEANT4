@@ -175,17 +175,21 @@ def test_protected_physics_overrides_are_rejected_as_one_family() -> None:
         validate_user_warpx_overrides(["rrea.electron_creation_bin_m=25 rrea.low_energy_cutoff_eV=0"])
 
 
+CHARGED_RANGE_EV = tuple(json.loads((Path(__file__).resolve().parents[1] / "rrea_transport_tables/schema6/"
+    "production/transport_physics.json").read_text())["charged_energy_range_eV"])
+
+
 def test_cd_spectrum_is_bounded_stratified_and_permuted() -> None:
-    first = conditioned_exponential_seed_energies(10_000, realization_id=0)
-    second = conditioned_exponential_seed_energies(10_000, realization_id=1)
-    assert 1.0e3 <= min(first) <= max(first) <= 1.0e10
+    first, second = (conditioned_exponential_seed_energies(
+        10_000, realization_id=i, energy_range_eV=CHARGED_RANGE_EV) for i in (0, 1))
+    assert CHARGED_RANGE_EV[0] <= min(first) <= max(first) <= CHARGED_RANGE_EV[1]
     assert first != second and sorted(first) == sorted(second)
     assert math.isclose(sum(first) / len(first), 7.2e6, rel_tol=2.0e-3)
 
 
 def test_cd_schedule_is_fixed_z_unit_weight(tmp_path: Path) -> None:
     path = tmp_path / "seeds.csv"
-    energies = conditioned_exponential_seed_energies(8, realization_id=3)
+    energies = conditioned_exponential_seed_energies(8, realization_id=3, energy_range_eV=CHARGED_RANGE_EV)
     write_seed_schedule(
         path, case_id="cd", injection_z_m=123.0, macro_count=8,
         total_weight_real_electrons=8.0, source_radius_m=17.0,
@@ -322,7 +326,7 @@ def test_video_v4_decoder_inverts_the_engine_codec() -> None:
         decode_v4_frame(blob[:-1], expected_bytes=len(payload))
 
 
-def test_video_v4_trim_truncates_on_a_frame_boundary(tmp_path: Path) -> None:
+def test_video_v4_trim_truncates_on_a_frame_boundary() -> None:
     """Restart must cut the variable-length frame stream exactly at frame N.
 
     The trim reads the last kept frame's own recorded extent; getting that

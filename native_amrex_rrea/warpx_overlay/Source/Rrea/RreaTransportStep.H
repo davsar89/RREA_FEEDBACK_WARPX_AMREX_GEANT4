@@ -7,9 +7,8 @@
 // RreaSecondaryCommit.cpp the secondary commit; RreaParticleInteraction.cpp
 // keeps only the hook that builds the context and runs the four in order.
 //
-// What lives here is exactly what more than one phase needs: the captured
-// pre-push component indices and the KineticStep every phase hands its
-// particles to.  The particle physics itself is one history per particle kind
+// What lives here is exactly what more than one phase needs: the per-step
+// context and the KineticStep every phase hands its particles to.  The particle physics itself is one history per particle kind
 // in RreaKineticStep.H, shared by live parents and newborns.
 //
 // Pinned by rrea_charged_interleave_smoke (the kinematics primitives),
@@ -43,13 +42,9 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <iomanip>
-#include <iterator>
-#include <limits>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -82,7 +77,6 @@ struct TransportStep {
     rrea::RreaInteractionTables const& tables;
     RreaParticleInteractionConfig const& m_config;
     int step;
-    amrex::Real time_s;
     amrex::Real dt_s;
     amrex::Geometry const& geom;
 
@@ -90,10 +84,10 @@ struct TransportStep {
         // projected post-removal population has passed the collective ceiling
         // preflight.  This makes the batch fail closed without committing the
         // non-particle portion of any correlated interaction group first.
-        TransportSideEffects pending_side_effects{};
+        TransportSideEffects pending_side_effects{coupling.LowEnergyCutoffEv()};
 
     [[nodiscard]] KineticStep Kinetic() const {
-        return {tables.View(),coupling.KineticView(),m_config,step,time_s,dt_s,
+        return {tables.View(),coupling.KineticView(),m_config,step,dt_s,
             {{geom.ProbLo(0),geom.ProbLo(1)},{geom.ProbHi(0),geom.ProbHi(1)}}};
     }
     // One tile loop for every species (RreaSpeciesTransport.cpp).

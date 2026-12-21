@@ -140,7 +140,6 @@ struct RreaRankStatePayloadLayout
     std::size_t real_count = 0;
     std::size_t integer_bytes = 0;
     std::size_t real_bytes = 0;
-    std::size_t payload_bytes = 0;
 };
 
 // Dimensions of one rank_state.bin payload: one fixed-size registry row per
@@ -166,7 +165,6 @@ inline RreaRankStatePayloadLayout RreaValidateRankStatePayloadLayout(
         result.real_count = static_cast<std::size_t>(nprocs * real_fields_per_rank);
         result.integer_bytes = result.integer_count * sizeof(std::uint64_t);
         result.real_bytes = result.real_count * static_cast<std::size_t>(real_size);
-        result.payload_bytes = result.integer_bytes + result.real_bytes;
         result.valid = true;
         result.error = "";
     }

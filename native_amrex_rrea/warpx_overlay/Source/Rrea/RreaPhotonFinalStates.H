@@ -131,7 +131,7 @@ template <class Effects, typename RngKeyFn, typename DepositLocal>
         state.scattered_photon_energy_eV,
         low_energy_cutoff_eV,
         photon_cutoff_eV);
-    fx.RecordComptonInteraction(
+    fx.tally.RecordComptonInteraction(
         particle_weight,
         state.recoil_electron_energy_eV,
         flow.charged_kinetic_rest_mass_eV,
@@ -212,7 +212,7 @@ inline void RreaApplyPhotoelectricFinalState(
     }
     auto const flow = RreaPhotoelectricPhotonEnergyFlow(
         electron_energy_eV, state.binding_energy_eV, low_energy_cutoff_eV);
-    fx.RecordPhotoelectricInteraction(
+    fx.tally.RecordPhotoelectricInteraction(
         particle_weight, photon_energy_eV, electron_energy_eV,
         flow.charged_kinetic_rest_mass_eV,
         flow.local_recoil_binding_subcutoff_eV);
@@ -339,7 +339,7 @@ inline void RreaApplyPairFinalState(
         pair.electron_energy_eV, pair.positron_energy_eV,
         pair.recoil_electron_energy_eV, pair.local_deposit_energy_eV,
         low_energy_cutoff_eV, pair.has_recoil_electron);
-    fx.RecordPairProduction(
+    fx.tally.RecordPairProduction(
         particle_weight, photon_energy_eV,
         pair.electron_energy_eV, pair.positron_energy_eV,
         pair.recoil_electron_energy_eV,

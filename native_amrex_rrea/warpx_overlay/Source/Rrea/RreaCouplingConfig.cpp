@@ -231,14 +231,6 @@ void validate_rrea_warpx_mode_contract(
     }
 }
 
-template <typename T>
-void query_real(amrex::ParmParse& pp, char const* name, T& value)
-{
-    amrex::Real parsed = static_cast<amrex::Real>(value);
-    pp.query(name, parsed);
-    value = static_cast<T>(parsed);
-}
-
 void validate_rrea_particle_boundary_contract(WarpX const& warpx)
 {
     auto const& lo = WarpX::particle_boundary_lo;
@@ -263,7 +255,7 @@ void validate_rrea_particle_boundary_contract(WarpX const& warpx)
     }
 }
 
-void validate_rrea_field_boundary_contract(WarpX const& warpx)
+void validate_rrea_field_boundary_contract()
 {
     auto const& lo = WarpX::field_boundary_lo;
     auto const& hi = WarpX::field_boundary_hi;
@@ -459,7 +451,7 @@ void RreaWarpXCoupling::ReadParameters()
     pp.query("population_target_positron_macros", m_population_target_positron_macros);
     pp.query("population_target_photon_macros", m_population_target_photon_macros);
     pp.query("population_control_interval", m_population_control_interval);
-    query_real(pp, "population_split_min_weight", m_population_split_min_weight);
+    pp.query("population_split_min_weight", m_population_split_min_weight);
     if (m_population_ceiling_policy != "strict_abort_v1"
         && m_population_ceiling_policy != "adaptive_resample_v1") {
         amrex::Abort(
@@ -789,7 +781,7 @@ void RreaWarpXCoupling::InitFromWarpX(WarpX& warpx)
     // Reject unsupported combinations before loading
     // tables, allocating coupled state, mutating fields, or consuming RNG.
     validate_rrea_particle_boundary_contract(warpx);
-    validate_rrea_field_boundary_contract(warpx);
+    validate_rrea_field_boundary_contract();
 
     // Event-source deposition is intentionally the exact cell-centered
     // WarpX order-1 RZ stencil.  A different particle shape would make the
@@ -831,7 +823,6 @@ void RreaWarpXCoupling::InitFromWarpX(WarpX& warpx)
     // one production cell); SumBoundary routes them to the owning rank.
     m_events = std::make_unique<RreaEventAccumulator>(
         m_level.geom, m_level.box_array, m_level.distribution_map, 4);
-    m_air_interaction = std::make_unique<RreaParticleInteraction>(m_transport_config);
     m_initialized = true;
     bool const restoring = !m_pending_checkpoint_dir.empty();
     LoadPendingCheckpointIfAny();
@@ -867,14 +858,10 @@ void RreaWarpXCoupling::InitFromWarpX(WarpX& warpx)
 
 void RreaWarpXCoupling::LoadSeedSchedule()
 {
-    if (m_schedule_loaded) {
-        return;
-    }
     // RreaSeedSchedule owns parsing, sorting and semantic validation.
     if (!m_seed_schedule_path.empty()) {
         m_seed_schedule.Load(m_seed_schedule_path, m_case_id);
     }
-    m_schedule_loaded = true;
 }
 
 void RreaWarpXCoupling::ValidateSeedSchedule(WarpX const& warpx) const
@@ -915,10 +902,6 @@ bool RreaWarpXCoupling::InteractionTablesRequired() const
 
 void RreaWarpXCoupling::LoadInteractionTables()
 {
-    if (m_interaction_tables_loaded) {
-        return;
-    }
-    m_interaction_tables_loaded = true;
     if (!InteractionTablesRequired()) {
         return;
     }

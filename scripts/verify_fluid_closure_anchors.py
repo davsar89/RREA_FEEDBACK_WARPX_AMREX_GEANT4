@@ -162,7 +162,6 @@ DE_URQUIJO_DRY_AIR = tuple(
         }
     )
 )
-LOSCHMIDT_M3 = N_LOSCHMIDT_M3
 LOSCHMIDT_CM3 = N_LOSCHMIDT_M3 / 1.0e6
 TOWNSEND_V_M2 = 1.0e-21
 
@@ -188,7 +187,7 @@ def low_field_drift_m_s(en_td: float) -> float:
     if en_td <= 1.0:
         return _primary_log_interp(tuple(measured), en_td)
     return _primary_log_interp(
-        ((1.0, measured[-1][1]), (3.0, 10900.0)), en_td)
+        ((1.0, measured[-1][1]), (3.0, high_field_drift_m_s(3.0))), en_td)
 
 
 def low_field_eta_over_n2_cm5(en_td: float, w_m_s: float) -> float:
@@ -230,7 +229,7 @@ def low_field_diffusion_ref(
         return d_t, d_t
     k0_1 = reduced_mobility_ref(1.0, low_field_drift_m_s(1.0))
     d_l_1 = low_field_diffusion_ref(1.0, k0_1)[1]
-    d_l_3 = diffusion_coefficients_ref(3.0, reduced_mobility_ref(3.0, 10900.0))[0]
+    d_l_3 = diffusion_coefficients_ref(3.0, reduced_mobility_ref(3.0, high_field_drift_m_s(3.0)))[0]
     return _primary_log_interp(((1.0, d_l_1), (3.0, d_l_3)), en_td), d_t
 
 
@@ -276,7 +275,7 @@ def morrow_lowke_alpha_over_n_cm2(en_td: float) -> float:
 
 def reduced_mobility_ref(en_td: float, w_m_s: float) -> float:
     """DERIVED: reduced flux mobility K0 = W_F/(E/N N0) [m^2/V/s]."""
-    return w_m_s / (en_td * TOWNSEND_V_M2 * LOSCHMIDT_M3)
+    return w_m_s / (en_td * TOWNSEND_V_M2 * N_LOSCHMIDT_M3)
 
 
 def diffusion_coefficients_ref(

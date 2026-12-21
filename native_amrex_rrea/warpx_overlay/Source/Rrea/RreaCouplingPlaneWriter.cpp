@@ -17,7 +17,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
-#include <limits>
 #include <string>
 #include <vector>
 
@@ -102,18 +101,9 @@ void RreaWarpXCoupling::MaybeWriteCdPlaneFlux(
     }
 
     auto global_flux = m_cd_plane_flux.Accumulator().Flatten();
-    if (global_flux.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())
-        || plane_count > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-        amrex::Abort("RREA C&D plane diagnostic reduction size overflows int");
+    for (auto* values : {&global_flux, &core_total_sum, &core_ambient_sum, &core_area}) {
+        detail::global_vector_sum(*values);
     }
-    amrex::ParallelDescriptor::ReduceRealSum(
-        global_flux.data(), static_cast<int>(global_flux.size()));
-    amrex::ParallelDescriptor::ReduceRealSum(
-        core_total_sum.data(), static_cast<int>(plane_count));
-    amrex::ParallelDescriptor::ReduceRealSum(
-        core_ambient_sum.data(), static_cast<int>(plane_count));
-    amrex::ParallelDescriptor::ReduceRealSum(
-        core_area.data(), static_cast<int>(plane_count));
 
     static std::string const header =
         "format_version,write_index,step,time_s,plane_index,altitude_m,"

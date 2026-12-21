@@ -67,8 +67,7 @@ void run()
     };
     fill(ez, [&](int i, int j) { return ring(i, j) ? -50.0 : 0.0; });
     fill(aux, [&](int i, int j) { return ring(i, j) ? 2.0 : 0.0; });
-    auto const m = rrea::ohmic_discharge_metrics_rz(
-        ez, aux, dom.geom, 0.0, 4.0, 1.0e9);
+    auto const m = rrea::ohmic_discharge_metrics_rz(ez, aux, dom.geom);
     check(close(m.fluid_current_rms_r_m, std::sqrt(5.25))
               && close(m.fluid_current_rms_z_m, std::sqrt(5.0) / 3.0),
           "ohmic rings: volume-weighted rms_r and rms_z");
@@ -78,9 +77,6 @@ void run()
 
 int main(int argc, char** argv)
 {
-    rrea::smoke::InitializeAmrexSmoke(argc, argv);
-    run();
-    std::cout << "rrea_reduced_observables_smoke: all pins passed\n";
-    amrex::Finalize();
-    return 0;
+    return rrea::smoke::RunAmrexSmoke(
+        argc, argv, "rrea_reduced_observables_smoke", [] { run(); });
 }

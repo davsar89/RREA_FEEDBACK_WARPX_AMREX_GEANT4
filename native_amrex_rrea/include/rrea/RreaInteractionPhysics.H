@@ -632,7 +632,6 @@ inline RreaPairFinalState BuildRreaPairEmpiricalFinalState(
 
 struct RreaInteractionTablesView {
 
-    bool Loaded() const noexcept {return m_loaded;}
     RreaCertifiedEnergyRange ChargedCertifiedEnergyRangeEv() const noexcept {return m_charged_certified_range;}
     RreaCertifiedEnergyRange PhotonCertifiedEnergyRangeEv() const noexcept {return m_photon_certified_range;}
     amrex::Real GsFewCollisionThreshold() const noexcept {return m_gs_few_collision_threshold;}
@@ -641,10 +640,6 @@ struct RreaInteractionTablesView {
     amrex::Real WAirEvPerIonPair() const noexcept {return static_cast<amrex::Real>(mean_energy_per_ion_pair_air_eV);}
     RreaInteractionTableView const& Require(RreaTable id) const noexcept {return m_hot[static_cast<std::size_t>(id)];}
 
-    [[nodiscard]] amrex::Real ReferenceDensityKgM3() const noexcept
-    {
-        return m_reference_density_kg_m3;
-    }
     void RequireSchema6SamplerEnergy(
     RreaCertifiedEnergyRange const& certified_range,
     amrex::Real energy_eV,
@@ -730,8 +725,7 @@ struct RreaInteractionTablesView {
     amrex::Real positron_kinetic_energy_eV,
     amrex::Real draw_energy,
     amrex::Real draw_azimuth) const;
-    bool m_loaded=false;
-    amrex::Real m_hard_moller_secondary_threshold_eV=0, m_brems_absolute_cutoff_eV=0, m_reference_density_kg_m3=0;
+    amrex::Real m_hard_moller_secondary_threshold_eV=0, m_brems_absolute_cutoff_eV=0;
     RreaCertifiedEnergyRange m_charged_certified_range, m_photon_certified_range;
     std::array<RreaInteractionTableView,static_cast<std::size_t>(RreaTable::Count)> m_hot{};
     // Slots: RreaConditionalCdf.

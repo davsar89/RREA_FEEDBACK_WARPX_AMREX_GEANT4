@@ -18,16 +18,6 @@ BUNDLE = Path(os.environ.get("RREA_BUNDLE") or (
     ROOT / "rrea_transport_tables/schema6/production"))
 
 
-def _csv_rows(path: Path) -> list[dict[str, object]]:
-    """Rows of a packed table.  Numeric cells arrive as float, not text."""
-    columns = rrea_table_pack.load_columns(path)
-    names = list(columns)
-    return [
-        {name: columns[name][row] for name in names}
-        for row in range(len(columns[names[0]]))
-    ]
-
-
 # The runtime conditional CDFs, i.e. the tables the engine samples.
 BREMS_CDF = {
     "electron": "mc_tables/brems_photon_energy_cdf_air.csv.rtb",
@@ -35,27 +25,21 @@ BREMS_CDF = {
 }
 
 
-def _cdf_by_parent(path: Path) -> dict[float, list[tuple[float, float]]]:
+def _mean_fraction_by_parent(path: Path) -> dict[float, float]:
+    """Mean photon fraction per parent energy: the exact integral over u of the
+    piecewise-linear inverse CDF the engine samples (trapezoid rule)."""
+    columns = rrea_table_pack.load_columns(path)
     groups: dict[float, list[tuple[float, float]]] = {}
-    for row in _csv_rows(path):
-        groups.setdefault(float(row["primary_energy_eV"]), []).append(
-            (float(row["cdf_u"]), float(row["photon_fraction"])))
-    for rows in groups.values():
-        rows.sort()
-    return groups
-
-
-def _mean_fraction(nodes: list[tuple[float, float]], samples: int = 20001) -> float:
-    total = 0.0
-    j = 0
-    for i in range(samples):
-        u = (i + 0.5) / samples
-        while j + 2 < len(nodes) and nodes[j + 1][0] < u:
-            j += 1
-        span = nodes[j + 1][0] - nodes[j][0]
-        t = 0.0 if span <= 0.0 else (u - nodes[j][0]) / span
-        total += nodes[j][1] + t * (nodes[j + 1][1] - nodes[j][1])
-    return total / samples
+    for energy, u, fraction in zip(columns["primary_energy_eV"], columns["cdf_u"],
+                                   columns["photon_fraction"]):
+        groups.setdefault(float(energy), []).append((float(u), float(fraction)))
+    means = {}
+    for energy, nodes in groups.items():
+        nodes.sort()
+        assert nodes[0][0] == 0.0 and nodes[-1][0] == 1.0, energy
+        means[energy] = sum((u1 - u0) * (x0 + x1) / 2
+                            for (u0, x0), (u1, x1) in zip(nodes, nodes[1:]))
+    return means
 
 
 def _active_holdout() -> list[dict]:
@@ -68,17 +52,15 @@ def _active_holdout() -> list[dict]:
 
 
 def test_brems_inverse_cdf_matches_independent_holdout() -> None:
-    cdfs = {
-        species: _cdf_by_parent(BUNDLE / path)
-        for species, path in BREMS_CDF.items()
-    }
+    means = {species: _mean_fraction_by_parent(BUNDLE / path)
+             for species, path in BREMS_CDF.items()}
     worst = 0.0
     compared = 0
     for group in _active_holdout():
-        nodes = cdfs[str(group["species"])].get(float(group["parent_energy_eV"]))
-        assert nodes is not None, group
+        mean = means[str(group["species"])].get(float(group["parent_energy_eV"]))
+        assert mean is not None, group
         want = float(group["holdout_mean_photon_fraction"])
-        worst = max(worst, abs(_mean_fraction(nodes) - want) / want)
+        worst = max(worst, abs(mean - want) / want)
         compared += 1
     assert compared >= 80
     assert worst <= 0.02

@@ -92,27 +92,20 @@ amrex::Real rz_overlap_volume(
 
 void RreaWarpXCoupling::LoadVideoFrameSchedule()
 {
-    if (m_video_schedule_loaded) {
-        return;
-    }
-    if (!m_video_diag_enable) {
-        m_video_schedule_loaded = true;
-        return;
-    }
     std::ifstream input(m_video_diag_frame_schedule_path);
     if (!input) {
         amrex::FileOpenFailed(m_video_diag_frame_schedule_path);
     }
     std::string header;
     std::getline(input, header);
-    auto const columns = split_csv_line(header);
+    auto const columns = rrea::csv_text::column_indices(header, "video frame schedule");
     auto column = [&](char const* name) {
-        auto const found = std::find(columns.begin(), columns.end(), name);
+        auto const found = columns.find(name);
         if (found == columns.end()) {
             amrex::Abort(std::string("RREA video frame schedule lacks column ")
                          + name + ": " + m_video_diag_frame_schedule_path);
         }
-        return static_cast<std::size_t>(found - columns.begin());
+        return static_cast<std::size_t>(found->second);
     };
     std::size_t const capture_index_col = column("capture_index");
     std::size_t const step_col = column("step");
@@ -125,15 +118,15 @@ void RreaWarpXCoupling::LoadVideoFrameSchedule()
             continue;
         }
         auto const fields = split_csv_line(line);
-        if (fields.size() != columns.size()) {
+        if (fields.size() != static_cast<amrex::Long>(columns.size())) {
             amrex::Abort("RREA video frame schedule row does not match its header: "
                          + line);
         }
+        using rrea::csv_text::parse_number;
         RreaVideoFrameRequest request;
-        request.capture_index = std::stoi(fields[capture_index_col]);
-        request.step = std::stoi(fields[step_col]);
-        request.target_time_s =
-            static_cast<amrex::Real>(std::stod(fields[time_col]));
+        request.capture_index = parse_number<int>(fields[capture_index_col], "capture_index");
+        request.step = parse_number<int>(fields[step_col], "step");
+        request.target_time_s = parse_number<amrex::Real>(fields[time_col], "target_time_s");
         if (request.step < 0) {
             amrex::Abort("RREA video frame schedule contains a negative step");
         }
@@ -149,7 +142,6 @@ void RreaWarpXCoupling::LoadVideoFrameSchedule()
             return lhs.capture_index < rhs.capture_index;
         });
     m_next_video_frame = 0;
-    m_video_schedule_loaded = true;
     amrex::Print() << "RREA video diagnostic loaded "
                    << m_video_frames.size()
                    << " frame requests from "
@@ -165,7 +157,6 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     if (!m_video_diag_enable || !m_initialized) {
         return;
     }
-    LoadVideoFrameSchedule();
     while (m_next_video_frame < m_video_frames.size()
            && m_video_frames[m_next_video_frame].step < step) {
         ++m_next_video_frame;
@@ -240,11 +231,12 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
     };
     // Population grid of one species, binned by macro weight above the frame's
     // energy threshold.  A photon's energy in eV is |u|; a charged macro's is
-    // its kinetic energy.
+    // its kinetic energy.  The selected electrons also give the frame moments.
     auto bin_species_weight = [&](
         std::string const& species_name,
         bool massless,
-        std::vector<amrex::Real>& out_grid) {
+        std::vector<amrex::Real>& out_grid,
+        bool electron_moments) {
         RreaForEachValidParticle(
             warpx.GetPartContainer().GetParticleContainerFromName(species_name),
             [&](RreaLiveParticle const& p) {
@@ -254,35 +246,22 @@ void RreaWarpXCoupling::MaybeWriteVideoFrame(
                         < m_video_diag_energy_threshold_eV) {
                     return;
                 }
+                if (electron_moments) {
+                    ++particle_moments.macro_count;
+                    particle_moments.weight += p.weight;
+                    particle_moments.r_sum += p.weight * p.r;
+                    particle_moments.r2_sum += p.weight * p.r * p.r;
+                    particle_moments.z_sum += p.weight * p.z;
+                    particle_moments.z2_sum += p.weight * p.z * p.z;
+                    particle_moments.min_z = amrex::min(particle_moments.min_z, p.z);
+                    particle_moments.max_z = amrex::max(particle_moments.max_z, p.z);
+                }
                 out_grid[frame_bin(p.r, p.z)] += p.weight;
             });
     };
-
-    RreaForEachValidParticle(
-        warpx.GetPartContainer().GetParticleContainerFromName(m_seed_species_name),
-        [&](RreaLiveParticle const& p) {
-            if (p.r < r_min_m || p.r >= r_max_m
-                || p.z < z_min_m || p.z >= z_max_m) {
-                return;
-            }
-            if (p.KineticEnergyEv() < m_video_diag_energy_threshold_eV) {
-                return;
-            }
-            amrex::Real const particle_weight = p.weight;
-            ++particle_moments.macro_count;
-            particle_moments.weight += particle_weight;
-            particle_moments.r_sum += particle_weight * p.r;
-            particle_moments.r2_sum += particle_weight * p.r * p.r;
-            particle_moments.z_sum += particle_weight * p.z;
-            particle_moments.z2_sum += particle_weight * p.z * p.z;
-            particle_moments.min_z = amrex::min(particle_moments.min_z, p.z);
-            particle_moments.max_z = amrex::max(particle_moments.max_z, p.z);
-            electron_weight[frame_bin(p.r, p.z)] += particle_weight;
-        });
-    bin_species_weight(m_photon_species_name, /*massless=*/true,
-                       photon_weight_grid);
-    bin_species_weight(m_positron_species_name, /*massless=*/false,
-                       positron_weight_grid);
+    bin_species_weight(m_seed_species_name, false, electron_weight, true);
+    bin_species_weight(m_photon_species_name, true, photon_weight_grid, false);
+    bin_species_weight(m_positron_species_name, false, positron_weight_grid, false);
 
     auto const dx = binding.geom.CellSizeArray();
     auto const plo = cell_index_origin(binding.geom);

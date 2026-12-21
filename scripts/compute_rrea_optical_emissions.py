@@ -81,24 +81,11 @@ def load_reduced(path: Path) -> dict:
             f"{path} predates the native optical source observable; missing "
             + ", ".join(missing)
         )
-    source_weight = np.array([
-        as_float(row, "ion_pair_source_weight_cumulative") for row in ordered
-    ])
-    source_z_weighted = np.array([
-        as_float(row, "ion_pair_source_z_weighted_m_cumulative")
-        for row in ordered
-    ])
-    if (not np.all(np.isfinite(source_weight))
-            or np.any(source_weight < 0.0)
-            or np.any(np.diff(source_weight) < 0.0)
-            or not np.all(np.isfinite(source_z_weighted))):
-        raise SystemExit(f"{path}: cumulative native ion-pair source is invalid")
-
-    out = {
+    # native_pair_source_series validates the cumulative source moments.
+    out = {key: np.array([as_float(row, key) for row in ordered])
+           for key in required_source_columns}
+    out |= {
         "time_s": time_s,
-        "ion_pair_source_weight_cumulative": source_weight,
-        "ion_pair_source_z_weighted_m_cumulative": source_z_weighted,
-        "n_ge1MeV": col("N_kinetic_e_ge_1MeV_real"),
         "energy_loss_eV_cum": col("transport_energy_loss_eV"),
         "soft_brems_eV_cum": col("photon_continuous_soft_brems_energy_eV"),
     }
@@ -109,7 +96,7 @@ def load_reduced(path: Path) -> dict:
     # implicit (t = 0, cumulative = 0) origin so the first interval is kept.
     if time_s.size and time_s[0] > 0.0:
         for key in ("time_s", "ion_pair_source_weight_cumulative",
-                    "ion_pair_source_z_weighted_m_cumulative", "n_ge1MeV",
+                    "ion_pair_source_z_weighted_m_cumulative",
                     "energy_loss_eV_cum", "soft_brems_eV_cum"):
             out[key] = np.r_[0.0, out[key]]
         out["N_low_e_real"] = np.r_[0.0 if np.isfinite(out["N_low_e_real"][0]) else np.nan, out["N_low_e_real"]]
@@ -306,7 +293,7 @@ def optical_series(
 ) -> dict:
     """Compute the 337.1 / 777.4 nm source-rate series for one capture.
 
-    Returns the source, atmosphere, yield, and diagnostic series. The video
+    Returns the emission rates, their source altitude and the swarm envelope. The video
     renderer imports this function so optical outputs share one implementation.
     """
     profile = load_profile(profile_csv or capture_density_profile(capture_dir))
@@ -315,11 +302,9 @@ def optical_series(
     reduced = load_reduced(capture_dir / "rrea_reduced.csv")
 
     t = reduced["time_s"]
-    dt = float(np.median(np.diff(t)))
-
-    # The native source is already a rate.  It is created at the interaction
-    # point before fluid drift/recombination and is therefore the optical
-    # driver; no state difference appears anywhere in this calculation.
+    # The native source counts ion pairs where they are created, before fluid
+    # drift and recombination, so it is the optical driver; its rate comes from
+    # interval differences of the cumulative count, never of the fluid state.
     pairs_rate, source_mean_z_m = native_pair_source_series(
         t,
         reduced["ion_pair_source_weight_cumulative"],
@@ -381,6 +366,10 @@ def optical_series(
     np.divide(np.diff(reduced["ion_pair_source_z_weighted_m_cumulative"]),
               delta_pairs, out=source_z, where=delta_pairs > 0)
     yield_bounds = source_yield_bounds(z, *atmosphere, source_z + z0_m)
+    if verbose:
+        lo, hi = W_AIR_EV * 1e-6 * (yield_bounds @ delta_pairs)
+        print(f"337 nm photons over the unresolved source width: {lo:.3e} .. {hi:.3e} "
+              f"(yield bounds at the native source centroid)")
     swarm = swarm_emission_envelope(
         t, reduced["N_low_e_real"], reduced["closure_realized_max_en_td"],
         reduced["ion_pair_source_weight_cumulative"], atmosphere,
@@ -390,22 +379,12 @@ def optical_series(
 
     return {
         "t_s": t,
-        "dt_s": dt,
-        "pairs_rate": pairs_rate,
-        "dep_mev_s": dep_mev_s,
-        "n_ge1MeV": reduced["n_ge1MeV"],
         "alt_m": alt_m,
-        "n_m3": n_m3,
-        "p_hpa": p_hpa,
-        "fy337": fy337,
-        "q777": q777,
         "r337": r337,
         "swarm": swarm,
-        "deposition_fluence_bounds": W_AIR_EV*1e-6*(yield_bounds @ delta_pairs),
         "r777_lo": r777_mid / UNCERTAINTY_FACTOR_777,
         "r777_mid": r777_mid,
         "r777_hi": r777_mid * UNCERTAINTY_FACTOR_777,
-        "ev_per_pair": ev_per_pair,
     }
 
 

@@ -109,59 +109,20 @@ public:
         std::uint64_t channels,
         std::uint32_t faces);
 
-    // The ONE AddNParticles batch commit (species policy = container name,
-    // ceiling, momentum mapping, counters); CreateLocalSecondaries is the
-    // species adapter over it.
-    void CommitLocalParticleBatch(
-        WarpX& warpx,
-        std::string const& species_name,
-        amrex::Long max_macros,
-        char const* ceiling_context,
-        bool photon_momentum,
-        std::uint64_t& created_count,
-        amrex::Real& created_weight,
-        std::vector<amrex::Real> const& x_m,
-        std::vector<amrex::Real> const& y_m,
-        std::vector<amrex::Real> const& z_m,
-        std::vector<amrex::Real> const& ux,
-        std::vector<amrex::Real> const& uy,
-        std::vector<amrex::Real> const& uz,
-        std::vector<amrex::Real> const& weight,
-        std::vector<amrex::Real> const& energy_eV,
-        int step,
-        bool population_ceiling_preflighted,
-        std::vector<amrex::Real> const& counted);
-
-    void CreateLocalSecondaries(
+    // The ONE commit of locally created macroparticles: the records of one
+    // species, collectively on every rank (RreaCouplingSources.cpp).
+    void CommitLocalSecondaries(
         WarpX& warpx,
         RreaSecondarySpecies species,
-        std::vector<amrex::Real> const& x_m,
-        std::vector<amrex::Real> const& y_m,
-        std::vector<amrex::Real> const& z_m,
-        std::vector<amrex::Real> const& ux,
-        std::vector<amrex::Real> const& uy,
-        std::vector<amrex::Real> const& uz,
-        std::vector<amrex::Real> const& weight,
-        std::vector<amrex::Real> const& energy_eV,
-        int step = 0,
-        bool population_ceiling_preflighted = false,
-        std::vector<amrex::Real> const& counted = {});
+        std::vector<RreaSecondaryParticle> const& particles,
+        int step,
+        bool population_ceiling_preflighted = false);
 
     void AccumulateElectronCreation(amrex::Real r, amrex::Real z,
                                    amrex::Real weight, bool injected) {
         m_electron_creation.Add(r, z, weight, injected);
     }
 
-    void PreflightSecondaryBatch(
-        WarpX& warpx,
-        amrex::Long local_electron_candidates,
-        amrex::Long local_photon_candidates,
-        amrex::Long local_positron_candidates,
-        amrex::Long local_electron_removals,
-        amrex::Long local_photon_removals,
-        amrex::Long local_positron_removals,
-        char const* origin,
-        int step) const;
     void PreflightAndApplySecondaryPopulationControl(
         WarpX& warpx,
         std::vector<RreaSecondaryParticle>& candidates,
@@ -353,8 +314,6 @@ private:
     bool m_allow_restart_epoch_change = false;
     std::string m_restart_epoch_change_reason;
     mutable std::vector<std::string> m_restart_epoch_deviations;
-    bool m_schedule_loaded = false;
-    bool m_interaction_tables_loaded = false;
     RreaSeedSchedule m_seed_schedule;
     RreaInteractionTables m_interaction_tables;
     std::size_t m_next_seed_event = 0;
@@ -452,7 +411,6 @@ private:
     RreaParticleInteractionConfig m_transport_config;
     std::unique_ptr<RreaAmrexAdvance> m_advance;
     std::unique_ptr<RreaEventAccumulator> m_events;
-    std::unique_ptr<RreaParticleInteraction> m_air_interaction;
     // Single level throughout (amr.max_level = 0 is a startup contract), so
     // every field below is level 0.  WarpX's rho_fp is nodal while the RREA
     // solver, the event sources and the fluid are cell-centred, so the
@@ -465,8 +423,6 @@ private:
     std::unique_ptr<amrex::MultiFab> m_density_ratio_field;
     // The static z-profile density ratio is
     // refreshed once per (re)binding instead of every step.
-    bool m_density_ratio_field_refreshed = false;
-    bool m_video_schedule_loaded = false;
     bool m_video_stream_initialized = false;
     std::size_t m_next_video_frame = 0;
     amrex::Vector<RreaVideoFrameRequest> m_video_frames;

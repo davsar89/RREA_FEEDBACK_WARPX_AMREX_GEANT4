@@ -35,8 +35,8 @@ MU0 = 1.25663706212e-6
 EPS0 = 8.8541878128e-12
 ELEMENTARY_CHARGE = 1.602176634e-19
 K_BOLTZ = 1.380649e-23
-# The video capture grid always spans the full domain; this is the render-time
-# default display crop (0.4 x domain covers the strong-field region inside the
+# The video captures the full radius; this is the render-time default radial
+# display crop (0.4 x domain radius covers the strong-field region inside the
 # taper).
 VIDEO_DISPLAY_DOMAIN_FRACTION = 0.4
 

@@ -7,11 +7,12 @@
 // step, so a rank that rejects one interaction group has mutated nothing.
 //
 // Two kinds of side effect live here, and they are kept apart on purpose.
-//   * ORDERED operations (mesh sources, charged segment/escape deposits, and
-//     the Compton/photoelectric/pair/annihilation records) stay as replayed
-//     ledger entries in deterministic chunk order.
-//   * SCALAR sums (rates, weights, energies and running maxima) go straight
-//     into `tally`, a per-chunk RreaEventLedger.  Addition and max are
+//   * ORDERED operations (mesh sources, charged segment/escape deposits and
+//     positron annihilation) stay as replayed ledger entries in deterministic
+//     chunk order.
+//   * SCALAR sums (rates, weights, energies and running maxima, including the
+//     Compton, photoelectric and pair records) go straight into `tally`, a
+//     per-chunk RreaEventLedger.  Addition and max are
 //     associative, so folding chunk tallies in chunk order and the step tally
 //     into the coupling ledger once reproduces the serial per-event
 //     accumulation up to floating-point summation order.
@@ -82,8 +83,8 @@ struct TransportSideEffects {
     std::uint64_t parent_key = 0;
     RreaSecondarySpecies parent_species = RreaSecondarySpecies::Electron;
     bool parent_is_transient = false;
-    std::uint64_t parent_context_epoch = 0;
-    std::uint64_t continuous_group_epoch = 0;
+    // Every parent-context change, explicit group and merge resets this, so a
+    // reused numeric key never joins another parent's continuous group.
     std::size_t continuous_group_index =
         std::numeric_limits<std::size_t>::max();
     RreaSecondaryGroup current_group;
@@ -104,8 +105,8 @@ struct TransportSideEffects {
     // order; the step log folds into the coupling ledger once, at replay.
     rrea::RreaEventLedger tally;
 
-    explicit TransportSideEffects(
-        amrex::Real low_energy_cutoff_eV = amrex::Real(0.0))
+    // The cutoff classifies the photon-seeded secondaries the tally records.
+    explicit TransportSideEffects(amrex::Real low_energy_cutoff_eV)
     {
         tally.low_energy_cutoff_eV = low_energy_cutoff_eV;
     }
@@ -119,10 +120,6 @@ struct TransportSideEffects {
             rrea::KineticFail(
                 "RREA secondary transaction changed parent inside an open group");
         }
-        if (parent_context_epoch == std::numeric_limits<std::uint64_t>::max()) {
-            rrea::KineticFail("RREA secondary parent-context epoch overflow");
-        }
-        ++parent_context_epoch;
         parent_key = key;
         parent_species = species;
         parent_is_transient = transient;
@@ -292,8 +289,7 @@ struct TransportSideEffects {
         // group for every operation.  An explicit interaction group, parent
         // change, or transient/native boundary starts a new group.
         if (!groups.empty()
-            && continuous_group_index == groups.size() - 1U
-            && continuous_group_epoch == parent_context_epoch) {
+            && continuous_group_index == groups.size() - 1U) {
             auto& group = groups[continuous_group_index];
             if (group.process == RreaSecondaryProcess::ContinuousTransport
                 && group.parent_key == parent_key
@@ -310,7 +306,6 @@ struct TransportSideEffects {
         group.process = RreaSecondaryProcess::ContinuousTransport;
         group.parent_is_transient = parent_is_transient;
         continuous_group_index = groups.size() - 1U;
-        continuous_group_epoch = parent_context_epoch;
         return group;
     }
 
@@ -384,47 +379,6 @@ struct TransportSideEffects {
             RreaMaterialSource{RreaMaterialSourceKind::PositiveIon,
                 r_m, z_m, ion_weight},
             std::move(op));
-    }
-    void RecordComptonInteraction(
-        amrex::Real event_weight,
-        amrex::Real recoil_energy_eV,
-        amrex::Real charged_transfer_energy_eV,
-        amrex::Real local_deposit_energy_eV)
-    {
-        Op op;
-        op.kind = OpKind::RecordComptonInteraction;
-        op.a = {event_weight, recoil_energy_eV, charged_transfer_energy_eV,
-                local_deposit_energy_eV};
-        AppendOp(std::move(op));
-    }
-    void RecordPhotoelectricInteraction(
-        amrex::Real event_weight,
-        amrex::Real photon_energy_eV,
-        amrex::Real electron_energy_eV,
-        amrex::Real charged_transfer_energy_eV,
-        amrex::Real local_deposit_energy_eV)
-    {
-        Op op;
-        op.kind = OpKind::RecordPhotoelectricInteraction;
-        op.a = {event_weight, photon_energy_eV, electron_energy_eV,
-                charged_transfer_energy_eV, local_deposit_energy_eV};
-        AppendOp(std::move(op));
-    }
-    void RecordPairProduction(
-        amrex::Real event_weight, amrex::Real photon_energy_eV,
-        amrex::Real electron_energy_eV, amrex::Real positron_energy_eV,
-        amrex::Real recoil_electron_energy_eV,
-        amrex::Real charged_transfer_energy_eV,
-        amrex::Real local_deposit_energy_eV,
-        bool triplet_channel)
-    {
-        Op op;
-        op.kind = OpKind::RecordPairProduction;
-        op.a = {event_weight, photon_energy_eV, electron_energy_eV,
-                positron_energy_eV, recoil_electron_energy_eV,
-                charged_transfer_energy_eV, local_deposit_energy_eV};
-        op.b0 = triplet_channel;
-        AppendOp(std::move(op));
     }
     void RecordPositronAnnihilation(
         amrex::Real event_weight, amrex::Real local_deposit_energy_eV,
@@ -508,19 +462,6 @@ struct TransportSideEffects {
                 break;
             case OpKind::AccumulatePositiveIonSourceOnly:
                 coupling.AccumulatePositiveIonSourceOnly(op.a[0], op.a[1], op.a[2]);
-                break;
-            case OpKind::RecordComptonInteraction:
-                coupling.Ledger().RecordComptonInteraction(
-                    op.a[0], op.a[1], op.a[2], op.a[3]);
-                break;
-            case OpKind::RecordPhotoelectricInteraction:
-                coupling.Ledger().RecordPhotoelectricInteraction(
-                    op.a[0], op.a[1], op.a[2], op.a[3], op.a[4]);
-                break;
-            case OpKind::RecordPairProduction:
-                coupling.Ledger().RecordPairProduction(
-                    op.a[0], op.a[1], op.a[2], op.a[3], op.a[4], op.a[5],
-                    op.a[6], op.b0);
                 break;
             case OpKind::RecordPositronAnnihilation:
                 coupling.RecordPositronAnnihilation(

@@ -293,17 +293,14 @@ def _packed(root: Path) -> list[Path]:
     return sorted(p for p in root.rglob("*") if p.is_file() and p.suffix == SUFFIX)
 
 
-def retarget_config(text: str, to_packed: bool) -> str:
-    """Point every table "path" at the packed or the plain file.
+def retarget_config(text: str) -> str:
+    """Point every table "path" at the packed file.
 
     The engine resolves each table from this configuration; container names
     are stated here rather than inferred by the reader.
     """
-    if to_packed:
-        return text.replace('.csv"', '.csv' + SUFFIX + '"').replace(
-            '.bin"', '.bin' + SUFFIX + '"')
-    return text.replace('.csv' + SUFFIX + '"', '.csv"').replace(
-        '.bin' + SUFFIX + '"', '.bin"')
+    return text.replace('.csv"', '.csv' + SUFFIX + '"').replace(
+        '.bin"', '.bin' + SUFFIX + '"')
 
 
 HELP = {
@@ -361,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
             path.unlink()
             print(f"packed {relative} -> {out.relative_to(root).as_posix()}")
         config.write_text(
-            retarget_config(config.read_text(encoding="utf-8"), True), encoding="utf-8")
+            retarget_config(config.read_text(encoding="utf-8")), encoding="utf-8")
         print("retargeted transport_physics.json at the packed tables")
         return 0
 

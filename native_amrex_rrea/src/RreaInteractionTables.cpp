@@ -191,12 +191,11 @@ amrex::Vector<std::string> table_objects(std::string const& text)
 
 RreaInteractionTable load_table(
     std::filesystem::path const& config_dir,
-    std::string const& object,
-    std::string const& x_column = "energy_eV")
+    std::string const& object)
 {
-    std::string actual_x_column = json_string_or_empty(object, "x_column");
-    if (actual_x_column.empty()) {
-        actual_x_column = x_column;
+    std::string x_column = json_string_or_empty(object, "x_column");
+    if (x_column.empty()) {
+        x_column = "energy_eV";
     }
     RreaInteractionTable table;
     table.name = json_string(object, "name");
@@ -214,7 +213,7 @@ RreaInteractionTable load_table(
     }
     bool const allow_duplicate_energy =
         json_bool_or_default(object, "allow_duplicate_x", false);
-    if (json_bool_or_default(object, "allow_duplicate_x", false)
+    if (allow_duplicate_energy
         && json_string_or_empty(object, "duplicate_x_exact_policy")
             != "low_side_at_exact_edge_high_side_immediately_above") {
         throw std::runtime_error(
@@ -223,7 +222,7 @@ RreaInteractionTable load_table(
     }
 
     auto const container = rrea::table_container::Read(table.path);
-    table.energy_eV = rrea::table_container::Column(container, actual_x_column);
+    table.energy_eV = rrea::table_container::Column(container, x_column);
     table.values = rrea::table_container::Column(container, table.value_column);
     if (table.energy_eV.size() != table.values.size()) {
         throw std::runtime_error("Interaction table columns differ in length: " + table.path);
@@ -613,7 +612,7 @@ amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
     std::filesystem::path const& index_path,
     amrex::Real photon_max_eV)
 {
-    // The 144-byte record is stored as twenty named columns; the field names
+    // The 144-byte record is stored as named columns; the field names
     // are the container header, not offset arithmetic repeated on both sides.
     auto const bank = rrea::table_container::Read(binary_path.string());
     if (rrea::json_text::value(bank.header, "kind", "pair final-state") != "records"
@@ -663,8 +662,8 @@ amrex::Vector<RreaPairEmpiricalBlock> load_pair_empirical_blocks(
             throw std::runtime_error("pair final-state columns differ from the row count");
         }
     }
-    // Size and record-count validation above catch malformed payloads; the
-    // physical distribution is checked by independent train/holdout tests.
+    // Size and record-count validation above catch malformed payloads. The
+    // holdout blocks are skipped: no test compares them with the training set yet.
     std::string const index_text = file_text(index_path.string());
     // The producer's own failure ledger: the one index field that can report a
     // real problem instead of restating the schema.
@@ -1007,12 +1006,7 @@ void RreaInteractionTables::Load(std::string const& config_path)
             photoelectric_subshell_cdf = load_photoelectric_subshell_cdf(config_dir, object);
             continue;
         }
-        std::string x_column = "energy_eV";
-        auto table = load_table(config_dir, object, x_column);
-        auto const [_, inserted] = tables.emplace(table.name, table);
-        if (!inserted) {
-            throw std::runtime_error("Duplicate interaction table name: " + table.name);
-        }
+        tables.emplace(table_name, load_table(config_dir, object));
     }
 
     // Every process table is present and spans its certified range exactly
@@ -1118,122 +1112,108 @@ void RreaInteractionTables::Load(std::string const& config_path)
         throw std::runtime_error(
             "elastic scattering path thresholds must be finite, positive, and increasing");
     }
-        auto require_group_coverage = [this, &conditional_active_rate_tables](
-            char const* name, RreaCertifiedEnergyRange const& range) {
-            auto const it = m_conditional_cdfs.find(name);
-            auto const active_it = conditional_active_rate_tables.find(name);
-            if (it == m_conditional_cdfs.end() || it->second.empty()
-                || active_it == conditional_active_rate_tables.end()) {
-                throw std::runtime_error(
-                    std::string("schema-6 conditional table lacks its active-rate contract: ")
-                    + name);
-            }
-            auto const& rate = Require(active_it->second);
-            auto const first_positive = std::find_if(
-                rate.values.begin(), rate.values.end(),
-                [](amrex::Real value) { return value > amrex::Real(0.0); });
-            if (first_positive == rate.values.end()) {
-                throw std::runtime_error(
-                    std::string("schema-6 conditional active-rate table has no positive node: ")
-                    + active_it->second);
-            }
-            std::size_t const active_index = static_cast<std::size_t>(
-                std::distance(rate.values.begin(), first_positive));
-            // The rate is linearly opened from the final explicit zero node to
-            // the first positive node.  A deterministic limiting CDF is stored
-            // at that zero-rate node but is never queried at the node itself;
-            // it supplies the mathematically required one-sided interpolation
-            // immediately above threshold without inventing zero-statistics
-            // Geant4 emissions.
-            std::size_t const cdf_start_index = active_index > 0U
-                ? active_index - 1U : active_index;
-            amrex::Real const cdf_start = rate.energy_eV[cdf_start_index];
-            if (rate.interpolation != "loglog_positive_with_zero_threshold"
-                || it->second.front().primary_energy_eV != cdf_start
-                || it->second.back().primary_energy_eV != range.max_eV) {
-                throw std::runtime_error(
-                    std::string("schema-6 conditional table does not exactly cover the ")
-                    + "one-sided active-rate interpolation domain: " + name);
-            }
-        };
-        for (char const* name : {
-                 "electron_moller_secondary_cdf_air",
-                 "brems_photon_energy_cdf_air",
-                 "positron_hard_bhabha_secondary_cdf_air",
-                 "positron_brems_photon_energy_cdf_air"}) {
-            require_group_coverage(name, m_charged_certified_range);
-        }
-        auto require_elastic_coverage = [this](RreaElasticMfpTable const& table) {
-            return !table.energy_eV.empty()
-                && table.energy_eV.front() == m_charged_certified_range.min_eV
-                && table.energy_eV.back() == m_charged_certified_range.max_eV;
-        };
-        auto require_angle_coverage = [this](
-            RreaGsAngleTable const& table,
-            amrex::Real min_eV,
-            amrex::Real max_eV) {
-            return !table.energy_eV.empty()
-                && table.energy_eV.front() == min_eV
-                && table.energy_eV.back() == max_eV
-                && !table.path_n.empty()
-                && table.path_n.front() <= m_gs_few_collision_threshold
-                && table.path_n.back() >= m_gs_isotropic_above_n;
-        };
-        if (!require_elastic_coverage(m_electron_elastic_mfp)
-            || !require_elastic_coverage(m_positron_elastic_mfp)) {
+    // The equality above guarantees all four conditional CDFs; each spans its
+    // rate's one-sided interpolation domain.
+    for (auto const& [name, rate_name] : expected_active_rates) {
+        auto const& groups = m_conditional_cdfs.at(name);
+        auto const& rate = Require(rate_name);
+        auto const first_positive = std::find_if(
+            rate.values.begin(), rate.values.end(),
+            [](amrex::Real value) { return value > amrex::Real(0.0); });
+        if (first_positive == rate.values.end()) {
             throw std::runtime_error(
-                "schema-6 elastic parameter tables must cover the certified charged range");
+                "schema-6 conditional active-rate table has no positive node: " + rate_name);
         }
-        auto require_transport_anchor_consistency = [this](
-            RreaElasticMfpTable const& parameters,
-            char const* inverse_length_table) {
-            auto const& inverse_length = Require(inverse_length_table);
-            for (std::size_t i = 0; i < parameters.energy_eV.size(); ++i) {
-                amrex::Real const inverse_m =
-                    inverse_length.Interpolate(parameters.energy_eV[i]);
-                amrex::Real const product =
-                    inverse_m * parameters.transport_mfp_m_stp[i];
-                if (!std::isfinite(static_cast<double>(product))
-                    || std::abs(product - amrex::Real(1.0)) > amrex::Real(0.01)) {
-                    std::ostringstream message;
-                    message << "schema-6 elastic transport-rate authority disagrees "
-                            << "with the GS/Wentzel G1 audit anchor by more than 1% at "
-                            << std::setprecision(17) << parameters.energy_eV[i]
-                            << " eV: " << inverse_length_table;
-                    throw std::runtime_error(message.str());
-                }
+        std::size_t const active_index = static_cast<std::size_t>(
+            std::distance(rate.values.begin(), first_positive));
+        // The rate is linearly opened from the final explicit zero node to
+        // the first positive node.  A deterministic limiting CDF is stored
+        // at that zero-rate node but is never queried at the node itself;
+        // it supplies the mathematically required one-sided interpolation
+        // immediately above threshold without inventing zero-statistics
+        // Geant4 emissions.
+        std::size_t const cdf_start_index = active_index > 0U
+            ? active_index - 1U : active_index;
+        if (groups.empty()
+            || rate.interpolation != "loglog_positive_with_zero_threshold"
+            || groups.front().primary_energy_eV != rate.energy_eV[cdf_start_index]
+            || groups.back().primary_energy_eV != m_charged_certified_range.max_eV) {
+            throw std::runtime_error(
+                "schema-6 conditional table does not exactly cover the "
+                "one-sided active-rate interpolation domain: " + name);
+        }
+    }
+    auto require_elastic_coverage = [this](RreaElasticMfpTable const& table) {
+        return !table.energy_eV.empty()
+            && table.energy_eV.front() == m_charged_certified_range.min_eV
+            && table.energy_eV.back() == m_charged_certified_range.max_eV;
+    };
+    auto require_angle_coverage = [this](
+        RreaGsAngleTable const& table,
+        amrex::Real min_eV,
+        amrex::Real max_eV) {
+        return !table.energy_eV.empty()
+            && table.energy_eV.front() == min_eV
+            && table.energy_eV.back() == max_eV
+            && !table.path_n.empty()
+            && table.path_n.front() <= m_gs_few_collision_threshold
+            && table.path_n.back() >= m_gs_isotropic_above_n;
+    };
+    if (!require_elastic_coverage(m_electron_elastic_mfp)
+        || !require_elastic_coverage(m_positron_elastic_mfp)) {
+        throw std::runtime_error(
+            "schema-6 elastic parameter tables must cover the certified charged range");
+    }
+    auto require_transport_anchor_consistency = [this](
+        RreaElasticMfpTable const& parameters,
+        char const* inverse_length_table) {
+        auto const& inverse_length = Require(inverse_length_table);
+        for (std::size_t i = 0; i < parameters.energy_eV.size(); ++i) {
+            amrex::Real const inverse_m =
+                inverse_length.Interpolate(parameters.energy_eV[i]);
+            amrex::Real const product =
+                inverse_m * parameters.transport_mfp_m_stp[i];
+            if (!std::isfinite(static_cast<double>(product))
+                || std::abs(product - amrex::Real(1.0)) > amrex::Real(0.01)) {
+                std::ostringstream message;
+                message << "schema-6 elastic transport-rate authority disagrees "
+                        << "with the GS/Wentzel G1 audit anchor by more than 1% at "
+                        << std::setprecision(17) << parameters.energy_eV[i]
+                        << " eV: " << inverse_length_table;
+                throw std::runtime_error(message.str());
             }
-        };
-        require_transport_anchor_consistency(
-            m_electron_elastic_mfp,
-            "electron_elastic_transport_inverse_length_air");
-        require_transport_anchor_consistency(
-            m_positron_elastic_mfp,
-            "positron_elastic_transport_inverse_length_air");
-        if (!require_angle_coverage(
-                m_electron_gs_angle,
-                m_charged_certified_range.min_eV,
-                m_gs_wentzel_transition_energy_eV)
-            || !require_angle_coverage(
-                m_positron_gs_angle,
-                m_charged_certified_range.min_eV,
-                m_gs_wentzel_transition_energy_eV)) {
-            throw std::runtime_error(
-                "schema-6 option4 GS angle tables must exactly cover the charged "
-                "certified minimum through the GS/WentzelVI transition and the path range");
         }
-        if (!require_angle_coverage(
-                m_electron_wentzel_angle,
-                m_gs_wentzel_transition_energy_eV,
-                m_charged_certified_range.max_eV)
-            || !require_angle_coverage(
-                m_positron_wentzel_angle,
-                m_gs_wentzel_transition_energy_eV,
-                m_charged_certified_range.max_eV)) {
-            throw std::runtime_error(
-                "schema-6 option4 WentzelVI angle tables must exactly cover the "
-                "GS/WentzelVI transition through the charged certified maximum");
-        }
+    };
+    require_transport_anchor_consistency(
+        m_electron_elastic_mfp,
+        "electron_elastic_transport_inverse_length_air");
+    require_transport_anchor_consistency(
+        m_positron_elastic_mfp,
+        "positron_elastic_transport_inverse_length_air");
+    if (!require_angle_coverage(
+            m_electron_gs_angle,
+            m_charged_certified_range.min_eV,
+            m_gs_wentzel_transition_energy_eV)
+        || !require_angle_coverage(
+            m_positron_gs_angle,
+            m_charged_certified_range.min_eV,
+            m_gs_wentzel_transition_energy_eV)) {
+        throw std::runtime_error(
+            "schema-6 option4 GS angle tables must exactly cover the charged "
+            "certified minimum through the GS/WentzelVI transition and the path range");
+    }
+    if (!require_angle_coverage(
+            m_electron_wentzel_angle,
+            m_gs_wentzel_transition_energy_eV,
+            m_charged_certified_range.max_eV)
+        || !require_angle_coverage(
+            m_positron_wentzel_angle,
+            m_gs_wentzel_transition_energy_eV,
+            m_charged_certified_range.max_eV)) {
+        throw std::runtime_error(
+            "schema-6 option4 WentzelVI angle tables must exactly cover the "
+            "GS/WentzelVI transition through the charged certified maximum");
+    }
     if (m_photoelectric_subshell_cdf.empty()
         || m_photoelectric_subshell_cdf.front().primary_energy_eV
             != m_photon_certified_range.min_eV
@@ -1242,7 +1222,6 @@ void RreaInteractionTables::Load(std::string const& config_path)
         throw std::runtime_error(
             "schema-6 photoelectric subshell CDF must cover the photon certified range");
     }
-    m_loaded = true;
     BuildKineticStorage();
 }
 
@@ -1373,10 +1352,8 @@ void RreaInteractionTables::BuildKineticStorage()
 {
     m_kinetic_storage=RreaInteractionTableStorage{};
     auto& s=m_kinetic_storage; auto& v=s.view;
-    v.m_loaded=m_loaded;
     v.m_hard_moller_secondary_threshold_eV=m_hard_moller_secondary_threshold_eV;
     v.m_brems_absolute_cutoff_eV=m_brems_absolute_cutoff_eV;
-    v.m_reference_density_kg_m3=m_reference_density_kg_m3;
     v.m_charged_certified_range=m_charged_certified_range;
     v.m_photon_certified_range=m_photon_certified_range;
     v.m_gs_few_collision_threshold=m_gs_few_collision_threshold;

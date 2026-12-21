@@ -613,7 +613,7 @@ the numbered walkthrough below follows the same arrows in execution order.
     \node[box, fill=warpxfill, draw=warpxedge, minimum width=6.0cm] (warpx) at (0,0)
       {\textbf{WarpX (RZ PIC)}\\
        species, mesh and time loop;\\
-       provisional gather $+$ mover};
+       deposition and boundaries};
     \node[box, fill=rreafill, draw=rreaedge, minimum width=6.2cm] (mc) at (8.8,0)
       {\textbf{RREA kinetic transport}\\
        field-integrated mover; schema-6 tables:\\
@@ -629,7 +629,7 @@ the numbered walkthrough below follows the same arrows in execution order.
        =\nabla\times\mathbf{B}/\mu_0-\mathbf{J}$};
 
     \draw[arr] ([yshift=3mm]warpx.east) -- node[lab, above]
-      {saved pre-push state\\$+$ current field} ([yshift=3mm]mc.west);
+      {particle state\\$+$ current field} ([yshift=3mm]mc.west);
     \draw[arr] ([yshift=-4.5mm]mc.west) -- node[lab, below]
       {updated parent $p$, $E$\\$+$ new $\gamma$\,/\,$e^+$\,/\,$e^-$\\macros
        (feedback carriers)}
@@ -643,7 +643,7 @@ the numbered walkthrough below follows the same arrows in execution order.
     \draw[arr] ([xshift=-14mm]warpx.south) -- node[lab, right]
       {particle $\rho$ $+$ RREA\\kinetic chord current} ([xshift=-14mm]field.north);
     \draw[arr] ([xshift=14mm]field.north) -- node[lab, right]
-      {updated $E_r$, $E_z$\\for the next push} ([xshift=14mm]warpx.south);
+      {updated $E_r$, $E_z$\\on the WarpX mesh} ([xshift=14mm]warpx.south);
 
     \node[draw=red!60!black, densely dashed, thick, rounded corners=5pt,
           inner sep=12pt, fit=(warpx)(mc)(fluid)(field)] (frame) {};
@@ -652,13 +652,13 @@ the numbered walkthrough below follows the same arrows in execution order.
       {fail-closed checks: semantically validated tables $\cdot$ strict
        population ceilings $\cdot$ conservation ledgers};
   \end{tikzpicture}
-  \caption{Per-step data flow. WarpX executes its stock step provisionally;
-  the RREA engine reconstructs the physical trajectories from the saved state,
-  applies air physics, and overwrites the endpoints, promoting above-cutoff secondaries to new
+  \caption{Per-step data flow. WarpX runs its step without pushing or gathering
+  the managed species; the RREA engine moves them through air from their live state
+  in the current field, promoting above-cutoff secondaries to new
   macroparticles (which closes Dwyer's relativistic feedback loop)
   and demoting below-cutoff secondaries into the low-energy fluid; the
   fluid and kinetic chord currents drive the Maxwell TM update, whose field
-  feeds the next particle push. The dashed frame is
+  the RREA engine reads at the next step. The dashed frame is
   the fail-closed checks around the coupled path
   (Section~\ref{sec:failclosed}); the execution order within one step is
   the hook sequence of Figure~\ref{fig:steporder}.}
@@ -706,8 +706,8 @@ Its per-step entry points fire in this order:
 
   \item \textbf{\code{AfterParticlePushBeforeBoundaries}}: the material
   physics. For each managed particle, the Monte Carlo engine
-  (\code{RreaParticleInteraction::Apply}) drives the running chord
-  through air from the pre-push state. \code{Apply} only builds the per-step
+  (\code{ApplyParticleTransport}) drives the running chord
+  through air from its state at the start of the step. It only builds the per-step
   context (\code{TransportStep}, \path{RreaTransportStep.H}) and runs four
   phases: the electron, photon and positron loops (one shared tile loop,
   \code{TransportSpecies} in \path{RreaSpeciesTransport.cpp}), then the
@@ -835,8 +835,7 @@ loaded transport configuration; the engine binds to it and pins no value, so quo
 number from the bundle a result came from. Energy is conserved: the sub-cutoff loss is
 booked as \code{electron\_soft\_radiative\_stopping} and is radiated away, not
 converted into ion pairs (a 1e-3 share of the deposit in production). Photons
-that Compton scattering degrades below the same cut, or that annihilation
-emits below it, are the opposite case:
+that Compton scattering degrades below the same cut are the opposite case:
 their energy is deposited locally as ion pairs, a few hundred metres from
 where it would really be absorbed. In both cases no photon is tracked below
 the cut, so the photon \emph{count and spectrum} there are missing, not merely
@@ -909,7 +908,7 @@ The only production data tree is
 \path{rrea_transport_tables/schema6/production/}, tracked in the repository as
 RREATBL containers (\path{native_amrex_rrea/include/rrea/RreaTableContainer.H}): each file is a
 JSON header naming every column with its dtype, over one deflate stream of
-byte-shuffled float64 columns. \path{scripts/rrea_table_pack.py} writes them
+byte-shuffled columns (float64; integers or strings for codes and names). \path{scripts/rrea_table_pack.py} writes them
 and dumps any column back to CSV for review. Nothing is narrowed: a float32
 store would collapse the sub-ulp energy anchors the loader requires to stay
 distinct. \path{transport_physics.json} stays plain text: it carries model
@@ -2052,9 +2051,9 @@ planes and times, rather than the mesh-dependent end planes.
 The retained hard-secondary threshold is therefore 50~keV for the observed
 near-28-Td regime. No resolved cutoff effect warrants a lower threshold;
 bulk pair/current precision in this study is a few percent, not 1\%.
-This validates the handoff near 28~Td only. The re-armed pocket field is
-expected to reach 32~Td, 13\,\% above the 50-keV drag balance, so the
-study is to be repeated there with bundles regenerated per cut and selected
+This validates the handoff near 28~Td only. The re-armed pocket field reached 44~Td
+at 1.0~ms in the integrated test, still rising on its coarse mesh, 55\,\% above the
+50-keV drag balance, so the study is to be repeated up to about 45~Td with bundles regenerated per cut and selected
 with \code{--transport-config}; \code{--low-energy-cutoff-eV} is the tracking
 cutoff, which the engine requires below the hard-secondary threshold. The runtime charged coefficients, secondary distributions, measured
 $W$ and energetic scattering remain unchanged. The extraction tool supplies
@@ -2387,11 +2386,11 @@ so they are build-scale, not minutes-scale.
   \item Realised and ensemble drag (collision + soft radiative; plus the mean hard-M{\o}ller and tracked-brems losses for force balance): \code{ChargedRealizedDrag} / \code{ElectronEnsembleDrag} (\path{RreaInteractionPhysics.H}), also served by \code{rrea\_interaction\_table\_probe}; pin: \code{rrea\_scattering\_sampler\_smoke} (ESTAR minimum) + \code{rrea\_warpx\_transport\_apply}
   \item Event yields above a threshold ($K_{p\to s}(\ge T;E')=\sum_c\Sigma_c(E')\,\langle n_s(\ge T)\rangle_c$ in m$^{-1}$ at the tables' reference density: the particles of species $s$ that the discrete events of a primary $p$ leave at or above $T$, a surviving primary included, averaged over an interval of $E'$; a positron left below the lowest threshold counts as its two annihilation photons. The final states are the engine's own, so no second cross section enters): \code{RreaEventYieldsAbove} (\path{RreaEventYields.H}), served to the PARMA source by \code{rrea\_interaction\_table\_probe} together with the continuous drag of each charged species; pin: \code{rrea\_scattering\_sampler\_smoke} (M{\o}ller, Bhabha, bremsstrahlung and Klein--Nishina closed forms, within 2\% of the primary's total rate)
   \item Secondary-group charge/energy ledger: \path{RreaParticleInteraction.H} group validation; pin: \code{rrea\_secondary\_group\_smoke}
-  \item Transport transaction log (ordered replay for material sources, charged deposits, the Compton/photoelectric/pair records and positron annihilation; associative scalar tallies in a per-chunk \code{RreaEventLedger} folded once by \code{RreaFoldEventLedger}): \path{RreaTransportLog.H} + \path{RreaEventLedger.H}; pin: \code{rrea\_warpx\_transport\_apply} + \code{rrea\_warpx\_actual\_continuity}
+  \item Transport transaction log (ordered replay for material sources, charged deposits and positron annihilation; associative scalar tallies, the Compton/photoelectric/pair records included, in a per-chunk \code{RreaEventLedger} folded once by \code{RreaFoldEventLedger}): \path{RreaTransportLog.H} + \path{RreaEventLedger.H}; pin: \code{rrea\_warpx\_transport\_apply} + \code{rrea\_warpx\_actual\_continuity}
   \item Counter-based RNG streams (one \code{splitmix64} mixer, \path{RreaKineticSupport.H}, behind the counter RNG, the rejection-sampler stream and the CIC support keys): \path{RreaRng.H} / \path{RreaUniformStream.H}; pin: \code{rrea\_rng\_endpoint\_smoke}
   \item Species transport phases (one flattened \code{(tile, chunk)} loop for electrons, positrons and photons: 64-particle chunks dynamically scheduled on host transport threads, side effects merged in exact chunk order): \code{TransportStep::TransportSpecies} (\path{RreaSpeciesTransport.cpp}); pin: \code{rrea\_warpx\_transport\_apply} + \code{rrea\_warpx\_actual\_continuity}
   \item Secondary transaction commit (collective charge/energy closure of every staged group, then the newborn advance and the terminal writeback): \code{TransportStep::DrainAndCommitSecondaries} (\path{RreaSecondaryCommit.cpp}); pin: \code{rrea\_secondary\_group\_smoke} + \code{rrea\_warpx\_actual\_continuity}
-  \item Per-step Monte Carlo entry point (builds the \code{TransportStep} context, runs the four phases in order): \code{RreaParticleInteraction::Apply} (\path{RreaParticleInteraction.cpp}); pin: \code{rrea\_warpx\_transport\_apply}
+  \item Per-step Monte Carlo entry point (builds the \code{TransportStep} context, runs the four phases in order): \code{ApplyParticleTransport} (\path{RreaParticleInteraction.cpp}); pin: \code{rrea\_warpx\_transport\_apply}
 \end{itemize}
 
 \subsection*{Interaction tables and samplers}
@@ -2495,7 +2494,7 @@ so they are build-scale, not minutes-scale.
 \begin{itemize}\raggedright
   \item Unique energetic-electron first passage and weighted spatial tally (electrons): \path{RreaElectronCreation.H} (C++); pin: \code{rrea\_electron\_creation\_smoke}, shared-history tests in \code{rrea\_kinetic\_engine\_smoke}; annular-volume normalization (m$^{-3}$): \path{plot_rrea_electron_creation.py}, pinned by \path{test_delivery_physics.py}.
   \item Reduced field $E/N = |E|/(\mathrm{Td}\,\chi N_0)$: \code{reduced\_field\_td} (\path{RreaConstants.H}), used by the closure evaluation; pin: \code{rrea\_low\_energy\_fluid\_smoke} (closure builder at a manufactured $E/N$)
-  \item Field-based reduced observables (conduction-current extents, RZ cell volume, one region loop): \path{RreaReducedObservables.H} (C++); pin: \code{rrea\_reduced\_observables\_smoke} vs analytic fields
+  \item Field-based reduced observables (conduction-current extents, RZ cell volume): \path{RreaReducedObservables.H} (C++); pin: \code{rrea\_reduced\_observables\_smoke} vs analytic fields
   \item Fluid current moment and its $z$ profile ($\sum J_z\,\mathrm{d}V$ of the step-averaged fluid face current Maxwell receives, so fluid plus net-chord equals \code{maxwell\_jz\_moment\_A\_m}): \code{MaxwellJzMomentProfile} (\path{RreaMaxwellTMRZ.H}; faces shared between slabs by overlap, so each bin over $L/n_\mathrm{bins}$ is a slab-mean plane current); pin: \code{rrea\_maxwell\_tm\_rz\_smoke} (uniform current: the moment and equal slabs when $n_z$ is not a multiple of $n_\mathrm{bins}$)
   \item Ion share of the fluid current moment, $e\,n_+(K_+ + (N_-/N_+)K_-)|E|/\max(\rho/\rho_L,\,\mathrm{floor})$ from the frames: \code{ion\_current\_row\_moments\_A\_m} per mesh row (\path{extract_rrea_band_series.py}); pin: uniform-slab rows with the density floor in \path{test_delivery_physics.py}
   \item Largest plane current per carrier: profile bin over its height, fluid heights from \code{fluid\_profile\_face\_weights} (\path{compute_rrea_radio_waveform.py}, both engine binning rules), in \code{plane\_current\_strip\_series} (\path{render_rrea_profiled_video.py}); pin: engine heights for 1440 rows in 128 bins and a two-slab strip under both rules in \path{test_delivery_physics.py}

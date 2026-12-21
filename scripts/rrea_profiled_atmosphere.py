@@ -49,8 +49,6 @@ RREA_THRESHOLD_STP_KV_PER_M = 276.0
 # comparison, not an exact solution for the nonuniform field.
 RREA_THRESHOLD_REFERENCE_DENSITY_KG_M3 = 1.293
 COLEMAN_DWYER_MEAN_ENERGY_EV = 7.2e6
-SCHEMA6_CHARGED_ENERGY_MIN_EV = 1.0e3
-SCHEMA6_CHARGED_ENERGY_MAX_EV = 1.0e10
 # Columns of the seed schedule the engine injects (pulse and PARMA sources).
 SEED_SCHEDULE_FIELDS = (
     "case_id", "macro_index", "time_s", "x_m", "y_m", "z_m", "kinetic_energy_eV",
@@ -75,19 +73,11 @@ class Profile:
                 f"altitude {altitude_m:.6g} m outside {self.path} range "
                 f"[{self.altitude_m[0]:.6g}, {self.altitude_m[-1]:.6g}] m"
             )
-        lo = 0
-        hi = len(self.altitude_m) - 1
-        while hi - lo > 1:
-            mid = (lo + hi) // 2
-            if self.altitude_m[mid] <= altitude_m:
-                lo = mid
-            else:
-                hi = mid
-        span = self.altitude_m[hi] - self.altitude_m[lo]
-        if span <= 0:
-            return self.values[lo]
-        t = (altitude_m - self.altitude_m[lo]) / span
-        return (1.0 - t) * self.values[lo] + t * self.values[hi]
+        z = self.altitude_m
+        lo = min(max(bisect.bisect_right(z, altitude_m) - 1, 0), len(z) - 2)
+        span = z[lo + 1] - z[lo]
+        t = (altitude_m - z[lo]) / span if span > 0 else 0.0
+        return (1.0 - t) * self.values[lo] + t * self.values[lo + 1]
 
     def interpolate_zero_outside(self, altitude_m: float) -> float:
         if altitude_m < self.altitude_m[0] or altitude_m > self.altitude_m[-1]:
@@ -666,7 +656,7 @@ def coleman_dwyer_profile_reference(
         density_ratio=density_ratio,
         region=region,
         e0_peak_v_per_m=e0_peak_v_per_m,
-        runaway_threshold_stp_kv_per_m=276.0,
+        runaway_threshold_stp_kv_per_m=RREA_THRESHOLD_STP_KV_PER_M,
     )
     fit_distance = max(0.0, region.top_altitude_m - region.injection_altitude_m)
     return {
@@ -858,15 +848,15 @@ def conditioned_exponential_seed_energies(
     macro_count: int,
     *,
     realization_id: int,
+    energy_range_eV: tuple[float, float],
     mean_energy_eV: float = COLEMAN_DWYER_MEAN_ENERGY_EV,
-    minimum_energy_eV: float = SCHEMA6_CHARGED_ENERGY_MIN_EV,
-    maximum_energy_eV: float = SCHEMA6_CHARGED_ENERGY_MAX_EV,
 ) -> list[float]:
     """Deterministic stratified samples from a bounded exponential law.
 
     The SplitMix64 Fisher-Yates shuffle keeps energy quantiles independent of
     the source's deterministic radial ordering.
     """
+    minimum_energy_eV, maximum_energy_eV = energy_range_eV  # the tables' charged window
     if macro_count <= 0:
         raise ValueError("macro_count must be positive")
     if realization_id < 0:

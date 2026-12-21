@@ -29,13 +29,12 @@ struct KineticEnvironment {
     rrea::KineticSpan<amrex::Real const> planes;
     std::uint64_t seed=0;
     amrex::Real low_cutoff=0, moller_cutoff=0, photon_cutoff=0;
-    bool planes_enabled=false;
     bool electron_creation_enabled=false;
     std::uint64_t RngSeed() const {return seed;}
     amrex::Real LowEnergyCutoffEv() const {return low_cutoff;}
     amrex::Real HardMollerSecondaryThresholdEv() const {return moller_cutoff;}
     amrex::Real PhotonCutoffEv() const {return photon_cutoff;}
-    bool CdPlaneDiagnosticsEnabled() const {return planes_enabled;}
+    bool CdPlaneDiagnosticsEnabled() const {return !planes.empty();}
     auto const& CdPlaneZ() const {return planes;}
     amrex::Real TransportDensityRatioAtZ(amrex::Real z) const {
         return density.RatioAtZ(z);

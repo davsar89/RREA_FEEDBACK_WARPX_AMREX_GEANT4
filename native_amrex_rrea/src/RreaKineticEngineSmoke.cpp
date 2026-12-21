@@ -75,7 +75,7 @@ void RequireSame(std::vector<double> const& actual,std::vector<double> const& ex
     for(std::size_t i=0;i<actual.size();++i)
         require_close_rel(actual[i],expected[i],1e-12,"reordered history record");
 }
-void Fill(Particles& p,KineticStep const& k,int species) {
+void Fill(Particles& p,int species) {
     double const energies[]={1.1e3,6e4,5e5,5e6,5e7,5e8};
     for(std::size_t i=0;i<p.ids.size();++i) {
         auto const e=energies[i%6];double const sign=(i%2)?1:-1;
@@ -94,7 +94,7 @@ void Fill(Particles& p,KineticStep const& k,int species) {
 void CheckLives(KineticStep const& k) {
     constexpr int n=180;
     for(int species=0;species<3;++species) {
-        Particles reference(n);Fill(reference,k,species);
+        Particles reference(n);Fill(reference,species);
         auto const original=reference;
         std::vector<std::vector<double>> expected;
         AdvanceLive cpu{reference.view(),reference.ids.data(),species};
@@ -381,7 +381,7 @@ int main(int argc,char** argv) {
         rrea::RreaInteractionTables tables;tables.Load(argv[1]);
         rrea::MaxwellTMRZ field;field.nr=8;field.nz=16;field.dr=100;field.dz=100;field.z_lo=-800;field.resize();
         auto ambient=field;std::fill(ambient.ez.begin(),ambient.ez.end(),-1e4);
-        KineticStep k;k.tables=tables.View();k.step=42;k.dt_s=1e-7;k.time_s=4.2e-6;
+        KineticStep k;k.tables=tables.View();k.step=42;k.dt_s=1e-7;
         k.geom={{0,-800},{800,800}};k.m_config.max_subcycles=4096;
         k.coupling.seed=918273;k.coupling.low_cutoff=5e4;
         k.coupling.electron_creation_enabled=true;
@@ -389,7 +389,7 @@ int main(int argc,char** argv) {
         k.coupling.field.field=std::as_const(field).view();
         k.coupling.field.ambient=std::as_const(ambient).view();
         k.coupling.field.prob_lo_z=-800;k.coupling.field.hi[0]=7;k.coupling.field.hi[1]=15;
-        rrea::GpuVector<double> planes{-1,0,1};k.coupling.planes={planes.data(),planes.size()};k.coupling.planes_enabled=true;
+        rrea::GpuVector<double> planes{-1,0,1};k.coupling.planes={planes.data(),planes.size()};
         CheckLives(k);CheckNewborns(k);CheckHistoryPins(k);CheckBremsWork(k,ambient);
         require(total_groups>0 && total_payloads>0 && total_ops>0,"transport test produced no transactions");
         std::cout<<"kinetic histories: 540 live + 120 newborn; groups="<<total_groups

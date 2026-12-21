@@ -1,50 +1,52 @@
 # OLIVIA Connection and 2FA
 
-This guide covers OLIVIA host-key pinning, password + TOTP, and the reusable
-SSH socket on Windows/WSL. Native Linux uses the `olivia` alias of
-`~/.ssh/config` (its own ControlMaster, 8 h
-persist) and reopens an expired master itself with `bash -ic 'ssh olivia true'`:
-the login needs `~/.bashrc`, which a non-interactive shell does not load.
-`olivia.py` picks the route from where it runs (`WHERE`: windows, wsl or linux).
-An existing master can remain alive but unresponsive after a network outage;
-`ConnectTimeout` does not bound its commands. After confirming it is stalled
-and no transfer is active, `ssh -O exit olivia` lets the helper reopen it.
-Post-connection commands are in
-`docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md`.
+`olivia.py` picks the route from where it runs (`WHERE`: windows, wsl or
+linux). Native Linux uses the `olivia` alias of `~/.ssh/config` (its own
+ControlMaster, 8 h persist) and reopens an expired master itself with
+`bash -ic 'ssh olivia true'`: the login needs `~/.bashrc`, which a
+non-interactive shell does not load. Windows and WSL use the reusable socket
+below. A master can stay alive but unresponsive after a network outage, and
+`ConnectTimeout` does not bound its commands; once it is confirmed stalled and
+no transfer is active, `ssh -O exit olivia` lets the helper reopen it.
+Post-connection commands are in `docs/OLIVIA_COMMAND_WORKFLOW_NOTES.md`.
 
 No password, TOTP seed, live six-digit code, private key, or
 credential-bearing URL belongs in this file, Git, a source archive, a terminal
 transcript, or a Slurm log.
 
-## Authentication method at a glance
+## Authentication
 
-Direct interactive OLIVIA login is **account password + a TOTP 2FA code** over
-keyboard-interactive SSH. This helper does not use private-key login: the
+Login is **account password + a TOTP code** over keyboard-interactive SSH. The
 opener forces `PubkeyAuthentication=no` and
-`PreferredAuthentications=keyboard-interactive,password`, so no key pair is used,
-generated, or needed for this workflow. The only "key" in the login itself is the **TOTP seed**
-inside your authenticator app.
+`PreferredAuthentications=keyboard-interactive,password`; no key pair is used.
+The TOTP comes from one of:
 
-The TOTP can be supplied three ways; the first is the default:
+1. **Interactive code (default):** typed at the opener's prompt; nothing
+   secret is stored.
+2. **Automated**, only with `OLIVIA_TOTP_AUTOMATED=1`, because holding both
+   factors on one machine weakens 2FA: the Base32 setup key
+   `OLIVIA_TOTP_SECRET` in `credentials.env`, else the authenticator export
+   `authenticator_qr.jpg` (the same seed). `scripts/olivia.py` sets the flag
+   when it reopens a dropped socket, so using it with stored factors
+   authorizes that; direct opener calls stay interactive.
 
-1. **Interactive code (default).** You type the current 6-digit code at the
-   opener's prompt. Nothing secret is stored on disk.
-2. **Base32 setup key** in the private `credentials.env` as
-   `OLIVIA_TOTP_SECRET` (automated mode).
-3. **Authenticator QR export** in the private `authenticator_qr.jpg`
-   (automated mode).
+The host-key pin (`known_hosts`) authenticates the server to you; it is not a
+login credential. Verify the `olivia.sigma2.no` fingerprints out of band
+against Sigma2's
+[fingerprint page](https://documentation.sigma2.no/getting_started/fingerprints.html)
+before pinning; do not rely on `ssh-keyscan` alone, and stop on any mismatch.
 
-The QR image and the Base32 setup key are two encodings of the *same* seed, not
-separate methods; the setup key wins if both are present. Automated codes (2 and
-3) run only with explicit authorization via `OLIVIA_TOTP_AUTOMATED=1`, because
-holding both factors on one machine weakens 2FA separation. A human driving
-interactively uses method 1; unattended sessions use the authorized automated
-path.
+- `scripts/olivia_pin_hostkey.sh` scans and prints candidate host keys and
+  writes the private `known_hosts` only after you accept.
+- `scripts/olivia_open_socket.sh` opens or reuses the ControlMaster with
+  `StrictHostKeyChecking=yes` against the pin (no TOFU fallback) and verifies
+  a remote round trip. It authenticates only when no usable socket exists,
+  scrubs the credential variables before the master daemonizes, and removes
+  its one-shot askpass material afterwards.
+- `scripts/olivia_askpass.py` answers the password and OATH/OTP prompts from
+  the private files only and owns the credential precedence.
 
-Do not confuse this with the **host-key pin** (`known_hosts`, below):
-that authenticates *the server to you* and is not one of your login credentials.
-
-## Local paths and ignored secret files
+## Paths and private state
 
 ```text
 Linux repo:    /home/david/Desktop/rrea_warpx_amrex (native; no `wsl -e`)
@@ -52,52 +54,17 @@ Windows repo:  C:\Users\david\Desktop\rrea_warpx_amrex
 WSL repo:      /mnt/c/Users/david/Desktop/rrea_warpx_amrex
 SSH socket:    /tmp/codex_olivia_dsarria_mux (Windows/WSL; Linux: ~/.ssh/cm-*)
 login:         dsarria@olivia.sigma2.no (Windows/WSL; Linux: alias `olivia`)
-private state: ~/.local/share/rrea_warpx_amrex/olivia
+private state: ~/.local/share/rrea_warpx_amrex/olivia (WSL-native)
 ```
 
-Reusable credentials and the host-key pin should live in that WSL-native
-private state directory:
-
-```text
-credentials.env       account password; optional Base32 TOTP setup key
-authenticator_qr.jpg  alternative authenticator export QR
-known_hosts           out-of-band-verified server key
-```
-
-Use mode `0700` for the directory and `0600` for the files; the helpers read
-only these paths (or an explicit `OLIVIA_*_FILE`/`OLIVIA_KNOWN_HOSTS`
-override). Windows drvfs mode bits are not an access-control boundary, so no
-credential file belongs in the checkout folder. `.gitignore` lists the old
-names (`olivia.env`, `QR_olivia_ssh.jpg`, `OLIVIA_SECRETS.enc`,
-`REMOTE_OLIVIA.md`) only as a backstop against committing a stray copy.
-
-## Authentication components (what the scripts do)
-
-- `scripts/olivia_pin_hostkey.sh`: scans and prints candidate host keys for
-  out-of-band comparison; writes the private `known_hosts` only after you
-  accept.
-- `scripts/olivia_open_socket.sh`: opens (or reuses) the ControlMaster socket
-  with `StrictHostKeyChecking=yes` against the pin (no `accept-new`/TOFU
-  fallback), password via the askpass, and the TOTP path selected as described
-  under "Authentication method at a glance". It verifies a remote round trip
-  before declaring the socket usable.
-- `scripts/olivia_askpass.py`: `SSH_ASKPASS` helper: answers the password and
-  OATH/OTP prompts from local ignored/private files only, never from a
-  command line or transcript. The script is the authority on credential
-  precedence, and the opener on how one-shot material is handed over, scrubbed,
-  and removed after authentication.
-
-## Host-key policy
-
-Verify `olivia.sigma2.no` host-key fingerprints out of band against Sigma2's
-current official
-[fingerprint page](https://documentation.sigma2.no/getting_started/fingerprints.html)
-before pinning; do not rely on `ssh-keyscan` alone, and stop on any mismatch.
-
-## Private WSL state for automated TOTP
-
-Prepare the canonical state once from WSL. Do not paste real values into a
-tracked file or a command transcript:
+The private state holds `credentials.env`, `authenticator_qr.jpg` and
+`known_hosts`, mode `0700` for the directory and `0600` for the files; the
+helpers read only these paths or an explicit `OLIVIA_*_FILE`/
+`OLIVIA_KNOWN_HOSTS` override. Windows drvfs mode bits are not an
+access-control boundary, so no credential file belongs in the checkout;
+`.gitignore` lists the old names (`olivia.env`, `QR_olivia_ssh.jpg`,
+`OLIVIA_SECRETS.enc`, `REMOTE_OLIVIA.md`) only as a backstop. Prepare it once
+from WSL, without pasting real values into a tracked file or a transcript:
 
 ```bash
 install -d -m 700 ~/.local/share/rrea_warpx_amrex/olivia
@@ -114,22 +81,9 @@ OLIVIA_PASSWORD=<account password>
 OLIVIA_TOTP_SECRET=<optional Base32 authenticator setup key>
 ```
 
-If `OLIVIA_TOTP_SECRET` is omitted, the opener falls back to the authenticator
-export `authenticator_qr.jpg`. The real setup key and
-QR payload never belong in documentation. QR automation requires `zbarimg`
-(package `zbar-tools`, preferred) or Python OpenCV. Check the dependency without
-decoding or printing the QR payload:
-
-```powershell
-wsl -e zbarimg --version
-# If zbarimg is unavailable, this is the supported fallback:
-wsl -e python3 -c "import cv2"
-```
-
-If its socket has dropped, `scripts/olivia.py` invokes the opener with
-`OLIVIA_TOTP_AUTOMATED=1`; using that helper with stored factors therefore
-authorizes an automated reopen. Direct opener calls remain interactive unless
-the flag is supplied explicitly.
+QR automation needs `zbarimg` (package `zbar-tools`, preferred) or Python
+OpenCV. Check without decoding the QR: `wsl -e zbarimg --version`, or else
+`wsl -e python3 -c "import cv2"`.
 
 ## Connect from PowerShell
 
@@ -139,7 +93,7 @@ path-mangles the WSL script path):
 ```powershell
 $project = "/mnt/c/Users/david/Desktop/rrea_warpx_amrex"
 
-# 1. Pin the host key (scan + print only; compare with the Sigma2 page, stop on mismatch)
+# 1. Pin the host key: compare with the Sigma2 page, type VERIFIED only on a match
 wsl -e bash "$project/scripts/olivia_pin_hostkey.sh"
 
 # 2a. Default: open one reusable socket and prompt for the TOTP
@@ -149,12 +103,9 @@ wsl -e bash "$project/scripts/olivia_open_socket.sh"
 wsl -e env OLIVIA_TOTP_AUTOMATED=1 bash "$project/scripts/olivia_open_socket.sh"
 ```
 
-Authentication runs only when no usable ControlMaster socket exists. Raw
-credential environment variables are scrubbed
-before the daemonized master starts; only the requested askpass answer reaches
-SSH. WSL clock drift breaks TOTP; if login fails, check WSL clock skew vs real UTC
-(verify with .NET `UtcNow`, not PowerShell 5.1 `Get-Date -UFormat %s`, which is
-off by the timezone offset), the `credentials.env` password, and the 30 s TOTP
+WSL clock drift breaks TOTP. If login fails, check the WSL clock against real
+UTC (with .NET `UtcNow`, not PowerShell 5.1 `Get-Date -UFormat %s`, which is
+off by the timezone offset), the `credentials.env` password and the 30 s TOTP
 window.
 
 ## Is the socket and remote session alive? / reopen
@@ -178,5 +129,4 @@ wsl -e ssh -S /tmp/codex_olivia_dsarria_mux -O exit dsarria@olivia.sigma2.no
 ```
 
 `ControlPersist` closes it after 8 h on its own; leaving it open avoids
-consuming another TOTP. The opener removes its temporary askpass material
-automatically after authentication.
+consuming another TOTP.

@@ -80,32 +80,16 @@ inline bool dynamic_regrid_requested()
         intervals.begin(), intervals.end(), [](int value) { return value >= 0; });
 }
 
-// Batched allreduces: one collective per operation instead of one per scalar.
-inline void global_vector_reduce(
-    std::vector<amrex::Real>& values, bool maximum)
+// Batched allreduce: one collective per vector instead of one per scalar.
+inline void global_vector_sum(std::vector<amrex::Real>& values)
 {
-    if (values.empty()) {
-        return;
-    }
     if (values.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
         amrex::Abort("RREA vector reduction exceeds AMReX int count limit");
     }
-    int const count = static_cast<int>(values.size());
-    if (maximum) {
-        amrex::ParallelDescriptor::ReduceRealMax(values.data(), count);
-    } else {
-        amrex::ParallelDescriptor::ReduceRealSum(values.data(), count);
+    if (!values.empty()) {
+        amrex::ParallelDescriptor::ReduceRealSum(
+            values.data(), static_cast<int>(values.size()));
     }
-}
-
-inline void global_vector_sum(std::vector<amrex::Real>& values)
-{
-    global_vector_reduce(values, false);
-}
-
-inline void global_vector_max(std::vector<amrex::Real>& values)
-{
-    global_vector_reduce(values, true);
 }
 
 inline std::uint64_t global_count_sum(std::uint64_t value)
@@ -117,16 +101,20 @@ inline std::uint64_t global_count_sum(std::uint64_t value)
 
 // Largest live macro weight over the named species, in physical electrons;
 // the continuity gate's absolute allowance scales with it.  Defined in
-// RreaCouplingDiagnostics.cpp, where the weight sweep it reuses lives.
+// RreaCouplingDiagnostics.cpp, beside the particle census.
 amrex::Real maximum_represented_charge_e(
     std::array<std::string, 3> const& names);
 
-// Zero-pads any runtime real attributes for one AddNParticles batch and returns
-// the real-component count (weight + runtime reals) that call must pass.
-int pad_runtime_real_attributes(
-    WarpXParticleContainer const& species,
-    amrex::Long count,
-    amrex::Vector<amrex::Vector<amrex::ParticleReal>>& attr_real);
+// One AddNParticles batch, the only way RREA inserts macroparticles: positions,
+// proper velocities, weights and the electron-counted flag (stored where the
+// species carries that attribute; other runtime reals start at zero).
+// unique_particles = 0 partitions a replicated list across ranks (scheduled
+// seeds); 1 adds each rank's own particles.
+struct RreaParticleBatch {
+    amrex::Vector<amrex::ParticleReal> x, y, z, ux, uy, uz, weight, counted;
+};
+void add_particle_batch(
+    WarpXParticleContainer& species, RreaParticleBatch const& batch, int unique_particles);
 
 // Defined in RreaWarpXCoupling.cpp / RreaCouplingConfig.cpp respectively.
 amrex::Real photon_species_energy(std::string const& name);

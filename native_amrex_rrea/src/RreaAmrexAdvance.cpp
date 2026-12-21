@@ -400,20 +400,22 @@ void RreaAmrexAdvance::EvaluateClosureFields(
         throw std::runtime_error(
             "en_table fluid models require a loaded electron closure binding");
     }
+    // The face stencil reads one ghost of the mobility and diffusion; the
+    // reaction frequencies are read in valid cells only.
     auto ensure_fields =
-        [this](std::unique_ptr<amrex::MultiFab>& field, int ncomp) {
+        [this](std::unique_ptr<amrex::MultiFab>& field, int ncomp, int ngrow) {
             if (!field) {
                 field = std::make_unique<amrex::MultiFab>(
-                    m_level.box_array, m_level.distribution_map, ncomp, 1);
+                    m_level.box_array, m_level.distribution_map, ncomp, ngrow);
                 field->setVal(0.0);
             }
         };
     if (build_mobility) {
-        ensure_fields(m_mu_e_cell, 1);
-        ensure_fields(m_diffusion_tensor_e_cell, 3);
+        ensure_fields(m_mu_e_cell, 1, 1);
+        ensure_fields(m_diffusion_tensor_e_cell, 3, 1);
     }
     if (build_attachment) {
-        ensure_fields(m_nu_att_cell, 2);  // attachment, ionization
+        ensure_fields(m_nu_att_cell, 2, 0);  // attachment, ionization
     }
     LowEnergyClosureFieldDiagnostics local;
     BuildElectronClosureCellFields(
@@ -667,7 +669,7 @@ void RreaAmrexAdvance::AdvanceOneStep(
                 + std::to_string(config.material_reaction_guard));
         }
         fluid.UpdateFromIonizationSource(
-            0.5 * coupling_dt_s, config.fluid, level.density_ratio,
+            0.5 * coupling_dt_s, config.fluid,
             attachment_table ? m_nu_att_cell.get() : nullptr,
             clear_sources);
     };
@@ -707,8 +709,7 @@ void RreaAmrexAdvance::AdvanceOneStep(
         }
         fluid.ApplyExplicitCarrierTransport(
             coupling_dt_s, level.geom,
-            amrex::GetArrOfPtrs(m_face_number_flux), config.fluid,
-            level.density_ratio);
+            amrex::GetArrOfPtrs(m_face_number_flux), config.fluid);
 
         AssembleTotalFaceCurrent(do_diag);
         auto* const jr_average = m_jr_average.data();

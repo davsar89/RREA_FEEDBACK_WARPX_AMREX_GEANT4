@@ -11,18 +11,20 @@
 #include <string>
 #include <vector>
 
-// The engine's own rates for the cosmic-ray source balance
-// (scripts/rrea_parma_source.py) on the energy grid read from stdin: the
-// realised continuous drag on the nodes (eV/m) and, per grid interval, the
-// discrete rate and the event yields of RreaEventYieldsAbove, every interval
-// under each threshold node in turn.
+// The engine's own rates on the energy grid read from stdin, at the tables'
+// reference density: the realised continuous drag on the nodes (eV/m) and,
+// per grid interval, the discrete rate and the event yields of
+// RreaEventYieldsAbove, every interval under each threshold node in turn, for
+// the cosmic-ray source balance (scripts/rrea_parma_source.py); and the
+// electron ensemble drag on the nodes (eV/m), which the quiz plots.
 int main(int argc, char** argv)
 {
     rrea::smoke::GpuSession gpu_runtime;
     try {
         if (argc != 2 && argc != 4) {
             std::cerr << "usage: rrea_interaction_table_probe "
-                         "<transport_physics.json> [samples seed] < energies_eV\n";
+                         "<transport_physics.json> [samples seed] < energies_eV\n"
+                         "(samples 0: the node drags only)\n";
             return EXIT_FAILURE;
         }
         rrea::RreaInteractionTables tables;
@@ -53,8 +55,8 @@ int main(int argc, char** argv)
         if (argc == 4) {
             std::size_t end;
             samples = std::stoi(argv[2], &end);
-            if (samples <= 0 || end != std::string(argv[2]).size())
-                throw std::invalid_argument("samples must be a positive integer");
+            if (samples < 0 || end != std::string(argv[2]).size())
+                throw std::invalid_argument("samples must be a nonnegative integer");
             seed = std::stoull(argv[3], &end);
             if (argv[3][0] == '-' || end != std::string(argv[3]).size())
                 throw std::invalid_argument("seed must be a nonnegative integer");
@@ -67,7 +69,11 @@ int main(int argc, char** argv)
                           << view.ChargedRealizedDrag(p == 1, energy_eV, 1.0) << "\n";
             }
         }
-        for (int p = 0; p < 3; ++p) {
+        for (amrex::Real const energy_eV : energies_eV) {
+            std::cout << "ensemble_drag_eV_per_m_electron="
+                      << view.ElectronEnsembleDrag(energy_eV, 1.0) << "\n";
+        }
+        for (int p = 0; samples > 0 && p < 3; ++p) {
             std::vector<amrex::Real> discrete(intervals);
             std::vector<std::array<std::vector<amrex::Real>, 3>> above(intervals);
 #ifdef _OPENMP

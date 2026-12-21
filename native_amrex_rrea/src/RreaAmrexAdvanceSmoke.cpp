@@ -15,29 +15,41 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
 
-using rrea::smoke::TestDomain;
-
-TestDomain make_domain()
-{
-    return rrea::smoke::MakeRzDomain(16, 32, 16.0, 32.0);
-}
-
+using rrea::smoke::CellValue;
 using rrea::smoke::require;
 using rrea::smoke::require_throws;
+using rrea::smoke::SetCell;
+using rrea::smoke::TestDomain;
+
+// A bound test level: zero rho and the advance's fields on the 16 m x 32 m RZ
+// domain or a given one.  The advance keeps their addresses, so the level is
+// neither copied nor moved.
+struct Level {
+    TestDomain domain;
+    amrex::MultiFab rho{domain.ba, domain.dm, 1, 0};
+    amrex::MultiFab er{domain.ba, domain.dm, 1, 0};
+    amrex::MultiFab ez{domain.ba, domain.dm, 1, 0};
+    rrea::RreaAmrexLevelBinding binding{
+        domain.geom, domain.ba, domain.dm, &rho, &er, &ez, nullptr};
+
+    explicit Level(TestDomain d = rrea::smoke::MakeRzDomain(16, 32, 16.0, 32.0))
+        : domain(std::move(d))
+    {
+        rho.setVal(0.0);
+    }
+    Level(Level const&) = delete;
+    Level& operator=(Level const&) = delete;
+};
 
 void run_maxwell_material_continuity_smoke()
 {
-    auto domain = make_domain();
-    amrex::MultiFab rho(domain.ba, domain.dm, 1, 0);
-    amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
-    amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
-    rho.setVal(0.0);
-    rrea::RreaAmrexLevelBinding binding{
-        domain.geom, domain.ba, domain.dm, &rho, &er, &ez, nullptr};
+    Level level;
+    auto& [domain, rho, er, ez, binding] = level;
     rrea::RreaAmrexAdvance advance(binding, 1);
     rrea::RreaAmrexAdvanceConfig config;
     config.maximum_represented_charge_e = 1.0;
@@ -191,13 +203,8 @@ void run_maxwell_material_continuity_smoke()
 // the time-averaged substep current must account for every bit of it.
 void run_tapered_field_smoke()
 {
-    auto domain = make_domain();
-    amrex::MultiFab rho(domain.ba, domain.dm, 1, 0);
-    amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
-    amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
-    rho.setVal(0.0);
-    rrea::RreaAmrexLevelBinding binding{
-        domain.geom, domain.ba, domain.dm, &rho, &er, &ez, nullptr};
+    Level level;
+    auto& [domain, rho, er, ez, binding] = level;
     rrea::RreaAmrexAdvance advance(binding, 1);
     rrea::RreaAmrexAdvanceConfig config;
     config.field_initializer.ez_acceleration_v_per_m = -4.0e5;
@@ -206,16 +213,6 @@ void run_tapered_field_smoke()
     config.field_initializer.taper_r_end_m = 12.0;
     advance.InitializeBackgroundState(config.field_initializer);
     auto const dx = domain.geom.CellSizeArray();
-    auto const cell = [&](amrex::MultiFab const& field, int i, int j) {
-        double value = 0.0;
-        for (amrex::MFIter mfi(field); mfi.isValid(); ++mfi) {
-            if (mfi.validbox().contains(amrex::IntVect(AMREX_D_DECL(i, j, 0)))) {
-                value = field[mfi](amrex::IntVect(AMREX_D_DECL(i, j, 0)), 0);
-            }
-        }
-        amrex::ParallelDescriptor::ReduceRealSum(value);
-        return value;
-    };
     // Binary-exact offsets, so the gathered value must reproduce the cell
     // bilinear to the last bit rather than to an interpolation tolerance.
     int constexpr i = 4;
@@ -231,10 +228,10 @@ void run_tapered_field_smoke()
         amrex::MultiFab const* const fields[2] = {&er, &ez};
         for (int component = 0; component < 2; ++component) {
             auto const& f = *fields[component];
-            double const f00 = cell(f, i, j);
-            double const f01 = cell(f, i, j + 1);
-            double const f10 = cell(f, i + 1, j);
-            double const f11 = cell(f, i + 1, j + 1);
+            double const f00 = CellValue(f, i, j);
+            double const f01 = CellValue(f, i, j + 1);
+            double const f10 = CellValue(f, i + 1, j);
+            double const f11 = CellValue(f, i + 1, j + 1);
             require(f00 != 0.0 && f01 != 0.0 && f10 != 0.0 && f11 != 0.0
                         && (f00 != f01 || f00 != f10 || f00 != f11),
                     "gather fixture corners are zero or uniform");
@@ -253,7 +250,7 @@ void run_tapered_field_smoke()
     require(axis[0] == 0.0, "gathered Er is not odd-continued to zero on the axis");
     advance.KineticFieldView().Gather(
         0.25 * dx[0], 8.5 * dx[1], axis[0], axis[1], axis[2]);
-    double const first_cell_er = cell(er, 0, 8);
+    double const first_cell_er = CellValue(er, 0, 8);
     require(first_cell_er != 0.0
                 && std::abs(axis[0] - 0.5 * first_cell_er)
                        <= 1.0e-15 * std::abs(first_cell_er),
@@ -350,12 +347,8 @@ void run_charge_pocket_smoke()
     for (int level = 0; level < 2; ++level) {
         int const n = 1 << level;   // cells per metre
         double const d = 1.0 / n;
-        auto domain = rrea::smoke::MakeRzDomain(32 * n, 64 * n, 32.0, 64.0, 16);
-        amrex::MultiFab rho(domain.ba, domain.dm, 1, 0);
-        amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
-        amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
-        rrea::RreaAmrexLevelBinding binding{
-            domain.geom, domain.ba, domain.dm, &rho, &er, &ez, nullptr};
+        Level mesh(rrea::smoke::MakeRzDomain(32 * n, 64 * n, 32.0, 64.0, 16));
+        auto& [domain, rho, er, ez, binding] = mesh;
         rrea::RreaAmrexAdvance advance(binding, 1);
         rrea::FieldInitializerConfig config;
         config.charge_pockets = {pocket};
@@ -411,13 +404,8 @@ void run_conditioned_continuity_case(
     double source_pair_e = 0.0,
     double source_imbalance_e = 0.0)
 {
-    auto domain = make_domain();
-    amrex::MultiFab rho(domain.ba, domain.dm, 1, 0);
-    amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
-    amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
-    rho.setVal(0.0);
-    rrea::RreaAmrexLevelBinding binding{
-        domain.geom, domain.ba, domain.dm, &rho, &er, &ez, nullptr};
+    Level level;
+    auto& [domain, rho, er, ez, binding] = level;
     rrea::RreaAmrexAdvance advance(binding, 1);
     rrea::RreaAmrexAdvanceConfig config;
     config.maximum_represented_charge_e = maximum_charge_e;
@@ -434,18 +422,9 @@ void run_conditioned_continuity_case(
     double const r_lo = target_i * dx[0];
     double const r_hi = r_lo + dx[0];
     double const volume = rrea::pi * (r_hi * r_hi - r_lo * r_lo) * dx[1];
-    auto set_cell = [&](amrex::MultiFab& field, int i, int j, double value) {
-        for (amrex::MFIter mfi(field); mfi.isValid(); ++mfi) {
-            auto const bx = mfi.validbox();
-            if (bx.contains(amrex::IntVect(AMREX_D_DECL(i, j, 0)))) {
-                field[mfi](
-                    amrex::IntVect(AMREX_D_DECL(i, j, 0)), 0) = value;
-            }
-        }
-    };
-    set_cell(
+    SetCell(
         rho, target_i, target_j, rrea::qe * particle_charge_e / volume);
-    set_cell(
+    SetCell(
         advance.Fluid().FluidChargeDensity(),
         target_i,
         target_j,
@@ -460,10 +439,10 @@ void run_conditioned_continuity_case(
     std::vector<double> jz(
         static_cast<std::size_t>(nr_pad) * (nz + 2 * pad + 1), 0.0);
     double constexpr dt_s = 1.0e-9;
-    set_cell(
+    SetCell(
         advance.Fluid().LowElectronSourceRate(), target_i, target_j,
         source_pair_e / (volume * dt_s));
-    set_cell(
+    SetCell(
         advance.Fluid().PositiveIonSourceRate(), target_i, target_j,
         (source_pair_e + source_imbalance_e) / (volume * dt_s));
     double const net_charge_e = particle_charge_e + fluid_charge_e;
@@ -472,7 +451,7 @@ void run_conditioned_continuity_case(
     if (amrex::ParallelDescriptor::IOProcessor()) {
         jz[upper_face] = (-net_charge_e + residual_charge_e) / dt_s;
     }
-    set_cell(
+    SetCell(
         rho,
         target_i,
         target_j + 1,
@@ -553,13 +532,8 @@ void run_conditioned_continuity_smoke()
 // the scale before building the ambient reproduces the charged field.
 void run_storm_charging_smoke()
 {
-    auto domain = make_domain();
-    amrex::MultiFab rho(domain.ba, domain.dm, 1, 0);
-    amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
-    amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
-    rho.setVal(0.0);
-    rrea::RreaAmrexLevelBinding binding{
-        domain.geom, domain.ba, domain.dm, &rho, &er, &ez, nullptr};
+    Level level;
+    auto& [domain, rho, er, ez, binding] = level;
     rrea::RreaAmrexAdvanceConfig config;
     config.maximum_represented_charge_e = 1.0;
     config.field_initializer.ez_acceleration_v_per_m = -4.0e5;
@@ -600,20 +574,11 @@ void run_storm_charging_smoke()
 
 int main(int argc, char** argv)
 {
-    rrea::smoke::InitializeAmrexSmoke(argc, argv);
-    int result = 0;
-    try {
+    return rrea::smoke::RunAmrexSmoke(argc, argv, "rrea_amrex_advance_smoke", [] {
         run_maxwell_material_continuity_smoke();
         run_tapered_field_smoke();
         run_conditioned_continuity_smoke();
         run_storm_charging_smoke();
         run_charge_pocket_smoke();
-        amrex::Print() << "rrea_amrex_advance_smoke passed\n";
-    } catch (std::exception const& exc) {
-        result = 1;
-        amrex::AllPrint() << "rrea_amrex_advance_smoke failed: "
-                          << exc.what() << "\n";
-    }
-    amrex::Finalize();
-    return result;
+    });
 }

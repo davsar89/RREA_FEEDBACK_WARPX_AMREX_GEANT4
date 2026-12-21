@@ -64,12 +64,6 @@ void TransportStep::DrainAndCommitSecondaries()
           }
         };
 
-        // Surviving payload columns per species, in species_index order;
-        // only electrons carry the counted flag.
-        struct Columns {
-            std::vector<amrex::Real> x, y, z, ux, uy, uz, weight, energy, counted;
-        };
-        std::array<Columns, 3> spawned;
         std::array<std::vector<std::uint64_t>, 3> removed_parent_keys;
         auto species_index = [](RreaSecondarySpecies species) -> std::size_t {
             switch (species) {
@@ -79,20 +73,6 @@ void TransportStep::DrainAndCommitSecondaries()
             }
             amrex::Abort("RREA secondary transaction contains an unknown species");
             return 0;
-        };
-        // Payloads are already certified by the collective final_survivor scan
-        // below, which uses a strictly stronger predicate.  A rank-local abort
-        // here would deadlock the ReduceLongSum that scan performs.
-        auto append_surviving_particle = [&](RreaSecondaryParticle const& particle) {
-            auto& c = spawned[species_index(particle.species)];
-            c.x.push_back(particle.x_m); c.y.push_back(particle.y_m);
-            c.z.push_back(particle.z_m); c.ux.push_back(particle.dir_x);
-            c.uy.push_back(particle.dir_y); c.uz.push_back(particle.dir_z);
-            c.weight.push_back(particle.weight);
-            c.energy.push_back(particle.kinetic_or_photon_energy_eV);
-            if (particle.species == RreaSecondarySpecies::Electron) {
-                c.counted.push_back(particle.electron_counted);
-            }
         };
         // Build and exhaust the deterministic FIFO before population preflight.
         // Bounded snapshots transport in parallel, then merge in cursor order so
@@ -242,10 +222,7 @@ void TransportStep::DrainAndCommitSecondaries()
         {
             ABLASTR_PROFILE("RreaSecondaryCommit::SecondaryPopControl");
             coupling.PreflightAndApplySecondaryPopulationControl(
-                warpx, final_survivors, "RreaParticleInteraction::Apply", step);
-        }
-        for (auto const& survivor : final_survivors) {
-            append_surviving_particle(survivor);
+                warpx, final_survivors, "ApplyParticleTransport", step);
         }
         // Parent IDs were marked invalid while the transaction was assembled.
         // AddNParticles + HandleParticlesAtBoundaries drop invalid particles
@@ -256,12 +233,12 @@ void TransportStep::DrainAndCommitSecondaries()
             RreaSecondarySpecies::Positron};
         {
         ABLASTR_PROFILE("RreaSecondaryCommit::AddSecondaries");
-        for (std::size_t s = 0; s < 3; ++s) {
-            auto const& c = spawned[s];
-            coupling.CreateLocalSecondaries(
-                warpx, species_order[s], c.x, c.y, c.z, c.ux, c.uy, c.uz,
-                c.weight, c.energy, step,
-                /*population_ceiling_preflighted=*/true, c.counted);
+        // The payloads are certified by the collective final-survivor scan
+        // above; a rank-local abort here would deadlock its ReduceLongSum.
+        for (auto const species : species_order) {
+            coupling.CommitLocalSecondaries(
+                warpx, species, final_survivors, step,
+                /*population_ceiling_preflighted=*/true);
         }
         }
         {

@@ -29,24 +29,13 @@ public:
     // Only the production schema-6 contract is accepted.
     void Load(std::string const& config_path);
 
-    [[nodiscard]] bool Loaded() const noexcept { return m_loaded; }
     // Electrons and positrons share one charged range.
     [[nodiscard]] RreaCertifiedEnergyRange ChargedCertifiedEnergyRangeEv() const noexcept
     {
         return m_charged_certified_range;
     }
-    [[nodiscard]] RreaCertifiedEnergyRange PhotonCertifiedEnergyRangeEv() const noexcept
-    {
-        return m_photon_certified_range;
-    }
     [[nodiscard]] std::string const& TableClass() const noexcept { return m_table_class; }
     [[nodiscard]] std::string const& TransportModel() const noexcept { return m_transport_model; }
-    [[nodiscard]] amrex::Real GsFewCollisionThreshold() const noexcept { return m_gs_few_collision_threshold; }
-
-    [[nodiscard]] amrex::Real WAirEvPerIonPair() const noexcept
-    {
-        return static_cast<amrex::Real>(mean_energy_per_ion_pair_air_eV);
-    }
     [[nodiscard]] amrex::Real HardMollerSecondaryThresholdEv() const noexcept
     {
         return m_hard_moller_secondary_threshold_eV;
@@ -77,7 +66,6 @@ private:
     // Loader/validation path only: it takes a name and may fail.
     [[nodiscard]] RreaInteractionTable const& Require(std::string const& name) const;
 
-    bool m_loaded = false;
     std::string m_table_class;
     std::string m_transport_model;
     amrex::Real m_hard_moller_secondary_threshold_eV = 0.0;
@@ -114,10 +102,9 @@ private:
 //
 // Range policy is part of the loaded model, never silent: inside the valid
 // range interpolation is piecewise (RreaElectronClosure.H, exact at nodes);
-// BELOW range the lowest node is held and the caller counts it (the
-// production geometry guarantees ~zero-field volume, so a strict below-range
-// abort could never run); ABOVE range the caller must abort before the
-// coefficients are used.
+// BELOW range the lowest node is held, uncounted: it is the thermal limit, and
+// production always has near-zero-field volume, so a below-range abort could
+// never run; ABOVE range the caller must abort before the coefficients are used.
 //
 // The owner validates tables on the host; View() exposes only immutable
 // numerical arrays to the GPU. The interpolation equation is shared.

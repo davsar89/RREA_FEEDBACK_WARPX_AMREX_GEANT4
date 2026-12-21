@@ -93,7 +93,8 @@ template<class Planes>
 // sign and cancels, while continuing through an exact endpoint never counts
 // the same directional crossing twice.
 // The callback receives (plane index, plane z, segment fraction, direction),
-// where direction is +1 for upward and -1 for downward.
+// where direction is +1 for upward and -1 for downward.  The planes must be
+// finite and strictly increasing; RreaPlaneFluxState::Configure validates them.
 template <class Planes, typename Callback>
 [[nodiscard]] inline bool RreaForEachNonperiodicPlaneCrossing(
     amrex::Real z0_m,
@@ -102,8 +103,7 @@ template <class Planes, typename Callback>
     Callback&& callback)
 {
     if (!std::isfinite(static_cast<double>(z0_m))
-        || !std::isfinite(static_cast<double>(z1_m))
-        || !RreaPlaneLocationsAreStrictlyIncreasingFinite(plane_z_m)) {
+        || !std::isfinite(static_cast<double>(z1_m))) {
         return false;
     }
     if (z1_m == z0_m) {
@@ -111,7 +111,7 @@ template <class Planes, typename Callback>
     }
 
     amrex::Real const inverse_span = amrex::Real(1.0) / (z1_m - z0_m);
-    // The plane list is strictly increasing (checked above), so the half-open
+    // The plane list is strictly increasing, so the half-open
     // rule (lo, hi] is exactly the index range [upper_bound(lo), upper_bound(hi)):
     // bracket it with two binary searches instead of scanning every plane.
     auto const begin = plane_z_m.begin();

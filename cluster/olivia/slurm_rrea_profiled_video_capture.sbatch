@@ -14,8 +14,8 @@
 # slurm_rrea_profiled_video_render.sbatch job.
 
 set -euo pipefail
-# C&D campaign plans use an explicit sbatch export list.  Re-export that
-# already-sanitized job environment to the nested srun launched by the Python
+# A job submitted with an explicit sbatch export list must re-export its
+# job environment to the nested srun launched by the Python
 # driver (Slurm otherwise may retain the sbatch export restriction).
 export SLURM_EXPORT_ENV=ALL
 

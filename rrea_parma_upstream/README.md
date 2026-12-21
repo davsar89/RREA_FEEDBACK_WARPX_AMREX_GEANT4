@@ -3,17 +3,23 @@
 This directory contains the subset of the PARMA atmospheric cosmic-ray model
 used by the RREA seed-source module:
 
-- `subroutines.f90`: PARMA spectral and angular routines;
-- `input/`: the data tables those routines read;
+- `subroutines.f90`: the electron, positron and photon spectra (`getSpec`) and
+  angular laws (`getSpecAng`), the cut-off rigidity map (`getr`) and the daily
+  solar-activity table (`getHP`);
+- `input/`: the data tables those routines read, every one of them;
+  `CORdata.inp` keeps the upstream rigidity values but writes each grid axis
+  once and one row of longitudes per latitude;
 - `LICENSE`: upstream use and attribution terms.
 
-It is not a standalone copy of the upstream calculator. Build files, example
-drivers, plots, Docker files, and upstream regression tests are intentionally
-not vendored, so commands from the upstream project README do not apply here.
+It is not a standalone copy of the upstream calculator. The other particles,
+the energy-integrated, ground-level and black-hole angular corrections and the
+annual solar-activity fallback were removed with their data, and build files,
+example drivers, plots, Docker files and upstream regression tests are not
+vendored, so commands from the upstream project README do not apply here.
 
 `scripts/parma_electron_query.f90` is the thin project adapter, and
 `scripts/rrea_parma_source.py` owns compilation, numerical integration,
-electron/positron sampling, source normalization, and the production audit
+electron, positron and photon sampling, source normalization, and the production audit
 (run behaviour: `docs/RREA_RERUN_GUIDE.md`).
 
 The production integration uses spectral IDs 31, 32 and 33 for electrons,

@@ -46,7 +46,7 @@ injected.
 
 Sampling factorizes per Sato (2016): altitude and energy from q (the faces
 are the two end atoms of the altitude distribution), direction zenith from
-the normalized angular law ``getSpecAngFinal`` (class 5, the shared
+the normalized angular law ``getSpecAng`` (class 5, the shared
 electron/positron parametrization, a stated model limitation; class 6 for
 photons, including the local line; weighted by |mu| on a face), uniform azimuth.
 The angle-integrated balance does not enforce angular stationarity: isotropic
@@ -114,7 +114,6 @@ from rrea_profiled_atmosphere import (
     DOMAIN_HEIGHT_M,
     DOMAIN_RADIUS_M,
     ELECTRON_REST_ENERGY_EV,
-    SCHEMA6_CHARGED_ENERGY_MAX_EV,
     SEED_SCHEDULE_FIELDS,
     SPLITMIX64_STREAM_BASE,
     splitmix64_permutation,
@@ -1013,13 +1012,14 @@ def main() -> None:
     if args.table is not None:
         table = load_parma_source_table(args.table)
     else:
+        config = ROOT / "rrea_transport_tables/schema6/production/transport_physics.json"
         table = query_parma_table(
             latitude_deg=defaults["latitude_deg"],
             longitude_deg=defaults["longitude_deg"],
             minimum_energy_eV=defaults["minimum_energy_eV"],
-            maximum_energy_eV=SCHEMA6_CHARGED_ENERGY_MAX_EV,
+            maximum_energy_eV=json.loads(config.read_text())["charged_energy_range_eV"][1],
             probe=args.probe,
-            transport_config=ROOT / "rrea_transport_tables/schema6/production/transport_physics.json",
+            transport_config=config,
             density_profile=DEFAULT_DENSITY_PROFILE,
             refine=args.refine,
         )

@@ -201,7 +201,7 @@ void exercise_brems_events(rrea::RreaInteractionTables const& tables)
                 // Last draw forces the primitive's local-deposition branch;
                 // the normal bundle cutoff is used for all spectrum draws.
                 bool const tracked = i < 5000;
-                TransportSideEffects fx;
+                TransportSideEffects fx(1000.0);
                 fx.SetParentContext(i, positron ? RreaSecondarySpecies::Positron
                                                : RreaSecondarySpecies::Electron);
                 int draws = 0;
@@ -1298,7 +1298,7 @@ int main(int argc, char** argv)
     // The RREA threshold field is set by the MINIMUM of the ensemble drag
     // ElectronEnsembleDrag (restricted collision + soft radiative + mean
     // hard-Moller + mean tracked-brems loss), the one owner the runaway gate
-    // and the PARMA source use. Its closure is ESTAR's unrestricted total
+    // uses. Its closure is ESTAR's unrestricted total
     // (collision + radiative) stopping power, whose dry-air minimum is about
     // 1.66 MeV cm^2/g near 1.2 MeV. 2 percent is the honest bound: ESTAR is
     // tabulated to three figures and the minimum is shallow.

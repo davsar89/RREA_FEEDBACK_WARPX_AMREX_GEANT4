@@ -101,15 +101,13 @@ def _command(config_path: Path, out_dir: Path) -> list[str]:
     return [str(binary), str(cfg), str(out)]
 
 
-def ensure_cloudscat(build: bool = True) -> None:
+def ensure_cloudscat() -> None:
     """Require a readable clone and build; physics is checked by self-tests."""
     if not CLOUDSCAT_DIR.exists():
         raise SystemExit(
             f"cloudscat is not cloned at {CLOUDSCAT_DIR}\n  {CLONE_HINT}")
     if CLOUDSCAT_BIN.exists():
         return
-    if not build:
-        raise SystemExit(f"cloudscat_run is not built\n  {BUILD_HINT}")
     print(f"building cloudscat_run (one time) in {CLOUDSCAT_BIN.parent}")
     for stage in (
         ["cmake", "-S", ".", "-B", CLOUDSCAT_BIN.parent.name, "-DCMAKE_BUILD_TYPE=Release",
@@ -253,14 +251,13 @@ def build_config(
     return config, total_photons
 
 
-def run_cached(config: dict, *, cache_dir: Path | None = None,
-               verbose: bool = True) -> Path:
+def run_cached(config: dict) -> Path:
     """Run cloudscat for this config, or reuse an identical earlier run.
 
     Reuses a prior case only when its stored parsed configuration is identical.
     """
     ensure_cloudscat()
-    root = Path(cache_dir) if cache_dir is not None else CACHE_DIR
+    root = CACHE_DIR
     blob = json.dumps(config, sort_keys=True, separators=(",", ":"))
     root.mkdir(parents=True, exist_ok=True)
     existing = sorted(root.glob("case_*"))
@@ -269,8 +266,7 @@ def run_cached(config: dict, *, cache_dir: Path | None = None,
         timeline = candidate / "obs00001" / "timeline.csv"
         if config_path.is_file() and timeline.is_file() \
                 and config_path.read_text(encoding="utf-8") == blob:
-            if verbose:
-                print(f"cloudscat: reusing cached run {candidate}")
+            print(f"cloudscat: reusing cached run {candidate}")
             return candidate
     used = [int(path.name.split("_")[-1]) for path in existing
             if path.name.split("_")[-1].isdigit()]
@@ -279,19 +275,17 @@ def run_cached(config: dict, *, cache_dir: Path | None = None,
     out_dir.mkdir(parents=True, exist_ok=True)
     config_path = out_dir / "config.json"
     config_path.write_text(blob, encoding="utf-8")
-    if verbose:
-        print(f"cloudscat: transporting {config['params']['N']:,} photons "
-              f"at {config['params']['lambda']*1e9:.1f} nm "
-              f"({len(config['source']['points'])} sub-sources)")
+    print(f"cloudscat: transporting {config['params']['N']:,} photons "
+          f"at {config['params']['lambda']*1e9:.1f} nm "
+          f"({len(config['source']['points'])} sub-sources)")
     result = subprocess.run(_command(config_path, out_dir),
                             capture_output=True, text=True, check=False)
     if result.returncode != 0 or not timeline.exists():
         raise SystemExit(
             f"cloudscat run failed (exit {result.returncode}):\n"
             f"{(result.stderr or result.stdout)[-2000:]}")
-    if verbose:
-        print(f"cloudscat: {result.stderr.strip().splitlines()[-1]}"
-              if result.stderr.strip() else "cloudscat: done")
+    print(f"cloudscat: {result.stderr.strip().splitlines()[-1]}"
+          if result.stderr.strip() else "cloudscat: done")
     return out_dir
 
 

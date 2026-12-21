@@ -99,8 +99,6 @@ project rules here, never in a project `CLAUDE.md`. Procedures are indexed by
   when rank count or engine changes. Compare regenerated artifacts numerically
   with tight tolerances, allowing platform-libm rounding. Keep
   `core.autocrlf=false`.
-- Fetch a whole continuation with `olivia.py pull-restart`: checkpoints and
-  append-only streams are both required.
 - A running simulation need not delay a rebuild, format migration or resource
   recovery. Verify a recent `rrea_checkpoint/COMPLETE` before stopping, then
   restart with the same or longer stop time without moving captured frames.

@@ -22,7 +22,7 @@ from render_rrea_profiled_video import (
     smooth2d,
 )
 from rrea_run_support import C, EPS0
-from plot_rrea_electron_creation import load_creation_map, accumulation_panels
+from plot_rrea_electron_creation import accumulation_panels, creation_snapshots
 
 
 def test_creation_density_uses_annular_volume_and_physical_weights(tmp_path):
@@ -30,8 +30,8 @@ def test_creation_density_uses_annular_volume_and_physical_weights(tmp_path):
     weights = np.array([[[2*math.pi, 6*math.pi]], [[math.pi, 0.]]], dtype="<f8")
     path.write_bytes(struct.pack("<8s2i7d", b"RREACR1\0", 2, 1,
                                0., 2., 0., 2., 1e6, 1e-3, 6000.) + weights.tobytes())
-    data = load_creation_map(path)
-    np.testing.assert_allclose(data["density"], [[[1., 1.]], [[.5, 0.]]])
+    data = next(creation_snapshots(path))
+    np.testing.assert_allclose(data["weights"] / data["volume"], [[[1., 1.]], [[.5, 0.]]])
     np.testing.assert_allclose(data["z"], [6000., 6002.])
     assert data["weights"].sum() == pytest.approx(9*math.pi)
 
@@ -566,9 +566,8 @@ def test_bottom_strips_share_one_time_axis():
 
 
 def test_standard_video_puts_the_low_energy_electrons_beside_the_ions(monkeypatch):
-    from render_rrea_profiled_video import (
-        frame_array_indices, map_grid, parse_args, parse_density_panels)
-    from rrea_video_stream import VIDEO_V4_FORMAT
+    from render_rrea_profiled_video import map_grid, parse_args, parse_density_panels
+    from rrea_video_stream import VIDEO_V4_FORMAT, frame_array_indices
 
     monkeypatch.setattr(sys, "argv", ["render", "capture"])
     assert map_grid(parse_density_panels(parse_args().density_panels)) == [

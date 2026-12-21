@@ -1,7 +1,6 @@
 # Python/cache
 __pycache__/
 *.py[cod]
-*.pyo
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -22,9 +21,6 @@ QR_olivia_ssh.jpg
 olivia.env
 .olivia.env
 .local_secrets/
-.gitlab_uib_token.txt
-gitlab_uib_token.txt
-*totp*
 *otp*
 *secret*
 # Credential-shaped names the wildcards above miss.  Both cases are listed
@@ -51,7 +47,6 @@ id_ed25519*
 # Large/copyrighted local references
 *.pdf
 *.png
-EFIELD_profile/*.png
 
 # Literature lives in one tracked directory. Everything else matching *.pdf
 # stays ignored; the two guide PDFs are force-added (see docs/README.md).
@@ -85,7 +80,6 @@ diags/
 
 # Native build directories
 build_smoke/
-native_amrex_rrea/build_smoke/
 native_amrex_rrea/build/
 
 # AMReX profiler backtraces

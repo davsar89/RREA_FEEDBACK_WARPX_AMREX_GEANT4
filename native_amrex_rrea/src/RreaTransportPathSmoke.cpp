@@ -106,12 +106,10 @@ int main()
                 0.0,
                 0.0,
                 "interior signed radial second-moment cancellation");
-            if (rrea::RreaForEachNonperiodicPlaneCrossing(
-                    0.0, 1.0,
-                    std::vector<amrex::Real>{0.0, 0.0},
-                    [](std::size_t, amrex::Real, amrex::Real, int) {})) {
+            try {  // Configure owns plane validation; the segment walk trusts it
+                rrea::RreaPlaneFluxState{}.Configure({0.0, 0.0}, 1.0);
                 throw std::runtime_error("duplicate plane locations were accepted");
-            }
+            } catch (std::invalid_argument const&) {}
             if (flux.AddCrossing(planes.size(), 1, 1.0, 0.0, true, true)
                 || flux.AddCrossing(0, 0, 1.0, 0.0, true, true)
                 || flux.AddCrossing(0, 1, -1.0, 0.0, true, true)

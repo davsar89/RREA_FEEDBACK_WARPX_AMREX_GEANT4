@@ -301,8 +301,6 @@ int main()
         nuclear_pair.particles = {
             particle(RreaSecondarySpecies::Electron, w, amrex::Real(100.0e3)),
             particle(RreaSecondarySpecies::Positron, w, amrex::Real(150.0e3))};
-        nuclear_pair.ledger_entries.push_back(
-            RreaLedgerEntry{RreaLedgerOpKind::RecordPairProduction});
         detailed(nuclear_pair, w,
             amrex::Real(2.0) * me_eV + amrex::Real(300.0e3),
             amrex::Real(0.0), amrex::Real(50.0e3));
@@ -317,13 +315,6 @@ int main()
             particle(RreaSecondarySpecies::Positron, w, amrex::Real(200.0e3)),
             particle(RreaSecondarySpecies::Electron, w, amrex::Real(250.0e3))};
         triplet.material_sources.push_back(ionization(w, amrex::Real(250.0e3)));
-        RreaLedgerEntry triplet_source_op;
-        triplet_source_op.kind = RreaLedgerOpKind::AccumulateIonizationEvent;
-        triplet_source_op.a[2] = w;
-        triplet_source_op.a[3] = amrex::Real(250.0e3);
-        triplet.ledger_entries = {
-            triplet_source_op,
-            RreaLedgerEntry{RreaLedgerOpKind::RecordPairProduction}};
         detailed(triplet, w,
             amrex::Real(2.0) * me_eV + amrex::Real(600.0e3),
             amrex::Real(0.0), amrex::Real(50.0e3));
@@ -339,13 +330,6 @@ int main()
             particle(RreaSecondarySpecies::Photon, w,
                 me_eV + amrex::Real(100.0e3))};
         annihilation.material_sources.push_back(positive_ion(w));
-        RreaLedgerEntry annihilation_source_op;
-        annihilation_source_op.kind =
-            RreaLedgerOpKind::AccumulatePositiveIonSourceOnly;
-        annihilation_source_op.a[2] = w;
-        annihilation.ledger_entries = {
-            annihilation_source_op,
-            RreaLedgerEntry{RreaLedgerOpKind::RecordPositronAnnihilation}};
         detailed(annihilation, w, amrex::Real(200.0e3), amrex::Real(0.0));
         require_conserves(annihilation, "positron-annihilation group did not conserve");
 
@@ -715,10 +699,8 @@ int main()
         require(!RreaValidateRankStatePayloadLayout(1U, 1U, 1U, 16U).valid,
             "unsupported checkpoint Real size was accepted");
 
-        // Absorbing-boundary field work uses only the clipped chord.  The
-        // reconstruction starts from captured pre-push energy and uses the
-        // partial pushed vector as a direction hint, so its magnitude cannot
-        // inherit an out-of-domain full-step kick.
+        // Absorbing-boundary field work uses only the clipped chord, so a
+        // step that leaves the domain gains no work outside it.
         auto const clipped_path = rrea::ClipRzTransportPath(
             amrex::Real(0.5), amrex::Real(0.0), amrex::Real(0.5),
             amrex::Real(0.5), amrex::Real(0.0), amrex::Real(1.5),

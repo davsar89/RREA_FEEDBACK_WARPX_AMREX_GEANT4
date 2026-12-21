@@ -66,10 +66,10 @@ enum class RreaChargedTerminalDisposition : int {
     PositronAnnihilation,
 };
 
-// Authoritative spatial state for charged transport reconstructed from the
-// captured pre-push state.  WarpX's charged endpoint is deliberately not kept:
-// field impulses, elastic scattering, and discrete recoil can all change the
-// direction before the outer step ends.
+// Authoritative spatial state of a charged particle through its step, from
+// the container's start-of-step state (WarpX runs with do_not_push=1): field
+// impulses, elastic scattering and discrete recoil all change the direction
+// before the outer step ends.
 struct RreaRunningChargedState {
     amrex::Real x_m = amrex::Real(0.0);
     amrex::Real y_m = amrex::Real(0.0);
@@ -418,16 +418,13 @@ enum class RreaMaterialSourceKind : int {
 // particle payload.  Keeping the typed operation and its complete arguments in
 // the group prevents a population-ceiling abort from leaving fluid/event/ledger
 // state behind.
-// Mesh sources, charged deposits and the per-interaction photon/annihilation
-// records are replayed as ordered operations; other scalar ledger sums
-// accumulate in place (see the per-chunk tally in RreaTransportLog.H).
+// Mesh sources, charged deposits and annihilation records are replayed as
+// ordered operations; scalar ledger sums, the photon interaction records
+// included, accumulate in place (see the per-chunk tally in RreaTransportLog.H).
 enum class RreaLedgerOpKind : int {
     AccumulateIonizationEvent,
     AccumulateLowEnergyElectron,
     AccumulatePositiveIonSourceOnly,
-    RecordComptonInteraction,
-    RecordPhotoelectricInteraction,
-    RecordPairProduction,
     RecordPositronAnnihilation,
     AccumulateChargedSegment,
     AccumulateChargedEscape,
@@ -448,7 +445,6 @@ struct RreaLedgerEntry {
     std::uint64_t u0 = 0;
     std::uint64_t u1 = 0;
     bool b0 = false;
-    bool b1 = false;
 };
 
 struct RreaSecondaryParticle {
@@ -1275,21 +1271,15 @@ struct RreaParticleInteractionConfig {
     amrex::Real transport_field_impulse_floor_eV = 1.0e4;
 };
 
-class RreaParticleInteraction {
-public:
-    explicit RreaParticleInteraction(RreaParticleInteractionConfig config);
-
-    void Apply(
-        WarpX& warpx,
-        RreaWarpXCoupling& coupling,
-        rrea::RreaInteractionTables const& tables,
-        int step,
-        amrex::Real time_s,
-        amrex::Real dt_s);
-
-private:
-    RreaParticleInteractionConfig m_config;
-};
+// One step of kinetic transport of the managed species: electrons, photons,
+// positrons, then the commit of their secondaries.
+void ApplyParticleTransport(
+    WarpX& warpx,
+    RreaWarpXCoupling& coupling,
+    rrea::RreaInteractionTables const& tables,
+    RreaParticleInteractionConfig const& config,
+    int step,
+    amrex::Real dt_s);
 
 }  // namespace rrea::warpx
 

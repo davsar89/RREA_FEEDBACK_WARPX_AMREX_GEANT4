@@ -8,6 +8,8 @@
 #if defined(RREA_USE_CUDA) || defined(RREA_AMREX_FIELD_SOLVER)
 #  include <AMReX.H>
 #  include <AMReX_ParmParse.H>
+#  include <AMReX_Print.H>
+#  include <exception>
 #  include <functional>
 #endif
 
@@ -28,6 +30,24 @@ inline void InitializeAmrexSmoke(int& argc, char**& argv)
         }
 #endif
     }));
+}
+
+// An AMReX smoke's main: initialize, run the cases, report "<name> passed"
+// or every failing rank's "<name> failed: <what>", finalize, and return 0 or 1.
+template <class Cases>
+int RunAmrexSmoke(int argc, char** argv, char const* name, Cases&& cases)
+{
+    InitializeAmrexSmoke(argc, argv);
+    int result = 0;
+    try {
+        cases();
+        amrex::Print() << name << " passed\n";
+    } catch (std::exception const& error) {
+        result = 1;
+        amrex::AllPrint() << name << " failed: " << error.what() << "\n";
+    }
+    amrex::Finalize();
+    return result;
 }
 #endif
 

@@ -19,9 +19,9 @@ static_assert(AMREX_SPACEDIM == 2, "RREA requires the 2D (RZ) AMReX build");
 
 // Low-energy carrier fluid on the RZ mesh: electrons n_e, positive ions n_+
 // and negative ions n_- (m^-3), per material step
-//   dn_e/dt = S_e - nu_att n_e - a_ei n_e n_+ + nu_det n_- - div(G_e)
-//   dn_+/dt = S_+ - a_ei n_e n_+ - a_ii n_+ n_-            - div(G_+)
-//   dn_-/dt = nu_att n_e - a_ii n_+ n_- - nu_det n_-        - div(G_-)
+//   dn_e/dt = S_e - (nu_att - nu_ion) n_e - a_ei n_e n_+      - div(G_e)
+//   dn_+/dt = S_+ + nu_ion n_e - a_ei n_e n_+ - a_ii n_+ n_-  - div(G_+)
+//   dn_-/dt = nu_att n_e - a_ii n_+ n_-                       - div(G_-)
 // with sources S from the kinetic events, drift fluxes G = q mu E n (plus
 // electron diffusion) and conductivity sigma = e sum mu n.  Reactions are
 // integrated exactly per channel (LowEnergyFluidState.cpp); transport is
@@ -146,9 +146,10 @@ struct LowEnergyClosureFieldDiagnostics {
 // validated positive and a nonpositive/nonfinite chi or field is counted in
 // diagnostics.invalid_cells, as is a nonfinite value of the optional
 // electron-density or source field; neither alters a coefficient.
-// Outputs need >= 1 ghost cell; valid cells are
+// The mobility and diffusion outputs need >= 1 ghost cell: valid cells are
 // written and FillBoundary supplies the rest, so the face-transport stencil
-// never reads fabricated out-of-domain physics.
+// never reads fabricated out-of-domain physics.  The reaction frequencies
+// are read in valid cells only and need no ghosts.
 void BuildElectronClosureCellFields(
     amrex::Geometry const& geom,
     amrex::MultiFab const& efield_x_cell,
@@ -215,7 +216,6 @@ public:
     void UpdateFromIonizationSource(
         double dt,
         LowEnergyFluidConfig const& config,
-        amrex::MultiFab const* density_ratio = nullptr,
         amrex::MultiFab const* attachment_frequency_cell = nullptr,
         bool clear_sources = true);
     // Spectral-rate bound for the local reaction Jacobian,
@@ -265,8 +265,7 @@ public:
         double dt,
         amrex::Geometry const& geom,
         amrex::Array<amrex::MultiFab*, AMREX_SPACEDIM> const& face_number_flux,
-        LowEnergyFluidConfig const& config,
-        amrex::MultiFab const* density_ratio = nullptr);
+        LowEnergyFluidConfig const& config);
     // Cell sigma stays diagnostic.  The en_table_flux_v1 model passes the
     // same evaluated cell mobility here as the face flux uses.
     void ComputeConductivity(

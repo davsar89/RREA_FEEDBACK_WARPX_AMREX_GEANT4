@@ -10,7 +10,7 @@
 !
 ! Model citations:
 !   Sato (2015) PLoS ONE 10, e0144679 (PARMA/EXPACS spectra, getSpec)
-!   Sato (2016) PLoS ONE 11, e0160390 (PARMA4 angular model, getSpecAngFinal;
+!   Sato (2016) PLoS ONE 11, e0160390 (PARMA4 angular model, getSpecAng;
 !     mu = cos(theta) = 1 is vertically DOWNWARD; the electron and positron
 !     angular distributions share one parametrization, particle class 5;
 !     photons are class 6)
@@ -57,12 +57,12 @@ program parma_electron_query
          real(real64) :: value
       end function getSpec
 
-      function getSpecAngFinal(particle_class, solar_index, cutoff_rigidity, atmospheric_depth, energy, g, mu) result(value)
+      function getSpecAng(particle_class, solar_index, cutoff_rigidity, atmospheric_depth, energy, g, mu) result(value)
          import real64
          integer, intent(in) :: particle_class
          real(real64), intent(in) :: solar_index, cutoff_rigidity, atmospheric_depth, energy, g, mu
          real(real64) :: value
-      end function getSpecAngFinal
+      end function getSpecAng
    end interface
 
    integer, parameter :: solar_year = 2019, solar_month = 5, solar_day = 27
@@ -123,7 +123,7 @@ program parma_electron_query
       do iz = 1, nz
          do ie = 1, nea
             do imu = 1, nmu
-               value = getSpecAngFinal(angular_class, solar_w, rigidity, &
+               value = getSpecAng(angular_class, solar_w, rigidity, &
                                        depth(iz), ang_energy_mev(ie), geometry, mu(imu))
                if (.not. ieee_is_finite(value) .or. value < 0.0_real64) then
                   call fail('the angular model returned an invalid value')

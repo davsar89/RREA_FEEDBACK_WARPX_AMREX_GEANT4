@@ -4,8 +4,7 @@
 FILES
   rrea_337_back_of_envelope_reviewed.tex   Self-contained LaTeX source
   rrea_337_back_of_envelope_reviewed.pdf   Render-checked compiled note (6 pages)
-  rrea_337_review_check.py                Python 3 standard-library check/calculator
-  rrea_337_review_check_results.json      Output from the default invocation
+  rrea_337_review_check.py                Python 3 standard-library check/calculator (prints JSON)
   README_reviewed.txt                     This file, including source-code audit
 
 BUILD
@@ -68,7 +67,7 @@ REVIEW CHECKS
 AUDIT OF THE SUPPLIED get_337 ROUTINE
 Inspected original location:
   optical.zip -> optical/Lehtinen_codes/fgf_module.py
-  (tracked in this repository as docs/papers/optical/Lehtinen_codes/fgf_module.py)
+  (supplied privately; not part of this repository)
 
 The source rate was normalized by c * NR * volume, using the routine's own
 constants. Evaluation of its functions and an independent standard-library

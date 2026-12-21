@@ -73,89 +73,43 @@ if(RREA_AMREX_BUILD_TESTS)
     if(WarpX_COMPUTE STREQUAL "CUDA")
         set(RREA_TEST_CUDA 1)
     endif()
-    set(RREA_WARPX_TEST_DIR "${CMAKE_BINARY_DIR}/rrea_warpx_test")
-    file(MAKE_DIRECTORY
-        "${RREA_WARPX_TEST_DIR}/actual_continuity"
-        "${RREA_WARPX_TEST_DIR}/transport_apply")
-    add_test(
-        NAME rrea_warpx_actual_continuity
-        COMMAND ${CMAKE_COMMAND}
-            "-DWARPX_EXE=$<TARGET_FILE:app_rz>"
-            "-DRREA_CUDA=${RREA_TEST_CUDA}"
-            "-DINPUT=${RREA_PROJECT_ROOT}/cases/rrea/amrex_smoke/actual_continuity/inputs"
-            "-DOUTPUT_DIR=${RREA_WARPX_TEST_DIR}/actual_continuity"
-            "-DWORKING_DIR=${RREA_PROJECT_ROOT}"
-            "-DPASS_REGEX=RREA_ACTUAL_CONTINUITY_FIXTURE_PASS"
-            -P "${RREA_AMREX_OVERLAY}/cmake/RunWarpXSmoke.cmake"
-    )
-    set_tests_properties(
-        rrea_warpx_actual_continuity
-        PROPERTIES
-            WORKING_DIRECTORY "${RREA_PROJECT_ROOT}"
-            ENVIRONMENT "OMP_NUM_THREADS=2"
-            TIMEOUT 120
-    )
-    add_test(
-        NAME rrea_warpx_actual_continuity_host_omp4
-        COMMAND ${CMAKE_COMMAND}
-            "-DWARPX_EXE=$<TARGET_FILE:app_rz>"
-            "-DRREA_CUDA=${RREA_TEST_CUDA}"
-            "-DINPUT=${RREA_PROJECT_ROOT}/cases/rrea/amrex_smoke/actual_continuity/inputs"
-            "-DOUTPUT_DIR=${RREA_WARPX_TEST_DIR}/actual_continuity_host_omp4"
-            "-DWORKING_DIR=${RREA_PROJECT_ROOT}"
-            "-DEXTRA_ARGS=rrea.transport_omp_threads=4"
-            "-DPASS_REGEX=RREA_ACTUAL_CONTINUITY_FIXTURE_PASS"
-            -P "${RREA_AMREX_OVERLAY}/cmake/RunWarpXSmoke.cmake"
-    )
-    set_tests_properties(
-        rrea_warpx_actual_continuity_host_omp4
-        PROPERTIES
-            WORKING_DIRECTORY "${RREA_PROJECT_ROOT}"
-            ENVIRONMENT "OMP_NUM_THREADS=1"
-            TIMEOUT 120
-    )
-    if(WarpX_MPI AND MPIEXEC_EXECUTABLE)
+    # One fixture: app_rz on the deck of cases/rrea/amrex_smoke/<case>, passing
+    # when its output matches <pass_regex>; ARGN are further -D arguments of
+    # RunWarpXSmoke.cmake, which also owns the output directory.
+    function(rrea_add_warpx_smoke name case omp_threads pass_regex)
         add_test(
-            NAME rrea_warpx_actual_continuity_mpi4
+            NAME ${name}
             COMMAND ${CMAKE_COMMAND}
                 "-DWARPX_EXE=$<TARGET_FILE:app_rz>"
                 "-DRREA_CUDA=${RREA_TEST_CUDA}"
-                "-DINPUT=${RREA_PROJECT_ROOT}/cases/rrea/amrex_smoke/actual_continuity/inputs"
-                "-DOUTPUT_DIR=${RREA_WARPX_TEST_DIR}/actual_continuity_mpi4"
+                "-DINPUT=${RREA_PROJECT_ROOT}/cases/rrea/amrex_smoke/${case}/inputs"
+                "-DOUTPUT_DIR=${CMAKE_BINARY_DIR}/rrea_warpx_test/${name}"
                 "-DWORKING_DIR=${RREA_PROJECT_ROOT}"
-                "-DPASS_REGEX=RREA_ACTUAL_CONTINUITY_FIXTURE_PASS"
-                "-DMPIEXEC=${MPIEXEC_EXECUTABLE}"
-                "-DMPI_NUMPROC_FLAG=${MPIEXEC_NUMPROC_FLAG}"
-                "-DMPI_NUMPROCS=4"
+                "-DPASS_REGEX=${pass_regex}"
+                ${ARGN}
                 -P "${RREA_AMREX_OVERLAY}/cmake/RunWarpXSmoke.cmake"
         )
-        set_tests_properties(
-            rrea_warpx_actual_continuity_mpi4
-            PROPERTIES
-                WORKING_DIRECTORY "${RREA_PROJECT_ROOT}"
-                ENVIRONMENT "OMP_NUM_THREADS=1"
-                PROCESSORS 4
-                TIMEOUT 120
-        )
-    endif()
-    add_test(
-        NAME rrea_warpx_transport_apply
-        COMMAND ${CMAKE_COMMAND}
-            "-DWARPX_EXE=$<TARGET_FILE:app_rz>"
-            "-DRREA_CUDA=${RREA_TEST_CUDA}"
-            "-DINPUT=${RREA_PROJECT_ROOT}/cases/rrea/amrex_smoke/transport_apply/inputs"
-            "-DOUTPUT_DIR=${RREA_WARPX_TEST_DIR}/transport_apply"
-            "-DWORKING_DIR=${RREA_PROJECT_ROOT}"
-            "-DPASS_REGEX=RREA Maxwell field advance"
-            "-DTRANSPORT_CONFIG=${RREA_SMOKE_CONFIG}"
-            "-DSEED_SCHEDULE=${RREA_PROJECT_ROOT}/cases/rrea/amrex_smoke/transport_apply/one_seed.csv"
-            -P "${RREA_AMREX_OVERLAY}/cmake/RunWarpXSmoke.cmake"
-    )
-    set_tests_properties(
-        rrea_warpx_transport_apply
-        PROPERTIES
+        set_tests_properties(${name} PROPERTIES
             WORKING_DIRECTORY "${RREA_PROJECT_ROOT}"
-            ENVIRONMENT "OMP_NUM_THREADS=2"
-            TIMEOUT 120
-    )
+            ENVIRONMENT "OMP_NUM_THREADS=${omp_threads}"
+            TIMEOUT 120)
+    endfunction()
+
+    rrea_add_warpx_smoke(rrea_warpx_actual_continuity actual_continuity 2
+        RREA_ACTUAL_CONTINUITY_FIXTURE_PASS)
+    rrea_add_warpx_smoke(rrea_warpx_actual_continuity_host_omp4 actual_continuity 1
+        RREA_ACTUAL_CONTINUITY_FIXTURE_PASS
+        "-DEXTRA_ARGS=rrea.transport_omp_threads=4")
+    if(WarpX_MPI AND MPIEXEC_EXECUTABLE)
+        rrea_add_warpx_smoke(rrea_warpx_actual_continuity_mpi4 actual_continuity 1
+            RREA_ACTUAL_CONTINUITY_FIXTURE_PASS
+            "-DMPIEXEC=${MPIEXEC_EXECUTABLE}"
+            "-DMPI_NUMPROC_FLAG=${MPIEXEC_NUMPROC_FLAG}"
+            "-DMPI_NUMPROCS=4")
+        set_tests_properties(rrea_warpx_actual_continuity_mpi4 PROPERTIES PROCESSORS 4)
+    endif()
+    rrea_add_warpx_smoke(rrea_warpx_transport_apply transport_apply 2
+        "RREA Maxwell field advance"
+        "-DTRANSPORT_CONFIG=${RREA_SMOKE_CONFIG}"
+        "-DSEED_SCHEDULE=${RREA_PROJECT_ROOT}/cases/rrea/amrex_smoke/transport_apply/one_seed.csv")
 endif()

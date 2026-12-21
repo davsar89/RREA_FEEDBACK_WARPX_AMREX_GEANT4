@@ -265,7 +265,7 @@ struct KineticStep {
     KineticEnvironment coupling;
     RreaParticleInteractionConfig m_config;
     int step=0;
-    amrex::Real time_s=0,dt_s=0;
+    amrex::Real dt_s=0;
     KineticGeometry geom;
     bool TransientEnergyIsCertified(RreaSecondaryParticle const& p) const {
 

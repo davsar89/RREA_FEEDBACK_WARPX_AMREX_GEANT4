@@ -1,5 +1,5 @@
 // The RREA field step: level bindings and the cell-centred field adapters,
-// the pre-push position snapshot, the net-chord current deposit, and the
+// the before-push hook (rho^n on injection steps), the net-chord current deposit, and the
 // BeforeFieldSolve hook that drives one fluid + Maxwell advance.
 
 #include "RreaWarpXCoupling.H"
@@ -102,7 +102,6 @@ KineticEnvironment RreaWarpXCoupling::KineticView() const
     result.low_cutoff=LowEnergyCutoffEv();
     result.moller_cutoff=m_interaction_tables.HardMollerSecondaryThresholdEv();
     result.photon_cutoff=m_interaction_tables.BremsAbsoluteCutoffEv();
-    result.planes_enabled=CdPlaneDiagnosticsEnabled();
     result.electron_creation_enabled=m_electron_creation_bin_m > 0;
     return result;
 }
@@ -170,7 +169,7 @@ void RreaWarpXCoupling::CaptureRreaPositionsBeforePush(WarpX& warpx, int step)
 void RreaWarpXCoupling::AfterParticlePushBeforeBoundaries(
     WarpX& warpx,
     int step,
-    amrex::Real time_s,
+    amrex::Real /*time_s*/,
     amrex::Real dt_s)
 {
     ReadParameters();
@@ -184,17 +183,16 @@ void RreaWarpXCoupling::AfterParticlePushBeforeBoundaries(
     }
     if (!m_positions_captured_for_step || m_positions_captured_step != step) {
         amrex::Abort(
-            "RREA post-push transport did not find a matching pre-push position snapshot");
+            "RREA post-push transport ran without this step's before-push hook");
     }
-    RefreshDensityRatioFields();
     ResetNetChordStep(warpx, dt_s);
-    if (m_air_interaction) {
+    {
         ABLASTR_PROFILE("RreaWarpXCoupling::PostPushTransport");
         if (m_debug_actual_continuity_fixture) {
             RunActualContinuityFixtureStep(warpx, step);
         } else {
-            m_air_interaction->Apply(
-                warpx, *this, m_interaction_tables, step, time_s, dt_s);
+            ApplyParticleTransport(
+                warpx, *this, m_interaction_tables, m_transport_config, step, dt_s);
         }
         // adaptive_resample_v1 thinning already ran inside the secondary
         // transaction; this tail only split-refills the committed population,
@@ -209,7 +207,6 @@ void RreaWarpXCoupling::AfterParticlePushBeforeBoundaries(
 
 void RreaWarpXCoupling::BuildBindings(WarpX& warpx)
 {
-    using ablastr::fields::Direction;
     using ::warpx::fields::FieldType;
 
     auto& fields = warpx.GetMultiFabRegister();
@@ -239,7 +236,6 @@ void RreaWarpXCoupling::BuildBindings(WarpX& warpx)
     m_ez_adapter->setVal(0.0);
     m_density_ratio_field = std::make_unique<amrex::MultiFab>(
         cell_ba, rho->DistributionMap(), 1, 1);
-    m_density_ratio_field_refreshed = false;
 
     m_level = RreaAmrexLevelBinding{
         warpx.Geom(0),
@@ -269,13 +265,8 @@ void RreaWarpXCoupling::BuildBindings(WarpX& warpx)
 
 void RreaWarpXCoupling::RefreshDensityRatioFields()
 {
-    // The transport density ratio is a static
-    // z-profile, so re-evaluating it over the whole mesh every step is pure
-    // waste.  Refresh once per (re)binding; m_density_ratio_field_refreshed
-    // is cleared wherever the level bindings are rebuilt.
-    if (m_density_ratio_field_refreshed || !m_density_ratio_field) {
-        return;
-    }
+    // The transport density ratio is a static z-profile: BuildBindings fills
+    // the field once, after the tables have set the reference density.
     auto const& geom = m_level.geom;
     auto const dx = geom.CellSizeArray();
     auto const plo = geom.ProbLoArray();
@@ -293,7 +284,6 @@ void RreaWarpXCoupling::RefreshDensityRatioFields()
     }
     m_density_ratio_field->FillBoundary(geom.periodicity());
     GpuSynchronize();
-    m_density_ratio_field_refreshed = true;
 }
 
 void RreaWarpXCoupling::DepositParticleChargeToRreaGrid(WarpX& warpx)
@@ -470,7 +460,6 @@ bool RreaWarpXCoupling::BeforeFieldSolve(
     }
     InitFromWarpX(warpx);
     GpuSynchronize();  // join WarpX streams before retained host consumers
-    RefreshDensityRatioFields();
     bool const initialization = purpose == SpaceChargeSolvePurpose::Initialization;
     if (!initialization
         && (!m_transport_completed_for_step || m_transport_completed_step + 1 != step)) {

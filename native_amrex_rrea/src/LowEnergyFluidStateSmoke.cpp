@@ -3,6 +3,7 @@
 #include "rrea/LowEnergyFluidState.H"
 #include "rrea/RreaConstants.H"
 #include "rrea/RreaInteractionTables.H"
+#include "rrea/RreaReducedObservables.H"
 #include "rrea/RreaSmokeRequire.H"
 
 #include <AMReX.H>
@@ -28,18 +29,7 @@
 
 namespace {
 
-constexpr double pi = 3.141592653589793238462643383279502884;
-
-using rrea::smoke::TestDomain;
-
-TestDomain make_domain(
-    int nr,
-    int nz,
-    double r_max_m,
-    double z_max_m)
-{
-    return rrea::smoke::MakeRzDomain(nr, nz, r_max_m, z_max_m);
-}
+using rrea::smoke::MakeRzDomain;
 
 // Cell-centred E onto the Yee faces the carrier transport reads: interior
 // faces average the bracketing cells, the axis face is 0, physical outer
@@ -116,68 +106,34 @@ void advance_carriers(
         config,
         amrex::GetArrOfPtrs(face_flux));
     fluid.ApplyExplicitCarrierTransport(
-        dt,
-        geom,
-        amrex::GetArrOfPtrs(face_flux),
-        config,
-        density_ratio);
+        dt, geom, amrex::GetArrOfPtrs(face_flux), config);
 }
 
-double cell_volume_rz(amrex::Geometry const& geom, int i, int j)
-{
-    amrex::ignore_unused(j);
-    auto const dx = geom.CellSizeArray();
-    double const r_lo = geom.ProbLo(0)
-        + static_cast<double>(i - geom.Domain().smallEnd(0)) * dx[0];
-    return rrea::rz_shell_volume(r_lo, r_lo + dx[0], dx[1]);
-}
-
-double center_z(
-    amrex::MultiFab const& density,
-    amrex::Geometry const& geom)
-{
+// Nonnegative-weight carrier count over the valid cells and its axial
+// centroid (NaN when empty).
+struct Census {
     double count = 0.0;
-    double moment = 0.0;
+    double z = 0.0;
+};
+
+Census census(amrex::MultiFab const& density, amrex::Geometry const& geom)
+{
+    double sums[2] = {};
     auto const dx = geom.CellSizeArray();
-    auto const plo = geom.ProbLoArray();
-    auto const domain = geom.Domain();
+    auto const plo = rrea::cell_index_origin(geom);
     for (amrex::MFIter mfi(density, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.validbox();
         auto const arr = density.const_array(mfi);
         rrea::GpuSynchronize();
-        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-            double const z = plo[1]
-                + (static_cast<double>(j - domain.smallEnd(1)) + 0.5) * dx[1];
+        amrex::LoopOnCpu(mfi.tilebox(), [&](int i, int j, int k) noexcept {
             double const w = std::max(static_cast<double>(arr(i, j, k)), 0.0)
-                * cell_volume_rz(geom, i, j);
-            count += w;
-            moment += w * z;
+                * rrea::cell_volume_rz(geom, i);
+            sums[0] += w;
+            sums[1] += w * (plo[1] + (j + 0.5) * dx[1]);
         });
     }
-    amrex::ParallelDescriptor::ReduceRealSum(count);
-    amrex::ParallelDescriptor::ReduceRealSum(moment);
-    if (count <= 0.0) {
-        return std::numeric_limits<double>::quiet_NaN();
-    }
-    return moment / count;
-}
-
-double total_count(
-    amrex::MultiFab const& density,
-    amrex::Geometry const& geom)
-{
-    double count = 0.0;
-    for (amrex::MFIter mfi(density, amrex::TilingIfNotGPU()); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.validbox();
-        auto const arr = density.const_array(mfi);
-        rrea::GpuSynchronize();
-        amrex::LoopOnCpu(bx, [&](int i, int j, int k) noexcept {
-            count += std::max(static_cast<double>(arr(i, j, k)), 0.0)
-                * cell_volume_rz(geom, i, j);
-        });
-    }
-    amrex::ParallelDescriptor::ReduceRealSum(count);
-    return count;
+    amrex::ParallelDescriptor::ReduceRealSum(sums, 2);
+    return {sums[0], sums[0] > 0.0 ? sums[1] / sums[0]
+                                   : std::numeric_limits<double>::quiet_NaN()};
 }
 
 double first_value(amrex::MultiFab const& field)
@@ -219,7 +175,7 @@ using rrea::smoke::require_throws;
 
 void run_smoke()
 {
-    auto domain = make_domain(24, 128, 12.0, 128.0);
+    auto domain = MakeRzDomain(24, 128, 12.0, 128.0);
     amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
     amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
     amrex::MultiFab density_ratio(domain.ba, domain.dm, 1, 1);
@@ -238,7 +194,7 @@ void run_smoke()
     config.attachment_frequency_s = 0.0;
     config.ion_ion_recombination_coefficient_m3_per_s = 0.0;
 
-    auto mobility_domain = make_domain(4, 4, 4.0, 4.0);
+    auto mobility_domain = MakeRzDomain(4, 4, 4.0, 4.0);
     rrea::LowEnergyFluidState mobility_fluid(
         mobility_domain.ba, mobility_domain.dm, 1);
     amrex::MultiFab mobility_density(
@@ -294,8 +250,7 @@ void run_smoke()
         split.ComputeFluidChargeDensity();
         rrea::LowEnergyFluidConfig split_config;
         split_config.attachment_frequency_s = 3.0;
-        split.UpdateFromIonizationSource(
-            0.05, split_config, nullptr, nullptr, false);
+        split.UpdateFromIonizationSource(0.05, split_config, nullptr, false);
         require(std::abs(first_value(split.LowElectronSourceRate()) - 5.0)
                     < 1.0e-15,
                 "first half reaction consumed the preserved source rate");
@@ -431,7 +386,7 @@ void run_smoke()
         // negative electron velocity carries density 1 across this sharp front
         // into density 1e-30; the physical speed remains exactly 1 m/s.
         {
-            auto front_domain = make_domain(2, 4, 2.0, 4.0);
+            auto front_domain = MakeRzDomain(2, 4, 2.0, 4.0);
             rrea::LowEnergyFluidState front_fluid(
                 front_domain.ba, front_domain.dm, 1);
             amrex::MultiFab front_er(front_domain.ba, front_domain.dm, 1, 0);
@@ -478,7 +433,7 @@ void run_smoke()
         // than aborting the whole Maxwell step. The test computes the exact
         // one-cell donor bound independently: unlimited CFL 1 -> scale 0.5.
         {
-            auto limited_domain = make_domain(2, 4, 2.0, 4.0);
+            auto limited_domain = MakeRzDomain(2, 4, 2.0, 4.0);
             rrea::LowEnergyFluidState limited(
                 limited_domain.ba, limited_domain.dm, 1);
             amrex::MultiFab limited_er(
@@ -499,8 +454,8 @@ void run_smoke()
                     }
                 });
             }
-            double const count_before = total_count(
-                limited.LowElectronDensity(), limited_domain.geom);
+            double const count_before = census(
+                limited.LowElectronDensity(), limited_domain.geom).count;
             rrea::LowEnergyFluidConfig limited_config;
             limited_config.electron_drift_enable = true;
             limited_config.ion_drift_enable = false;
@@ -524,8 +479,8 @@ void run_smoke()
                 "conservative face limiter did not enforce the donor bound");
             require(
                 limited.LowElectronDensity().min(0, 0, false) >= -1.0e-14
-                    && std::abs(total_count(
-                        limited.LowElectronDensity(), limited_domain.geom)
+                    && std::abs(census(
+                        limited.LowElectronDensity(), limited_domain.geom).count
                         - count_before) <= 1.0e-12 * count_before,
                 "face limiter broke positivity or carrier conservation");
             double max_charge_error = 0.0;
@@ -552,18 +507,9 @@ void run_smoke()
         fill_gaussian(both_enabled.LowElectronDensity(), domain.geom, 72.0, 4.0);
         fill_gaussian(both_enabled.PositiveIonDensity(), domain.geom, 72.0, 4.0);
         fill_gaussian(both_enabled.NegativeIonDensity(), domain.geom, 72.0, 4.0);
-        double const both_e_z0 = center_z(
-            both_enabled.LowElectronDensity(), domain.geom);
-        double const both_p_z0 = center_z(
-            both_enabled.PositiveIonDensity(), domain.geom);
-        double const both_n_z0 = center_z(
-            both_enabled.NegativeIonDensity(), domain.geom);
-        double const both_e_total0 = total_count(
-            both_enabled.LowElectronDensity(), domain.geom);
-        double const both_p_total0 = total_count(
-            both_enabled.PositiveIonDensity(), domain.geom);
-        double const both_n_total0 = total_count(
-            both_enabled.NegativeIonDensity(), domain.geom);
+        auto const both_e0 = census(both_enabled.LowElectronDensity(), domain.geom);
+        auto const both_p0 = census(both_enabled.PositiveIonDensity(), domain.geom);
+        auto const both_n0 = census(both_enabled.NegativeIonDensity(), domain.geom);
         rrea::LowEnergyFluidConfig both_config = config;
         both_config.electron_drift_enable = true;
         both_config.ion_drift_enable = true;
@@ -577,37 +523,28 @@ void run_smoke()
             ez,
             both_config,
             &density_ratio);
-        require_drift_close(
-            center_z(both_enabled.LowElectronDensity(), domain.geom) - both_e_z0,
-            -electron_mu * 1000.0 * dt,
+        auto const both_e1 = census(both_enabled.LowElectronDensity(), domain.geom);
+        auto const both_p1 = census(both_enabled.PositiveIonDensity(), domain.geom);
+        auto const both_n1 = census(both_enabled.NegativeIonDensity(), domain.geom);
+        require_drift_close(both_e1.z - both_e0.z, -electron_mu * 1000.0 * dt,
             "both-enabled electron drift did not match -mu_e*Ez*dt");
-        require_drift_close(
-            center_z(both_enabled.PositiveIonDensity(), domain.geom) - both_p_z0,
-            (1.4e-4 / 0.25) * 1000.0 * dt,
+        require_drift_close(both_p1.z - both_p0.z, (1.4e-4 / 0.25) * 1000.0 * dt,
             "both-enabled positive-ion drift did not match +mu_pos*Ez*dt");
-        require_drift_close(
-            center_z(both_enabled.NegativeIonDensity(), domain.geom) - both_n_z0,
-            -(1.9e-4 / 0.25) * 1000.0 * dt,
+        require_drift_close(both_n1.z - both_n0.z, -(1.9e-4 / 0.25) * 1000.0 * dt,
             "both-enabled negative-ion drift did not match -mu_neg*Ez*dt");
         require(
-            std::abs(total_count(both_enabled.LowElectronDensity(), domain.geom)
-                    - both_e_total0) / both_e_total0 < 1.0e-12
-                && std::abs(total_count(both_enabled.PositiveIonDensity(), domain.geom)
-                    - both_p_total0) / both_p_total0 < 1.0e-12
-                && std::abs(total_count(both_enabled.NegativeIonDensity(), domain.geom)
-                    - both_n_total0) / both_n_total0 < 1.0e-12,
+            std::abs(both_e1.count - both_e0.count) / both_e0.count < 1.0e-12
+                && std::abs(both_p1.count - both_p0.count) / both_p0.count < 1.0e-12
+                && std::abs(both_n1.count - both_n0.count) / both_n0.count < 1.0e-12,
             "both-enabled drift did not conserve every carrier count");
 
         rrea::LowEnergyFluidState all_disabled(domain.ba, domain.dm, 1);
         fill_gaussian(all_disabled.LowElectronDensity(), domain.geom, 72.0, 4.0);
         fill_gaussian(all_disabled.PositiveIonDensity(), domain.geom, 72.0, 4.0);
         fill_gaussian(all_disabled.NegativeIonDensity(), domain.geom, 72.0, 4.0);
-        double const disabled_e_z0 = center_z(
-            all_disabled.LowElectronDensity(), domain.geom);
-        double const disabled_p_z0 = center_z(
-            all_disabled.PositiveIonDensity(), domain.geom);
-        double const disabled_n_z0 = center_z(
-            all_disabled.NegativeIonDensity(), domain.geom);
+        double const disabled_e_z0 = census(all_disabled.LowElectronDensity(), domain.geom).z;
+        double const disabled_p_z0 = census(all_disabled.PositiveIonDensity(), domain.geom).z;
+        double const disabled_n_z0 = census(all_disabled.NegativeIonDensity(), domain.geom).z;
         rrea::LowEnergyFluidConfig disabled_config;
         disabled_config.electron_drift_enable = false;
         disabled_config.ion_drift_enable = false;
@@ -624,28 +561,22 @@ void run_smoke()
             ez,
             disabled_config,
             &density_ratio);
-        require_drift_close(
-            center_z(all_disabled.LowElectronDensity(), domain.geom),
-            disabled_e_z0,
-            "all-disabled drift moved low-energy electrons");
-        require_drift_close(
-            center_z(all_disabled.PositiveIonDensity(), domain.geom),
-            disabled_p_z0,
-            "all-disabled drift moved positive ions");
-        require_drift_close(
-            center_z(all_disabled.NegativeIonDensity(), domain.geom),
-            disabled_n_z0,
-            "all-disabled drift moved negative ions");
+        require_drift_close(census(all_disabled.LowElectronDensity(), domain.geom).z,
+            disabled_e_z0, "all-disabled drift moved low-energy electrons");
+        require_drift_close(census(all_disabled.PositiveIonDensity(), domain.geom).z,
+            disabled_p_z0, "all-disabled drift moved positive ions");
+        require_drift_close(census(all_disabled.NegativeIonDensity(), domain.geom).z,
+            disabled_n_z0, "all-disabled drift moved negative ions");
     }
 
-    auto domain_zero = make_domain(8, 16, 4.0, 16.0);
+    auto domain_zero = MakeRzDomain(8, 16, 4.0, 16.0);
     rrea::LowEnergyFluidState zero(domain_zero.ba, domain_zero.dm, 1);
     amrex::MultiFab zerofield(domain_zero.ba, domain_zero.dm, 1, 0);
     amrex::MultiFab zerodensity(domain_zero.ba, domain_zero.dm, 1, 1);
     zerofield.setVal(0.0);
     zerodensity.setVal(0.25);
     fill_gaussian(zero.PositiveIonDensity(), domain_zero.geom, 8.0, 2.0);
-    double const zero_z0 = center_z(zero.PositiveIonDensity(), domain_zero.geom);
+    double const zero_z0 = census(zero.PositiveIonDensity(), domain_zero.geom).z;
     advance_carriers(
         zero,
         10.0,
@@ -654,7 +585,7 @@ void run_smoke()
         zerofield,
         config,
         &zerodensity);
-    double const zero_z1 = center_z(zero.PositiveIonDensity(), domain_zero.geom);
+    double const zero_z1 = census(zero.PositiveIonDensity(), domain_zero.geom).z;
     require(std::abs(zero_z1 - zero_z0) < 1.0e-12, "zero-field drift moved ions");
 }
 
@@ -783,7 +714,7 @@ void run_closure_builder_smoke()
         fs::temp_directory_path() / "rrea_closure_builder_smoke";
     auto const closure = load_closure_rows(dir);
 
-    auto domain = make_domain(4, 4, 4.0, 4.0);
+    auto domain = MakeRzDomain(4, 4, 4.0, 4.0);
     amrex::MultiFab er(domain.ba, domain.dm, 1, 0);
     amrex::MultiFab ez(domain.ba, domain.dm, 1, 0);
     amrex::MultiFab chi(domain.ba, domain.dm, 1, 0);
@@ -967,7 +898,7 @@ void run_closure_multibox_smoke()
         fs::temp_directory_path() / "rrea_closure_multibox_smoke";
     auto const closure = load_closure_rows(dir);
 
-    auto const domain = make_domain(32, 16, 32.0, 16.0);
+    auto const domain = MakeRzDomain(32, 16, 32.0, 16.0);
     amrex::BoxArray const one_box(domain.geom.Domain());
     amrex::BoxArray many_boxes(domain.geom.Domain());
     many_boxes.maxSize(8);
@@ -1056,9 +987,7 @@ void run_closure_multibox_smoke()
 // nu*dt keeps full precision, and fail closed on binding mismatches.
 void run_table_attachment_smoke()
 {
-    auto att_domain = make_domain(4, 4, 4.0, 4.0);
-    amrex::MultiFab density(att_domain.ba, att_domain.dm, 1, 0);
-    density.setVal(0.25);
+    auto att_domain = MakeRzDomain(4, 4, 4.0, 4.0);
     amrex::MultiFab nu_field(att_domain.ba, att_domain.dm, 2, 1);
 
     rrea::LowEnergyFluidConfig table_config;
@@ -1071,17 +1000,25 @@ void run_table_attachment_smoke()
         // digits to cancellation while -expm1(-x)/nu stays exact.
         rrea::LowEnergyFluidState fluid(att_domain.ba, att_domain.dm, 1);
         fluid.LowElectronDensity().setVal(1.0e12);
+        fluid.NegativeIonDensity().setVal(0.0);
         fluid.LowElectronSourceRate().setVal(source_rate);
         fluid.ComputeFluidChargeDensity();
         nu_field.setVal(nu, 0, 1);
         nu_field.setVal(0.0, 1, 1);
-        fluid.UpdateFromIonizationSource(dt, table_config, &density, &nu_field);
+        fluid.UpdateFromIonizationSource(dt, table_config, &nu_field);
         double const x = nu * dt;
-        double const expected = 1.0e12 * std::exp(-x)
-            + source_rate * (-std::expm1(-x) / nu);
+        double const phi1 = -std::expm1(-x) / nu;
+        double const expected = 1.0e12 * std::exp(-x) + source_rate * phi1;
         double const got = first_value(fluid.LowElectronDensity());
         require(std::abs(got - expected) <= 1.0e-12 * expected,
                 "table attachment did not match the exact expm1 form");
+        // nu * int(ne dt) attach, exact even at nu dt = 1e-12, where the
+        // attached count is 1e-12 of ne and a density difference loses it.
+        double const attached = nu * (1.0e12 * phi1 + source_rate
+            * (x < 1.0e-2 ? dt * dt * (0.5 - x / 6.0) : (dt - phi1) / nu));
+        require(std::abs(first_value(fluid.NegativeIonDensity()) - attached)
+                    <= 1.0e-12 * attached,
+                "attachment must add exactly nu * int(ne dt) negative ions");
         if (nu == 1.0e-5) {
             // Distinguishes expm1 from the naive (1-exp)/nu spelling: at
             // x = 1e-12 the naive source integral is off by ~1e-4 relative.
@@ -1109,7 +1046,7 @@ void run_table_attachment_smoke()
         require(std::abs(fluid.MaxReactionFrequency(table_config, &nu_field)
                          - (nu_att + nu_ion)) <= 1.0e-15 * (nu_att + nu_ion),
                 "reaction stiffness must count attachment plus ionization");
-        fluid.UpdateFromIonizationSource(dt, table_config, &density, &nu_field);
+        fluid.UpdateFromIonizationSource(dt, table_config, &nu_field);
         long double const t = dt, net = nu_att - nu_ion;
         long double const phi1 = net != 0 ? -std::expm1(-net * t) / net : t;
         long double const phi2 = net != 0 ? (t - phi1) / net : t * t / 2;
@@ -1135,15 +1072,14 @@ void run_table_attachment_smoke()
         rrea::LowEnergyFluidState fluid(att_domain.ba, att_domain.dm, 1);
         require_throws(
             [&]() {
-                fluid.UpdateFromIonizationSource(dt, table_config, &density);
+                fluid.UpdateFromIonizationSource(dt, table_config);
             },
             "en_table attachment without its frequency field did not throw");
         rrea::LowEnergyFluidConfig const_config;
         const_config.attachment_model = "constant";
         require_throws(
             [&]() {
-                fluid.UpdateFromIonizationSource(
-                    dt, const_config, &density, &nu_field);
+                fluid.UpdateFromIonizationSource(dt, const_config, &nu_field);
             },
             "constant attachment accepted a bound frequency field");
         const_config.attachment_frequency_s = -1.0;
@@ -1156,20 +1092,11 @@ void run_table_attachment_smoke()
 
 int main(int argc, char** argv)
 {
-    rrea::smoke::InitializeAmrexSmoke(argc, argv);
-    int result = 0;
-    try {
+    return rrea::smoke::RunAmrexSmoke(argc, argv, "rrea_low_energy_fluid_smoke", [] {
         run_smoke();
         run_electron_closure_smoke();
         run_closure_builder_smoke();
         run_closure_multibox_smoke();
         run_table_attachment_smoke();
-        amrex::Print() << "rrea_low_energy_fluid_smoke passed\n";
-    } catch (std::exception const& exc) {
-        result = 1;
-        amrex::AllPrint() << "rrea_low_energy_fluid_smoke failed: "
-                          << exc.what() << "\n";
-    }
-    amrex::Finalize();
-    return result;
+    });
 }

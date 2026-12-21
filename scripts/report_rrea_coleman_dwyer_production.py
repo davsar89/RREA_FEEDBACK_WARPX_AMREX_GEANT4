@@ -212,25 +212,19 @@ def _aggregate_process_context(final_row: dict[str, str]) -> dict:
 
 
 def _finished_attempt_command(cap: Path) -> Path | None:
-    """Command record of the newest launch attempt, or None unless it exited 0.
+    """Command record of the attempt command_exit.json names, or None unless it exited 0.
 
     Load-bearing: parse_case reads this record, in preference to a
     command.json left behind by an earlier attempt.
     """
     try:
-        attempts = sorted(
-            (cap / "command_attempts").glob("attempt_*.json"),
-            key=lambda path: int(path.stem.split("_")[-1]),
-        )
         exit_payload = json.loads((cap / "command_exit.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    finished = (
-        bool(attempts)
-        and exit_payload.get("returncode") == 0
-        and not (cap / "command_in_progress.json").exists()
-    )
-    return attempts[-1] if finished else None
+    record = cap / exit_payload.get("attempt_record", "")
+    finished = (exit_payload.get("returncode") == 0 and record.is_file()
+                and not (cap / "command_in_progress.json").exists())
+    return record if finished else None
 
 
 def _final_spatial_moments(cap: Path) -> dict[str, float] | None:

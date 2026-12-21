@@ -55,7 +55,6 @@ from rrea_parma_source import (
     ensure_parma_source_table,
     write_parma_seed_schedule,
 )
-from rrea_profiled_atmosphere import SCHEMA6_CHARGED_ENERGY_MAX_EV
 from rrea_run_support import (
     CAPTURE_DEFAULTS,
     CELL_SIZE_M,
@@ -637,9 +636,9 @@ def capture_feature_overrides(
         f"rrea.electron_mobility_model={ELECTRON_MOBILITY_MODEL}",
         f"rrea.fluid_attachment_model={FLUID_ATTACHMENT_MODEL}",
         *(
-            f"rrea.{key}={getattr(args, name):.17g}" if kind is finite_float
-            else f"rrea.{key}={getattr(args, name)}"
-            for name, key, kind in FLUID_KNOBS
+            f"rrea.{name}={getattr(args, name):.17g}" if kind is finite_float
+            else f"rrea.{name}={getattr(args, name)}"
+            for name, kind in FLUID_KNOBS
         ),
         # One semantic table owns mobility, attachment and diffusion.
         *(
@@ -730,6 +729,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
     ):
         if not path.is_file():
             raise SystemExit(f"missing {label}: {path}")
+    charged_range_eV = json.loads(transport_config.read_text())["charged_energy_range_eV"]
     restart_chk: Path | None = None
     if args.restart_checkpoint is not None:
         first = json.loads((args.output_dir / "command.json").read_text())
@@ -862,8 +862,8 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
     if not has_parma:
         seed_kwargs: dict[str, Any] = {
             "kinetic_energies_eV": conditioned_exponential_seed_energies(
-                args.macro_count,
-                realization_id=args.seed_realization_id,
+                args.macro_count, realization_id=args.seed_realization_id,
+                energy_range_eV=charged_range_eV,
             ),
             "fixed_axial_position": True,
             "source_region": "coleman_dwyer_fixed_z_disk",
@@ -889,6 +889,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
         # ends inside the flat-field core.
         args.parma_source_radius_m = max(
             args.field_taper_r_start_m or 0.0, taper_audit["runaway_radius_m"])
+    max_step = resolve_max_step(args.max_step, args.stop_time_s, args.dt_s)
 
     def write_schedule(target: Path) -> float:
         """Superpose pulse + PARMA sources; the C&D cohort remains isolated."""
@@ -915,7 +916,7 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
                 minimum_energy_eV=PARMA_CONTINUOUS_SOURCE_DEFAULTS[
                     "minimum_energy_eV"
                 ],
-                maximum_energy_eV=SCHEMA6_CHARGED_ENERGY_MAX_EV,
+                maximum_energy_eV=charged_range_eV[1],
                 probe=args.warpx_exe.parent / "rrea_interaction_table_probe",
                 transport_config=transport_config,
                 density_profile=args.density_profile,
@@ -928,7 +929,11 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
                 macro_count=(int(PARMA_CONTINUOUS_SOURCE_DEFAULTS["macro_count"])
                              if has_pulse else args.macro_count),
                 realization_id=args.seed_realization_id,
-                stop_time_s=args.stop_time_s,
+                # The engine's clock after max_step steps can pass max_step*dt by
+                # rounding (6.0000000000033e-4 s at step 60000 of 10 ns). Scheduling
+                # half a step beyond keeps every seed its last step injects here, so
+                # an extension never finds an uninjected seed in the restored past.
+                stop_time_s=(max_step + 0.5) * args.dt_s,
                 source_radius_m=args.parma_source_radius_m,
                 sampling_interval_s=sampling_interval_s,
                 append_offset=args.macro_count if has_pulse else 0,
@@ -936,7 +941,6 @@ def run_capture(args: argparse.Namespace) -> dict[str, Any]:
             total += background
         return total
 
-    max_step = resolve_max_step(args.max_step, args.stop_time_s, args.dt_s)
     user_overrides = validate_user_warpx_overrides(args.extra_warpx_arg)
     capture_rows, render_map = build_frame_schedule(
         dt_s=args.dt_s,
@@ -1203,30 +1207,26 @@ FLUID_ATTACHMENT_MODEL = "en_table_attachment_v1"
 # Ion drift, lumped dry-air chemistry (effective O4+ electron-ion loss,
 # separate ion-ion loss; see LowEnergyFluidState.cpp), the
 # material-update accuracy controls and the storm charging current (A; 0 is
-# off, MaxwellAmbientChargeC): (driver option, engine key, type).
+# off, MaxwellAmbientChargeC): (driver option = engine key rrea.<name>, type).
 # Defaults come from config/rrea_defaults.json capture_defaults, late-resolved
 # after parsing; the attempt record keeps the resolved values.
 FLUID_KNOBS = (
-    ("ion_mobility_model", "ion_mobility_model", str),
-    ("positive_ion_reduced_mobility_stp_m2_per_vs",
-     "positive_ion_reduced_mobility_stp_m2_per_vs", finite_float),
-    ("negative_ion_reduced_mobility_stp_m2_per_vs",
-     "negative_ion_reduced_mobility_stp_m2_per_vs", finite_float),
-    ("ion_mobility_density_ratio_floor", "ion_mobility_density_ratio_floor", finite_float),
-    ("ion_drift_cfl", "ion_drift_cfl", finite_float),
-    ("electron_ion_recombination_coefficient_m3_s",
-     "electron_ion_recombination_coefficient_m3_s", finite_float),
-    ("ion_ion_recombination_coefficient_m3_s",
-     "ion_ion_recombination_coefficient_m3_s", finite_float),
-    ("material_conduction_target", "material_conduction_target", finite_float),
-    ("material_conduction_guard", "material_conduction_guard", finite_float),
-    ("material_diffusion_target", "material_diffusion_target", finite_float),
-    ("material_diffusion_guard", "material_diffusion_guard", finite_float),
-    ("material_reaction_target", "material_reaction_target", finite_float),
-    ("material_reaction_guard", "material_reaction_guard", finite_float),
-    ("material_min_substeps", "material_min_substeps", int),
-    ("material_max_substeps", "material_max_substeps", int),
-    ("charging_current_A", "charging_current_A", finite_float),
+    ("ion_mobility_model", str),
+    ("positive_ion_reduced_mobility_stp_m2_per_vs", finite_float),
+    ("negative_ion_reduced_mobility_stp_m2_per_vs", finite_float),
+    ("ion_mobility_density_ratio_floor", finite_float),
+    ("ion_drift_cfl", finite_float),
+    ("electron_ion_recombination_coefficient_m3_s", finite_float),
+    ("ion_ion_recombination_coefficient_m3_s", finite_float),
+    ("material_conduction_target", finite_float),
+    ("material_conduction_guard", finite_float),
+    ("material_diffusion_target", finite_float),
+    ("material_diffusion_guard", finite_float),
+    ("material_reaction_target", finite_float),
+    ("material_reaction_guard", finite_float),
+    ("material_min_substeps", int),
+    ("material_max_substeps", int),
+    ("charging_current_A", finite_float),
 )
 
 
@@ -1454,7 +1454,7 @@ def parse_args() -> argparse.Namespace:
         help="COMPLETE checkpoints to retain while running (config default).",
     )
     parser.add_argument("--low-energy-cutoff-eV", type=finite_float)
-    for name, _key, kind in FLUID_KNOBS:
+    for name, kind in FLUID_KNOBS:
         parser.add_argument(
             f"--{name.replace('_', '-')}", type=kind, default=None,
             choices=(["absolute", "reduced_stp_density_scaled"]
@@ -1469,7 +1469,7 @@ def parse_args() -> argparse.Namespace:
     # every launch path identically and never bakes into provenance.
     configured = ("dt_s", "stop_time_s", "n_cell_z", "channel_radius_m",
                   "seed_time_window_s", "diag_interval", "video_frame_interval_s",
-                  "checkpoint_keep", *(name for name, _key, _kind in FLUID_KNOBS))
+                  "checkpoint_keep", *(name for name, _kind in FLUID_KNOBS))
     # A restart continues its own experiment: an argument it does not restate comes from
     # the run's last recorded command (the first one if the attempts stayed on the cluster),
     # with its input files found again in this checkout when the run moved, before any

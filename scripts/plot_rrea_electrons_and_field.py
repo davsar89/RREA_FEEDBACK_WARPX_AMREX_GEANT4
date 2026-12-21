@@ -26,10 +26,8 @@ import numpy as np
 
 
 def extract(capture: Path, scan_step_us: float) -> dict[str, np.ndarray]:
-    from render_rrea_profiled_video import (
-        field_profile_curves, frame_array_indices, load_frames,
-    )
-    from rrea_video_stream import dedup_reduced_rows_by_step
+    from render_rrea_profiled_video import field_profile_curves
+    from rrea_video_stream import dedup_reduced_rows_by_step, frame_array_indices, load_frames
     from rrea_profiled_atmosphere import capture_density_profile, load_threshold_profile
 
     frames, rows, meta, _ = load_frames(capture)

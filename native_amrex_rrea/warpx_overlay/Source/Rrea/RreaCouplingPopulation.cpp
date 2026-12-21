@@ -32,7 +32,7 @@
 
 namespace rrea::warpx {
 
-using detail::pad_runtime_real_attributes;
+using detail::add_particle_batch;
 
 namespace {
 
@@ -144,33 +144,6 @@ void RreaWarpXCoupling::EnforcePopulationCeiling(
             << ", removals=" << global_removals
             << ", projected=" << projected << ", ceiling=" << cap << ")";
     amrex::Abort(message.str());
-}
-
-void RreaWarpXCoupling::PreflightSecondaryBatch(
-    WarpX& warpx,
-    amrex::Long local_electron_candidates,
-    amrex::Long local_photon_candidates,
-    amrex::Long local_positron_candidates,
-    amrex::Long local_electron_removals,
-    amrex::Long local_photon_removals,
-    amrex::Long local_positron_removals,
-    char const* origin,
-    int step) const
-{
-    std::array<amrex::Long, 6> global = {
-        local_electron_candidates,
-        local_photon_candidates,
-        local_positron_candidates,
-        local_electron_removals,
-        local_photon_removals,
-        local_positron_removals};
-    amrex::ParallelDescriptor::ReduceLongSum(global.data(), global.size());
-    EnforcePopulationCeiling(
-        warpx, m_seed_species_name, m_max_electron_macros, global[0], origin, step, global[3]);
-    EnforcePopulationCeiling(
-        warpx, m_photon_species_name, m_max_photon_macros, global[1], origin, step, global[4]);
-    EnforcePopulationCeiling(
-        warpx, m_positron_species_name, m_max_positron_macros, global[2], origin, step, global[5]);
 }
 
 void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
@@ -494,19 +467,24 @@ void RreaWarpXCoupling::PreflightAndApplySecondaryPopulationControl(
         m_photon_species_name, RreaSecondarySpecies::Photon, m_population_target_photon_macros,
         m_max_photon_macros, RreaAdaptiveResampleSpecies::Photon);
 
-    std::array<amrex::Long, 3> local_candidates{0, 0, 0};
+    // Electron, photon and positron candidates net of staged removals, then
+    // their live removals: one collective sum for the three ceiling checks.
+    std::array<amrex::Long, 6> global{
+        -electron.local_staged_removed, -photon.local_staged_removed,
+        -positron.local_staged_removed, electron.local_live_removed,
+        photon.local_live_removed, positron.local_live_removed};
     for (auto const& candidate : candidates) {
         std::size_t const index = candidate.species == RreaSecondarySpecies::Electron
             ? 0U : candidate.species == RreaSecondarySpecies::Photon ? 1U : 2U;
-        ++local_candidates[index];
+        ++global[index];
     }
-    local_candidates[0] -= electron.local_staged_removed;
-    local_candidates[1] -= photon.local_staged_removed;
-    local_candidates[2] -= positron.local_staged_removed;
-    PreflightSecondaryBatch(
-        warpx, local_candidates[0], local_candidates[1], local_candidates[2],
-        electron.local_live_removed, photon.local_live_removed,
-        positron.local_live_removed, origin, step);
+    amrex::ParallelDescriptor::ReduceLongSum(global.data(), global.size());
+    EnforcePopulationCeiling(
+        warpx, m_seed_species_name, m_max_electron_macros, global[0], origin, step, global[3]);
+    EnforcePopulationCeiling(
+        warpx, m_photon_species_name, m_max_photon_macros, global[1], origin, step, global[4]);
+    EnforcePopulationCeiling(
+        warpx, m_positron_species_name, m_max_positron_macros, global[2], origin, step, global[5]);
 
     auto apply = [&](SpeciesPlan const& plan, std::string const& species_name) {
         for(auto const& slot:plan.live) {
@@ -584,48 +562,30 @@ void RreaWarpXCoupling::AdaptiveResampleOneSpecies(
     // ---------------- SPLIT: one doubling round ----------------
     if (RreaAdaptiveResampleAction(count, target, split_min_w)
         == RreaResampleAction::Split) {
-        amrex::Vector<amrex::ParticleReal> cx;
-        amrex::Vector<amrex::ParticleReal> cy;
-        amrex::Vector<amrex::ParticleReal> cz;
-        amrex::Vector<amrex::ParticleReal> cpx;
-        amrex::Vector<amrex::ParticleReal> cpy;
-        amrex::Vector<amrex::ParticleReal> cpz;
-        amrex::Vector<amrex::ParticleReal> cw;
-        amrex::Vector<amrex::ParticleReal> counted;
+        detail::RreaParticleBatch clones;
         RreaForEachValidParticle(species, [&](RreaLiveParticle const& p) {
             auto const split = RreaAdaptiveResampleSplitOutcome(p.weight, split_min_w);
             if (!split.split) return;
             p.weight = static_cast<amrex::ParticleReal>(split.child_weight);
-            cx.push_back(p.r * std::cos(p.theta)); cy.push_back(p.r * std::sin(p.theta));
-            cz.push_back(p.z);
-            cpx.push_back(p.ux); cpy.push_back(p.uy); cpz.push_back(p.uz);
-            cw.push_back(p.weight);
-            counted.push_back(p.electron_counted);
+            clones.x.push_back(p.r * std::cos(p.theta));
+            clones.y.push_back(p.r * std::sin(p.theta));
+            clones.z.push_back(p.z);
+            clones.ux.push_back(p.ux); clones.uy.push_back(p.uy); clones.uz.push_back(p.uz);
+            clones.weight.push_back(p.weight);
+            clones.counted.push_back(p.electron_counted);
         });
         amrex::Long global_clone_count =
-            static_cast<amrex::Long>(cx.size());
+            static_cast<amrex::Long>(clones.x.size());
         amrex::ParallelDescriptor::ReduceLongSum(global_clone_count);
         if (global_clone_count > 0) {
             // Exact, unbiased: each split moves half the parent weight to an
             // identical clone; Monte-Carlo transport decorrelates the pair.
             amrex::Real clone_w_total = amrex::Real(0.0);
-            for (auto const w : cw) {
+            for (auto const w : clones.weight) {
                 clone_w_total += static_cast<amrex::Real>(w);
             }
-            amrex::Vector<amrex::Vector<amrex::ParticleReal>> attr_real;
-            attr_real.push_back(cw);
-            int const nattr_real = pad_runtime_real_attributes(
-                species, static_cast<amrex::Long>(cx.size()), attr_real);
-            if (species.HasRealComp(rrea::electron_creation_attribute))
-                attr_real[1 + species.GetRealCompIndex(rrea::electron_creation_attribute) - PIdx::nattribs]
-                    = std::move(counted);
-            amrex::Vector<amrex::Vector<int>> attr_int;
-            species.AddNParticles(
-                0,
-                static_cast<long>(cx.size()),
-                cx, cy, cz, cpx, cpy, cpz,
-                nattr_real, attr_real, 0, attr_int, 1);
-            m_resample_split_count += static_cast<std::uint64_t>(cx.size());
+            add_particle_batch(species, clones, 1);
+            m_resample_split_count += static_cast<std::uint64_t>(clones.x.size());
             m_resample_split_weight += clone_w_total;
         }
     }

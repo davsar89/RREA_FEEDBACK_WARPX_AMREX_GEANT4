@@ -427,10 +427,9 @@ void RreaWarpXCoupling::ReadRankState(std::string const& dir)
     std::uint64_t saved_nprocs = 0;
     std::uint64_t ni = 0;
     std::uint64_t nr = 0;
-    std::vector<std::uint64_t> all_i;
-    std::vector<amrex::Real> all_r;
+    std::ifstream input;  // the I/O rank's, positioned after the header
     if (amrex::ParallelDescriptor::IOProcessor()) {
-        std::ifstream input(path, std::ios::in | std::ios::binary);
+        input.open(path, std::ios::in | std::ios::binary);
         if (!input) {
             amrex::FileOpenFailed(path);
         }
@@ -471,15 +470,23 @@ void RreaWarpXCoupling::ReadRankState(std::string const& dir)
             amrex::Abort(
                 "RREA checkpoint rank_state.bin reserved header field is nonzero");
         }
-        auto const layout = RreaValidateRankStatePayloadLayout(
-            saved_nprocs, ni, nr, real_size);
-        if (!layout.valid) {
-            amrex::Abort(
-                std::string("RREA checkpoint rank_state.bin has unsafe dimensions: ")
-                + layout.error);
-        }
-        all_i.resize(layout.integer_count);
-        all_r.resize(layout.real_count);
+    }
+    amrex::ParallelDescriptor::Bcast(&saved_nprocs, 1, root);
+    amrex::ParallelDescriptor::Bcast(&ni, 1, root);
+    amrex::ParallelDescriptor::Bcast(&nr, 1, root);
+    // The payload keeps the WRITER's rank count; every rank must size and
+    // validate against it, not against the current communicator.
+    auto const layout = RreaValidateRankStatePayloadLayout(
+        saved_nprocs, ni, nr,
+        static_cast<std::uint32_t>(sizeof(amrex::Real)));
+    if (!layout.valid) {
+        amrex::Abort(
+            std::string("RREA checkpoint rank_state.bin has unsafe dimensions: ")
+            + layout.error);
+    }
+    std::vector<std::uint64_t> all_i(layout.integer_count);
+    std::vector<amrex::Real> all_r(layout.real_count);
+    if (amrex::ParallelDescriptor::IOProcessor()) {
         input.read(
             reinterpret_cast<char*>(all_i.data()),
             static_cast<std::streamsize>(layout.integer_bytes));
@@ -497,23 +504,6 @@ void RreaWarpXCoupling::ReadRankState(std::string const& dir)
         if (!input.eof()) {
             amrex::Abort("failed checking the end of RREA rank_state.bin");
         }
-    }
-    amrex::ParallelDescriptor::Bcast(&saved_nprocs, 1, root);
-    amrex::ParallelDescriptor::Bcast(&ni, 1, root);
-    amrex::ParallelDescriptor::Bcast(&nr, 1, root);
-    // The payload keeps the WRITER's rank count; every rank must size and
-    // validate against it, not against the current communicator.
-    auto const layout = RreaValidateRankStatePayloadLayout(
-        saved_nprocs, ni, nr,
-        static_cast<std::uint32_t>(sizeof(amrex::Real)));
-    if (!layout.valid) {
-        amrex::Abort(
-            std::string("RREA checkpoint rank_state.bin has unsafe dimensions: ")
-            + layout.error);
-    }
-    if (!amrex::ParallelDescriptor::IOProcessor()) {
-        all_i.resize(layout.integer_count);
-        all_r.resize(layout.real_count);
     }
     amrex::ParallelDescriptor::Bcast(
         all_i.data(), static_cast<int>(layout.integer_count), root);

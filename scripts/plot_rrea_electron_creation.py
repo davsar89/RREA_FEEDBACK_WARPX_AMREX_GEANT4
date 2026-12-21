@@ -41,7 +41,8 @@ def creation_snapshots(path: Path):
                 if geometry is not None and not np.allclose(current,geometry,rtol=1e-12,atol=1e-12):
                     raise ValueError("Creation history changes grid or threshold")
                 geometry = current
-                history_bytes = struct.unpack("<Q", stream.read(8))[0] if magic == b"RREACR2\0" else 0
+                if magic == b"RREACR2\0":
+                    stream.read(8)  # history offset, read by the engine's restart truncation
                 payload = stream.read(2*nz*nr*8)
                 if len(payload) != 2*nz*nr*8:
                     # A snapshot of a file still being appended to.
@@ -52,13 +53,8 @@ def creation_snapshots(path: Path):
                 r, z = np.linspace(r0,r1,nr+1), np.linspace(z0,z1,nz+1)
                 # n_created = sum(w_first)/[pi*(r_hi^2-r_lo^2)*dz], in m^-3.
                 volume = np.diff(z)[:,None] * (np.pi*np.diff(r**2))[None,:]
-                yield dict(density=weights/volume, weights=weights, volume=volume,
-                           r=r, z=z+altitude, threshold_eV=threshold, time_s=time,
-                           history_bytes=history_bytes)
-
-
-def load_creation_map(path: Path) -> dict:
-    return next(creation_snapshots(path))
+                yield dict(weights=weights, volume=volume, r=r, z=z+altitude,
+                           threshold_eV=threshold, time_s=time)
 
 
 def accumulation_panels(path: Path, count: int = 5, bounds_us=None):

@@ -40,9 +40,7 @@ def _boundary_frames(nr: int = 2, nz: int = 2, count: int = 20, dt: float = 1e-8
 
 def test_axisymmetric_off_axis_field_respects_observer_plane_symmetry() -> None:
     nr = nz = 2
-    frames = _boundary_frames(nr, nz)
-    o_side_bt = 1 + 4 * (nr + 1) + 2 * nr + nz + (nz + 1)
-    frames[:, o_side_bt:o_side_bt + nz + 1] = frames[:, 0, None] / 1e-8 * 1e-12
+    frames = _ramped_side_bt(nr, nz)
     times, electric, magnetic, _ = off_axis_fields(
         frames=[tuple(row) for row in frames], nr=nr, nz=nz,
         dr=10.0, dz=10.0, z_lo=0.0,
@@ -203,9 +201,7 @@ def test_retarded_slope_at_knots_has_no_roundoff_jitter():
 
 def test_off_axis_azimuth_quadrature_converges() -> None:
     nr = nz = 2
-    frames = _boundary_frames(nr, nz)
-    o_side_bt = 1 + 4 * (nr + 1) + 2 * nr + nz + (nz + 1)
-    frames[:, o_side_bt:o_side_bt + nz + 1] = frames[:, 0, None] / 1e-8 * 1e-12
+    frames = _ramped_side_bt(nr, nz)
     args = dict(
         frames=[tuple(row) for row in frames], nr=nr, nz=nz,
         dr=10.0, dz=10.0, z_lo=0.0,

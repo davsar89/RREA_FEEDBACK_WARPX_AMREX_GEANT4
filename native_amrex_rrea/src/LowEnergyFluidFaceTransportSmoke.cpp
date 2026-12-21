@@ -23,6 +23,8 @@
 
 namespace {
 
+using rrea::smoke::CellValue;
+using rrea::smoke::SetCell;
 using rrea::smoke::TestDomain;
 
 enum class BoxLayout {
@@ -117,33 +119,6 @@ double total_number(
     }
     amrex::ParallelDescriptor::ReduceRealSum(result);
     return result;
-}
-
-void set_cell(amrex::MultiFab& field, int i, int j, double value)
-{
-    for (amrex::MFIter mfi(field); mfi.isValid(); ++mfi) {
-        auto const bx = mfi.validbox();
-        if (bx.contains(amrex::IntVect(AMREX_D_DECL(i, j, 0)))) {
-            field[mfi](amrex::IntVect(AMREX_D_DECL(i, j, 0)), 0) = value;
-        }
-    }
-}
-
-double cell_value(amrex::MultiFab const& field, int i, int j)
-{
-    double value = 0.0;
-    double count = 0.0;
-    amrex::IntVect const iv(AMREX_D_DECL(i, j, 0));
-    for (amrex::MFIter mfi(field); mfi.isValid(); ++mfi) {
-        if (mfi.validbox().contains(iv)) {
-            value += static_cast<double>(field[mfi](iv, 0));
-            count += 1.0;
-        }
-    }
-    double reduced[2] = {value, count};
-    amrex::ParallelDescriptor::ReduceRealSum(reduced, 2);
-    require(reduced[1] == 1.0, "cell sample did not have exactly one owner");
-    return reduced[0];
 }
 
 struct FaceCopies {
@@ -280,18 +255,18 @@ void run_transport_vacuum_and_seam_test()
         {20, floor}}};
     int constexpr sample_i = 5;
     for (auto const& sample : vacuum_samples) {
-        set_cell(electron, sample_i, sample.j, sample.density);
+        SetCell(electron, sample_i, sample.j, sample.density);
     }
     // j=3 ends a maxSize(4) cell box; its outgoing j=4 nodal face is shared.
     double const active_density = std::nextafter(floor, 2.0 * floor);
-    set_cell(electron, sample_i, 3, active_density);
+    SetCell(electron, sample_i, 3, active_density);
     fluid.ComputeFluidChargeDensity();
 
     std::array<double, 4> density_before{};
     std::array<double, 4> charge_before{};
     for (std::size_t n = 0; n < vacuum_samples.size(); ++n) {
-        density_before[n] = cell_value(electron, sample_i, vacuum_samples[n].j);
-        charge_before[n] = cell_value(
+        density_before[n] = CellValue(electron, sample_i, vacuum_samples[n].j);
+        charge_before[n] = CellValue(
             fluid.FluidChargeDensity(), sample_i, vacuum_samples[n].j);
     }
     double const number_before = total_number(electron, domain.geom);
@@ -309,9 +284,9 @@ void run_transport_vacuum_and_seam_test()
 
     for (std::size_t n = 0; n < vacuum_samples.size(); ++n) {
         require(
-            cell_value(electron, sample_i, vacuum_samples[n].j)
+            CellValue(electron, sample_i, vacuum_samples[n].j)
                     == density_before[n]
-                && cell_value(
+                && CellValue(
                     fluid.FluidChargeDensity(), sample_i, vacuum_samples[n].j)
                     == charge_before[n],
             "transport-vacuum state or conservative charge was erased");
@@ -338,7 +313,7 @@ void run_transport_vacuum_and_seam_test()
     require(
         drift.min_outflow_scale > 0.0
             && drift.min_outflow_scale < 1.0
-            && cell_value(electron, sample_i, 3) >= 0.5 * active_density
+            && CellValue(electron, sample_i, 3) >= 0.5 * active_density
             && fluid.LowElectronDensity().min(0, 0, false) >= 0.0,
         "normal-density limiter did not preserve the donor reserve");
     require(
@@ -376,7 +351,7 @@ LimiterCaseResult run_limiter_layout_case(
         ? face_j - 1
         : face_j;
     fluid.LowElectronDensity().setVal(0.0);
-    set_cell(fluid.LowElectronDensity(), donor_i, donor_j, 1.0);
+    SetCell(fluid.LowElectronDensity(), donor_i, donor_j, 1.0);
     fluid.ComputeFluidChargeDensity();
     double const number_before = total_number(
         fluid.LowElectronDensity(), domain.geom);
@@ -396,7 +371,7 @@ LimiterCaseResult run_limiter_layout_case(
     return LimiterCaseResult{
         active.maximum,
         number_after / number_before,
-        cell_value(fluid.LowElectronDensity(), donor_i, donor_j),
+        CellValue(fluid.LowElectronDensity(), donor_i, donor_j),
         max_species_charge_error(fluid),
         active.count};
 }
@@ -571,18 +546,9 @@ void run_anisotropic_diffusion_test()
 
 int main(int argc, char** argv)
 {
-    rrea::smoke::InitializeAmrexSmoke(argc, argv);
-    int result = 0;
-    try {
+    return rrea::smoke::RunAmrexSmoke(argc, argv, "rrea_low_energy_face_transport_smoke", [] {
         run_transport_vacuum_and_seam_test();
         run_layout_and_sign_matrix();
         run_anisotropic_diffusion_test();
-        amrex::Print() << "rrea_low_energy_face_transport_smoke passed\n";
-    } catch (std::exception const& exception) {
-        amrex::Print() << "rrea_low_energy_face_transport_smoke failed: "
-                       << exception.what() << "\n";
-        result = 1;
-    }
-    amrex::Finalize();
-    return result;
+    });
 }

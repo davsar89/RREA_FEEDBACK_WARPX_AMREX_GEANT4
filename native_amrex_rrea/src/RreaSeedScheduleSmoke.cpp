@@ -198,6 +198,10 @@ int main()
             "NaN energy");
         require_invalid(
             path,
+            row(0, "0", "1", "0", "0", "1000eV", "0", "0", "1", "1"),
+            "trailing text in a numeric cell");
+        require_invalid(
+            path,
             row(0, "-1", "1", "0", "0", "1000", "0", "0", "1", "1"),
             "negative time");
         require_invalid(

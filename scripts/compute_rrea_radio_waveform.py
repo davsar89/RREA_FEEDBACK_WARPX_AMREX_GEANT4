@@ -8,7 +8,7 @@ M(t) = integral Jz dV [A*m]. Its radiation field is
     E_theta(R, theta, t) = mu0 * sin(theta) / (4 pi R) * dM/dt  (retarded).
 
 An image_factor of 2 applies the far-field PEC ground image (their
-section 8). dipole_field_terms() also provides the Coulomb/induction terms.
+section 8). dipole_field_terms() also returns the static (Coulomb) terms alone.
 Finite-source effects require the z-resolved or full Huygens reductions used
 by plot_rrea_radio_multiband.py.
 
@@ -379,13 +379,9 @@ def dipole_field_terms(
     radiation = image_factor * MU0 * dm_dt / (4.0 * math.pi * distance_m)
     sin_theta, cos_theta = math.sin(zenith_rad), math.cos(zenith_rad)
     return {
-        "p_moment": p_moment,
+        # The static terms alone are what a field mill's quasi-static sampling keeps.
         "e_theta_static": sin_theta * static,
-        "e_theta_induction": sin_theta * induction,
-        "e_theta_radiation": sin_theta * radiation,
         "e_r_static": 2.0 * cos_theta * static,
-        "e_r_induction": 2.0 * cos_theta * induction,
-        # The full components; the terms above are the decomposition.
         "e_theta": sin_theta * (static + induction + radiation),
         "e_r": 2.0 * cos_theta * (static + induction),
     }
@@ -496,7 +492,6 @@ def finite_source_fields(
             "m_check": m_check,
             "valid_interval_s": (valid_lo, valid_hi),
             "smooth_taps": smooth_taps,
-            "smooth_window_s": smooth_taps * dt_prof,
             "smooth_corner_hz": boxcar_corner_hz(dt_prof, smooth_taps)}
 
 

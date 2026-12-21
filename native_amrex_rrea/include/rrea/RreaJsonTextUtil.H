@@ -15,51 +15,6 @@
 
 namespace rrea::json_text {
 
-/*! Value of the first string-valued "key" in one JSON object text.
- *
- * Throws if the key is absent, unterminated, or not string-valued.
- */
-[[nodiscard]] inline std::string value(
-    std::string const& object,
-    std::string const& key,
-    char const* context = "JSON")
-{
-    std::string const quoted_key = "\"" + key + "\"";
-    std::size_t pos = object.find(quoted_key);
-    if (pos == std::string::npos) {
-        throw std::runtime_error(
-            std::string(context) + ": missing string key: " + key);
-    }
-    pos = object.find(':', pos + quoted_key.size());
-    if (pos == std::string::npos) {
-        throw std::runtime_error(
-            std::string(context) + ": malformed key: " + key);
-    }
-    pos = object.find('"', pos);
-    if (pos == std::string::npos) {
-        throw std::runtime_error(
-            std::string(context) + ": malformed string value: " + key);
-    }
-    ++pos;
-    std::string decoded;
-    bool escaped = false;
-    for (; pos < object.size(); ++pos) {
-        char const c = object[pos];
-        if (escaped) {
-            decoded.push_back(c);
-            escaped = false;
-        } else if (c == '\\') {
-            escaped = true;
-        } else if (c == '"') {
-            return decoded;
-        } else {
-            decoded.push_back(c);
-        }
-    }
-    throw std::runtime_error(
-        std::string(context) + ": unterminated string value: " + key);
-}
-
 /*! Position just past "key": and its whitespace, or npos when the key is
  *  absent.  Throws when the key has no colon.
  */
@@ -81,6 +36,43 @@ namespace rrea::json_text {
          && std::isspace(static_cast<unsigned char>(object[pos])) != 0; ++pos) {
     }
     return pos;
+}
+
+/*! Value of the string-valued "key" in one JSON object text.
+ *
+ * Throws if the key is absent, not string-valued, or unterminated.
+ */
+[[nodiscard]] inline std::string value(
+    std::string const& object,
+    std::string const& key,
+    char const* context = "JSON")
+{
+    std::size_t pos = after_key(object, key, context);
+    if (pos == std::string::npos) {
+        throw std::runtime_error(
+            std::string(context) + ": missing string key: " + key);
+    }
+    if (pos >= object.size() || object[pos] != '"') {
+        throw std::runtime_error(
+            std::string(context) + ": not a string value: " + key);
+    }
+    std::string decoded;
+    bool escaped = false;
+    for (++pos; pos < object.size(); ++pos) {
+        char const c = object[pos];
+        if (escaped) {
+            decoded.push_back(c);
+            escaped = false;
+        } else if (c == '\\') {
+            escaped = true;
+        } else if (c == '"') {
+            return decoded;
+        } else {
+            decoded.push_back(c);
+        }
+    }
+    throw std::runtime_error(
+        std::string(context) + ": unterminated string value: " + key);
 }
 
 /*! Numeric value of "key", or fallback when the key is absent.  Throws when

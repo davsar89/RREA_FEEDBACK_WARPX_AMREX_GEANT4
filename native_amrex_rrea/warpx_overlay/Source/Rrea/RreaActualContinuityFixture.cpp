@@ -72,27 +72,20 @@ void RreaWarpXCoupling::InjectActualContinuityFixtureParticles(
 
     auto const e0 = support_position(0.20, 0.25);
     auto const e1 = support_position(0.80, 0.75);
-    auto owned = [](std::initializer_list<amrex::Real> values) {
+    auto owned = [](std::initializer_list<RreaSecondaryParticle> records) {
         return amrex::ParallelDescriptor::IOProcessor()
-            ? std::vector<amrex::Real>(values) : std::vector<amrex::Real>{};
+            ? std::vector<RreaSecondaryParticle>(records) : std::vector<RreaSecondaryParticle>{};
     };
-    CreateLocalSecondaries(
-        warpx, RreaSecondarySpecies::Electron,
-        owned({e0.first, e1.first}), owned({0.0, 0.0}),
-        owned({e0.second, e1.second}),
-        owned({kElectronDirection[0], kElectronDirection[0]}),
-        owned({kElectronDirection[1], kElectronDirection[1]}),
-        owned({kElectronDirection[2], kElectronDirection[2]}), owned({4.0, 4.0}),
-        owned({1.0e5, 1.0e5}), step);
+    auto const [ex, ey, ez] = kElectronDirection;
+    CommitLocalSecondaries(warpx, RreaSecondarySpecies::Electron, owned({
+        {RreaSecondarySpecies::Electron, e0.first, 0.0, e0.second, ex, ey, ez, 4.0, 1.0e5},
+        {RreaSecondarySpecies::Electron, e1.first, 0.0, e1.second, ex, ey, ez, 4.0, 1.0e5}}), step);
 
     auto const p0 = support_position(0.30, 0.35);
     auto const p1 = support_position(0.70, 0.65);
-    CreateLocalSecondaries(
-        warpx, RreaSecondarySpecies::Positron,
-        owned({p0.first, p1.first}), owned({0.0, 0.0}),
-        owned({p0.second, p1.second}), owned({0.0, 0.0}),
-        owned({0.0, 0.0}), owned({1.0, 1.0}), owned({3.0, 3.0}),
-        owned({1.0e5, 1.0e5}), step);
+    CommitLocalSecondaries(warpx, RreaSecondarySpecies::Positron, owned({
+        {RreaSecondarySpecies::Positron, p0.first, 0.0, p0.second, 0.0, 0.0, 1.0, 3.0, 1.0e5},
+        {RreaSecondarySpecies::Positron, p1.first, 0.0, p1.second, 0.0, 0.0, 1.0, 3.0, 1.0e5}}), step);
     m_actual_continuity_fixture_injected = true;
     m_maxwell_continuity_reprime_required = true;
     amrex::Print()
@@ -208,14 +201,7 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
 
     auto commit = [&](RreaSecondarySpecies species,
                       std::vector<RreaSecondaryParticle> const& batch) {
-        std::array<std::vector<amrex::Real>, 8> c;
-        for (auto const& p : batch) {
-            amrex::Real const row[] = {p.x_m, p.y_m, p.z_m, p.dir_x, p.dir_y, p.dir_z,
-                                       p.weight, p.kinetic_or_photon_energy_eV};
-            for (std::size_t k = 0; k < c.size(); ++k) c[k].push_back(row[k]);
-        }
-        CreateLocalSecondaries(warpx, species,
-            c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], step);
+        CommitLocalSecondaries(warpx, species, batch, step);
     };
     // Staged secondaries are planned with the live macros by the production
     // thinning transaction and committed at their planned weights.
@@ -383,10 +369,7 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
     std::array<amrex::Real, 8> const birth_weight{
         amrex::Real(1.1), amrex::Real(1.3), amrex::Real(1.7), amrex::Real(2.1),
         amrex::Real(2.6), amrex::Real(3.2), amrex::Real(4.1), amrex::Real(5.3)};
-    std::vector<amrex::Real> x, y, z, ux, uy, uz, weight, energy;
-    x.reserve(8); y.reserve(8); z.reserve(8);
-    ux.reserve(8); uy.reserve(8); uz.reserve(8);
-    weight.reserve(8); energy.reserve(8);
+    std::vector<RreaSecondaryParticle> births;
     if (amrex::ParallelDescriptor::IOProcessor()) {
         for (std::size_t i = 0; i < birth_fr.size(); ++i) {
             auto const end = support_position(birth_fr[i] + (i < 3 ? 0.0 : 1.0), birth_fz[i]);
@@ -395,18 +378,11 @@ void RreaWarpXCoupling::RunActualContinuityFixtureStep(
             AccumulateChargedSegment(
                 birth.first, birth.second, end.first, end.second,
                 -birth_weight[i], kRreaSegmentChannelCreated);
-            x.push_back(end.first);
-            y.push_back(amrex::Real(0.0));
-            z.push_back(end.second);
-            ux.push_back(amrex::Real(0.0));
-            uy.push_back(amrex::Real(0.0));
-            uz.push_back(amrex::Real(1.0));
-            weight.push_back(birth_weight[i]);
-            energy.push_back(amrex::Real(1.0e5));
+            births.push_back({RreaSecondarySpecies::Electron, end.first, 0.0, end.second,
+                              0.0, 0.0, 1.0, birth_weight[i], 1.0e5});
         }
     }
-    CreateLocalSecondaries(
-        warpx, RreaSecondarySpecies::Electron, x, y, z, ux, uy, uz, weight, energy, step);
+    CommitLocalSecondaries(warpx, RreaSecondarySpecies::Electron, births, step);
 
     // A ninth paired birth exits during its residual leg and is never inserted
     // into the particle container.  This forces the transient-newborn version

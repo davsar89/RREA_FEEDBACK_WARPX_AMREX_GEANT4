@@ -339,28 +339,13 @@ void run_warm_route_and_reset_case()
 
 }  // namespace
 
-int main(int argc, char* argv[])
+int main(int argc, char** argv)
 {
-    rrea::smoke::InitializeAmrexSmoke(argc, argv);
-    int status = 0;
-    {
-        try {
-            run_layout_independence_case();
-            run_forced_offrank_case();
-            run_order1_stencil_case();
-            run_colocated_charge_cancellation_case();
-            run_warm_route_and_reset_case();
-            if (amrex::ParallelDescriptor::IOProcessor()) {
-                std::cout
-                    << "RREA event accumulator smoke passed on "
-                    << amrex::ParallelDescriptor::NProcs() << " rank(s)\n";
-            }
-        } catch (std::exception const& error) {
-            std::cerr << "RREA event accumulator smoke failed: "
-                      << error.what() << '\n';
-            status = 1;
-        }
-    }
-    amrex::Finalize();
-    return status;
+    return rrea::smoke::RunAmrexSmoke(argc, argv, "rrea_event_accumulator_smoke", [] {
+        run_layout_independence_case();
+        run_forced_offrank_case();
+        run_order1_stencil_case();
+        run_colocated_charge_cancellation_case();
+        run_warm_route_and_reset_case();
+    });
 }

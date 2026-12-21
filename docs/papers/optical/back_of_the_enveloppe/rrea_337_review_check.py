@@ -91,7 +91,7 @@ def legacy_coefficient(relative_density: float) -> dict[str, float]:
     16 eV representative secondary, 10 eV window and range-based lifetime.
     This is whole modeled C-state radiative emission, NOT a 337 nm band yield.
     The 337/(300--430) fraction cannot be reused as its whole-2P branching.
-    Source: docs/papers/optical/Lehtinen_codes/fgf_module.py.
+    Source: the privately supplied fgf_module.py, not part of this repository.
     """
     n0_code = 101325.0 / (KB * 273.15)
     nm = n0_code * relative_density

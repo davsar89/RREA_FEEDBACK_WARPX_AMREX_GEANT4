@@ -210,7 +210,7 @@ engine does not invent values between diagnostic rows.
 Each realization at one field is one capture. Fields, the 10 us window and
 the seed cohorts live in `scripts/rrea_cd_physics.py`; the driver derives and
 validates the C&D seeds, transport RNG seed and population ceilings. On CPU
-nodes (OLIVIA currently has no GPU hours) one case is:
+nodes one case is:
 
 ```text
 python scripts/olivia.py script cluster/olivia/submit_profiled_video.sh RUN_TAG=cd_e90_r100 \

@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 import math
 import shutil
@@ -14,11 +13,13 @@ from pathlib import Path
 from typing import Any, Iterable, NamedTuple
 
 import numpy as np
-from numpy.lib.stride_tricks import sliding_window_view
+from scipy.ndimage import gaussian_filter
 
 from rrea_cloud_scattering import OBSERVER_ALTITUDE_M_MSL, emission_weighted_altitude
 from rrea_run_support import C, VIDEO_DISPLAY_DOMAIN_FRACTION
-from rrea_video_stream import VIDEO_V4_FORMAT, decode_v4_frame
+from extract_rrea_band_series import (
+    BAND_SPECIES, ION_CURRENT_FILE, band_label, load_band_series, load_ion_current_rows)
+from rrea_video_stream import frame_array_indices, load_frames, load_json
 
 
 # Pooled samples retained per colour-limit accumulator (see compute_limits).
@@ -29,138 +30,13 @@ LIMITS_SAMPLE_BUDGET = 8_000_000
 WEAK_TGF_PEAK_ENERGETIC_WEIGHT = 1.0e16
 
 
-def load_json(path: Path) -> dict[str, Any]:
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def load_frame_metadata(path: Path) -> list[dict[str, Any]]:
-    with path.open(newline="", encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
-    if not rows:
-        raise SystemExit(f"no frame metadata rows found: {path}")
-    return rows
-
-
-def require_video_metadata(capture_meta: dict[str, Any]) -> tuple[str, ...]:
-    """The frame arrays, in stream order, of a video-v4 capture."""
-    if capture_meta.get("format") != VIDEO_V4_FORMAT:
-        raise SystemExit(
-            f"video renderer requires {VIDEO_V4_FORMAT}; "
-            f"got {capture_meta.get('format')!r}"
-        )
-    return tuple(capture_meta["arrays_per_frame"])
-
-
-class CompressedFrameStream:
-    """Lazy [frame, array, z, r] view over a video-v4 stream.
-
-    v4 frames are individually deflated and variable length, so they cannot be
-    memory-mapped as one array.  This presents the same indexing surface the
-    render loop already uses and inflates one frame at a time, keeping the most
-    recent few: the loop walks frames in order and touches several arrays of the
-    same frame per iteration, so a tiny cache removes essentially all repeats.
-    """
-
-    def __init__(
-        self,
-        path: Path,
-        frame_meta: list[dict[str, Any]],
-        *,
-        n_arrays: int,
-        nz: int,
-        nr: int,
-        cache: int = 2,
-    ) -> None:
-        self._path = path
-        self._n_arrays, self._nz, self._nr = n_arrays, nz, nr
-        self._raw_bytes = n_arrays * nz * nr * 4
-        self._cache: dict[int, np.ndarray] = {}
-        self._cache_max = max(1, cache)
-        self._index: list[tuple[int, int]] = []
-        for row_number, row in enumerate(frame_meta, start=2):
-            try:
-                self._index.append(
-                    (int(row["byte_offset"]), int(row["byte_length"]))
-                )
-            except (KeyError, TypeError, ValueError) as exc:
-                raise SystemExit(
-                    f"{path}: video-v4 frame metadata row {row_number} lacks a "
-                    f"usable byte_offset/byte_length ({exc})"
-                ) from exc
-        self.shape = (len(self._index), n_arrays, nz, nr)
-        # Array consumers inspect these before indexing.
-        self.ndim = 4
-        self.dtype = np.dtype("<f4")
-
-    def __len__(self) -> int:
-        return len(self._index)
-
-    def _frame(self, index: int) -> np.ndarray:
-        cached = self._cache.get(index)
-        if cached is not None:
-            return cached
-        offset, length = self._index[index]
-        with self._path.open("rb") as handle:
-            handle.seek(offset)
-            blob = handle.read(length)
-        if len(blob) != length:
-            raise SystemExit(
-                f"{self._path}: frame {index} is truncated "
-                f"({len(blob)} of {length} bytes at offset {offset})"
-            )
-        values = np.frombuffer(
-            decode_v4_frame(blob, expected_bytes=self._raw_bytes), dtype="<f4"
-        ).reshape(self._n_arrays, self._nz, self._nr)
-        if len(self._cache) >= self._cache_max:
-            self._cache.pop(next(iter(self._cache)))
-        self._cache[index] = values
-        return values
-
-    def __getitem__(self, key):
-        if not isinstance(key, tuple):
-            return self._frame(int(key))
-        return self._frame(int(key[0]))[key[1:]]
-
-
-def load_frames(input_dir: Path) -> tuple[np.ndarray, list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
-    video_dir = input_dir / "rrea_video"
-    raw_path = video_dir / "video_frames.bin"
-    render_map_path = input_dir / "video_render_map.json"
-    if not raw_path.exists():
-        raise SystemExit(f"no video_frames.bin below {input_dir}; rerun capture")
-    capture_meta = load_json(video_dir / "video_capture_metadata.json")
-    frame_meta = load_frame_metadata(video_dir / "video_frame_metadata.csv")
-    arrays = require_video_metadata(capture_meta)
-    # A live capture's frame stream can be one frame ahead of its metadata;
-    # the index covers only frames with a metadata row.
-    frames = CompressedFrameStream(
-        raw_path, frame_meta, n_arrays=len(arrays),
-        nz=int(capture_meta["nz"]), nr=int(capture_meta["nr"]))
-    return frames, frame_meta, capture_meta, load_json(render_map_path)
-
-
-def gaussian_kernel1d(sigma: float) -> np.ndarray:
-    if sigma <= 0.0:
-        return np.array([1.0], dtype=float)
-    radius = max(1, int(math.ceil(3.0 * sigma)))
-    x = np.arange(-radius, radius + 1, dtype=float)
-    kernel = np.exp(-(x * x) / (2.0 * sigma * sigma))
-    kernel /= kernel.sum()
-    return kernel
-
-
 def smooth2d(values: np.ndarray, sigma: float) -> np.ndarray:
+    """Gaussian blur truncated at 3 sigma, with mirrored edges. The r = 0 edge is
+    a symmetry axis, so the mirror is exact there; zero padding darkened the axis
+    column by ~21% at sigma = 0.7."""
     if sigma <= 0.0:
         return values
-    kernel = gaussian_kernel1d(sigma)
-    radius = kernel.size // 2
-    # Separable convolution with mirrored edges.  The r = 0 edge is a symmetry
-    # axis, so the mirror is exact there; zero padding darkened the axis
-    # column by ~21% at sigma = 0.7.
-    padded = np.pad(values, ((0, 0), (radius, radius)), mode="symmetric")
-    out = sliding_window_view(padded, kernel.size, axis=1) @ kernel
-    padded = np.pad(out, ((radius, radius), (0, 0)), mode="symmetric")
-    return sliding_window_view(padded, kernel.size, axis=0) @ kernel
+    return gaussian_filter(values, sigma, mode="reflect", radius=math.ceil(3.0 * sigma))
 
 
 def robust_limits(values: np.ndarray) -> tuple[float, float]:
@@ -241,20 +117,6 @@ def display_extent_and_xlabel(
     return [-extent[1], extent[1], extent[2], extent[3]], "mirrored horizontal coordinate (m)"
 
 
-def frame_array_indices(capture_meta: dict[str, Any], frames: np.ndarray) -> dict[str, int]:
-    """Index of each physical grid, by name: a position never stands in for a name.
-
-    Photon and positron grids use the electrons' energy threshold; they are
-    not total-population grids."""
-    arrays = list(require_video_metadata(capture_meta))
-    keys = {"n_energetic_e_ge_threshold_m3": "electron", "n_positive_ion_m3": "positive_ion",
-            "n_photon_ge_threshold_m3": "photon", "n_positron_ge_threshold_m3": "positron",
-            "abs_E_kVpm": "field", "rho_C_m3": "charge", "n_low_e_m3": "low_e"}
-    if frames.ndim != 4 or frames.shape[1] != len(arrays) or not set(arrays) <= keys.keys():
-        raise SystemExit(f"frames {frames.shape} with arrays {arrays} break the frame contract")
-    return {keys[name]: index for index, name in enumerate(arrays)}
-
-
 class DensityPanel(NamedTuple):
     source: str    # frame_array_indices key holding the grid
     title: str
@@ -305,29 +167,25 @@ def parse_density_panels(text: str) -> list[str]:
     return kinds
 
 
-def iter_cropped_arrays(
+def smoothed_maps(
     frames: np.ndarray,
+    index: int,
     indices: dict[str, int],
     r_slice: slice,
+    density_kinds: Iterable[str],
     *,
     electron_smooth_sigma: float,
     field_smooth_sigma: float,
-) -> Iterable[tuple[np.ndarray, dict[str, np.ndarray], np.ndarray]]:
-    electron_index = indices["electron"]
-    field_index = indices["field"]
-    density_indices = {kind: indices[panel.source] for kind, panel in DENSITY_PANELS.items()}
-    for frame_index in range(frames.shape[0]):
-        electron = np.asarray(frames[frame_index, electron_index, :, r_slice], dtype=float)
-        field = np.asarray(frames[frame_index, field_index, :, r_slice], dtype=float)
-        densities = {
-            kind: smooth2d(
-                np.asarray(frames[frame_index, source, :, r_slice], dtype=float),
-                electron_smooth_sigma)
-            for kind, source in density_indices.items()
-        }
-        electron = smooth2d(electron, electron_smooth_sigma)
-        field = smooth2d(field, field_smooth_sigma)
-        yield electron, densities, field
+) -> tuple[np.ndarray, dict[str, np.ndarray], np.ndarray]:
+    """Cropped, smoothed (electron, densities, field) of one frame; the density
+    maps share the electron sigma."""
+    def smoothed(source: str, sigma: float) -> np.ndarray:
+        return smooth2d(np.asarray(frames[index, indices[source], :, r_slice], dtype=float), sigma)
+
+    densities = {kind: smoothed(DENSITY_PANELS[kind].source, electron_smooth_sigma)
+                 for kind in density_kinds}
+    return (smoothed("electron", electron_smooth_sigma), densities,
+            smoothed("field", field_smooth_sigma))
 
 
 def compute_limits(
@@ -372,13 +230,10 @@ def compute_limits(
         # defeat the budget entirely.  Only materialise in that case.
         return values if values.base is None else values.copy()
 
-    for electron, densities, field in iter_cropped_arrays(
-        frames,
-        indices,
-        r_slice,
-        electron_smooth_sigma=electron_smooth_sigma,
-        field_smooth_sigma=field_smooth_sigma,
-    ):
+    for index in range(frames.shape[0]):
+        electron, densities, field = smoothed_maps(
+            frames, index, indices, r_slice, DENSITY_PANELS,
+            electron_smooth_sigma=electron_smooth_sigma, field_smooth_sigma=field_smooth_sigma)
         positive = electron[electron > 0.0]
         if positive.size:
             electron_logs.append(thin(np.log10(positive)))
@@ -657,14 +512,6 @@ def lightcurve_strip_series(
     ``frames_end_s`` is the last frame time this render will draw; pass it and
     a series that does not reach it is dropped too, for the same reason.
     """
-    # Imported here, not at module scope: extract_rrea_band_series imports
-    # load_frames from THIS module, so a top-level import would close the cycle.
-    from extract_rrea_band_series import (
-        BAND_SPECIES,
-        load_band_series,
-        band_label,
-    )
-
     band = load_band_series(input_dir, species)
     if not sidecar_usable(BAND_SPECIES[species][3],
                           None if band is None else band["time_s"], frames_end_s):
@@ -727,7 +574,6 @@ def plane_current_strip_series(
     current ion file.
     """
     from compute_rrea_radio_waveform import fluid_profile_face_weights, load_current_profile
-    from extract_rrea_band_series import ION_CURRENT_FILE, load_ion_current_rows
 
     ions = load_ion_current_rows(input_dir)
     if not sidecar_usable(ION_CURRENT_FILE, None if ions is None else ions["time_s"],
@@ -765,10 +611,10 @@ def time_synced_strip_axes(parent: Any, names: list[str],
     """Full-width bottom strips stacked on ONE time axis.
 
     sharex ties the strips together: zooming changes window_us for all of
-    them at once, and no strip can get its own time scale. A series longer
-    than the window (the millisecond cloud-scattered optical tail) is cut at
-    its end. Every strip keeps its own tick labels; the time label sits under
-    the bottom one.
+    them at once, and no strip gets its own time scale. strip_samples cuts every
+    series to the window, so a longer one (the ms cloud-scattered optical tail)
+    neither widens it nor sets a y scale. Every strip keeps its own tick labels;
+    the time label sits under the bottom one.
     """
     axes = np.atleast_1d(parent.subplots(len(names), 1, sharex=True))
     for ax in axes:
@@ -780,18 +626,26 @@ def time_synced_strip_axes(parent: Any, names: list[str],
     return dict(zip(names, axes, strict=True))
 
 
-def draw_carrier_strip(ax, t_us: np.ndarray, curves: dict[str, np.ndarray], *,
-                       title: str, unit: str) -> None:
-    """One log-scale carrier strip: three decades below the total's peak."""
+def strip_samples(t_us: np.ndarray, window_us: tuple[float, float]) -> slice:
+    """A strip series' samples in the window and one beyond each end: the curve
+    reaches both axis edges and autoscale sees only what is shown."""
+    return slice(max(int(np.searchsorted(t_us, window_us[0], "right")) - 1, 0),
+                 int(np.searchsorted(t_us, window_us[1], "left")) + 1)
+
+
+def draw_carrier_strip(ax, t_us: np.ndarray, curves: dict[str, np.ndarray],
+                       window_us: tuple[float, float], *, title: str, unit: str) -> None:
+    """Log carrier strip: 3 decades below the window peak, 1.5 above it for the "best" legend."""
+    shown = strip_samples(t_us, window_us)
     for name, values in curves.items():
-        ax.plot(t_us, np.where(values > 0.0, values, np.nan),
+        ax.plot(t_us[shown], np.where(values[shown] > 0.0, values[shown], np.nan),
                 lw=STRIP_LW, color=CURRENT_STRIP_COLOURS[name], label=name)
-    peak = float(np.nanmax(curves["total"]))
+    peak = float(np.nanmax(curves["total"][shown]))
     ax.set_yscale("log")
-    ax.set_ylim(1e-3 * peak, 2.0 * peak)
+    ax.set_ylim(1e-3 * peak, 30.0 * peak)
     ax.set_ylabel(unit, fontsize=STRIP_FONT)
     ax.set_title(title, fontsize=STRIP_FONT)
-    ax.legend(loc="upper left", fontsize=STRIP_FONT - 2, ncol=4)
+    ax.legend(loc="best", fontsize=STRIP_FONT - 2, ncol=4)
 
 
 def optical_strip_series(
@@ -895,13 +749,7 @@ def render_plan_to_mp4(
     if not plan:
         raise SystemExit(f"empty frame plan for {output_path}")
     kinds = [kind for row in panels_grid for kind in row]
-    electron_index = indices["electron"]
-    field_index = indices["field"]
-    density_indices = {
-        kind: indices[panel.source] for kind, panel in DENSITY_PANELS.items() if kind in kinds}
-    field0_raw = np.asarray(frames[0, field_index, :, r_slice], dtype=float)
-    initial_field = smooth2d(field0_raw, field_smooth_sigma)
-    initial_field = display_array(initial_field, symmetric_radius_display=symmetric_radius_display)
+    density_kinds = [kind for kind in DENSITY_PANELS if kind in kinds]
     cmap_e = plt.get_cmap("magma").copy()
     cmap_e.set_bad("black")
     density_cmaps = {}
@@ -909,29 +757,20 @@ def render_plan_to_mp4(
         density_cmaps[kind] = plt.get_cmap(panel.cmap).copy()
         density_cmaps[kind].set_bad("black")
 
-    def compose(entry: dict[str, Any]) -> tuple[np.ndarray, dict[str, np.ndarray], np.ndarray]:
+    def compose(index: int) -> tuple[np.ndarray, dict[str, np.ndarray], np.ndarray]:
         """The smoothed, display-ready (electron, densities, field) of one frame."""
-        index = int(entry["index"])
-        electron = display_array(
-            smooth2d(np.asarray(frames[index, electron_index, :, r_slice], dtype=float), electron_smooth_sigma),
-            symmetric_radius_display=symmetric_radius_display,
-        )
-        densities = {
-            kind: display_array(
-                smooth2d(np.asarray(frames[index, source, :, r_slice], dtype=float), electron_smooth_sigma),
-                symmetric_radius_display=symmetric_radius_display,
-            )
-            for kind, source in density_indices.items()
-        }
-        field_raw = np.asarray(frames[index, field_index, :, r_slice], dtype=float)
-        field = display_array(
-            smooth2d(field_raw, field_smooth_sigma),
-            symmetric_radius_display=symmetric_radius_display,
-        )
-        return electron, densities, field
+        electron, densities, field = smoothed_maps(
+            frames, index, indices, r_slice, density_kinds,
+            electron_smooth_sigma=electron_smooth_sigma, field_smooth_sigma=field_smooth_sigma)
 
+        def show(values: np.ndarray) -> np.ndarray:
+            return display_array(values, symmetric_radius_display=symmetric_radius_display)
+
+        return show(electron), {kind: show(grid) for kind, grid in densities.items()}, show(field)
+
+    initial_field = compose(0)[2]
     first = plan[0]
-    electron, densities, field = compose(first)
+    electron, densities, field = compose(int(first["index"]))
 
     config_by_kind = {
         kind: panel_config(kind, field_limits, fraction_limits)
@@ -982,7 +821,6 @@ def render_plan_to_mp4(
     profile_axis = maps.add_subplot(gs[:, 0])
     axs = [[maps.add_subplot(gs[i, j + 1]) for j in range(ncols)] for i in range(nrows)]
     artists: list[tuple[str, Any]] = []
-    electron_axis = None
     for i, row in enumerate(panels_grid):
         for j in range(ncols):
             axis = axs[i][j]
@@ -998,7 +836,6 @@ def render_plan_to_mp4(
                     f"Energetic electrons, E >= 1 MeV\nN_view = {first['n_view']:.3e}"
                 )
                 fig.colorbar(im, cax=axis.inset_axes([1.012, 0.0, 0.022, 1.0])).set_label("log10 smoothed weighted density (m^-3)")
-                electron_axis = axis
             elif kind in DENSITY_PANELS:
                 kind_limits = density_log_limits[kind]
                 panel = DENSITY_PANELS[kind]
@@ -1029,7 +866,7 @@ def render_plan_to_mp4(
     nz_display = field.shape[0]
     dz_km = (extent[3] - extent[2]) / nz_display
     alt_centers_km = extent[2] + (np.arange(nz_display) + 0.5) * dz_km
-    profile_initial, profile_axis_initial = field_profile_curves(
+    profile_initial, _ = field_profile_curves(
         initial_field,
         symmetric_radius_display=symmetric_radius_display,
     )
@@ -1077,7 +914,6 @@ def render_plan_to_mp4(
 
     suptitle = maps.suptitle(frame_title(first["time_us"]), fontsize=40, fontweight="bold")
 
-    cursor_min_us = None
     cursors: list[Any] = []
 
     def add_cursor(ax: Any, lo: float, hi: float, lw: float = 0.8 * STRIP_LW) -> None:
@@ -1086,53 +922,10 @@ def render_plan_to_mp4(
                           lw=lw, color="white", alpha=0.85)
         cursors.append((line, lo, hi))
 
-    # Draw the inset only when the full-width lightcurve strip is absent.
-    if lightcurve_strip is None:
-        times_us = np.array([float(row["time_s"]) * 1.0e6 for row in frame_meta], dtype=float)
-        line_color = "#40c4ff"
-        inset_host = electron_axis if electron_axis is not None else axs[0][0]
-        cursor_min_us = float(times_us.min()) if times_us.size else 0.0
-
-        # Whole-domain >=1 MeV population (always available from the frame metadata).
-        n_series = np.array([float(row["total_energetic_weight"]) for row in frame_meta], dtype=float)
-        n_positive = n_series > 0.0
-        # Common x-range: the span over which the whole-domain energetic
-        # population is nonzero.
-        if n_positive.any():
-            last_active_us = float(times_us[n_positive].max())
-        elif times_us.size:
-            last_active_us = float(times_us.max())
-        else:
-            last_active_us = cursor_min_us + 1.0
-        span = max(last_active_us - cursor_min_us, 1.0e-3)
-        cursor_max_us = last_active_us + 0.08 * span
-
-        def finish_inset(inset_ax: Any, ylabel: str) -> None:
-            inset_ax.patch.set_facecolor("black")
-            inset_ax.patch.set_alpha(0.6)
-            # Visible frame so the panel reads as a box even where its data is a
-            # near-zero flat line on an otherwise-black upper region of the panel.
-            for spine in inset_ax.spines.values():
-                spine.set_edgecolor("0.75")
-                spine.set_linewidth(0.6)
-            inset_ax.set_xlim(cursor_min_us, cursor_max_us)
-            inset_ax.tick_params(labelsize=6, colors="0.85")
-            inset_ax.set_xlabel("t (us)", fontsize=6, color="0.9")
-            inset_ax.set_ylabel(ylabel, fontsize=6, color="0.9")
-            add_cursor(inset_ax, float(cursor_min_us), float(cursor_max_us), lw=0.8)
-
-        # Single inset: whole-domain N(>=1 MeV) on a linear scale.
-        inset = inset_host.inset_axes([0.55, 0.74, 0.43, 0.24])
-        if n_positive.any():
-            inset.plot(
-                times_us, np.where(n_positive, n_series, np.nan), lw=0.9, color=line_color
-            )
-        finish_inset(inset, "N >= 1 MeV (linear)")
-
-
     if lightcurve_axis is not None and lightcurve_strip is not None:
         lc_t_us, lc_n, lc_label, lc_y_label = lightcurve_strip
-        lightcurve_axis.plot(lc_t_us, lc_n, lw=STRIP_LW, color="#40c4ff")
+        shown = strip_samples(lc_t_us, strip_time_xlim_us)
+        lightcurve_axis.plot(lc_t_us[shown], lc_n[shown], lw=STRIP_LW, color="#40c4ff")
         lightcurve_axis.set_ylim(bottom=0.0)
         lightcurve_axis.set_ylabel(lc_y_label, fontsize=STRIP_FONT)
         lightcurve_axis.set_title(lc_label, fontsize=STRIP_FONT)
@@ -1140,30 +933,35 @@ def render_plan_to_mp4(
 
     if optical_axis is not None and optical_strip is not None:
         opt_t_us, opt_337, opt_777, opt_label, opt_unit = optical_strip
+        shown = strip_samples(opt_t_us, strip_time_xlim_us)
+        opt_t_us, opt_337, opt_777 = opt_t_us[shown], opt_337[shown], opt_777[shown]
         optical_axis.plot(opt_t_us, opt_337, lw=STRIP_LW, color="#64b5f6", label="337.1 nm")
         optical_axis.plot(opt_t_us, opt_777, lw=STRIP_LW, color="#ef5350", label="777.4 nm")
         optical_axis.set_ylim(bottom=0.0)
         optical_axis.set_ylabel(opt_unit, fontsize=STRIP_FONT)
         optical_axis.set_title(opt_label, fontsize=STRIP_FONT)
-        optical_axis.legend(loc="upper left", fontsize=STRIP_FONT - 2)
+        optical_axis.legend(loc="best", fontsize=STRIP_FONT - 2)
         add_cursor(optical_axis, *strip_time_xlim_us)
 
     if current_axis is not None and current_strip is not None:
         t_us, curves = current_strip
-        draw_carrier_strip(current_axis, t_us, curves, unit="kA km",
+        draw_carrier_strip(current_axis, t_us, curves, strip_time_xlim_us, unit="kA km",
                            title="vertical current moment |M| (log): the engine splits the fluid "
                                  "moment into low-energy electrons and ions; positrons omitted")
         add_cursor(current_axis, *strip_time_xlim_us)
     if plane_axis is not None and plane_current_strip is not None:
         plane_t_us, plane_curves, slab_m = plane_current_strip
         draw_carrier_strip(
-            plane_axis, plane_t_us, plane_curves, unit="kA",
+            plane_axis, plane_t_us, plane_curves, strip_time_xlim_us, unit="kA",
             title=f"largest current through a horizontal plane (log; {slab_m:.0f} m "
                   "slab means, each carrier's own maximum over altitude; positrons "
                   "only in the total)")
         add_cursor(plane_axis, *strip_time_xlim_us)
 
     fig.canvas.draw()
+    for ax in (optical_axis, current_axis, plane_axis):  # pin "best" legends: the cursor must not move them
+        if ax is not None and (legend := ax.get_legend()) is not None:
+            legend.set_loc(tuple(legend.get_window_extent().transformed(ax.transAxes.inverted()).p0))
     buffer = np.asarray(fig.canvas.buffer_rgba())
     height, width = buffer.shape[0], buffer.shape[1]
     encoder = start_ffmpeg_rawvideo(
@@ -1178,7 +976,7 @@ def render_plan_to_mp4(
     try:
         encoder.stdin.write(buffer.data)
         for entry in plan[1:]:
-            electron, densities, field = compose(entry)
+            electron, densities, field = compose(int(entry["index"]))
             profile_now, profile_axis_now = field_profile_curves(
                 field,
                 symmetric_radius_display=symmetric_radius_display,
@@ -1310,7 +1108,7 @@ def render(
         indices=indices,
         plan=build_frame_plan(render_map["frames"], frame_meta),
         panels_grid=panels_grid,
-        title=f"Profiled RREA{tgf_tag}      peak E₀ = {e0_kv_per_m:.0f} kV/m",
+        title=f"Profiled RREA{tgf_tag}      starting peak E₀ = {e0_kv_per_m:.0f} kV/m",
         output_path=output_path,
         fps=fps,
         r_slice=r_slice,
@@ -1369,8 +1167,6 @@ def render(
 
 def _band_help() -> str:
     """Bands for --help, read from their owner so they cannot drift."""
-    from extract_rrea_band_series import BAND_SPECIES
-
     return ", ".join(f"{name} {lo / 1e3:g}-{hi / 1e3:g} km MSL r<={r:g} m"
                      for name, (lo, hi, r, _csv) in sorted(BAND_SPECIES.items()))
 

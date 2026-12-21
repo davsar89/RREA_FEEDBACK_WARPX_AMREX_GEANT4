@@ -167,16 +167,6 @@ void run_smoke()
 
 int main(int argc, char** argv)
 {
-    rrea::smoke::InitializeAmrexSmoke(argc, argv);
-    int result = 0;
-    try {
-        run_smoke();
-        amrex::Print() << "rrea_field_gather_stencil_smoke passed\n";
-    } catch (std::exception const& error) {
-        result = 1;
-        amrex::AllPrint() << "rrea_field_gather_stencil_smoke failed: "
-                          << error.what() << "\n";
-    }
-    amrex::Finalize();
-    return result;
+    return rrea::smoke::RunAmrexSmoke(
+        argc, argv, "rrea_field_gather_stencil_smoke", [] { run_smoke(); });
 }

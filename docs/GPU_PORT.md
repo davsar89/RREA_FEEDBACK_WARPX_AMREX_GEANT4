@@ -21,13 +21,6 @@ retained GH200 configuration and the record of the removed GPU kinetic backend
 (section "Execution backend and measured GPU scaling"); `JOURNAL.md` records
 the retained and rejected rounds.
 
-CPU and CUDA builds run the same kinetic code on the host. Compare builds
-through physical observables and their statistical spread, not trajectory
-identity: device reduction order changes field round-off, sorting can alter
-newborn ID assignment and therefore RNG realizations even when the equations
-are unchanged, and agreement on one short trajectory does not validate
-rare-event rates or establish physical accuracy.
-
 Profile the actual workload with Nsight or AMReX. Arena allocation counts are
 not CUDA API-call counts, and synchronization waits overlap device work.
 Set `tiny_profiler.print_threshold=0` when inspecting call counts: omitted
@@ -92,12 +85,9 @@ driver accepts them as separate `--extra-warpx-arg key=value` tokens;
 
 ## Build on a CUDA development machine
 
-Use a Git checkout and its upstream gitlinks (`git submodule update --init`);
-a source ZIP does **not** contain the AMReX or WarpX dependency sources, and
-the `.gitmodules` branch names are not commit pins.
-
-Supply the compatible existing source trees at `upstream/AMReX-26.06` and
-`upstream/WarpX-26.06`, or pass their paths to the builder:
+Use a Git checkout with its upstream gitlinks (`git submodule update --init`):
+a source ZIP lacks the AMReX and WarpX sources, and the `.gitmodules` branch
+names are not commit pins. Other source trees can be passed to the builder:
 
 ```bash
 WARPX_SOURCE=/absolute/path/to/WarpX-26.06 \
@@ -106,42 +96,35 @@ CUDA_ARCH=90 JOBS=4 \
 bash scripts/build_rrea_cuda.sh
 ```
 
-`90` is the intended GH200 build target. Use the actual target architecture for
-another GPU. The build requires a compatible CUDA toolkit/host C++ compiler,
-CMake, zlib and host OpenMP support, as well as the dependencies required
-by the pinned WarpX tree. The script does not install a toolchain, fetch external
-sources or submit scheduler jobs.
-
-The builder configures the pinned WarpX checkout with the real overlay, selects CUDA with double precision,
-disables fast math and IPO, and builds the application, native library and tests.
-Kernel-owning translation units are explicitly compiled as CUDA with C++20.
-WarpX keeps AMReX's host OpenMP off in a CUDA build, so `RREA_CUDA_HOST_OMP=ON`
-is what threads the host kinetic transport there; it does not change AMReX's
-GPU/OpenMP launch policy. The standalone builder defaults to `MPI=OFF`; see
-the script for its job limits.
-
-The work tree defaults to `tmp/rrea_cuda/`. The script runs real native CTest
-cases serially, excluding the four-rank fixtures. It fails immediately on a failed build or test. Cluster submission is in
-`OLIVIA_GPU.md`.
+`90` is the GH200 target; use the actual architecture for another GPU. The
+script needs a CUDA toolkit with a compatible host compiler, CMake, zlib and
+host OpenMP; it installs nothing, fetches nothing and submits no job. It
+builds the pinned WarpX checkout with the real overlay in double precision,
+without fast math or IPO, into `tmp/rrea_cuda/` (`MPI=OFF` by default), runs
+the RREA CTest cases serially except the four-rank fixtures; any failed case
+fails the script. WarpX keeps AMReX's host OpenMP off in a CUDA build, so
+`RREA_CUDA_HOST_OMP=ON` is what threads the host kinetic transport; it does
+not change AMReX's GPU launch policy. Cluster submission is in `OLIVIA_GPU.md`.
 
 ## First execution and validation
 
-The native test wrapper supplies the managed-memory arguments. For a manually
-written WarpX command, append them yourself.
+The native test wrapper supplies the managed-memory arguments; a manually
+written WarpX command must append them. Start from the tested short-capture
+command in `OLIVIA_GPU.md`, which also owns GPU assignment and checkpoint
+transfer, then set duration, mesh and seeds through the production driver.
 
-Use the tested short-capture command in `OLIVIA_GPU.md`, then set the
-scientifically appropriate duration, mesh and seed configuration through the
-production driver. The same guide owns GPU assignment and checkpoint transfer.
-
-Before interpreting results from a CUDA build, run the complete native CUDA
-suite, including the real WarpX transport/continuity fixtures;
-`rrea_gpu_primitives_smoke` and the Maxwell, fluid and advance smokes launch
-real device kernels there. On the same physical problem, inspect
-charge/current closure, the field-energy ledger, carrier positivity, causal
-propagation, population/energy spectra, avalanche statistics, secondary birth
-timing, and mesh/timestep convergence, with several seeds (see "Validation
-and performance" for why trajectories differ). Exercise checkpoint/restart in both directions before relying
-on continuation between a CPU and a CUDA build.
+Before interpreting CUDA results, run the complete native CUDA suite: the real
+WarpX transport and continuity fixtures, and `rrea_gpu_primitives_smoke` with
+the Maxwell, fluid and advance smokes, which launch real device kernels.
+Compare a CPU and a CUDA build through physical observables and their
+statistical spread, never trajectory identity: device reduction order changes
+field round-off, sorting can change newborn IDs and therefore RNG realizations,
+and one short trajectory validates neither rare-event rates nor accuracy.
+Inspect charge/current closure, the field-energy ledger, carrier positivity,
+causal propagation, population and energy spectra, avalanche statistics,
+secondary birth timing and mesh/timestep convergence, with several seeds, and
+exercise checkpoint/restart in both directions before continuing a run across
+builds.
 
 ## Source map
 
