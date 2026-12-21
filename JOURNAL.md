@@ -4,9 +4,9 @@ Chronological record of campaigns. What the code *is* lives in `docs/`; this
 file records what was tried, what it measured, and what was rejected, so a
 later session does not repeat a dead end. Newest first.
 
-Commit hashes quoted in entries up to and including 2026-11-10 belong to a
-history that was squashed to ten dated commits on that day; they no longer
-resolve and serve only as labels.
+Commit hashes quoted in entries up to and including 2026-12-21 belong to
+histories that were squashed into the dated commits of 2026-11-10 and
+2026-12-21; they no longer resolve and serve only as labels.
 
 ## 2026-12-20: c20_500us reaches 1.0 ms: the flash re-fires three times (plan item 8)
 
@@ -36,7 +36,9 @@ MV/m, laboratory streamer inception at hydrometeors 0.3-0.5 Ek, Ek 3.2 MV/m), th
 field passes E+ at 82 us (12.5 km) and 0.3 Ek at 594 us (11.9 km), and stays below E-
 (90% at 1 ms). The model has no streamers, so pulses 3 and 4 assume none started. The
 optical strip carries no swarm bound in this run: the 6-20 km air density lies outside
-the swarm table (3.9e24-1.35e25 m^-3). README GIF: 350-928 us (0c759ea), 0-928 us (e2628f7).
+the swarm table (3.9e24-1.35e25 m^-3). Figures in `docs/media/`: pulses 2-4 as photons of
+all energies in the domain (`pockets_seed1e9_c20_refires_lightcurve.png`) and the axis
+field against the streamer fields (`pockets_seed1e9_c20_axis_field_profiles.png`).
 
 ## 2026-12-20: A restart found two seeds its clock had passed (c20_500us at 0.6 ms)
 

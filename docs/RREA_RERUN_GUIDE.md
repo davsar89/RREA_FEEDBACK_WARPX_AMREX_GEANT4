@@ -288,7 +288,7 @@ maps in two rows (energetic electrons, low-energy electrons, ions, charge
 density; photons, positrons, |E|, field fraction), with the peak field and frame
 time at the top, the population, optical and current-moment strips, and the
 standard multiband radio figure. Captures from older engines (fewer than seven
-frame arrays) lack grids these maps need; the renderer of commit 9129b03 draws
+frame arrays) lack grids these maps need; the renderer of commit 112df1b draws
 them. `--plane-current-strip` (render `RENDER_EXTRA_ARGS`) adds the
 largest current through a horizontal plane per carrier, on request only.
 The video optical strip uses cloud-transported irradiance for completed

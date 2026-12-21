@@ -29,7 +29,8 @@ documents say what the code is; the journal says how it got there.
 
 LaTeX build intermediates are local artifacts. The two guide PDFs (force-added
 past the `*.pdf` ignore) and the README's animation are tracked so the
-repository reads without a TeX build; the `.tex` sources stay the truth.
+repository reads without a TeX build; the `.tex` sources stay the truth. Two
+C20 figures in `docs/media/` are force-added past the `*.png` ignore.
 
 ## Literature
 
